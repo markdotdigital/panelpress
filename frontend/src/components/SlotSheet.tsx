@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   ChevronUp,
@@ -11,9 +12,11 @@ import {
   Plus,
   RefreshCw,
   Save,
+  ShieldCheck,
   Sparkles,
   Trash2,
   X,
+  XCircle,
 } from "lucide-react";
 import type {
   Balloon,
@@ -26,8 +29,10 @@ import type {
   ShotScale,
   Slot,
 } from "../types/api";
+import { isQaPassed } from "../types/api";
 import { projectFileUrl } from "../api/client";
 import { clamp } from "../utils/geometry";
+import { qaBadgeClasses } from "../utils/slice3";
 
 interface SlotSheetProps {
   slug: string;
@@ -39,19 +44,34 @@ interface SlotSheetProps {
   progress: RenderProgressState | undefined;
   cacheBust: number;
   isDesktop: boolean;
+  qaBusy?: boolean;
   onClose: () => void;
   onSaveSlot: (pageNumber: number, slotId: string, patch: Partial<Slot>) => Promise<void>;
   onToggleLock: (pageNumber: number, slotId: string) => Promise<void>;
   onRenderSlot: (
     pageNumber: number,
     slotId: string,
-    opts: { engineId?: string | null; seed?: number | null; overrideLocked?: boolean }
+    opts: {
+      engineId?: string | null;
+      seed?: number | null;
+      overrideLocked?: boolean;
+      runQa?: boolean;
+    }
   ) => Promise<void>;
   onRecenterCrop: (
     pageNumber: number,
     slotId: string,
     cropCenter: NormPoint,
     renderId?: string | null
+  ) => Promise<void>;
+  onRunSlotQa?: (
+    pageNumber: number,
+    slotId: string,
+    opts: {
+      autoReroll: boolean;
+      overrideLocked?: boolean;
+      engineId?: string | null;
+    }
   ) => Promise<void>;
 }
 
@@ -67,25 +87,32 @@ export function SlotSheet({
   progress,
   cacheBust,
   isDesktop,
+  qaBusy = false,
   onClose,
   onSaveSlot,
   onToggleLock,
   onRenderSlot,
   onRecenterCrop,
+  onRunSlotQa,
 }: SlotSheetProps) {
   const [snapExpanded, setSnapExpanded] = useState(false);
   const [previewMode, setPreviewMode] = useState<"full" | "crop">("full");
   const [recenterArmed, setRecenterArmed] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [lockConfirmAction, setLockConfirmAction] = useState<
-    null | "render" | "blueprint" | "reroll"
+    null | "render" | "blueprint" | "reroll" | "qa_reroll"
   >(null);
   const [saving, setSaving] = useState(false);
+  const [runQaOnRender, setRunQaOnRender] = useState(false);
+  const [inFlightQaByKey, setInFlightQaByKey] = useState<Record<string, "qa" | "reroll">>({});
+  const [qaErrorByKey, setQaErrorByKey] = useState<Record<string, string>>({});
 
   // Local editable draft guarded by dirty tracking so SSE updates never overwrite active edits
-  const [draft, setDraft] = useState<Slot | null>(null);
+  const [draft, setDraft] = useState<Slot | null>(() =>
+    slot ? structuredClone(slot) : null
+  );
   const [dirty, setDirty] = useState(false);
-  const sheetKeyRef = useRef<string>("");
+  const sheetKeyRef = useRef<string>(slot ? `${pageNumber}:${slot.slot_id}` : "");
   const dragStartYRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -93,18 +120,26 @@ export function SlotSheet({
       setDraft(null);
       setDirty(false);
       sheetKeyRef.current = "";
+      setLockConfirmAction(null);
       return;
     }
     const key = `${pageNumber}:${slot.slot_id}`;
-    if (sheetKeyRef.current !== key || !dirty) {
+    const slotChanged = sheetKeyRef.current !== key;
+    if (slotChanged || !dirty) {
       setDraft(structuredClone(slot));
       setDirty(false);
       sheetKeyRef.current = key;
+    }
+    if (slotChanged) {
       setLockConfirmAction(null);
     }
   }, [slot, pageNumber, dirty]);
 
   if (!slot || !draft) return null;
+
+  const activeSlotKey = `${pageNumber}:${slot.slot_id}`;
+  const localQaBusy = inFlightQaByKey[activeSlotKey] ?? null;
+  const qaError = qaErrorByKey[activeSlotKey] ?? null;
 
   const activeRender =
     slot.renders.find((r) => r.render_id === slot.active_render_id) ??
@@ -191,11 +226,65 @@ export function SlotSheet({
         engineId,
         seed: nextSeed,
         overrideLocked,
+        runQa: runQaOnRender,
       });
     } catch {
       // onRenderSlot surfaces API errors via toast
     }
   };
+
+  const executeQaAction = async (autoReroll: boolean, overrideLocked = false) => {
+    const reqKey = `${pageNumber}:${slot.slot_id}`;
+    const targetPageNumber = pageNumber;
+    const targetSlotId = slot.slot_id;
+    const isBusyForReq = qaBusy || Boolean(inFlightQaByKey[reqKey]);
+    if (!onRunSlotQa || !activeRender || isBusyForReq) return;
+    if (autoReroll && isLocked && !overrideLocked) {
+      setLockConfirmAction("qa_reroll");
+      return;
+    }
+    setLockConfirmAction(null);
+    setQaErrorByKey((prev) => {
+      if (!(reqKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[reqKey];
+      return next;
+    });
+    const engineId = autoReroll
+      ? (draft.engine_id ?? defaultImageEngineId ?? null)
+      : (slot.engine_id ?? defaultImageEngineId ?? null);
+    if (autoReroll && dirty) {
+      const savedOk = await commitDraft();
+      if (!savedOk) return;
+    }
+    setInFlightQaByKey((prev) => ({
+      ...prev,
+      [reqKey]: autoReroll ? "reroll" : "qa",
+    }));
+    try {
+      await onRunSlotQa(targetPageNumber, targetSlotId, {
+        autoReroll,
+        overrideLocked,
+        engineId,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "VLM QA failed";
+      if (sheetKeyRef.current === reqKey) {
+        setQaErrorByKey((prev) => ({ ...prev, [reqKey]: msg }));
+      }
+    } finally {
+      setInFlightQaByKey((prev) => {
+        if (!(reqKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[reqKey];
+        return next;
+      });
+    }
+  };
+
+  const effectiveQaBusy = qaBusy || localQaBusy !== null;
+  const qaReport = activeRender?.qa_report ?? null;
+  const qaPassed = isQaPassed(qaReport);
 
   const handlePreviewTap = async (e: React.MouseEvent<HTMLDivElement>) => {
     if (!recenterArmed || !activeRender) return;
@@ -434,12 +523,19 @@ export function SlotSheet({
         {lockConfirmAction && (
           <div className="p-2.5 rounded-xl bg-[#E5484D]/15 border border-[#E5484D]/60 space-y-2">
             <p className="text-xs text-[#E6E8EC]">
-              Panel is Locked/Approved. Override lock to run {lockConfirmAction}?
+              Panel is Locked/Approved. Override lock to run{" "}
+              {lockConfirmAction === "qa_reroll" ? "QA + Auto-Reroll" : lockConfirmAction}?
             </p>
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => void executeRenderAction(lockConfirmAction, true)}
+                onClick={() => {
+                  if (lockConfirmAction === "qa_reroll") {
+                    void executeQaAction(true, true);
+                  } else {
+                    void executeRenderAction(lockConfirmAction, true);
+                  }
+                }}
                 className="min-h-[40px] px-3 rounded-lg bg-[#E5484D] text-white text-xs font-semibold cursor-pointer"
               >
                 Confirm Override
@@ -498,6 +594,152 @@ export function SlotSheet({
             <Save className="w-3.5 h-3.5" />
             <span>{saving ? "..." : "Save"}</span>
           </button>
+        </div>
+
+        {/* VLM Panel QA & Auto-Reroll Controls */}
+        <div className="p-2.5 rounded-xl bg-[#0B0C0F] border border-white/[0.08] space-y-2 min-w-0">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-[#E6E8EC]">
+              <ShieldCheck className="w-4 h-4 text-[#E5484D] shrink-0" />
+              <span>VLM Panel QA</span>
+            </div>
+            <label className="min-h-[40px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] flex items-center gap-2 text-[11px] text-[#E6E8EC] cursor-pointer">
+              <input
+                type="checkbox"
+                data-testid="slot-run-qa-toggle"
+                checked={runQaOnRender}
+                onChange={(e) => setRunQaOnRender(e.target.checked)}
+                className="w-4 h-4 accent-[#E5484D] cursor-pointer shrink-0"
+              />
+              <span>Run VLM QA on render</span>
+            </label>
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              data-testid="slot-run-qa-btn"
+              disabled={!activeRender || effectiveQaBusy}
+              onClick={() => void executeQaAction(false)}
+              className="min-h-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] disabled:opacity-45 text-xs font-medium text-[#E6E8EC] flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-[#8C93A3] shrink-0" />
+              <span>{localQaBusy === "qa" ? "Running QA..." : "Run VLM QA"}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="slot-qa-reroll-btn"
+              disabled={!activeRender || effectiveQaBusy}
+              onClick={() => void executeQaAction(true)}
+              className="min-h-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-[#E5484D]/45 disabled:opacity-45 text-xs font-semibold text-[#E6E8EC] flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5 text-[#E5484D] shrink-0" />
+              <span>{localQaBusy === "reroll" ? "Rerolling..." : "QA + Auto-Reroll"}</span>
+            </button>
+          </div>
+
+          {qaError && (
+            <div
+              data-testid="slot-qa-error"
+              className="p-2 rounded-lg bg-[#E5484D]/15 border border-[#E5484D]/50 text-[11px] text-[#E6E8EC] break-words"
+            >
+              {qaError}
+            </div>
+          )}
+
+          {qaReport && (
+            <div
+              data-testid="slot-qa-report"
+              className="p-2.5 rounded-lg bg-[#12141A] border border-white/[0.08] space-y-2 min-w-0"
+            >
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span
+                    className={`px-2 py-0.5 rounded-full border text-[10px] font-mono font-semibold ${qaBadgeClasses(
+                      qaPassed
+                    )}`}
+                  >
+                    {qaPassed ? "PASS" : "FAIL"}
+                  </span>
+                  <span
+                    data-testid="slot-qa-score"
+                    className="text-xs font-mono font-semibold text-[#E6E8EC]"
+                  >
+                    {qaReport.score}/100
+                  </span>
+                  {qaReport.reroll_recommended && (
+                    <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/50 text-[10px] font-mono text-amber-200">
+                      Reroll Suggested
+                    </span>
+                  )}
+                </div>
+                <span className="px-2 py-0.5 rounded bg-[#181B22] border border-white/[0.08] text-[10px] font-mono text-[#8C93A3]">
+                  {qaReport.vlm_mode}
+                </span>
+              </div>
+
+              {qaReport.vlm_warning && (
+                <div className="p-2 rounded bg-amber-500/15 border border-amber-400/50 text-[11px] text-amber-200 break-words">
+                  {qaReport.vlm_warning}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                {(
+                  [
+                    ["Fingers", qaReport.finger_anatomy_ok],
+                    ["Face", qaReport.facial_coherence_ok],
+                    ["Prompt", qaReport.prompt_adherence_ok],
+                    ["Identity", qaReport.identity_match_ok],
+                  ] as const
+                ).map(([label, ok]) => (
+                  <div
+                    key={label}
+                    className="px-2 py-1 rounded bg-[#181B22] border border-white/[0.06] flex items-center justify-between gap-1"
+                  >
+                    <span className="text-[#8C93A3]">{label}</span>
+                    <span
+                      className={`inline-flex items-center gap-1 font-mono text-[10px] ${
+                        ok ? "text-emerald-300" : "text-[#E5484D]"
+                      }`}
+                    >
+                      {ok ? (
+                        <CheckCircle2 className="w-3 h-3" />
+                      ) : (
+                        <XCircle className="w-3 h-3" />
+                      )}
+                      {ok ? "OK" : "FAIL"}
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              {qaReport.defects.length > 0 && (
+                <div className="flex flex-wrap gap-1">
+                  {qaReport.defects.map((defect, idx) => (
+                    <span
+                      key={`${defect}-${idx}`}
+                      className="px-1.5 py-0.5 rounded bg-[#E5484D]/15 border border-[#E5484D]/45 text-[10px] font-mono text-[#E5484D] break-words max-w-full"
+                    >
+                      {defect}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {qaReport.notes && (
+                <p className="text-[11px] text-[#8C93A3] whitespace-pre-wrap break-words leading-snug">
+                  {qaReport.notes}
+                </p>
+              )}
+
+              <div className="text-[10px] font-mono text-[#8C93A3] break-words">
+                {qaReport.width}×{qaReport.height} · luma {qaReport.mean_luma.toFixed(1)} · edge{" "}
+                {qaReport.edge_energy.toFixed(1)}
+                {qaReport.vlm_model ? ` · ${qaReport.vlm_model}` : ""}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Panel Type & Shot Scale */}
@@ -877,17 +1119,25 @@ export function SlotSheet({
                   </label>
                   <input
                     type="number"
+                    data-testid="slot-lora-strength-input"
                     step="0.05"
                     min={0}
                     max={2}
                     disabled={draft.panel_type === "environment"}
                     value={draft.panel_type === "environment" ? 0 : draft.lora_strength}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      if (raw === "") {
+                        updateDraft((prev) => ({ ...prev, lora_strength: 0 }));
+                        return;
+                      }
+                      const parsed = Number(raw);
+                      if (!Number.isFinite(parsed)) return;
                       updateDraft((prev) => ({
                         ...prev,
-                        lora_strength: clamp(Number(e.target.value) || 0, 0, 2),
-                      }))
-                    }
+                        lora_strength: clamp(parsed, 0, 2),
+                      }));
+                    }}
                     className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs font-mono text-[#E6E8EC] disabled:opacity-45"
                   />
                 </div>
@@ -899,13 +1149,21 @@ export function SlotSheet({
                   <div className="flex items-center gap-1">
                     <input
                       type="number"
+                      data-testid="slot-seed-input"
                       value={draft.seed ?? ""}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        if (raw === "") {
+                          updateDraft((prev) => ({ ...prev, seed: null }));
+                          return;
+                        }
+                        const parsed = Number(raw);
+                        if (!Number.isFinite(parsed)) return;
                         updateDraft((prev) => ({
                           ...prev,
-                          seed: e.target.value ? Number(e.target.value) : null,
-                        }))
-                      }
+                          seed: Math.trunc(parsed),
+                        }));
+                      }}
                       placeholder="random"
                       className="flex-1 min-w-0 min-h-[40px] px-2.5 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs font-mono text-[#E6E8EC]"
                     />
@@ -928,17 +1186,23 @@ export function SlotSheet({
                   <label className="block text-[11px] text-[#8C93A3] mb-1">CLIP Skip</label>
                   <input
                     type="number"
+                    data-testid="slot-clip-skip-input"
                     min={1}
                     max={12}
                     value={draft.clip_skip ?? ""}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      if (raw === "") {
+                        updateDraft((prev) => ({ ...prev, clip_skip: null }));
+                        return;
+                      }
+                      const parsed = Number(raw);
+                      if (!Number.isFinite(parsed)) return;
                       updateDraft((prev) => ({
                         ...prev,
-                        clip_skip: e.target.value
-                          ? clamp(Math.round(Number(e.target.value)), 1, 12)
-                          : null,
-                      }))
-                    }
+                        clip_skip: clamp(Math.round(parsed), 1, 12),
+                      }));
+                    }}
                     placeholder="auto"
                     className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs font-mono text-[#E6E8EC]"
                   />
@@ -977,17 +1241,23 @@ export function SlotSheet({
                   <label className="block text-[11px] text-[#8C93A3] mb-1">Steps</label>
                   <input
                     type="number"
+                    data-testid="slot-steps-input"
                     min={1}
                     max={150}
                     value={draft.steps ?? ""}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      if (raw === "") {
+                        updateDraft((prev) => ({ ...prev, steps: null }));
+                        return;
+                      }
+                      const parsed = Number(raw);
+                      if (!Number.isFinite(parsed)) return;
                       updateDraft((prev) => ({
                         ...prev,
-                        steps: e.target.value
-                          ? clamp(Math.round(Number(e.target.value)), 1, 150)
-                          : null,
-                      }))
-                    }
+                        steps: clamp(Math.round(parsed), 1, 150),
+                      }));
+                    }}
                     placeholder="24"
                     className="w-full min-h-[40px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs font-mono text-[#E6E8EC]"
                   />
@@ -996,18 +1266,24 @@ export function SlotSheet({
                   <label className="block text-[11px] text-[#8C93A3] mb-1">CFG</label>
                   <input
                     type="number"
+                    data-testid="slot-cfg-input"
                     step="0.5"
                     min={0}
                     max={30}
                     value={draft.cfg_scale ?? ""}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      if (raw === "") {
+                        updateDraft((prev) => ({ ...prev, cfg_scale: null }));
+                        return;
+                      }
+                      const parsed = Number(raw);
+                      if (!Number.isFinite(parsed)) return;
                       updateDraft((prev) => ({
                         ...prev,
-                        cfg_scale: e.target.value
-                          ? clamp(Number(e.target.value), 0, 30)
-                          : null,
-                      }))
-                    }
+                        cfg_scale: clamp(parsed, 0, 30),
+                      }));
+                    }}
                     placeholder="5.5"
                     className="w-full min-h-[40px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs font-mono text-[#E6E8EC]"
                   />
@@ -1016,18 +1292,24 @@ export function SlotSheet({
                   <label className="block text-[11px] text-[#8C93A3] mb-1">Shift</label>
                   <input
                     type="number"
+                    data-testid="slot-shift-input"
                     step="0.1"
                     min={0.1}
                     max={20}
                     value={draft.shift ?? ""}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      if (raw === "") {
+                        updateDraft((prev) => ({ ...prev, shift: null }));
+                        return;
+                      }
+                      const parsed = Number(raw);
+                      if (!Number.isFinite(parsed)) return;
                       updateDraft((prev) => ({
                         ...prev,
-                        shift: e.target.value
-                          ? clamp(Number(e.target.value), 0.1, 20)
-                          : null,
-                      }))
-                    }
+                        shift: clamp(parsed, 0.1, 20),
+                      }));
+                    }}
                     placeholder="1.0"
                     className="w-full min-h-[40px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs font-mono text-[#E6E8EC]"
                   />

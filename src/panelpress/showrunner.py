@@ -1,0 +1,4773 @@
+"""Showrunner Plan-Then-Apply autonomous tool loop, Autonomy L1-L5 gate, & ActionPlan execution."""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+import re
+import threading
+import time
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from PIL import Image, UnidentifiedImageError
+
+from panelpress.adapters.base import EngineConfig
+from panelpress.adapters.registry import EngineRegistry
+from panelpress.adapters.tiiny import TiinyBusyError
+from panelpress.adapters.writer import strip_llm_thinking
+from panelpress.approval_gate import ApprovalRequiredError, HeadroomIneligibleError
+from panelpress.compositor.export import (
+    build_continuity_progression_sheet,
+    export_project_pdf,
+    extract_512_audit_crop,
+)
+from panelpress.compositor.koma import render_koma_page
+from panelpress.config import ConfigManager
+from panelpress.json_utils import sanitize_for_json
+from panelpress.models import (
+    UNIVERSAL_NEGATIVE,
+    ActionKind,
+    ActionPlan,
+    AutonomyLevel,
+    Balloon,
+    Caption,
+    CastMember,
+    ChatTurn,
+    CoverMeta,
+    InpaintRequest,
+    Page,
+    PlannedAction,
+    ProjectState,
+    RenderRequest,
+    SfxItem,
+    ShowrunnerTurnRequest,
+    Slot,
+    SlotQaRequest,
+    ToolTraceEntry,
+    utc_now_iso,
+)
+from panelpress.project_store import (
+    ActionPlanStateError,
+    ProjectStore,
+    SlotNotFoundError,
+    _build_default_page,
+    _slot_has_art_or_lock,
+    resolve_safe_repo_path,
+    validate_slug,
+)
+from panelpress.qa_service import run_slot_qa
+from panelpress.render_service import (
+    EngineUnavailableError,
+    MaskValidationError,
+    RenderCancelledError,
+    RenderService,
+    SlotLockedError,
+    UnknownEngineError,
+    is_video_model_name,
+    prepare_inpaint_mask_image,
+)
+from panelpress.sse import SSEBus
+from panelpress.templates_meta import KOMA_TEMPLATES, resolve_template_id
+
+# ---------------------------------------------------------------------------
+# Exceptions & Policy Constants
+# ---------------------------------------------------------------------------
+
+
+class EmptyPromptError(ValueError):
+    """Raised when a Showrunner turn receives neither prompt nor user message."""
+
+
+AUTO_KINDS_BY_LEVEL: dict[int, frozenset[ActionKind]] = {
+    1: frozenset(),
+    2: frozenset({"edit_metadata", "edit_cast", "edit_text_prompt"}),
+    3: frozenset(
+        {
+            "edit_metadata",
+            "edit_cast",
+            "edit_text_prompt",
+            "edit_layout",
+            "render_empty_or_draft",
+        }
+    ),
+    4: frozenset(
+        {
+            "edit_metadata",
+            "edit_cast",
+            "edit_text_prompt",
+            "edit_layout",
+            "render_empty_or_draft",
+            "reroll_render",
+            "batch_multi_page",
+        }
+    ),
+    5: frozenset(
+        {
+            "edit_metadata",
+            "edit_cast",
+            "edit_text_prompt",
+            "edit_layout",
+            "render_empty_or_draft",
+            "reroll_render",
+            "batch_multi_page",
+            "vlm_auto_reroll",
+        }
+    ),
+}
+
+_RENDER_ACTION_KINDS: frozenset[str] = frozenset(
+    {"render_empty_or_draft", "reroll_render", "batch_multi_page", "vlm_auto_reroll"}
+)
+
+_CHAR_SUBJECT_RE = re.compile(
+    r"\b(?:1girl|1boy|solo|2girls|2boys|multiple\s+girls|multiple\s+boys)\b",
+    re.IGNORECASE,
+)
+
+_TOOL_CALL_TAG_RE = re.compile(
+    r"<tool_call>\s*([\s\S]*?)\s*</tool_call>",
+    re.IGNORECASE,
+)
+
+
+# ---------------------------------------------------------------------------
+# Clean-Room Showrunner Tool Catalog & Aliases
+# ---------------------------------------------------------------------------
+
+SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_studio_state",
+            "description": (
+                "Inspect the current project state, cast profiles, pages, panel slots, "
+                "render/QA status, and configured engines (read-only)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "page_number": {"type": "integer", "minimum": 1},
+                    "include_panel_prompts": {"type": "boolean", "default": True},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_project_metadata",
+            "description": (
+                "Update project-level title, subtitle, issue badge, synopsis, or autonomy level, "
+                "optionally syncing cover pages."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "subtitle": {"type": "string"},
+                    "issue_badge": {"type": "string"},
+                    "synopsis": {"type": "string"},
+                    "autonomy_level": {"type": "integer", "minimum": 1, "maximum": 5},
+                    "sync_covers": {"type": "boolean", "default": True},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_character_profile",
+            "description": (
+                "Create, update, delete, or apply a character cast profile (hair locks, "
+                "wardrobe, accessories, negative bans, optional LoRA)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["upsert", "delete", "apply"],
+                        "default": "upsert",
+                    },
+                    "profile_id": {"type": "string"},
+                    "id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "canonical_hair_lock": {"type": "string"},
+                    "negative_hair_bans": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                    "default_wardrobe": {"type": "string"},
+                    "accessories": {"type": "string"},
+                    "lora_name": {"type": "string"},
+                    "lora_strength": {"type": "number"},
+                    "target_pages": {"type": "array", "items": {"type": "integer"}},
+                    "target_slots": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "plan_issue_pages",
+            "description": (
+                "Replace or append a multi-page Koma-Wari issue layout with templates, "
+                "scene headers, and optional per-panel prompts."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "replace_existing": {"type": "boolean", "default": True},
+                    "pages": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "template_id": {"type": "string"},
+                                "scene_header": {"type": "string"},
+                                "cover_meta": {"type": "object"},
+                                "panels": {"type": "object"},
+                            },
+                        },
+                    },
+                },
+                "required": ["pages"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_page",
+            "description": (
+                "Add, clone, delete, reorder, update, or switch_template on comic pages "
+                "while preserving existing panel IDs."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "add",
+                            "update",
+                            "clone",
+                            "delete",
+                            "reorder",
+                            "switch_template",
+                        ],
+                    },
+                    "page_number": {"type": "integer", "minimum": 1},
+                    "insert_at": {"type": "integer", "minimum": 1},
+                    "clone_from_page": {"type": "integer", "minimum": 1},
+                    "new_order": {"type": "array", "items": {"type": "integer"}},
+                    "move_to": {"type": "integer", "minimum": 1},
+                    "template_id": {"type": "string"},
+                    "scene_header": {"type": "string"},
+                    "cover_meta": {"type": "object"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_page_panels",
+            "description": (
+                "Write or batch-update panel prompts, dialogue balloons, captions, SFX, "
+                "shot scales, and scene header for a page."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "page_number": {"type": "integer", "minimum": 1},
+                    "template_id": {"type": "string"},
+                    "scene_header": {"type": "string"},
+                    "cover_meta": {"type": "object"},
+                    "panels": {"type": "object"},
+                },
+                "required": ["page_number", "panels"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_panel_slot",
+            "description": (
+                "Patch a single panel slot's 4-chunk CLIP prompt, panel_type, shot_scale, "
+                "lettering (balloons/captions/sfx), LoRA, or render overrides without "
+                "clobbering untouched fields."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "page_number": {"type": "integer", "minimum": 1, "default": 1},
+                    "slot_id": {"type": "string"},
+                    "panel_type": {"type": "string", "enum": ["character", "environment"]},
+                    "shot_scale": {"type": "string"},
+                    "chunks": {"type": "array", "items": {"type": "string"}},
+                    "chunk1_identity": {"type": "string"},
+                    "chunk2_wardrobe": {"type": "string"},
+                    "chunk3_accessories": {"type": "string"},
+                    "chunk3_action": {"type": "string"},
+                    "chunk4_environment": {"type": "string"},
+                    "negative_prompt": {"type": "string"},
+                    "append_negative": {"type": "string"},
+                    "lora_name": {"type": "string"},
+                    "lora_strength": {"type": "number"},
+                    "character_profile_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                    "reference_images": {"type": "array", "items": {"type": "string"}},
+                    "engine_id": {"type": "string"},
+                    "model": {"type": "string"},
+                    "seed": {"type": "integer"},
+                    "crop_center": {"type": "array", "items": {"type": "number"}},
+                    "balloons": {"type": "array", "items": {"type": "object"}},
+                    "captions": {"type": "array", "items": {"type": "object"}},
+                    "sfx": {"type": "array", "items": {"type": "object"}},
+                    "clear_dialogue": {"type": "boolean"},
+                    "recomposite": {"type": "boolean"},
+                },
+                "required": ["slot_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_cover_typography",
+            "description": (
+                "Update front or back cover typography, issue badge, synopsis, dossier fields, "
+                "colophon, barcode, or accent color."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "page_number": {"type": "integer", "minimum": 1},
+                    "cover_role": {"type": "string", "enum": ["front", "back"]},
+                    "cover_title": {"type": "string"},
+                    "cover_subtitle": {"type": "string"},
+                    "issue_badge": {"type": "string"},
+                    "tagline": {"type": "string"},
+                    "credits": {"type": "string"},
+                    "synopsis": {"type": "string"},
+                    "dossier_subject": {"type": "string"},
+                    "dossier_fields": {"type": "array"},
+                    "colophon": {"type": "string"},
+                    "barcode_code": {"type": "string"},
+                    "accent_color": {"type": "string"},
+                    "hide_inset": {"type": "boolean"},
+                    "recomposite": {"type": "boolean"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "render_and_composite",
+            "description": (
+                "Stage or run panel rendering, B5 Koma-Wari page composition, "
+                "300 DPI Tankobon PDF export, or continuity sheet export."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "render_slot",
+                            "composite_page",
+                            "export_pdf",
+                            "export_continuity",
+                        ],
+                    },
+                    "page_number": {"type": "integer", "minimum": 1},
+                    "slot_id": {"type": "string"},
+                    "engine_id": {"type": "string"},
+                    "model": {"type": "string"},
+                    "seed": {"type": "integer"},
+                    "steps": {"type": "integer"},
+                    "cfg_scale": {"type": "number"},
+                    "sampler": {"type": "string"},
+                    "run_qa": {"type": "boolean", "default": False},
+                    "all_pages": {"type": "boolean", "default": False},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "audit_panel_qa",
+            "description": (
+                "Run deterministic + optional VLM panel QA inspection (read-only when "
+                "reroll_on_defect=false), or stage bounded auto-reroll on defect."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "page_number": {"type": "integer", "minimum": 1, "default": 1},
+                    "slot_id": {"type": "string"},
+                    "use_vlm": {"type": "boolean", "default": True},
+                    "vlm_model": {"type": "string"},
+                    "engine_id": {"type": "string"},
+                    "reroll_on_defect": {"type": "boolean", "default": False},
+                    "force_reroll": {"type": "boolean", "default": False},
+                    "auto_reroll": {"type": "boolean", "default": False},
+                    "max_rerolls": {"type": "integer", "minimum": 0, "maximum": 3},
+                    "seed_bump": {"type": "integer", "minimum": 1},
+                    "override_locked": {"type": "boolean", "default": False},
+                },
+                "required": ["slot_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "configure_engines_and_inpaint",
+            "description": (
+                "Inspect engine health, configure project/slot engine settings, recenter "
+                "512x512 audit crop, clear wedged engine flags, or inpaint a panel region."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "inspect",
+                            "configure",
+                            "set_default_engines",
+                            "inpaint_slot",
+                            "reset_wedged",
+                            "recenter_crop",
+                        ],
+                    },
+                    "engine_id": {"type": "string"},
+                    "default_image_engine_id": {"type": "string"},
+                    "default_writer_engine_id": {"type": "string"},
+                    "scope": {"type": "string", "enum": ["project", "slot"]},
+                    "page_number": {"type": "integer", "minimum": 1},
+                    "slot_id": {"type": "string"},
+                    "model": {"type": "string"},
+                    "steps": {"type": "integer"},
+                    "cfg_scale": {"type": "number"},
+                    "sampler": {"type": "string"},
+                    "crop_center": {"type": "array", "items": {"type": "number"}},
+                    "region": {},
+                    "mask_b64": {"type": "string"},
+                    "mask_path": {"type": "string"},
+                    "auto_align": {"type": "boolean", "default": False},
+                    "prompt": {"type": "string"},
+                    "negative_prompt": {"type": "string"},
+                    "strength": {"type": "number"},
+                    "seed": {"type": "integer"},
+                    "override_locked": {"type": "boolean", "default": False},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "swap_models",
+            "description": (
+                "List configured models, set/clear still-image render checkpoints on a "
+                "slot/page/project (video checkpoints rejected), or swap the default writer LLM."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "set_render_model", "clear_render_model", "swap_llm"],
+                        "default": "list",
+                    },
+                    "scope": {"type": "string", "enum": ["slot", "page", "project"]},
+                    "page_number": {"type": "integer", "minimum": 1},
+                    "slot_id": {"type": "string"},
+                    "engine_id": {"type": "string"},
+                    "model": {"type": "string"},
+                    "steps": {"type": "integer"},
+                    "cfg_scale": {"type": "number"},
+                    "sampler": {"type": "string"},
+                    "shift": {"type": "number"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "reset_workspace",
+            "description": (
+                "Reset the project workspace back to a clean slate of fresh pages "
+                "and empty panel renders (requires confirm=true)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "subtitle": {"type": "string"},
+                    "issue_badge": {"type": "string"},
+                    "synopsis": {"type": "string"},
+                    "template_id": {"type": "string"},
+                    "page_count": {"type": "integer", "minimum": 1, "maximum": 32},
+                    "include_covers": {"type": "boolean", "default": False},
+                    "confirm": {"type": "boolean", "default": True},
+                },
+                "required": [],
+            },
+        },
+    },
+]
+
+TOOL_NAME_ALIASES: dict[str, str] = {
+    "inspect_state": "inspect_studio_state",
+    "get_studio_state": "inspect_studio_state",
+    "edit_panel_slot": "update_panel_slot",
+    "update_slot": "update_panel_slot",
+    "update_cover": "update_cover_typography",
+    "audit_panel_image": "audit_panel_qa",
+    "audit_panel": "audit_panel_qa",
+    "configure_engines": "configure_engines_and_inpaint",
+    "engine_inventory": "configure_engines_and_inpaint",
+    "inpaint_panel": "configure_engines_and_inpaint",
+    "inpaint_slot": "configure_engines_and_inpaint",
+    "reset_wedged": "configure_engines_and_inpaint",
+    "recenter_crop": "configure_engines_and_inpaint",
+    "set_default_engines": "configure_engines_and_inpaint",
+    "swap_model": "swap_models",
+    "switch_model": "swap_models",
+    "swap_render_model": "swap_models",
+    "set_render_model": "swap_models",
+    "change_model": "swap_models",
+    "switch_llm": "swap_models",
+    "swap_llm": "swap_models",
+    "new_project": "reset_workspace",
+    "clear_workspace": "reset_workspace",
+    "blank_slate": "reset_workspace",
+    "start_new_comic": "reset_workspace",
+    "start_fresh": "reset_workspace",
+}
+
+ALIAS_DEFAULT_ACTIONS: dict[str, str] = {
+    "recenter_crop": "recenter_crop",
+    "inpaint_panel": "inpaint_slot",
+    "inpaint_slot": "inpaint_slot",
+    "reset_wedged": "reset_wedged",
+    "set_default_engines": "set_default_engines",
+    "engine_inventory": "inspect",
+    "swap_llm": "swap_llm",
+    "switch_llm": "swap_llm",
+    "swap_model": "set_render_model",
+    "switch_model": "set_render_model",
+    "swap_render_model": "set_render_model",
+    "set_render_model": "set_render_model",
+    "change_model": "set_render_model",
+}
+
+_CANONICAL_TOOL_NAMES: frozenset[str] = frozenset(
+    t["function"]["name"] for t in SHOWRUNNER_TOOLS
+)
+
+
+# ---------------------------------------------------------------------------
+# Hygiene, Parsing, Compaction & Serialization Helpers
+# ---------------------------------------------------------------------------
+
+
+def _is_video_model(model_name: str | None) -> bool:
+    return is_video_model_name(model_name)
+
+
+def _dedupe_prompt_phrases(text: str) -> str:
+    if not text:
+        return ""
+    seen: set[str] = set()
+    out: list[str] = []
+    for part in str(text).split(","):
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        key = cleaned.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(cleaned)
+    return ", ".join(out)
+
+
+def _strip_tool_call_tags(text: str) -> str:
+    if not text:
+        return ""
+    return _TOOL_CALL_TAG_RE.sub("", text).strip()
+
+
+def _parse_inline_tool_calls(raw_text: str) -> list[dict[str, Any]]:
+    """Extract valid `<tool_call>...</tool_call>` JSON calls; ignore malformed JSON safely."""
+    if not raw_text:
+        return []
+    calls: list[dict[str, Any]] = []
+    for idx, match in enumerate(_TOOL_CALL_TAG_RE.finditer(raw_text), start=1):
+        inner = (match.group(1) or "").strip()
+        if not inner:
+            continue
+        try:
+            parsed = json.loads(inner)
+        except Exception:
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        name = parsed.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        args_val = parsed.get("arguments", {})
+        if isinstance(args_val, str):
+            try:
+                args_obj = json.loads(args_val)
+            except Exception:
+                continue
+        elif isinstance(args_val, dict):
+            args_obj = args_val
+        elif args_val is None:
+            args_obj = {}
+        else:
+            continue
+        if not isinstance(args_obj, dict):
+            continue
+        safe_args = sanitize_for_json(args_obj)
+        calls.append(
+            {
+                "id": f"call_xml_{idx}_{uuid4().hex[:6]}",
+                "type": "function",
+                "function": {
+                    "name": name.strip(),
+                    "arguments": json.dumps(safe_args, ensure_ascii=False, allow_nan=False),
+                },
+            }
+        )
+    return calls
+
+
+def _compact_value(
+    val: Any,
+    *,
+    max_str: int,
+    max_list: int,
+    drop_keys: frozenset[str],
+) -> Any:
+    if isinstance(val, float):
+        return str(val) if not math.isfinite(val) else val
+    if isinstance(val, str):
+        if len(val) > max_str:
+            return val[: max(16, max_str - 3)] + "..."
+        return val
+    if isinstance(val, dict):
+        out: dict[str, Any] = {}
+        for k, v in val.items():
+            if k in drop_keys:
+                continue
+            out[k] = _compact_value(v, max_str=max_str, max_list=max_list, drop_keys=drop_keys)
+        return out
+    if isinstance(val, (list, tuple)):
+        items = list(val)
+        compacted = [
+            _compact_value(x, max_str=max_str, max_list=max_list, drop_keys=drop_keys)
+            for x in items[:max_list]
+        ]
+        if len(items) > max_list:
+            compacted.append({"_truncated_items": len(items) - max_list})
+        return compacted
+    return val
+
+
+def _serialize_tool_result_for_llm(result: Any, max_chars: int = 4800) -> str:
+    """4-tier JSON compaction ensuring every tool message stays <= max_chars."""
+    safe = sanitize_for_json(result)
+
+    # Tier 1: Direct compact JSON
+    t1 = json.dumps(safe, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    if len(t1) <= max_chars:
+        return t1
+
+    # Tier 2: Drop bulky history/renders and truncate strings/lists moderately
+    t2_obj = _compact_value(
+        safe,
+        max_str=240,
+        max_list=8,
+        drop_keys=frozenset({"snapshots", "renders", "chat_history", "action_plans"}),
+    )
+    t2 = json.dumps(t2_obj, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    if len(t2) <= max_chars:
+        return t2
+
+    # Tier 3: Aggressive compaction (short strings, small lists, drop verbose prompt chunks)
+    t3_obj = _compact_value(
+        safe,
+        max_str=96,
+        max_list=4,
+        drop_keys=frozenset(
+            {
+                "snapshots",
+                "renders",
+                "chat_history",
+                "action_plans",
+                "chunks",
+                "negative_prompt",
+                "balloons",
+                "captions",
+                "sfx",
+                "diff_preview",
+            }
+        ),
+    )
+    t3 = json.dumps(t3_obj, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    if len(t3) <= max_chars:
+        return t3
+
+    # Tier 4: Minimal hard-capped summary
+    ok_flag = bool(safe.get("ok", True)) if isinstance(safe, dict) else True
+    err_msg = str(safe.get("error") or "") if isinstance(safe, dict) else ""
+    summary = str(safe.get("summary") or safe.get("message") or "") if isinstance(safe, dict) else str(safe)
+    budget = max(80, max_chars - 160)
+    fallback = {
+        "ok": ok_flag,
+        "truncated": True,
+        "error": err_msg[:120] if err_msg else None,
+        "summary": (summary or t3)[:budget],
+    }
+    encoded = json.dumps(fallback, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    if len(encoded) > max_chars:
+        return json.dumps(
+            {"ok": ok_flag, "truncated": True},
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    return encoded
+
+
+def _resolve_tool_name(raw_name: str, raw_args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    clean = raw_name.strip()
+    canon = TOOL_NAME_ALIASES.get(clean, clean)
+    args = dict(raw_args)
+    if clean in ALIAS_DEFAULT_ACTIONS and not args.get("action"):
+        args["action"] = ALIAS_DEFAULT_ACTIONS[clean]
+    return canon, args
+
+
+def _parse_tool_arguments(raw_args: Any) -> dict[str, Any]:
+    if raw_args is None:
+        return {}
+    if isinstance(raw_args, dict):
+        return sanitize_for_json(dict(raw_args))
+    if isinstance(raw_args, str):
+        text = raw_args.strip()
+        if not text:
+            return {}
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise ValueError("Tool arguments JSON must be an object")
+        return sanitize_for_json(parsed)
+    raise ValueError(f"Unsupported tool arguments type: {type(raw_args).__name__}")
+
+
+def _canonical_ro_signature(tool_name: str, args: dict[str, Any]) -> str:
+    return f"{tool_name}|{json.dumps(sanitize_for_json(args), sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)}"
+
+
+def _normalize_ollama_history_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Ensure assistant tool_calls[*].function.arguments are dicts for OllamaAdapter."""
+    out: list[dict[str, Any]] = []
+    for msg in messages:
+        m = copy.deepcopy(msg)
+        if m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list):
+            fixed_tcs: list[dict[str, Any]] = []
+            for tc in m["tool_calls"]:
+                if not isinstance(tc, dict):
+                    continue
+                tc_copy = copy.deepcopy(tc)
+                fn = tc_copy.get("function")
+                if isinstance(fn, dict):
+                    args_val = fn.get("arguments")
+                    if isinstance(args_val, str):
+                        try:
+                            parsed = json.loads(args_val) if args_val.strip() else {}
+                            fn["arguments"] = parsed if isinstance(parsed, dict) else {}
+                        except Exception:
+                            fn["arguments"] = {}
+                    elif args_val is None:
+                        fn["arguments"] = {}
+                fixed_tcs.append(tc_copy)
+            m["tool_calls"] = fixed_tcs
+        out.append(m)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Shared Slot/Page Mutation Helpers (used during staging AND apply)
+# ---------------------------------------------------------------------------
+
+
+def _sync_cover_pages_metadata(
+    project: ProjectState,
+    *,
+    update_title: bool = False,
+    update_subtitle: bool = False,
+    update_badge: bool = False,
+    update_synopsis: bool = False,
+) -> None:
+    for page in project.pages:
+        tpl_meta = KOMA_TEMPLATES.get(page.template_id, {})
+        if not tpl_meta.get("is_cover"):
+            continue
+        if page.cover_meta is None:
+            page.cover_meta = CoverMeta(
+                cover_title=project.title,
+                cover_subtitle=project.subtitle,
+                issue_badge=project.issue_badge,
+                synopsis=project.synopsis or CoverMeta().synopsis,
+            )
+            continue
+        if update_title:
+            page.cover_meta.cover_title = project.title
+        if update_subtitle:
+            page.cover_meta.cover_subtitle = project.subtitle
+        if update_badge:
+            page.cover_meta.issue_badge = project.issue_badge
+        if update_synopsis and project.synopsis:
+            page.cover_meta.synopsis = project.synopsis
+
+
+def _coerce_balloons(raw: Any) -> list[Balloon]:
+    if not isinstance(raw, list):
+        raise ValueError("balloons/dialogue must be a list")
+    out: list[Balloon] = []
+    for item in raw:
+        if isinstance(item, Balloon):
+            out.append(item)
+        elif isinstance(item, dict):
+            out.append(Balloon.model_validate(item))
+        elif isinstance(item, str) and item.strip():
+            out.append(Balloon(text=item.strip()))
+        else:
+            raise ValueError(f"Invalid balloon entry: {item!r}")
+    return out
+
+
+def _coerce_captions(raw: Any) -> list[Caption]:
+    if not isinstance(raw, list):
+        raise ValueError("captions must be a list")
+    out: list[Caption] = []
+    for item in raw:
+        if isinstance(item, Caption):
+            out.append(item)
+        elif isinstance(item, dict):
+            out.append(Caption.model_validate(item))
+        elif isinstance(item, str) and item.strip():
+            out.append(Caption(text=item.strip()))
+        else:
+            raise ValueError(f"Invalid caption entry: {item!r}")
+    return out
+
+
+def _coerce_sfx(raw: Any) -> list[SfxItem]:
+    if not isinstance(raw, list):
+        raise ValueError("sfx must be a list")
+    out: list[SfxItem] = []
+    for item in raw:
+        if isinstance(item, SfxItem):
+            out.append(item)
+        elif isinstance(item, dict):
+            out.append(SfxItem.model_validate(item))
+        elif isinstance(item, str) and item.strip():
+            out.append(SfxItem(text=item.strip()))
+        else:
+            raise ValueError(f"Invalid sfx entry: {item!r}")
+    return out
+
+
+def _sanitize_environment_slot(slot_data: dict[str, Any]) -> None:
+    slot_data["lora_name"] = None
+    slot_data["lora_strength"] = 0.0
+    slot_data["character_profile_ids"] = []
+    chunks = list(slot_data.get("chunks") or ["", "", "", ""])
+    while len(chunks) < 4:
+        chunks.append("")
+    c0_clean = _CHAR_SUBJECT_RE.sub("", str(chunks[0] or ""))
+    c0_clean = _dedupe_prompt_phrases(c0_clean)
+    combined = (" ".join(str(c) for c in [c0_clean, chunks[1], chunks[2], chunks[3]])).lower()
+    if "no humans" not in combined:
+        chunks[0] = f"no humans, {c0_clean}" if c0_clean else "no humans"
+    else:
+        chunks[0] = c0_clean
+    slot_data["chunks"] = chunks[:4]
+
+
+def _apply_slot_patch_to_slot(slot: Slot, patch: dict[str, Any]) -> tuple[Slot, dict[str, Any]]:
+    if patch.get("model") is not None and _is_video_model(str(patch["model"])):
+        raise ValueError(f"Video model {patch['model']!r} is rejected for still panel rendering")
+
+    cur = slot.model_dump(mode="python")
+    changed: dict[str, Any] = {}
+
+    if "panel_type" in patch and patch["panel_type"] is not None:
+        cur["panel_type"] = str(patch["panel_type"])
+        changed["panel_type"] = cur["panel_type"]
+
+    if "shot_scale" in patch and patch["shot_scale"] is not None:
+        cur["shot_scale"] = patch["shot_scale"]
+        changed["shot_scale"] = patch["shot_scale"]
+
+    # Chunks: support full `chunks` / `positive_chunks` OR partial `chunk1..chunk4`
+    chunks = list(cur.get("chunks") or ["", "", "", ""])
+    while len(chunks) < 4:
+        chunks.append("")
+    full_chunks = patch.get("chunks") if "chunks" in patch else patch.get("positive_chunks")
+    if full_chunks is not None:
+        if not isinstance(full_chunks, (list, tuple)) or len(full_chunks) != 4:
+            raise ValueError("chunks must be a 4-element list")
+        chunks = [_dedupe_prompt_phrases(str(x or "")) for x in full_chunks]
+        changed["chunks"] = list(chunks)
+
+    chunk_map = (
+        (0, ("chunk1_identity",)),
+        (1, ("chunk2_wardrobe",)),
+        (2, ("chunk3_accessories", "chunk3_action")),
+        (3, ("chunk4_environment",)),
+    )
+    for idx, keys in chunk_map:
+        for k in keys:
+            if k in patch and patch[k] is not None:
+                chunks[idx] = _dedupe_prompt_phrases(str(patch[k]))
+                changed[f"chunk{idx + 1}"] = chunks[idx]
+                break
+    cur["chunks"] = chunks
+
+    if "negative_prompt" in patch and patch["negative_prompt"] is not None:
+        cur["negative_prompt"] = _dedupe_prompt_phrases(str(patch["negative_prompt"]))
+        changed["negative_prompt"] = cur["negative_prompt"]
+    if "append_negative" in patch and patch["append_negative"]:
+        cur["negative_prompt"] = _dedupe_prompt_phrases(
+            f"{cur.get('negative_prompt') or UNIVERSAL_NEGATIVE}, {patch['append_negative']}"
+        )
+        changed["negative_prompt"] = cur["negative_prompt"]
+
+    if "lora_name" in patch:
+        raw_lora = patch["lora_name"]
+        cur["lora_name"] = str(raw_lora).strip() or None if raw_lora is not None else None
+        changed["lora_name"] = cur["lora_name"]
+    if "lora_strength" in patch and patch["lora_strength"] is not None:
+        cur["lora_strength"] = _coerce_strict_float(
+            patch["lora_strength"], field_name="lora_strength"
+        )
+        changed["lora_strength"] = cur["lora_strength"]
+
+    if "character_profile_ids" in patch and patch["character_profile_ids"] is not None:
+        if not isinstance(patch["character_profile_ids"], (list, tuple, set)):
+            raise ValueError("character_profile_ids must be a list of strings")
+        cur["character_profile_ids"] = [str(x) for x in patch["character_profile_ids"]]
+        changed["character_profile_ids"] = cur["character_profile_ids"]
+    elif "character_profile_id" in patch and patch["character_profile_id"] is not None:
+        cid = str(patch["character_profile_id"]).strip()
+        cur["character_profile_ids"] = [cid] if cid else []
+        changed["character_profile_ids"] = cur["character_profile_ids"]
+
+    if "reference_images" in patch and patch["reference_images"] is not None:
+        if not isinstance(patch["reference_images"], (list, tuple, set)):
+            raise ValueError("reference_images must be a list of strings")
+        cur["reference_images"] = [str(x) for x in patch["reference_images"]]
+        changed["reference_images"] = cur["reference_images"]
+    elif "append_reference_images" in patch and patch["append_reference_images"]:
+        if not isinstance(patch["append_reference_images"], (list, tuple, set)):
+            raise ValueError("append_reference_images must be a list of strings")
+        existing_refs = list(cur.get("reference_images") or [])
+        for r in patch["append_reference_images"]:
+            rs = str(r)
+            if rs not in existing_refs:
+                existing_refs.append(rs)
+        cur["reference_images"] = existing_refs
+        changed["reference_images"] = existing_refs
+
+    for scalar_key in ("engine_id", "model", "sampler"):
+        if scalar_key in patch:
+            val = patch[scalar_key]
+            cur[scalar_key] = str(val).strip() or None if val is not None else None
+            changed[scalar_key] = cur[scalar_key]
+
+    for num_key in ("seed", "steps", "cfg_scale", "clip_skip", "shift"):
+        if num_key in patch:
+            cur[num_key] = patch[num_key]
+            changed[num_key] = patch[num_key]
+
+    if "crop_center" in patch and patch["crop_center"] is not None:
+        cur["crop_center"] = patch["crop_center"]
+        changed["crop_center"] = patch["crop_center"]
+
+    if patch.get("clear_dialogue"):
+        cur["balloons"] = []
+        changed["balloons"] = []
+    else:
+        raw_bal = patch.get("balloons") if "balloons" in patch else patch.get("dialogue")
+        if raw_bal is not None:
+            cur["balloons"] = [b.model_dump(mode="python") for b in _coerce_balloons(raw_bal)]
+            changed["balloons"] = len(cur["balloons"])
+        if patch.get("append_dialogue"):
+            cur["balloons"] = list(cur.get("balloons") or []) + [
+                b.model_dump(mode="python") for b in _coerce_balloons(patch["append_dialogue"])
+            ]
+            changed["balloons"] = len(cur["balloons"])
+
+    if "captions" in patch and patch["captions"] is not None:
+        cur["captions"] = [c.model_dump(mode="python") for c in _coerce_captions(patch["captions"])]
+        changed["captions"] = len(cur["captions"])
+
+    if "sfx" in patch and patch["sfx"] is not None:
+        cur["sfx"] = [s.model_dump(mode="python") for s in _coerce_sfx(patch["sfx"])]
+        changed["sfx"] = len(cur["sfx"])
+
+    if cur.get("panel_type") == "environment":
+        _sanitize_environment_slot(cur)
+
+    validated = Slot.model_validate(cur)
+    return validated, changed
+
+
+def _collect_used_panel_ids(project: ProjectState) -> set[str]:
+    return {
+        slot.panel_id
+        for p in project.pages
+        for slot in p.slots.values()
+        if slot.panel_id
+    }
+
+
+def _renumber_preserving_all_panel_ids(project: ProjectState) -> None:
+    for idx, page in enumerate(project.pages, start=1):
+        if page.page_number != idx:
+            page.composite_path = None
+            page.page_number = idx
+
+
+def _renumber_after_delete(project: ProjectState) -> None:
+    used_ids: set[str] = set()
+    for page in project.pages:
+        for sid, slot in page.slots.items():
+            if slot.panel_id and (
+                _slot_has_art_or_lock(slot) or slot.panel_id != f"p{page.page_number}_{sid}"
+            ):
+                used_ids.add(slot.panel_id)
+
+    for new_idx, page in enumerate(project.pages, start=1):
+        old_num = page.page_number
+        page.page_number = new_idx
+        if old_num != new_idx:
+            page.composite_path = None
+        for sid, slot in page.slots.items():
+            if _slot_has_art_or_lock(slot) and slot.panel_id:
+                continue
+            if not slot.panel_id or slot.panel_id == f"p{old_num}_{sid}":
+                cand = f"p{new_idx}_{sid}"
+                while cand in used_ids:
+                    cand = f"p{new_idx}_{sid}_{uuid4().hex[:4]}"
+                slot.panel_id = cand
+                used_ids.add(cand)
+            else:
+                used_ids.add(slot.panel_id)
+
+
+def _apply_cover_meta_patch(page: Page, raw_cm: Any, project: ProjectState) -> None:
+    if isinstance(raw_cm, CoverMeta):
+        patch_dict = raw_cm.model_dump(mode="python")
+    elif isinstance(raw_cm, dict):
+        patch_dict = dict(raw_cm)
+    else:
+        raise ValueError("cover_meta must be an object")
+
+    base = (
+        page.cover_meta.model_dump(mode="python")
+        if page.cover_meta is not None
+        else CoverMeta(
+            cover_title=project.title,
+            cover_subtitle=project.subtitle,
+            issue_badge=project.issue_badge,
+            synopsis=project.synopsis or CoverMeta().synopsis,
+        ).model_dump(mode="python")
+    )
+    base.update(patch_dict)
+    page.cover_meta = CoverMeta.model_validate(base)
+
+
+def _coerce_strict_int(
+    raw_val: Any,
+    *,
+    field_name: str,
+    default: int | None = None,
+    min_value: int | None = None,
+    max_value: int | None = None,
+    allow_whole_float: bool = False,
+) -> int:
+    """Convert raw value to int, rejecting bool/non-integer types with ValueError."""
+    if raw_val is None:
+        if default is None:
+            raise ValueError(f"{field_name} is required")
+        val = default
+    elif isinstance(raw_val, bool):
+        raise ValueError(f"{field_name} must be an integer, not boolean")
+    elif isinstance(raw_val, int):
+        val = raw_val
+    elif isinstance(raw_val, float):
+        if not allow_whole_float or not math.isfinite(raw_val) or not raw_val.is_integer():
+            raise ValueError(f"Invalid {field_name}: {raw_val!r}")
+        val = int(raw_val)
+    elif isinstance(raw_val, str):
+        text = raw_val.strip()
+        if not text:
+            raise ValueError(f"{field_name} cannot be empty")
+        try:
+            val = int(text)
+        except ValueError as exc:
+            raise ValueError(f"Invalid {field_name}: {raw_val!r}") from exc
+    else:
+        raise ValueError(
+            f"{field_name} must be an integer, got {type(raw_val).__name__}"
+        )
+    if min_value is not None and val < min_value:
+        raise ValueError(f"{field_name} must be >= {min_value}, got {val}")
+    if max_value is not None and val > max_value:
+        raise ValueError(f"{field_name} must be <= {max_value}, got {val}")
+    return val
+
+
+def _coerce_strict_float(
+    raw_val: Any,
+    *,
+    field_name: str,
+    default: float | None = None,
+) -> float:
+    """Convert raw value to finite float, rejecting bool and containers with ValueError."""
+    if raw_val is None:
+        if default is None:
+            raise ValueError(f"{field_name} is required")
+        val = default
+    elif isinstance(raw_val, bool):
+        raise ValueError(f"{field_name} must be a number, not boolean")
+    elif isinstance(raw_val, (int, float)):
+        val = float(raw_val)
+    elif isinstance(raw_val, str):
+        text = raw_val.strip()
+        if not text:
+            raise ValueError(f"{field_name} cannot be empty")
+        try:
+            val = float(text)
+        except ValueError as exc:
+            raise ValueError(f"Invalid {field_name}: {raw_val!r}") from exc
+    else:
+        raise ValueError(
+            f"{field_name} must be a number, got {type(raw_val).__name__}"
+        )
+    if not math.isfinite(val):
+        raise ValueError(f"{field_name} must be finite, got {raw_val!r}")
+    return val
+
+
+def _coerce_page_number(
+    raw_pnum: Any,
+    *,
+    default: int = 1,
+    min_value: int | None = None,
+) -> int:
+    """Convert raw page_number to int, rejecting bool/non-integer containers with ValueError."""
+    return _coerce_strict_int(
+        raw_pnum,
+        field_name="page_number",
+        default=default,
+        min_value=min_value,
+        allow_whole_float=True,
+    )
+
+
+def _apply_template_switch_in_place(
+    project: ProjectState,
+    page_number: int,
+    new_tpl_raw: str,
+) -> Page:
+    new_tpl = resolve_template_id(new_tpl_raw)
+    if page_number < 1 or page_number > len(project.pages):
+        raise SlotNotFoundError(f"Page {page_number} not found")
+    page = project.pages[page_number - 1]
+    used_ids = _collect_used_panel_ids(project)
+    tpl_meta = KOMA_TEMPLATES[new_tpl]
+    new_slots: dict[str, Slot] = {}
+    for sid in tpl_meta["slot_ids"]:
+        if sid in page.slots:
+            new_slots[sid] = page.slots[sid]
+        else:
+            cand = f"p{page.page_number}_{sid}"
+            while cand in used_ids:
+                cand = f"p{page.page_number}_{sid}_{uuid4().hex[:4]}"
+            used_ids.add(cand)
+            new_slots[sid] = Slot(slot_id=sid, panel_id=cand)
+    page.template_id = new_tpl  # type: ignore[assignment]
+    page.slots = new_slots
+    page.composite_path = None
+    if tpl_meta.get("is_cover") and page.cover_meta is None:
+        page.cover_meta = CoverMeta(
+            cover_title=project.title,
+            issue_badge=project.issue_badge,
+        )
+    return page
+
+
+# ---------------------------------------------------------------------------
+# In-Memory State Mutator (shared by staging on working_project & apply)
+# ---------------------------------------------------------------------------
+
+
+def _apply_state_mutation_in_place(
+    project: ProjectState,
+    tool_name: str,
+    args: dict[str, Any],
+    *,
+    config_manager: ConfigManager | None = None,
+) -> dict[str, Any]:
+    """Mutate `project` in place for non-GPU state-mutation tools. Returns result dict."""
+    if tool_name == "update_project_metadata":
+        changed: dict[str, Any] = {}
+        upd_title = "title" in args and args["title"] is not None
+        upd_sub = "subtitle" in args and args["subtitle"] is not None
+        upd_badge = "issue_badge" in args and args["issue_badge"] is not None
+        upd_syn = "synopsis" in args and args["synopsis"] is not None
+
+        if upd_title:
+            title_str = str(args["title"]).strip()
+            if not title_str:
+                raise ValueError("Project title cannot be empty")
+            project.title = title_str
+            changed["title"] = title_str
+        if upd_sub:
+            project.subtitle = str(args["subtitle"])
+            changed["subtitle"] = project.subtitle
+        if upd_badge:
+            project.issue_badge = str(args["issue_badge"]).strip() or project.issue_badge
+            changed["issue_badge"] = project.issue_badge
+        if upd_syn:
+            project.synopsis = str(args["synopsis"])
+            changed["synopsis"] = project.synopsis
+        if "autonomy_level" in args and args["autonomy_level"] is not None:
+            lvl = _coerce_strict_int(
+                args["autonomy_level"],
+                field_name="autonomy_level",
+                min_value=1,
+                max_value=5,
+            )
+            project.autonomy_level = lvl  # type: ignore[assignment]
+            changed["autonomy_level"] = lvl
+
+        if args.get("sync_covers", True):
+            _sync_cover_pages_metadata(
+                project,
+                update_title=upd_title,
+                update_subtitle=upd_sub,
+                update_badge=upd_badge,
+                update_synopsis=upd_syn,
+            )
+
+        return {
+            "ok": True,
+            "summary": f"Updated project metadata ({', '.join(changed.keys()) or 'no-op'})",
+            "diff_preview": changed,
+        }
+
+    if tool_name == "manage_character_profile":
+        action = str(args.get("action") or "upsert").strip().lower()
+        raw_pid = args.get("profile_id") or args.get("id")
+        if not raw_pid and args.get("name"):
+            raw_pid = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(args["name"]).strip().lower()).strip("_-")
+        pid = str(raw_pid or "").strip()
+        if not pid:
+            raise ValueError("profile_id or name is required")
+
+        if action == "delete":
+            if pid not in project.cast:
+                raise ValueError(f"Character profile {pid!r} not found")
+            del project.cast[pid]
+            return {
+                "ok": True,
+                "summary": f"Deleted cast profile {pid}",
+                "diff_preview": {"deleted_profile_id": pid},
+            }
+
+        if action == "upsert":
+            existing = project.cast.get(pid)
+            data = existing.model_dump(mode="python") if existing else {"id": pid, "name": pid}
+            if args.get("name") is not None:
+                data["name"] = str(args["name"]).strip() or data.get("name") or pid
+            if args.get("canonical_hair_lock") is not None:
+                data["canonical_hair_lock"] = str(args["canonical_hair_lock"])
+            elif args.get("chunk1_identity") is not None:
+                data["canonical_hair_lock"] = str(args["chunk1_identity"])
+            if args.get("negative_hair_bans") is not None:
+                if not isinstance(args["negative_hair_bans"], (list, tuple, set)):
+                    raise ValueError("negative_hair_bans must be a list of strings")
+                data["negative_hair_bans"] = [str(x) for x in args["negative_hair_bans"]]
+            if args.get("default_wardrobe") is not None:
+                data["default_wardrobe"] = str(args["default_wardrobe"])
+            elif args.get("chunk2_wardrobe") is not None:
+                data["default_wardrobe"] = str(args["chunk2_wardrobe"])
+            if args.get("accessories") is not None:
+                data["accessories"] = str(args["accessories"])
+            elif args.get("chunk3_accessories") is not None:
+                data["accessories"] = str(args["chunk3_accessories"])
+            if "lora_name" in args:
+                raw_lora = args["lora_name"]
+                clean_lora = str(raw_lora).strip() if raw_lora is not None else ""
+                data["lora_name"] = clean_lora or None
+                if data["lora_name"] is None and "lora_strength" not in args:
+                    data["lora_strength"] = 0.0
+            if args.get("lora_strength") is not None:
+                data["lora_strength"] = _coerce_strict_float(
+                    args["lora_strength"], field_name="lora_strength"
+                )
+
+            member = CastMember.model_validate(data)
+            project.cast[pid] = member
+            return {
+                "ok": True,
+                "summary": f"Upserted cast profile {member.name} ({pid})",
+                "diff_preview": {"profile_id": pid, "name": member.name, "lora_name": member.lora_name},
+            }
+
+        if action == "apply":
+            if pid not in project.cast:
+                raise ValueError(f"Character profile {pid!r} not found")
+            member = project.cast[pid]
+            raw_target_pages = args.get("target_pages")
+            if raw_target_pages is not None and not isinstance(raw_target_pages, (list, tuple, set)):
+                raise ValueError("target_pages must be a list of integers")
+            target_pages = (
+                {_coerce_strict_int(x, field_name="target_pages") for x in raw_target_pages}
+                if raw_target_pages
+                else None
+            )
+            raw_target_slots = args.get("target_slots")
+            if raw_target_slots is not None and not isinstance(raw_target_slots, (list, tuple, set)):
+                raise ValueError("target_slots must be a list of slot IDs")
+            target_slots = {str(x) for x in raw_target_slots} if raw_target_slots else None
+            applied_to: list[str] = []
+            for page in project.pages:
+                if target_pages is not None and page.page_number not in target_pages:
+                    continue
+                for sid, slot in page.slots.items():
+                    if (
+                        target_slots is not None
+                        and sid not in target_slots
+                        and slot.panel_id not in target_slots
+                    ):
+                        continue
+                    if slot.panel_type == "environment":
+                        continue
+                    patch_data: dict[str, Any] = {
+                        "character_profile_ids": [pid],
+                    }
+                    if member.canonical_hair_lock:
+                        patch_data["chunk1_identity"] = f"{member.name}, {member.canonical_hair_lock}"
+                    if member.default_wardrobe:
+                        patch_data["chunk2_wardrobe"] = member.default_wardrobe
+                    if member.accessories:
+                        patch_data["chunk3_accessories"] = member.accessories
+                    if member.lora_name:
+                        patch_data["lora_name"] = member.lora_name
+                        patch_data["lora_strength"] = member.lora_strength
+                    new_slot, _ = _apply_slot_patch_to_slot(slot, patch_data)
+                    page.slots[sid] = new_slot
+                    applied_to.append(f"p{page.page_number}_{sid}")
+            return {
+                "ok": True,
+                "summary": f"Applied cast profile {pid} to {len(applied_to)} slots",
+                "diff_preview": {"profile_id": pid, "applied_slots": applied_to},
+            }
+
+        raise ValueError(f"Unsupported manage_character_profile action: {action!r}")
+
+    if tool_name == "plan_issue_pages":
+        raw_pages = args.get("pages")
+        if not isinstance(raw_pages, list) or len(raw_pages) == 0:
+            raise ValueError("plan_issue_pages requires a non-empty 'pages' list")
+        replace_existing = bool(args.get("replace_existing", True))
+        used_ids = set() if replace_existing else _collect_used_panel_ids(project)
+        start_num = 1 if replace_existing else len(project.pages) + 1
+        built_pages: list[Page] = []
+        for offset, p_spec in enumerate(raw_pages):
+            if not isinstance(p_spec, dict):
+                raise ValueError("Each page entry in plan_issue_pages must be an object")
+            tpl_raw = p_spec.get("template_id") or p_spec.get("koma_template") or "escalation_hero_insets"
+            tpl_id = resolve_template_id(str(tpl_raw))
+            pnum = start_num + offset
+            scene_header = str(p_spec.get("scene_header") or f"PAGE {pnum}")
+            cm_raw = p_spec.get("cover_meta")
+            cm_obj = CoverMeta.model_validate(cm_raw) if isinstance(cm_raw, dict) else None
+            page = _build_default_page(
+                page_number=pnum,
+                template_id=tpl_id,
+                scene_header=scene_header,
+                cover_meta=cm_obj,
+                project_title=project.title,
+                issue_badge=project.issue_badge,
+                existing_panel_ids=used_ids,
+            )
+            for s in page.slots.values():
+                used_ids.add(s.panel_id)
+            if isinstance(p_spec.get("panels"), dict):
+                for sid, panel_patch in p_spec["panels"].items():
+                    if sid in page.slots and isinstance(panel_patch, dict):
+                        page.slots[sid], _ = _apply_slot_patch_to_slot(page.slots[sid], panel_patch)
+            built_pages.append(page)
+
+        if replace_existing:
+            project.pages = built_pages
+        else:
+            project.pages.extend(built_pages)
+        return {
+            "ok": True,
+            "summary": f"Planned {len(built_pages)} issue page(s) (total={len(project.pages)})",
+            "diff_preview": {
+                "replace_existing": replace_existing,
+                "page_count": len(project.pages),
+                "templates": [p.template_id for p in built_pages],
+            },
+        }
+
+    if tool_name == "manage_page":
+        action = str(args.get("action") or "").strip().lower()
+        if action == "add":
+            tpl_raw = args.get("template_id") or args.get("koma_template") or "escalation_hero_insets"
+            tpl_id = resolve_template_id(str(tpl_raw))
+            insert_at = args.get("insert_at")
+            if insert_at is None:
+                idx = len(project.pages)
+            else:
+                insert_int = _coerce_strict_int(insert_at, field_name="insert_at")
+                idx = max(0, min(insert_int - 1, len(project.pages)))
+            used_ids = _collect_used_panel_ids(project)
+            cm_raw = args.get("cover_meta")
+            cm_obj = CoverMeta.model_validate(cm_raw) if isinstance(cm_raw, dict) else None
+            new_page = _build_default_page(
+                page_number=idx + 1,
+                template_id=tpl_id,
+                scene_header=str(args.get("scene_header") or ""),
+                cover_meta=cm_obj,
+                project_title=project.title,
+                issue_badge=project.issue_badge,
+                existing_panel_ids=used_ids,
+            )
+            project.pages.insert(idx, new_page)
+            _renumber_preserving_all_panel_ids(project)
+            return {
+                "ok": True,
+                "summary": f"Added page {idx + 1} ({tpl_id})",
+                "diff_preview": {"action": "add", "page_number": idx + 1, "template_id": tpl_id},
+            }
+
+        if action == "clone":
+            raw_src = args.get("clone_from_page")
+            if raw_src is None:
+                raw_src = args.get("page_number")
+            src_num = (
+                _coerce_strict_int(raw_src, field_name="clone_from_page")
+                if raw_src is not None
+                else 0
+            )
+            if src_num < 1 or src_num > len(project.pages):
+                raise ValueError(f"clone page_number {src_num} out of range (1..{len(project.pages)})")
+            src = project.pages[src_num - 1]
+            cloned = copy.deepcopy(src)
+            cloned.composite_path = None
+            cloned.snapshots = []
+            if args.get("scene_header") is not None:
+                cloned.scene_header = str(args["scene_header"])
+            used_ids = _collect_used_panel_ids(project)
+            insert_at = args.get("insert_at")
+            if insert_at is None:
+                idx = src_num
+            else:
+                insert_int = _coerce_strict_int(insert_at, field_name="insert_at")
+                idx = max(0, min(insert_int - 1, len(project.pages)))
+            for sid, slot in cloned.slots.items():
+                slot.renders = []
+                slot.active_render_id = None
+                slot.locked = False
+                slot.approval_state = "draft"
+                cand = f"p{idx + 1}_{sid}"
+                while cand in used_ids:
+                    cand = f"p{idx + 1}_{sid}_{uuid4().hex[:4]}"
+                used_ids.add(cand)
+                slot.panel_id = cand
+            project.pages.insert(idx, cloned)
+            _renumber_preserving_all_panel_ids(project)
+            return {
+                "ok": True,
+                "summary": f"Cloned page {src_num} to position {idx + 1}",
+                "diff_preview": {"action": "clone", "from": src_num, "to": idx + 1},
+            }
+
+        if action == "delete":
+            if len(project.pages) <= 1:
+                raise ValueError("Cannot delete the last remaining page")
+            pnum = args.get("page_number")
+            if pnum is None:
+                raise ValueError("page_number is required for delete")
+            pnum_int = _coerce_page_number(pnum)
+            if pnum_int < 1 or pnum_int > len(project.pages):
+                raise ValueError(f"page_number {pnum_int} out of range (1..{len(project.pages)})")
+            project.pages.pop(pnum_int - 1)
+            _renumber_after_delete(project)
+            return {
+                "ok": True,
+                "summary": f"Deleted page {pnum_int}",
+                "diff_preview": {"action": "delete", "deleted_page": pnum_int},
+            }
+
+        if action == "reorder":
+            n = len(project.pages)
+            new_order = args.get("new_order")
+            if new_order is not None:
+                if not isinstance(new_order, list):
+                    raise ValueError("new_order must be a list of integers")
+                order_ints = [_coerce_strict_int(x, field_name="new_order") for x in new_order]
+                if len(order_ints) != n or set(order_ints) != set(range(1, n + 1)):
+                    raise ValueError(f"new_order must be a permutation of 1..{n}, got {new_order}")
+                project.pages = [project.pages[pos - 1] for pos in order_ints]
+            elif args.get("page_number") is not None and (
+                args.get("insert_at") is not None or args.get("move_to") is not None
+            ):
+                src = _coerce_page_number(args["page_number"])
+                raw_dst = args.get("insert_at") if args.get("insert_at") is not None else args["move_to"]
+                dst = _coerce_strict_int(raw_dst, field_name="insert_at")
+                if src < 1 or src > n:
+                    raise ValueError(f"page_number {src} out of range (1..{n})")
+                target_idx = max(0, min(dst - 1, n - 1))
+                moved = project.pages.pop(src - 1)
+                project.pages.insert(target_idx, moved)
+            else:
+                raise ValueError("reorder requires new_order or (page_number, insert_at/move_to)")
+            _renumber_preserving_all_panel_ids(project)
+            return {
+                "ok": True,
+                "summary": f"Reordered {n} pages",
+                "diff_preview": {"action": "reorder", "new_order": new_order},
+            }
+
+        if action == "switch_template":
+            pnum = _coerce_page_number(args.get("page_number"))
+            tpl_raw = args.get("template_id") or args.get("koma_template")
+            if not tpl_raw:
+                raise ValueError("template_id is required for switch_template")
+            page = _apply_template_switch_in_place(project, pnum, str(tpl_raw))
+            if args.get("scene_header") is not None:
+                page.scene_header = str(args["scene_header"])
+            if args.get("cover_meta") is not None:
+                _apply_cover_meta_patch(page, args["cover_meta"], project)
+            return {
+                "ok": True,
+                "summary": f"Switched page {pnum} template to {page.template_id}",
+                "diff_preview": {
+                    "action": "switch_template",
+                    "page_number": pnum,
+                    "template_id": page.template_id,
+                    "scene_header": page.scene_header,
+                },
+            }
+
+        if action == "update":
+            pnum = _coerce_page_number(args.get("page_number"))
+            if pnum < 1 or pnum > len(project.pages):
+                raise SlotNotFoundError(f"Page {pnum} not found")
+            tpl_raw = args.get("template_id") or args.get("koma_template")
+            if tpl_raw:
+                _apply_template_switch_in_place(project, pnum, str(tpl_raw))
+            page = project.pages[pnum - 1]
+            if args.get("scene_header") is not None:
+                page.scene_header = str(args["scene_header"])
+            if args.get("cover_meta") is not None:
+                _apply_cover_meta_patch(page, args["cover_meta"], project)
+            return {
+                "ok": True,
+                "summary": f"Updated page {pnum}",
+                "diff_preview": {"action": "update", "page_number": pnum},
+            }
+
+        raise ValueError(f"Unsupported manage_page action: {action!r}")
+
+    if tool_name == "write_page_panels":
+        pnum = _coerce_page_number(args.get("page_number"))
+        if pnum < 1 or pnum > len(project.pages):
+            raise SlotNotFoundError(f"Page {pnum} not found")
+        tpl_raw = args.get("template_id") or args.get("koma_template")
+        if tpl_raw:
+            _apply_template_switch_in_place(project, pnum, str(tpl_raw))
+        page = project.pages[pnum - 1]
+        if args.get("scene_header") is not None:
+            page.scene_header = str(args["scene_header"])
+        if args.get("cover_meta") is not None:
+            _apply_cover_meta_patch(page, args["cover_meta"], project)
+
+        raw_panels = args.get("panels")
+        panel_items: list[tuple[str, dict[str, Any]]] = []
+        if isinstance(raw_panels, dict):
+            for sid, patch in raw_panels.items():
+                if not isinstance(patch, dict):
+                    raise ValueError(f"Panel patch for {sid!r} must be an object")
+                panel_items.append((str(sid), patch))
+        elif isinstance(raw_panels, list):
+            for idx, patch in enumerate(raw_panels, start=1):
+                if not isinstance(patch, dict):
+                    raise ValueError("Panel list entries must be objects")
+                sid = str(patch.get("slot_id") or f"s{idx}")
+                panel_items.append((sid, patch))
+        else:
+            raise ValueError("panels must be a mapping or list of slot patches")
+
+        updated_sids: list[str] = []
+        for sid, patch in panel_items:
+            if sid not in page.slots:
+                raise SlotNotFoundError(f"Slot {sid!r} not found on page {pnum}")
+            new_slot, _ = _apply_slot_patch_to_slot(page.slots[sid], patch)
+            page.slots[sid] = new_slot
+            updated_sids.append(sid)
+        return {
+            "ok": True,
+            "summary": f"Wrote {len(updated_sids)} panel(s) on page {pnum}",
+            "diff_preview": {"page_number": pnum, "slots": updated_sids},
+        }
+
+    if tool_name == "update_panel_slot":
+        pnum = _coerce_page_number(args.get("page_number"))
+        sid = str(args.get("slot_id") or "").strip()
+        if not sid:
+            raise ValueError("slot_id is required")
+        if pnum < 1 or pnum > len(project.pages):
+            raise SlotNotFoundError(f"Page {pnum} not found")
+        page = project.pages[pnum - 1]
+        if sid not in page.slots:
+            slot_match = next((s for s in page.slots.values() if s.panel_id == sid), None)
+            if slot_match is None:
+                raise SlotNotFoundError(f"Slot {sid!r} not found on page {pnum}")
+            sid = slot_match.slot_id
+        new_slot, changed = _apply_slot_patch_to_slot(page.slots[sid], args)
+        page.slots[sid] = new_slot
+        return {
+            "ok": True,
+            "summary": f"Updated p{pnum}_{sid}",
+            "diff_preview": {"page_number": pnum, "slot_id": sid, **changed},
+        }
+
+    if tool_name == "update_cover_typography":
+        pnum = args.get("page_number")
+        cover_role = args.get("cover_role")
+        target_page: Page | None = None
+        if pnum is not None:
+            pnum_int = _coerce_page_number(pnum)
+            if pnum_int < 1 or pnum_int > len(project.pages):
+                raise SlotNotFoundError(f"Page {pnum_int} not found")
+            target_page = project.pages[pnum_int - 1]
+        elif cover_role in ("front", "back"):
+            target_page = next(
+                (
+                    p
+                    for p in project.pages
+                    if KOMA_TEMPLATES.get(p.template_id, {}).get("cover_role") == cover_role
+                ),
+                None,
+            )
+        else:
+            target_page = next(
+                (
+                    p
+                    for p in project.pages
+                    if KOMA_TEMPLATES.get(p.template_id, {}).get("is_cover")
+                ),
+                project.pages[0] if project.pages else None,
+            )
+        if target_page is None:
+            raise SlotNotFoundError("No cover page found")
+
+        cm_fields = {
+            k: args[k]
+            for k in (
+                "cover_title",
+                "cover_subtitle",
+                "issue_badge",
+                "tagline",
+                "credits",
+                "synopsis",
+                "dossier_subject",
+                "dossier_fields",
+                "colophon",
+                "barcode_code",
+                "accent_color",
+                "hide_inset",
+            )
+            if k in args and args[k] is not None
+        }
+        _apply_cover_meta_patch(target_page, cm_fields, project)
+        return {
+            "ok": True,
+            "summary": f"Updated cover typography on page {target_page.page_number}",
+            "diff_preview": {"page_number": target_page.page_number, **cm_fields},
+        }
+
+    if tool_name == "swap_models":
+        action = str(args.get("action") or "list").strip().lower()
+        if action == "swap_llm":
+            eid = str(args.get("engine_id") or "").strip()
+            if eid and config_manager is not None:
+                eng = config_manager.get_engine(eid)
+                if eng is None:
+                    raise UnknownEngineError(f"Unknown writer engine: {eid!r}")
+                if eng.role not in {"writer", "both"}:
+                    raise ValueError(f"Engine {eid!r} is not a writer engine")
+            if eid:
+                project.default_writer_engine_id = eid
+            return {
+                "ok": True,
+                "summary": f"Set default writer engine to {project.default_writer_engine_id}",
+                "diff_preview": {"default_writer_engine_id": project.default_writer_engine_id},
+            }
+
+        if action == "clear_render_model":
+            scope = str(args.get("scope") or "").strip().lower()
+            pnum = args.get("page_number")
+            sid = str(args.get("slot_id") or "").strip() or None
+            if pnum is not None and scope != "project":
+                p_check = _coerce_page_number(pnum)
+                if p_check < 1:
+                    raise SlotNotFoundError(f"Page {p_check} not found")
+            if sid and scope not in {"project", "page"}:
+                p_int = _coerce_page_number(pnum)
+                if p_int < 1 or p_int > len(project.pages) or sid not in project.pages[p_int - 1].slots:
+                    raise SlotNotFoundError(f"Slot {sid!r} not found on page {p_int}")
+                project.pages[p_int - 1].slots[sid].model = None
+                return {
+                    "ok": True,
+                    "summary": f"Cleared render model on p{p_int}_{sid}",
+                    "diff_preview": {"page_number": p_int, "slot_id": sid, "model": None},
+                }
+            if scope == "page" or (pnum is not None and scope != "project"):
+                p_int = _coerce_page_number(pnum)
+                if p_int < 1 or p_int > len(project.pages):
+                    raise SlotNotFoundError(f"Page {p_int} not found")
+                for slot in project.pages[p_int - 1].slots.values():
+                    slot.model = None
+                return {
+                    "ok": True,
+                    "summary": f"Cleared render models on page {p_int}",
+                    "diff_preview": {"page_number": p_int, "model": None},
+                }
+            for page in project.pages:
+                for slot in page.slots.values():
+                    slot.model = None
+            return {
+                "ok": True,
+                "summary": "Cleared slot render models across project",
+                "diff_preview": {"model": None},
+            }
+
+        if action == "set_render_model":
+            model_name = str(args.get("model") or "").strip()
+            if not model_name:
+                raise ValueError("model is required for set_render_model")
+            if _is_video_model(model_name):
+                raise ValueError(f"Video model {model_name!r} is rejected for still panel rendering")
+            scope = str(args.get("scope") or "").strip().lower()
+            pnum = args.get("page_number")
+            sid = str(args.get("slot_id") or "").strip() or None
+            if pnum is not None and scope != "project":
+                p_check = _coerce_page_number(pnum)
+                if p_check < 1:
+                    raise SlotNotFoundError(f"Page {p_check} not found")
+            if sid and scope not in {"project", "page"}:
+                p_int = _coerce_page_number(pnum)
+                if p_int < 1 or p_int > len(project.pages) or sid not in project.pages[p_int - 1].slots:
+                    raise SlotNotFoundError(f"Slot {sid!r} not found on page {p_int}")
+                slot = project.pages[p_int - 1].slots[sid]
+                slot.model = model_name
+                if args.get("engine_id"):
+                    slot.engine_id = str(args["engine_id"])
+                return {
+                    "ok": True,
+                    "summary": f"Set model {model_name} on p{p_int}_{sid}",
+                    "diff_preview": {"page_number": p_int, "slot_id": sid, "model": model_name},
+                }
+            if scope == "page" or (pnum is not None and scope != "project"):
+                p_int = _coerce_page_number(pnum)
+                if p_int < 1 or p_int > len(project.pages):
+                    raise SlotNotFoundError(f"Page {p_int} not found")
+                for slot in project.pages[p_int - 1].slots.values():
+                    slot.model = model_name
+                return {
+                    "ok": True,
+                    "summary": f"Set model {model_name} on page {p_int}",
+                    "diff_preview": {"page_number": p_int, "model": model_name},
+                }
+            for page in project.pages:
+                for slot in page.slots.values():
+                    slot.model = model_name
+            if args.get("engine_id"):
+                project.default_image_engine_id = str(args["engine_id"])
+            return {
+                "ok": True,
+                "summary": f"Set render model {model_name} across project",
+                "diff_preview": {"model": model_name},
+            }
+
+        raise ValueError(f"Unsupported swap_models action: {action!r}")
+
+    if tool_name == "configure_engines_and_inpaint":
+        action = str(args.get("action") or "").strip().lower()
+        if args.get("model") is not None and _is_video_model(str(args["model"])):
+            raise ValueError(f"Video model {args['model']!r} is rejected for still panel rendering")
+
+        if action in {"configure", "set_default_engines"}:
+            sid = str(args.get("slot_id") or "").strip() or None
+            scope = str(args.get("scope") or ("slot" if sid else "project")).strip().lower()
+            if scope == "slot" and sid:
+                p_int = _coerce_page_number(args.get("page_number"))
+                if p_int < 1 or p_int > len(project.pages) or sid not in project.pages[p_int - 1].slots:
+                    raise SlotNotFoundError(f"Slot {sid!r} not found on page {p_int}")
+                new_slot, changed = _apply_slot_patch_to_slot(project.pages[p_int - 1].slots[sid], args)
+                project.pages[p_int - 1].slots[sid] = new_slot
+                return {
+                    "ok": True,
+                    "summary": f"Configured engine settings on p{p_int}_{sid}",
+                    "diff_preview": {"page_number": p_int, "slot_id": sid, **changed},
+                }
+            changed_proj: dict[str, Any] = {}
+            if args.get("default_image_engine_id"):
+                eid = str(args["default_image_engine_id"])
+                if config_manager is not None and config_manager.get_engine(eid) is None:
+                    raise UnknownEngineError(f"Unknown engine: {eid!r}")
+                project.default_image_engine_id = eid
+                changed_proj["default_image_engine_id"] = eid
+            elif args.get("engine_id") and action == "configure":
+                eid = str(args["engine_id"])
+                if config_manager is not None:
+                    eng = config_manager.get_engine(eid)
+                    if eng is None:
+                        raise UnknownEngineError(f"Unknown engine: {eid!r}")
+                    if eng.role in {"image", "both"}:
+                        project.default_image_engine_id = eid
+                        changed_proj["default_image_engine_id"] = eid
+                    else:
+                        project.default_writer_engine_id = eid
+                        changed_proj["default_writer_engine_id"] = eid
+            if args.get("default_writer_engine_id"):
+                wid = str(args["default_writer_engine_id"])
+                if config_manager is not None and config_manager.get_engine(wid) is None:
+                    raise UnknownEngineError(f"Unknown engine: {wid!r}")
+                project.default_writer_engine_id = wid
+                changed_proj["default_writer_engine_id"] = wid
+            return {
+                "ok": True,
+                "summary": "Updated project engine defaults",
+                "diff_preview": changed_proj,
+            }
+
+        if action == "recenter_crop":
+            p_int = _coerce_page_number(args.get("page_number"))
+            sid = str(args.get("slot_id") or "").strip()
+            if not sid:
+                raise ValueError("slot_id is required for recenter_crop")
+            if p_int < 1 or p_int > len(project.pages) or sid not in project.pages[p_int - 1].slots:
+                raise SlotNotFoundError(f"Slot {sid!r} not found on page {p_int}")
+            raw_cc = args.get("crop_center")
+            if raw_cc is None:
+                raise ValueError("crop_center is required for recenter_crop")
+            slot = project.pages[p_int - 1].slots[sid]
+            new_slot, _ = _apply_slot_patch_to_slot(slot, {"crop_center": raw_cc})
+            project.pages[p_int - 1].slots[sid] = new_slot
+            return {
+                "ok": True,
+                "summary": f"Recentered crop on p{p_int}_{sid} to {list(new_slot.crop_center)}",
+                "diff_preview": {
+                    "page_number": p_int,
+                    "slot_id": sid,
+                    "crop_center": list(new_slot.crop_center),
+                },
+            }
+
+        raise ValueError(f"Action {action!r} is not an in-place project state mutation")
+
+    if tool_name == "reset_workspace":
+        if args.get("confirm") is False:
+            raise ValueError("Workspace reset requires confirm=true")
+        if args.get("title"):
+            project.title = str(args["title"]).strip() or project.title
+        if args.get("subtitle") is not None:
+            project.subtitle = str(args["subtitle"])
+        if args.get("issue_badge"):
+            project.issue_badge = str(args["issue_badge"]).strip() or project.issue_badge
+        if args.get("synopsis") is not None:
+            project.synopsis = str(args["synopsis"])
+        tpl_raw = args.get("template_id") or args.get("koma_template") or "escalation_hero_insets"
+        tpl_id = resolve_template_id(str(tpl_raw))
+        raw_pc = args.get("page_count")
+        page_count = max(
+            1,
+            min(
+                32,
+                _coerce_strict_int(raw_pc, field_name="page_count", default=1)
+                if raw_pc is not None
+                else 1,
+            ),
+        )
+        include_covers = bool(args.get("include_covers", False))
+
+        new_pages: list[Page] = []
+        pnum = 1
+        if include_covers:
+            new_pages.append(
+                _build_default_page(
+                    page_number=pnum,
+                    template_id="front_cover_hero",
+                    scene_header="FRONT COVER",
+                    project_title=project.title,
+                    issue_badge=project.issue_badge,
+                )
+            )
+            pnum += 1
+        for idx in range(page_count):
+            new_pages.append(
+                _build_default_page(
+                    page_number=pnum,
+                    template_id=tpl_id,
+                    scene_header=f"PAGE {idx + 1}",
+                    project_title=project.title,
+                    issue_badge=project.issue_badge,
+                )
+            )
+            pnum += 1
+        if include_covers:
+            new_pages.append(
+                _build_default_page(
+                    page_number=pnum,
+                    template_id="back_cover_dossier",
+                    scene_header="BACK COVER",
+                    project_title=project.title,
+                    issue_badge=project.issue_badge,
+                )
+            )
+        project.pages = new_pages
+        project.pdf_path = None
+        project.continuity_sheet_path = None
+        return {
+            "ok": True,
+            "summary": f"Reset workspace to {len(new_pages)} clean page(s)",
+            "diff_preview": {"page_count": len(new_pages), "template_id": tpl_id},
+        }
+
+    raise ValueError(f"Unsupported state mutation tool: {tool_name!r}")
+
+
+# ---------------------------------------------------------------------------
+# Read-Only Tool Execution & Plan Action Classification
+# ---------------------------------------------------------------------------
+
+
+def _execute_readonly_tool(
+    tool_name: str,
+    args: dict[str, Any],
+    *,
+    working_project: ProjectState,
+    config_manager: ConfigManager,
+    project_store: ProjectStore,
+    engine_registry: EngineRegistry,
+    render_service: RenderService,
+) -> dict[str, Any]:
+    if tool_name == "inspect_studio_state":
+        pnum = args.get("page_number")
+        include_prompts = bool(args.get("include_panel_prompts", True))
+        pages_out: list[dict[str, Any]] = []
+        target_pages = working_project.pages
+        if pnum is not None:
+            pnum_int = _coerce_page_number(pnum)
+            if pnum_int < 1 or pnum_int > len(working_project.pages):
+                return {"ok": False, "error": f"Page {pnum_int} not found"}
+            target_pages = [working_project.pages[pnum_int - 1]]
+        for p in target_pages:
+            slots_out: dict[str, Any] = {}
+            for sid, s in p.slots.items():
+                entry: dict[str, Any] = {
+                    "slot_id": s.slot_id,
+                    "panel_id": s.panel_id,
+                    "panel_type": s.panel_type,
+                    "shot_scale": s.shot_scale,
+                    "locked": s.locked,
+                    "approval_state": s.approval_state,
+                    "has_render": bool(s.renders),
+                    "active_render_id": s.active_render_id,
+                    "model": s.model,
+                    "engine_id": s.engine_id,
+                }
+                if include_prompts:
+                    entry["chunks"] = list(s.chunks)
+                    entry["lora_name"] = s.lora_name
+                if s.renders:
+                    act_ren = next(
+                        (r for r in s.renders if r.render_id == s.active_render_id),
+                        s.renders[-1],
+                    )
+                    if act_ren.qa_report is not None:
+                        entry["qa_score"] = act_ren.qa_report.score
+                        entry["qa_passed"] = act_ren.qa_report.passed
+                slots_out[sid] = entry
+            pages_out.append(
+                {
+                    "page_number": p.page_number,
+                    "template_id": p.template_id,
+                    "scene_header": p.scene_header,
+                    "composite_path": p.composite_path,
+                    "cover_meta": p.cover_meta.model_dump(mode="json") if p.cover_meta else None,
+                    "slots": slots_out,
+                }
+            )
+        cfg = config_manager.load()
+        engines_out = [
+            {
+                "id": e.id,
+                "name": e.name,
+                "role": e.role,
+                "adapter": e.adapter,
+                "enabled": e.enabled,
+                "default_model": e.default_model,
+                "protected": bool(e.guard_policy and e.guard_policy.require_human_approval),
+            }
+            for e in cfg.engines
+        ]
+        return {
+            "ok": True,
+            "summary": f"Inspected {working_project.slug} ({len(working_project.pages)} pages)",
+            "project": {
+                "slug": working_project.slug,
+                "title": working_project.title,
+                "subtitle": working_project.subtitle,
+                "issue_badge": working_project.issue_badge,
+                "autonomy_level": working_project.autonomy_level,
+                "default_image_engine_id": working_project.default_image_engine_id,
+                "default_writer_engine_id": working_project.default_writer_engine_id,
+                "cast_ids": list(working_project.cast.keys()),
+                "pages": pages_out,
+            },
+            "engines": engines_out,
+        }
+
+    if tool_name == "swap_models":
+        cfg = config_manager.load()
+        return {
+            "ok": True,
+            "summary": f"Listed {len(cfg.engines)} configured engines",
+            "engines": [
+                {
+                    "id": e.id,
+                    "role": e.role,
+                    "adapter": e.adapter,
+                    "enabled": e.enabled,
+                    "default_model": e.default_model,
+                }
+                for e in cfg.engines
+            ],
+        }
+
+    if tool_name == "configure_engines_and_inpaint":
+        cfg = config_manager.load()
+        eid = args.get("engine_id")
+        engines = [e for e in cfg.engines if (not eid or e.id == eid)]
+        if eid and not engines:
+            return {"ok": False, "error": f"Unknown engine: {eid!r}"}
+        details: list[dict[str, Any]] = []
+        for e in engines:
+            wedged = engine_registry.get_wedged_state(e.id)
+            details.append(
+                {
+                    "id": e.id,
+                    "role": e.role,
+                    "adapter": e.adapter,
+                    "enabled": e.enabled,
+                    "default_model": e.default_model,
+                    "wedged": bool(wedged and wedged.get("wedged")),
+                    "protected": bool(e.guard_policy and e.guard_policy.require_human_approval),
+                }
+            )
+        return {
+            "ok": True,
+            "summary": f"Inspected {len(details)} engine(s)",
+            "engines": details,
+            "default_image_engine_id": working_project.default_image_engine_id,
+            "default_writer_engine_id": working_project.default_writer_engine_id,
+        }
+
+    if tool_name == "audit_panel_qa":
+        pnum = _coerce_page_number(args.get("page_number"))
+        sid = str(args.get("slot_id") or "").strip()
+        if not sid:
+            return {"ok": False, "error": "slot_id is required for audit_panel_qa"}
+        req = SlotQaRequest(
+            page_number=pnum,
+            use_vlm=bool(args.get("use_vlm", True)),
+            vlm_model=args.get("vlm_model"),
+            engine_id=args.get("engine_id"),
+            auto_reroll=False,
+            override_locked=bool(args.get("override_locked", False)),
+        )
+        qa_res = run_slot_qa(
+            slug=working_project.slug,
+            slot_id_or_panel_id=sid,
+            req=req,
+            config_manager=config_manager,
+            project_store=project_store,
+            engine_registry=engine_registry,
+            render_service=render_service,
+        )
+        rep = qa_res.get("qa_report") or {}
+        return {
+            "ok": True,
+            "summary": f"QA audit p{pnum}_{sid}: score={rep.get('score')} passed={rep.get('pass', rep.get('passed'))}",
+            "qa_report": rep,
+        }
+
+    return {"ok": False, "error": f"Unknown read-only tool: {tool_name!r}"}
+
+
+def _resolve_target_slot_safe(
+    project: ProjectState,
+    slot_id_or_panel_id: str | None,
+    page_number: int | None,
+) -> tuple[Page | None, Slot | None]:
+    if not slot_id_or_panel_id or slot_id_or_panel_id == "all":
+        if page_number is not None and 1 <= page_number <= len(project.pages):
+            return project.pages[page_number - 1], None
+        return None, None
+    try:
+        pnum = page_number
+        if pnum is not None:
+            if pnum < 1 or pnum > len(project.pages):
+                return None, None
+            page = project.pages[pnum - 1]
+            slot = page.slots.get(slot_id_or_panel_id) or next(
+                (s for s in page.slots.values() if s.panel_id == slot_id_or_panel_id),
+                None,
+            )
+            return page, slot
+        for page in project.pages:
+            for slot in page.slots.values():
+                if slot.panel_id == slot_id_or_panel_id or slot.slot_id == slot_id_or_panel_id:
+                    return page, slot
+    except Exception:
+        return None, None
+    return None, None
+
+
+def _slot_is_locked_or_approved(slot: Slot) -> bool:
+    return bool(slot.locked or slot.approval_state == "approved")
+
+
+def _engine_requires_human_approval(
+    engine_id: str | None,
+    slot: Slot | None,
+    project: ProjectState,
+    config_manager: ConfigManager | None,
+) -> tuple[str, EngineConfig | None, bool]:
+    target_eid = (
+        engine_id
+        or (slot.engine_id if slot is not None else None)
+        or project.default_image_engine_id
+        or "blueprint-local"
+    )
+    if config_manager is None:
+        return target_eid, None, False
+    eng = config_manager.get_engine(target_eid)
+    req_human = bool(eng and eng.guard_policy and eng.guard_policy.require_human_approval)
+    return target_eid, eng, req_human
+
+
+def _resolve_render_slot_targets(
+    project: ProjectState,
+    args: dict[str, Any],
+    *,
+    target_page: int | None = None,
+    target_slot_id: str | None = None,
+    require_match: bool = False,
+) -> list[tuple[int, Slot]]:
+    all_pages = bool(args.get("all_pages", False))
+    raw_sid = args["slot_id"] if "slot_id" in args else target_slot_id
+    clean_sid = str(raw_sid or "").strip()
+    if all_pages:
+        sid = clean_sid or "all"
+        pages_to_scan = list(project.pages)
+    else:
+        raw_pnum = args["page_number"] if "page_number" in args else target_page
+        pnum = _coerce_page_number(raw_pnum)
+        if pnum < 1 or pnum > len(project.pages):
+            if require_match:
+                raise SlotNotFoundError(f"Page {pnum} not found")
+            return []
+        sid = clean_sid or "s1"
+        pages_to_scan = [project.pages[pnum - 1]]
+
+    targets: list[tuple[int, Slot]] = []
+    for page in pages_to_scan:
+        if sid == "all":
+            for s in page.slots.values():
+                targets.append((page.page_number, s))
+        else:
+            slot = page.slots.get(sid) or next(
+                (s for s in page.slots.values() if s.panel_id == sid),
+                None,
+            )
+            if slot is not None:
+                targets.append((page.page_number, slot))
+            elif not all_pages and require_match:
+                raise SlotNotFoundError(f"Slot {sid!r} not found on page {page.page_number}")
+    if require_match and not targets:
+        raise SlotNotFoundError(f"No matching slot {sid!r} found")
+    return targets
+
+
+def _target_slots_for_action(
+    tool_name: str,
+    args: dict[str, Any],
+    project: ProjectState,
+    *,
+    target_page: int | None = None,
+    target_slot_id: str | None = None,
+) -> list[tuple[int, Slot]]:
+    """Return all (page_number, Slot) pairs targeted/mutated/dropped by an action."""
+    if tool_name == "manage_character_profile":
+        if str(args.get("action") or "").strip().lower() != "apply":
+            return []
+        tpages = args.get("target_pages")
+        tslots = args.get("target_slots")
+        if tpages is not None and not isinstance(tpages, (list, tuple, set)):
+            raise ValueError("target_pages must be a list of integers")
+        if tslots is not None and not isinstance(tslots, (list, tuple, set)):
+            raise ValueError("target_slots must be a list of slot IDs")
+        tpages_set = (
+            {_coerce_strict_int(x, field_name="target_pages") for x in tpages}
+            if tpages
+            else None
+        )
+        tslots_set = {str(x) for x in tslots} if tslots else None
+        out: list[tuple[int, Slot]] = []
+        for p in project.pages:
+            if tpages_set is not None and p.page_number not in tpages_set:
+                continue
+            for sid, s in p.slots.items():
+                if tslots_set is not None and sid not in tslots_set and s.panel_id not in tslots_set:
+                    continue
+                out.append((p.page_number, s))
+        return out
+
+    if tool_name == "plan_issue_pages":
+        if not bool(args.get("replace_existing", True)):
+            return []
+        return [
+            (p.page_number, s)
+            for p in project.pages
+            for s in p.slots.values()
+        ]
+
+    if tool_name == "manage_page":
+        sub = str(args.get("action") or "").strip().lower()
+        tpl_raw = args.get("template_id") or args.get("koma_template")
+        if sub in {"delete", "switch_template"} or (sub == "update" and bool(tpl_raw)):
+            raw_pnum = args["page_number"] if "page_number" in args else target_page
+            if raw_pnum is None and sub == "delete":
+                return []
+            pnum = _coerce_page_number(raw_pnum)
+            if 1 <= pnum <= len(project.pages):
+                return [(pnum, s) for s in project.pages[pnum - 1].slots.values()]
+        return []
+
+    if tool_name == "write_page_panels":
+        raw_pnum = args["page_number"] if "page_number" in args else target_page
+        pnum = _coerce_page_number(raw_pnum)
+        if pnum < 1 or pnum > len(project.pages):
+            return []
+        page = project.pages[pnum - 1]
+        targets: list[tuple[int, Slot]] = []
+        seen_sids: set[str] = set()
+
+        tpl_raw = args.get("template_id") or args.get("koma_template")
+        if tpl_raw:
+            try:
+                resolved_tpl = resolve_template_id(str(tpl_raw))
+            except Exception:
+                resolved_tpl = str(tpl_raw)
+            if resolved_tpl != page.template_id:
+                for sid, s in page.slots.items():
+                    targets.append((pnum, s))
+                    seen_sids.add(sid)
+
+        raw_panels = args.get("panels")
+        if isinstance(raw_panels, dict):
+            for sid in raw_panels:
+                s = page.slots.get(str(sid)) or next(
+                    (sl for sl in page.slots.values() if sl.panel_id == str(sid)),
+                    None,
+                )
+                if s is not None and s.slot_id not in seen_sids:
+                    targets.append((pnum, s))
+                    seen_sids.add(s.slot_id)
+        elif isinstance(raw_panels, list):
+            for idx, item in enumerate(raw_panels, start=1):
+                if not isinstance(item, dict):
+                    raise ValueError("Panel list entries must be objects")
+                sid = str(item.get("slot_id") or f"s{idx}")
+                s = page.slots.get(sid) or next(
+                    (sl for sl in page.slots.values() if sl.panel_id == sid),
+                    None,
+                )
+                if s is not None and s.slot_id not in seen_sids:
+                    targets.append((pnum, s))
+                    seen_sids.add(s.slot_id)
+        elif raw_panels is not None:
+            raise ValueError("panels must be a mapping or list of slot patches")
+        return targets
+
+    if tool_name == "update_panel_slot":
+        raw_pnum = args["page_number"] if "page_number" in args else target_page
+        pnum = _coerce_page_number(raw_pnum)
+        raw_sid = args["slot_id"] if "slot_id" in args else target_slot_id
+        sid = str(raw_sid or "").strip()
+        if not sid:
+            return []
+        page, slot = _resolve_target_slot_safe(project, sid, pnum)
+        return [(page.page_number, slot)] if page is not None and slot is not None else []
+
+    if tool_name == "swap_models":
+        act = str(args.get("action") or "").strip().lower()
+        if act in {"list", "swap_llm"}:
+            return []
+        if act not in {"set_render_model", "clear_render_model"}:
+            return []
+        scope = str(args.get("scope") or "").strip().lower()
+        raw_pnum = args["page_number"] if "page_number" in args else target_page
+        raw_sid = args["slot_id"] if "slot_id" in args else target_slot_id
+        sid = str(raw_sid or "").strip() or None
+        if scope == "project":
+            return [(p.page_number, s) for p in project.pages for s in p.slots.values()]
+        if scope == "page":
+            pnum = _coerce_page_number(raw_pnum)
+            if 1 <= pnum <= len(project.pages):
+                return [(pnum, s) for s in project.pages[pnum - 1].slots.values()]
+            return []
+        if sid:
+            pnum = _coerce_page_number(raw_pnum)
+            page, slot = _resolve_target_slot_safe(project, sid, pnum)
+            return [(page.page_number, slot)] if page is not None and slot is not None else []
+        if "slot_id" in args and not sid and "page_number" not in args:
+            return [(p.page_number, s) for p in project.pages for s in p.slots.values()]
+        if raw_pnum is not None:
+            pnum = _coerce_page_number(raw_pnum)
+            if 1 <= pnum <= len(project.pages):
+                return [(pnum, s) for s in project.pages[pnum - 1].slots.values()]
+            return []
+        return [(p.page_number, s) for p in project.pages for s in p.slots.values()]
+
+    if tool_name == "configure_engines_and_inpaint":
+        act = str(args.get("action") or "").strip().lower()
+        if act in {"recenter_crop", "inpaint_slot"}:
+            raw_pnum = args["page_number"] if "page_number" in args else target_page
+            pnum = _coerce_page_number(raw_pnum)
+            raw_sid = args["slot_id"] if "slot_id" in args else target_slot_id
+            sid = str(raw_sid or "").strip()
+            page, slot = _resolve_target_slot_safe(project, sid, pnum)
+            return [(page.page_number, slot)] if page is not None and slot is not None else []
+        raw_sid = args["slot_id"] if "slot_id" in args else target_slot_id
+        sid = str(raw_sid or "").strip() or None
+        scope = str(
+            args.get("scope") or ("slot" if sid else "project")
+        ).strip().lower()
+        if scope == "slot" and sid:
+            raw_pnum = args["page_number"] if "page_number" in args else target_page
+            pnum = _coerce_page_number(raw_pnum)
+            page, slot = _resolve_target_slot_safe(project, sid, pnum)
+            return [(page.page_number, slot)] if page is not None and slot is not None else []
+        return []
+
+    if tool_name == "render_and_composite":
+        act = str(args.get("action") or "").strip().lower()
+        if act == "render_slot" or (
+            not act
+            and (args.get("all_pages") or target_page is not None or target_slot_id is not None)
+        ):
+            return _resolve_render_slot_targets(
+                project,
+                args,
+                target_page=target_page,
+                target_slot_id=target_slot_id,
+                require_match=False,
+            )
+        return []
+
+    if tool_name == "audit_panel_qa":
+        wants_reroll = bool(
+            args.get("reroll_on_defect") or args.get("force_reroll") or args.get("auto_reroll")
+        )
+        raw_sid = args["slot_id"] if "slot_id" in args else target_slot_id
+        sid = str(raw_sid or "").strip()
+        if wants_reroll or sid:
+            raw_pnum = args["page_number"] if "page_number" in args else target_page
+            pnum = _coerce_page_number(raw_pnum)
+            page, slot = _resolve_target_slot_safe(project, sid, pnum)
+            return [(page.page_number, slot)] if page is not None and slot is not None else []
+        return []
+
+    if tool_name == "reset_workspace":
+        return [(p.page_number, s) for p in project.pages for s in p.slots.values()]
+
+    if target_page is not None and target_slot_id:
+        if target_slot_id == "all":
+            if 1 <= target_page <= len(project.pages):
+                return [(target_page, s) for s in project.pages[target_page - 1].slots.values()]
+            return []
+        page, slot = _resolve_target_slot_safe(project, target_slot_id, target_page)
+        return [(page.page_number, slot)] if page is not None and slot is not None else []
+
+    return []
+
+
+def _stage_action_from_tool(
+    canon_name: str,
+    args: dict[str, Any],
+    *,
+    working_project: ProjectState,
+    persisted_project: ProjectState,
+    config_manager: ConfigManager,
+) -> tuple[PlannedAction, dict[str, Any]]:
+    """Validate and stage a PlannedAction onto `working_project` (never persisting to disk)."""
+    action_id = f"act_{uuid4().hex[:8]}"
+
+    # 1. Execution / GPU / VLM-reroll side-effect tools (validate & stage ONLY)
+    if canon_name == "render_and_composite":
+        act = str(args.get("action") or "").strip().lower()
+        if args.get("model") is not None and _is_video_model(str(args["model"])):
+            raise ValueError(f"Video model {args['model']!r} is rejected for still panel rendering")
+
+        if act == "render_slot":
+            all_pages = bool(args.get("all_pages", False))
+            raw_sid = args.get("slot_id")
+            sid = str(raw_sid or ("all" if all_pages else "s1")).strip()
+            w_targets = _resolve_render_slot_targets(
+                working_project,
+                args,
+                require_match=True,
+            )
+
+            eid_req = args.get("engine_id")
+            if eid_req:
+                eng = config_manager.get_engine(str(eid_req))
+                if eng is None:
+                    raise UnknownEngineError(f"Unknown engine: {eid_req!r}")
+                if not eng.enabled:
+                    raise EngineUnavailableError(f"Engine {eid_req!r} is disabled")
+                if eng.role not in {"image", "both"}:
+                    raise ValueError(f"Engine {eid_req!r} cannot render images")
+
+            p_targets = _resolve_render_slot_targets(
+                persisted_project,
+                args,
+                require_match=False,
+            )
+            p_by_key = {(p_num, sl.slot_id): sl for p_num, sl in p_targets}
+
+            has_existing = False
+            locked_flag = False
+            req_prot = False
+            for target_pnum, w_slot in w_targets:
+                target_check = p_by_key.get((target_pnum, w_slot.slot_id)) or w_slot
+                if target_check.renders or target_check.active_render_id:
+                    has_existing = True
+                if _slot_is_locked_or_approved(target_check):
+                    locked_flag = True
+                _, _, slot_req_prot = _engine_requires_human_approval(
+                    eid_req, w_slot, working_project, config_manager
+                )
+                if slot_req_prot:
+                    req_prot = True
+
+            distinct_pages = {target_pnum for target_pnum, _ in w_targets}
+            kind: ActionKind = "batch_multi_page" if (all_pages or len(distinct_pages) > 1) else (
+                "reroll_render" if has_existing else "render_empty_or_draft"
+            )
+            target_page: int | None = None if all_pages else _coerce_page_number(args.get("page_number"))
+            eff_sid = (
+                w_targets[0][1].slot_id
+                if (not all_pages and sid != "all" and len(w_targets) == 1)
+                else sid
+            )
+            eff_eid, _, _ = _engine_requires_human_approval(
+                eid_req,
+                w_targets[0][1] if len(w_targets) == 1 else None,
+                working_project,
+                config_manager,
+            )
+            page_desc = "all" if all_pages else str(target_page)
+            summary = f"Render p{page_desc}_{eff_sid} via {eff_eid}"
+            pa = PlannedAction(
+                action_id=action_id,
+                kind=kind,
+                target_page=target_page,
+                target_slot_id=eff_sid,
+                targets_locked_or_approved=locked_flag,
+                requires_protected_node=req_prot,
+                summary=summary,
+                diff_preview={
+                    "action": "render_slot",
+                    "page_number": target_page,
+                    "all_pages": all_pages,
+                    "slot_id": eff_sid,
+                    "engine_id": eff_eid,
+                },
+                tool_name=canon_name,
+                tool_args=sanitize_for_json(args),
+            )
+            return pa, {"ok": True, "staged": True, "action_id": action_id, "kind": kind, "summary": summary}
+
+        if act == "composite_page":
+            pnum = _coerce_page_number(args.get("page_number"))
+            if pnum < 1 or pnum > len(working_project.pages):
+                raise SlotNotFoundError(f"Page {pnum} not found")
+            summary = f"Composite B5 page {pnum}"
+            pa = PlannedAction(
+                action_id=action_id,
+                kind="edit_layout",
+                target_page=pnum,
+                summary=summary,
+                diff_preview={"action": "composite_page", "page_number": pnum},
+                tool_name=canon_name,
+                tool_args=sanitize_for_json(args),
+            )
+            return pa, {"ok": True, "staged": True, "action_id": action_id, "kind": "edit_layout", "summary": summary}
+
+        if act in {"export_pdf", "export_continuity"}:
+            summary = "Export 300 DPI Tankobon PDF" if act == "export_pdf" else "Export continuity sheet"
+            pa = PlannedAction(
+                action_id=action_id,
+                kind="edit_layout",
+                summary=summary,
+                diff_preview={"action": act},
+                tool_name=canon_name,
+                tool_args=sanitize_for_json(args),
+            )
+            return pa, {"ok": True, "staged": True, "action_id": action_id, "kind": "edit_layout", "summary": summary}
+
+        raise ValueError(f"Unsupported render_and_composite action: {act!r}")
+
+    if canon_name == "audit_panel_qa":
+        pnum = _coerce_page_number(args.get("page_number"))
+        sid = str(args.get("slot_id") or "").strip()
+        if not sid:
+            raise ValueError("slot_id is required for audit_panel_qa")
+        if "max_rerolls" in args and args["max_rerolls"] is not None:
+            _coerce_strict_int(args["max_rerolls"], field_name="max_rerolls")
+        if "seed_bump" in args and args["seed_bump"] is not None:
+            _coerce_strict_int(
+                args["seed_bump"],
+                field_name="seed_bump",
+                min_value=1,
+                max_value=100000,
+            )
+        _, w_slot = _resolve_target_slot_safe(working_project, sid, pnum)
+        if w_slot is None:
+            raise SlotNotFoundError(f"Slot {sid!r} not found on page {pnum}")
+        if not w_slot.renders:
+            raise FileNotFoundError(f"Slot {w_slot.panel_id} has no rendered image to audit")
+        _, p_slot = _resolve_target_slot_safe(persisted_project, w_slot.slot_id, pnum)
+        locked_flag = _slot_is_locked_or_approved(p_slot or w_slot)
+        _, _, req_prot = _engine_requires_human_approval(
+            args.get("engine_id") if _is_image_engine(args.get("engine_id"), config_manager) else None,
+            w_slot,
+            working_project,
+            config_manager,
+        )
+        summary = f"QA + bounded auto-reroll on p{pnum}_{w_slot.slot_id}"
+        pa = PlannedAction(
+            action_id=action_id,
+            kind="vlm_auto_reroll",
+            target_page=pnum,
+            target_slot_id=w_slot.slot_id,
+            targets_locked_or_approved=locked_flag,
+            requires_protected_node=req_prot,
+            summary=summary,
+            diff_preview={"page_number": pnum, "slot_id": w_slot.slot_id, "auto_reroll": True},
+            tool_name=canon_name,
+            tool_args=sanitize_for_json(args),
+        )
+        return pa, {"ok": True, "staged": True, "action_id": action_id, "kind": "vlm_auto_reroll", "summary": summary}
+
+    if canon_name == "configure_engines_and_inpaint":
+        act = str(args.get("action") or "").strip().lower()
+        if act == "inpaint_slot":
+            pnum = _coerce_page_number(args.get("page_number"))
+            sid = str(args.get("slot_id") or "").strip()
+            if not sid:
+                raise ValueError("slot_id is required for inpaint_slot")
+            _, w_slot = _resolve_target_slot_safe(working_project, sid, pnum)
+            if w_slot is None:
+                raise SlotNotFoundError(f"Slot {sid!r} not found on page {pnum}")
+            if not w_slot.renders:
+                raise FileNotFoundError(f"Slot {w_slot.panel_id} has no rendered image to inpaint")
+            _, p_slot = _resolve_target_slot_safe(persisted_project, w_slot.slot_id, pnum)
+            locked_flag = _slot_is_locked_or_approved(p_slot or w_slot)
+            eff_eid, _, req_prot = _engine_requires_human_approval(
+                args.get("engine_id"), w_slot, working_project, config_manager
+            )
+            summary = f"Inpaint p{pnum}_{w_slot.slot_id} via {eff_eid}"
+            pa = PlannedAction(
+                action_id=action_id,
+                kind="reroll_render",
+                target_page=pnum,
+                target_slot_id=w_slot.slot_id,
+                targets_locked_or_approved=locked_flag,
+                requires_protected_node=req_prot,
+                summary=summary,
+                diff_preview={"action": "inpaint_slot", "page_number": pnum, "slot_id": w_slot.slot_id, "engine_id": eff_eid},
+                tool_name=canon_name,
+                tool_args=sanitize_for_json(args),
+            )
+            return pa, {"ok": True, "staged": True, "action_id": action_id, "kind": "reroll_render", "summary": summary}
+
+        if act == "reset_wedged":
+            eid = args.get("engine_id")
+            if eid and config_manager.get_engine(str(eid)) is None:
+                raise UnknownEngineError(f"Unknown engine: {eid!r}")
+            summary = f"Clear wedged flag on {eid or 'all engines'}"
+            pa = PlannedAction(
+                action_id=action_id,
+                kind="edit_metadata",
+                summary=summary,
+                diff_preview={"action": "reset_wedged", "engine_id": eid},
+                tool_name=canon_name,
+                tool_args=sanitize_for_json(args),
+            )
+            return pa, {"ok": True, "staged": True, "action_id": action_id, "kind": "edit_metadata", "summary": summary}
+
+    # 2. In-memory state mutation tools (apply to `working_project` only + stage PlannedAction)
+    res = _apply_state_mutation_in_place(
+        working_project,
+        canon_name,
+        args,
+        config_manager=config_manager,
+    )
+
+    kind, target_page, target_slot_id, locked_flag = _classify_staged_mutation(
+        canon_name,
+        args,
+        persisted_project=persisted_project,
+        working_project=working_project,
+    )
+    pa = PlannedAction(
+        action_id=action_id,
+        kind=kind,
+        target_page=target_page,
+        target_slot_id=target_slot_id,
+        targets_locked_or_approved=locked_flag,
+        requires_protected_node=False,
+        summary=str(res.get("summary") or canon_name),
+        diff_preview=sanitize_for_json(res.get("diff_preview") or {}),
+        tool_name=canon_name,
+        tool_args=sanitize_for_json(args),
+    )
+    return pa, {**res, "staged": True, "action_id": action_id, "kind": kind}
+
+
+def _is_image_engine(engine_id: str | None, config_manager: ConfigManager | None) -> bool:
+    if not engine_id or config_manager is None:
+        return False
+    eng = config_manager.get_engine(str(engine_id))
+    return bool(eng and eng.role in {"image", "both"})
+
+
+def _classify_staged_mutation(
+    canon_name: str,
+    args: dict[str, Any],
+    *,
+    persisted_project: ProjectState,
+    working_project: ProjectState,
+) -> tuple[ActionKind, int | None, str | None, bool]:
+    target_slots = _target_slots_for_action(canon_name, args, persisted_project)
+    locked = any(_slot_is_locked_or_approved(s) for _, s in target_slots)
+
+    if canon_name == "update_project_metadata":
+        return "edit_metadata", None, None, False
+    if canon_name == "manage_character_profile":
+        return "edit_cast", None, None, locked
+    if canon_name == "plan_issue_pages":
+        return "edit_layout", None, None, locked
+    if canon_name == "manage_page":
+        act = str(args.get("action") or "").lower()
+        pnum = (
+            _coerce_page_number(args["page_number"])
+            if args.get("page_number") is not None
+            else (1 if act in {"switch_template", "update"} else None)
+        )
+        return "edit_layout", pnum, None, locked
+    if canon_name == "write_page_panels":
+        pnum = _coerce_page_number(args.get("page_number"))
+        kind: ActionKind = "edit_layout" if (args.get("template_id") or args.get("koma_template")) else "edit_text_prompt"
+        return kind, pnum, None, locked
+    if canon_name == "update_panel_slot":
+        pnum = _coerce_page_number(args.get("page_number"))
+        raw_sid = str(args.get("slot_id") or "")
+        _, p_slot = _resolve_target_slot_safe(persisted_project, raw_sid, pnum)
+        _, w_slot = _resolve_target_slot_safe(working_project, raw_sid, pnum)
+        eff_sid = (w_slot or p_slot).slot_id if (w_slot or p_slot) is not None else raw_sid
+        kind = "edit_layout" if args.get("recomposite") else "edit_text_prompt"
+        return kind, pnum, eff_sid, locked
+    if canon_name == "update_cover_typography":
+        pnum = _coerce_page_number(args["page_number"]) if args.get("page_number") is not None else None
+        kind = "edit_layout" if args.get("recomposite") else "edit_metadata"
+        return kind, pnum, None, False
+    if canon_name == "swap_models":
+        act = str(args.get("action") or "").lower()
+        scope = str(args.get("scope") or "").strip().lower()
+        pnum = _coerce_page_number(args["page_number"]) if args.get("page_number") is not None else None
+        sid = str(args.get("slot_id") or "").strip() or None
+        if act == "swap_llm" or scope == "project":
+            return "edit_metadata", None, None, locked
+        if sid and scope != "page":
+            return "edit_text_prompt", pnum if pnum is not None else 1, sid, locked
+        if scope == "page" or pnum is not None:
+            return "edit_text_prompt", pnum if pnum is not None else 1, None, locked
+        return "edit_metadata", None, None, locked
+    if canon_name == "configure_engines_and_inpaint":
+        act = str(args.get("action") or "").lower()
+        if act == "recenter_crop":
+            pnum = _coerce_page_number(args.get("page_number"))
+            sid = str(args.get("slot_id") or "")
+            return "edit_layout", pnum, sid, locked
+        sid = str(args.get("slot_id") or "").strip() or None
+        scope = str(args.get("scope") or ("slot" if sid else "project")).lower()
+        if scope == "slot" and sid:
+            pnum = _coerce_page_number(args.get("page_number"))
+            return "edit_text_prompt", pnum, sid, locked
+        return "edit_metadata", None, None, False
+    if canon_name == "reset_workspace":
+        return "batch_multi_page", None, None, locked
+    return "edit_metadata", None, None, False
+
+
+# ---------------------------------------------------------------------------
+# Autonomy Levels 1-5 Deterministic Policy Gate (`evaluate_plan`)
+# ---------------------------------------------------------------------------
+
+
+def evaluate_plan(
+    plan: ActionPlan,
+    autonomy_level: AutonomyLevel | int,
+    project: ProjectState,
+    config_manager: ConfigManager | None = None,
+    engine_registry: EngineRegistry | None = None,
+    *,
+    registry: EngineRegistry | None = None,
+) -> ActionPlan:
+    """
+    Evaluate an ActionPlan against Autonomy Levels 1-5 and hard safety invariants:
+    - Locked or approved slots ALWAYS require human approval (even at L5).
+    - Protected Nodes (guard_policy.require_human_approval) without valid human lease
+      ALWAYS require human approval (even at L5).
+    """
+    eff_level = max(1, min(5, int(autonomy_level)))
+    eff_registry = engine_registry or registry
+    allowed_kinds = AUTO_KINDS_BY_LEVEL[eff_level]
+
+    reasons: list[str] = []
+    render_pages: set[int] = set()
+
+    for action in plan.actions:
+        # 1. Re-verify lock/approval state against `project` via unified target resolver
+        target_slots = _target_slots_for_action(
+            action.tool_name,
+            action.tool_args,
+            project,
+            target_page=action.target_page,
+            target_slot_id=action.target_slot_id,
+        )
+        if any(_slot_is_locked_or_approved(slot) for _, slot in target_slots):
+            action.targets_locked_or_approved = True
+
+        # 2. Re-verify Protected Node requirement via ConfigManager & ApprovalGate
+        if action.kind in _RENDER_ACTION_KINDS:
+            req_eid = action.tool_args.get("engine_id")
+            if action.tool_name == "audit_panel_qa" and not _is_image_engine(req_eid, config_manager):
+                req_eid = None
+
+            if target_slots:
+                for pnum, slot in target_slots:
+                    render_pages.add(pnum)
+                    eff_eid, eng, req_prot = _engine_requires_human_approval(
+                        req_eid, slot, project, config_manager
+                    )
+                    if req_prot:
+                        action.requires_protected_node = True
+                        is_leased = bool(
+                            eff_registry is not None
+                            and eng is not None
+                            and eff_registry.approval_gate.is_approved(eng, panel_id=slot.panel_id)
+                        )
+                        if not is_leased:
+                            reasons.append(f"protected_node_gate:{eff_eid}")
+                    elif action.requires_protected_node:
+                        reasons.append(f"protected_node_gate:{eff_eid}")
+            else:
+                if action.target_page is not None:
+                    render_pages.add(action.target_page)
+                eff_eid, eng, req_prot = _engine_requires_human_approval(
+                    req_eid, None, project, config_manager
+                )
+                if req_prot:
+                    action.requires_protected_node = True
+                    is_leased = bool(
+                        eff_registry is not None
+                        and eng is not None
+                        and eff_registry.approval_gate.is_approved(eng, panel_id=None)
+                    )
+                    if not is_leased:
+                        reasons.append(f"protected_node_gate:{eff_eid}")
+                elif action.requires_protected_node:
+                    reasons.append(f"protected_node_gate:{eff_eid}")
+
+        # 3. Hard lock invariant
+        if action.targets_locked_or_approved:
+            ref = (
+                f"p{action.target_page}_{action.target_slot_id}"
+                if action.target_page and action.target_slot_id
+                else action.tool_name
+            )
+            reasons.append(f"targets_locked_panel:{ref}")
+
+        # 4. Autonomy kind gate
+        if action.kind not in allowed_kinds:
+            reasons.append(f"autonomy_l{eff_level}_requires_approval:{action.kind}")
+
+    # Multi-page rendering spans >1 distinct page -> batch_multi_page gate
+    if len(render_pages) > 1 and "batch_multi_page" not in allowed_kinds:
+        reasons.append(f"autonomy_l{eff_level}_requires_approval:batch_multi_page")
+
+    plan.autonomy_level = eff_level  # type: ignore[assignment]
+    plan.approval_reasons = list(dict.fromkeys(reasons))
+    plan.requires_approval = bool(plan.approval_reasons) if plan.actions else False
+    return plan
+
+
+# ---------------------------------------------------------------------------
+# Transactional Plan Execution (`approve_plan`, `reject_plan`, `apply_actions`)
+# ---------------------------------------------------------------------------
+
+
+_PLAN_EXEC_LOCKS_GUARD = threading.Lock()
+_PLAN_EXEC_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _get_plan_execution_lock(slug: str) -> threading.RLock:
+    with _PLAN_EXEC_LOCKS_GUARD:
+        lock = _PLAN_EXEC_LOCKS.get(slug)
+        if lock is None:
+            lock = threading.RLock()
+            _PLAN_EXEC_LOCKS[slug] = lock
+        return lock
+
+
+def _affected_pages_for_actions(
+    actions: list[PlannedAction],
+    project: ProjectState,
+) -> list[int]:
+    pages: list[int] = []
+    seen: set[int] = set()
+    for act in actions:
+        if act.target_page is not None and 1 <= act.target_page <= len(project.pages):
+            if act.target_page not in seen:
+                seen.add(act.target_page)
+                pages.append(act.target_page)
+        for pnum, _ in _target_slots_for_action(
+            act.tool_name,
+            act.tool_args,
+            project,
+            target_page=act.target_page,
+            target_slot_id=act.target_slot_id,
+        ):
+            if 1 <= pnum <= len(project.pages) and pnum not in seen:
+                seen.add(pnum)
+                pages.append(pnum)
+    if not pages and project.pages and actions:
+        pages.append(1)
+    return pages
+
+
+def _check_actions_locks_on_project(
+    actions: list[PlannedAction],
+    project: ProjectState,
+    *,
+    override_locked: bool,
+) -> None:
+    if override_locked:
+        return
+    for act in actions:
+        target_slots = _target_slots_for_action(
+            act.tool_name,
+            act.tool_args,
+            project,
+            target_page=act.target_page,
+            target_slot_id=act.target_slot_id,
+        )
+        for _, slot in target_slots:
+            if _slot_is_locked_or_approved(slot):
+                raise SlotLockedError(
+                    f"Slot {slot.panel_id} is locked/approved; pass override_locked=True to modify."
+                )
+
+
+def _execute_single_action(
+    act: PlannedAction,
+    *,
+    slug: str,
+    override_locked: bool,
+    config_manager: ConfigManager,
+    project_store: ProjectStore,
+    sse_bus: SSEBus,
+    engine_registry: EngineRegistry,
+    render_service: RenderService,
+) -> dict[str, Any]:
+    tool = act.tool_name
+    args = dict(act.tool_args)
+
+    # State mutation tools
+    if tool in {
+        "update_project_metadata",
+        "manage_character_profile",
+        "plan_issue_pages",
+        "manage_page",
+        "write_page_panels",
+        "update_panel_slot",
+        "update_cover_typography",
+        "swap_models",
+        "reset_workspace",
+    } or (
+        tool == "configure_engines_and_inpaint"
+        and str(args.get("action") or "").lower() in {"configure", "set_default_engines", "recenter_crop"}
+    ):
+        with project_store.get_lock(slug):
+            proj = project_store.get_project(slug)
+            _check_actions_locks_on_project([act], proj, override_locked=override_locked)
+            res = _apply_state_mutation_in_place(proj, tool, args, config_manager=config_manager)
+            saved = project_store.save_project(proj)
+
+        # If recenter_crop and active render exists, re-extract 512x512 audit crop
+        if tool == "configure_engines_and_inpaint" and str(args.get("action") or "").lower() == "recenter_crop":
+            pnum = _coerce_page_number(args.get("page_number"))
+            sid = str(args.get("slot_id") or "")
+            pdir = project_store.project_dir(slug)
+            with project_store.get_lock(slug):
+                fresh = project_store.get_project(slug)
+                _check_actions_locks_on_project([act], fresh, override_locked=override_locked)
+                _, slot = project_store.resolve_slot(fresh, sid, page_number=pnum)
+                act_ren = next(
+                    (r for r in slot.renders if r.render_id == slot.active_render_id),
+                    slot.renders[-1] if slot.renders else None,
+                )
+                if act_ren is not None:
+                    panel_path = resolve_safe_repo_path(act_ren.image_path, pdir)
+                    if panel_path is not None and panel_path.is_file():
+                        crop_out = pdir / "crops" / f"{act_ren.render_id}_crop_512.png"
+                        extract_512_audit_crop(panel_path, slot.crop_center, crop_out)
+                        act_ren.crop_512_path = f"crops/{crop_out.name}"
+                        project_store.save_project(fresh)
+
+        # If recomposite requested on slot/cover update
+        if args.get("recomposite") and tool in {"update_panel_slot", "update_cover_typography"}:
+            pnum = _coerce_page_number(args.get("page_number"))
+            _composite_single_page(slug, pnum, project_store=project_store, sse_bus=sse_bus)
+
+        return {
+            "action_id": act.action_id,
+            "tool_name": tool,
+            "kind": act.kind,
+            "ok": True,
+            "summary": res.get("summary") or act.summary,
+            "page_count": len(saved.pages),
+        }
+
+    if tool == "configure_engines_and_inpaint":
+        sub = str(args.get("action") or "").lower()
+        if sub == "reset_wedged":
+            eid = args.get("engine_id")
+            if eid:
+                engine_registry.clear_wedged(str(eid))
+            else:
+                for eng in config_manager.load().engines:
+                    engine_registry.clear_wedged(eng.id)
+            return {
+                "action_id": act.action_id,
+                "tool_name": tool,
+                "kind": act.kind,
+                "ok": True,
+                "summary": f"Cleared wedged state for {eid or 'all engines'}",
+            }
+        if sub == "inpaint_slot":
+            pnum = _coerce_page_number(args.get("page_number"))
+            sid = str(args.get("slot_id") or "")
+            req = InpaintRequest(
+                page_number=pnum,
+                engine_id=args.get("engine_id"),
+                mask_b64=args.get("mask_b64"),
+                mask_path=args.get("mask_path"),
+                region=args.get("region"),
+                prompt=args.get("prompt"),
+                negative_prompt=args.get("negative_prompt"),
+                strength=_coerce_strict_float(
+                    args.get("strength"), field_name="strength", default=0.42
+                ),
+                seed=args.get("seed"),
+                model=args.get("model"),
+                steps=args.get("steps"),
+                cfg_scale=args.get("cfg_scale"),
+                sampler=args.get("sampler"),
+                auto_align=bool(args.get("auto_align", False)),
+                override_locked=override_locked,
+            )
+            inp_res = render_service.inpaint_slot(slug, sid, req)
+            return {
+                "action_id": act.action_id,
+                "tool_name": tool,
+                "kind": act.kind,
+                "ok": True,
+                "summary": f"Inpainted p{pnum}_{sid}",
+                "render_id": (inp_res.get("render") or {}).get("render_id"),
+            }
+
+    if tool == "audit_panel_qa":
+        pnum = _coerce_page_number(args.get("page_number"))
+        sid = str(args.get("slot_id") or "")
+        mr_val = _coerce_strict_int(
+            args.get("max_rerolls"), field_name="max_rerolls", default=2
+        )
+        sb_val = _coerce_strict_int(
+            args.get("seed_bump"),
+            field_name="seed_bump",
+            default=17,
+            min_value=1,
+            max_value=100000,
+        )
+        req = SlotQaRequest(
+            page_number=pnum,
+            use_vlm=bool(args.get("use_vlm", True)),
+            vlm_model=args.get("vlm_model"),
+            engine_id=args.get("engine_id"),
+            auto_reroll=True,
+            max_rerolls=max(0, min(3, mr_val)),
+            seed_bump=sb_val,
+            override_locked=override_locked,
+        )
+        qa_res = run_slot_qa(
+            slug=slug,
+            slot_id_or_panel_id=sid,
+            req=req,
+            config_manager=config_manager,
+            project_store=project_store,
+            engine_registry=engine_registry,
+            render_service=render_service,
+        )
+        rep = qa_res.get("qa_report") or {}
+        return {
+            "action_id": act.action_id,
+            "tool_name": tool,
+            "kind": act.kind,
+            "ok": True,
+            "summary": f"QA auto-reroll p{pnum}_{sid}: score={rep.get('score')} rerolled={qa_res.get('rerolled')}",
+            "qa_report": rep,
+            "rerolled": bool(qa_res.get("rerolled")),
+        }
+
+    if tool == "render_and_composite":
+        sub = str(args.get("action") or "").lower()
+        if sub == "render_slot":
+            if args.get("model") is not None and _is_video_model(str(args["model"])):
+                raise ValueError(
+                    f"Video model {args['model']!r} is rejected for still panel rendering"
+                )
+            with project_store.get_lock(slug):
+                proj = project_store.get_project(slug)
+                _check_actions_locks_on_project([act], proj, override_locked=override_locked)
+                targets = _resolve_render_slot_targets(
+                    proj,
+                    args,
+                    target_page=act.target_page,
+                    target_slot_id=act.target_slot_id,
+                    require_match=True,
+                )
+            rendered_ids: list[str] = []
+            for target_pnum, target_slot in targets:
+                req = RenderRequest(
+                    page_number=target_pnum,
+                    engine_id=args.get("engine_id"),
+                    model=args.get("model"),
+                    seed=args.get("seed"),
+                    steps=args.get("steps"),
+                    cfg_scale=args.get("cfg_scale"),
+                    sampler=args.get("sampler"),
+                    run_qa=bool(args.get("run_qa", False)),
+                    override_locked=override_locked,
+                )
+                ren_res = render_service.render_slot(slug, target_slot.slot_id, req)
+                rid = (ren_res.get("render") or {}).get("render_id")
+                if rid:
+                    rendered_ids.append(rid)
+            p_desc = "all" if args.get("all_pages") else str(_coerce_page_number(args.get("page_number")))
+            s_desc = str(args.get("slot_id") or ("all" if args.get("all_pages") else "s1"))
+            return {
+                "action_id": act.action_id,
+                "tool_name": tool,
+                "kind": act.kind,
+                "ok": True,
+                "summary": f"Rendered p{p_desc}_{s_desc}",
+                "render_ids": rendered_ids,
+            }
+
+        if sub == "composite_page":
+            pnum = _coerce_page_number(args.get("page_number"))
+            comp_rel = _composite_single_page(slug, pnum, project_store=project_store, sse_bus=sse_bus)
+            return {
+                "action_id": act.action_id,
+                "tool_name": tool,
+                "kind": act.kind,
+                "ok": True,
+                "summary": f"Composited page {pnum}",
+                "composite_path": comp_rel,
+            }
+
+        if sub == "export_pdf":
+            pdf_rel = _export_pdf_all(slug, project_store=project_store, sse_bus=sse_bus)
+            return {
+                "action_id": act.action_id,
+                "tool_name": tool,
+                "kind": act.kind,
+                "ok": True,
+                "summary": "Exported 300 DPI Tankobon PDF",
+                "pdf_path": pdf_rel,
+            }
+
+        if sub == "export_continuity":
+            cont_rel = _export_continuity_sheet(slug, project_store=project_store)
+            return {
+                "action_id": act.action_id,
+                "tool_name": tool,
+                "kind": act.kind,
+                "ok": True,
+                "summary": "Exported continuity progression sheet",
+                "continuity_sheet_path": cont_rel,
+            }
+
+    raise ValueError(f"Cannot execute action {tool!r}")
+
+
+def _composite_single_page(
+    slug: str,
+    page_number: int,
+    *,
+    project_store: ProjectStore,
+    sse_bus: SSEBus,
+) -> str:
+    ts_ms = int(time.time() * 1000)
+    with project_store.get_lock(slug):
+        project = project_store.get_project(slug)
+        if page_number < 1 or page_number > len(project.pages):
+            raise SlotNotFoundError(f"Page {page_number} not found")
+        pdir = project_store.project_dir(slug)
+        page = project.pages[page_number - 1]
+        page_out = pdir / "pages" / f"page_{page_number:03d}.png"
+        render_koma_page(
+            page,
+            str(page_out),
+            comic_title=project.title,
+            project_root=pdir,
+        )
+        rel_comp = f"pages/{page_out.name}"
+        page.composite_path = rel_comp
+        saved = project_store.save_project(project)
+    sse_bus.publish(
+        slug,
+        "page.composited",
+        {
+            "page_number": page_number,
+            "composite_url": f"/api/projects/{slug}/files/{rel_comp}?t={ts_ms}",
+            "updated_at": saved.updated_at,
+        },
+    )
+    return rel_comp
+
+
+def _export_pdf_all(
+    slug: str,
+    *,
+    project_store: ProjectStore,
+    sse_bus: SSEBus,
+) -> str:
+    ts_ms = int(time.time() * 1000)
+    events: list[tuple[int, str]] = []
+    with project_store.get_lock(slug):
+        project = project_store.get_project(slug)
+        pdir = project_store.project_dir(slug)
+        rendered_paths: list[Path] = []
+        for page in project.pages:
+            page_out = pdir / "pages" / f"page_{page.page_number:03d}.png"
+            render_koma_page(
+                page,
+                str(page_out),
+                comic_title=project.title,
+                project_root=pdir,
+            )
+            rel_comp = f"pages/{page_out.name}"
+            page.composite_path = rel_comp
+            rendered_paths.append(page_out)
+            events.append((page.page_number, f"/api/projects/{slug}/files/{rel_comp}?t={ts_ms}"))
+        pdf_out = pdir / "exports" / f"{slug}_tankobon.pdf"
+        export_project_pdf(rendered_paths, pdf_out)
+        rel_pdf = f"exports/{pdf_out.name}"
+        project.pdf_path = rel_pdf
+        saved = project_store.save_project(project)
+    for pnum, url in events:
+        sse_bus.publish(
+            slug,
+            "page.composited",
+            {"page_number": pnum, "composite_url": url, "updated_at": saved.updated_at},
+        )
+    return rel_pdf
+
+
+def _export_continuity_sheet(slug: str, *, project_store: ProjectStore) -> str:
+    with project_store.get_lock(slug):
+        project = project_store.get_project(slug)
+        pdir = project_store.project_dir(slug)
+        out_path = pdir / "exports" / "continuity_progression_sheet.png"
+        build_continuity_progression_sheet(
+            project.pages,
+            project.title,
+            pdir / "panels",
+            out_path,
+            project_dir=pdir,
+        )
+        rel_sheet = f"exports/{out_path.name}"
+        project.continuity_sheet_path = rel_sheet
+        project_store.save_project(project)
+    return rel_sheet
+
+
+def _check_simulated_panel_lease(
+    engine: EngineConfig,
+    panel_id: str,
+    simulated_consumed_panels: set[tuple[str, str]],
+    engine_registry: EngineRegistry,
+) -> None:
+    if not (engine.guard_policy and engine.guard_policy.require_human_approval):
+        return
+    gate = engine_registry.approval_gate
+    app_st = gate.get_approval_state(engine)
+    if app_st is not None and app_st.approved and app_st.scope == "panel":
+        key = (engine.id, app_st.panel_id or "*")
+        if key in simulated_consumed_panels:
+            reason = (
+                f"{engine.name} single-use panel lease already committed to an earlier action; "
+                f"approve window or batch scope before rendering {panel_id}."
+            )
+            raise ApprovalRequiredError(
+                reason,
+                engine_id=engine.id,
+                scope="panel",
+                panel_id=panel_id,
+                reason=reason,
+                approval=app_st,
+            )
+        simulated_consumed_panels.add(key)
+
+
+def _prevalidate_actions_before_apply(
+    slug: str,
+    actions: list[PlannedAction],
+    baseline: ProjectState,
+    *,
+    override_locked: bool,
+    config_manager: ConfigManager,
+    project_store: ProjectStore,
+    engine_registry: EngineRegistry,
+    render_service: RenderService,
+) -> None:
+    """
+    Pre-validate video model rules, Directive 5 masks, and ALL Protected Node approvals
+    across every render/inpaint/auto-reroll target before executing or consuming any lease.
+    """
+    sim_project = baseline.model_copy(deep=True)
+    simulated_consumed_panels: set[tuple[str, str]] = set()
+    simulated_rendered_slots: set[tuple[int, str]] = set()
+
+    for act in actions:
+        tool = act.tool_name
+        args = dict(act.tool_args)
+        if args.get("model") is not None and _is_video_model(str(args["model"])):
+            raise ValueError(
+                f"Video model {args['model']!r} is rejected for still panel rendering"
+            )
+
+        if tool in {
+            "update_project_metadata",
+            "manage_character_profile",
+            "plan_issue_pages",
+            "manage_page",
+            "write_page_panels",
+            "update_panel_slot",
+            "update_cover_typography",
+            "swap_models",
+            "reset_workspace",
+        } or (
+            tool == "configure_engines_and_inpaint"
+            and str(args.get("action") or "").lower()
+            in {"configure", "set_default_engines", "recenter_crop"}
+        ):
+            try:
+                _apply_state_mutation_in_place(
+                    sim_project, tool, args, config_manager=config_manager
+                )
+            except Exception:
+                pass
+            continue
+
+        if tool == "render_and_composite" and str(args.get("action") or "").lower() == "render_slot":
+            targets = _resolve_render_slot_targets(
+                sim_project,
+                args,
+                target_page=act.target_page,
+                target_slot_id=act.target_slot_id,
+                require_match=False,
+            )
+            for pnum, target_slot in targets:
+                eng, adapter = render_service._resolve_engine(
+                    args.get("engine_id"), target_slot, sim_project
+                )
+                chosen_model = args.get("model") or target_slot.model or eng.default_model
+                if _is_video_model(chosen_model):
+                    raise ValueError(
+                        f"Video model {chosen_model!r} is rejected for still panel rendering"
+                    )
+                render_service._check_protected_node(
+                    engine=eng,
+                    adapter=adapter,
+                    model_name=chosen_model,
+                    panel_id=target_slot.panel_id,
+                    job_id=None,
+                    slug=slug,
+                    slot_id=target_slot.slot_id,
+                    page_number=pnum,
+                )
+                _check_simulated_panel_lease(
+                    eng, target_slot.panel_id, simulated_consumed_panels, engine_registry
+                )
+                simulated_rendered_slots.add((pnum, target_slot.slot_id))
+            continue
+
+        if (
+            tool == "configure_engines_and_inpaint"
+            and str(args.get("action") or "").lower() == "inpaint_slot"
+        ):
+            pnum = _coerce_page_number(args.get("page_number"))
+            sid = str(args.get("slot_id") or "")
+            _, target_slot = _resolve_target_slot_safe(sim_project, sid, pnum)
+            if target_slot is None:
+                continue
+            pdir = project_store.project_dir(slug)
+            act_ren = next(
+                (r for r in target_slot.renders if r.render_id == target_slot.active_render_id),
+                target_slot.renders[-1] if target_slot.renders else None,
+            )
+            if act_ren is not None:
+                init_path = resolve_safe_repo_path(act_ren.image_path, pdir)
+                if init_path is not None and init_path.is_file():
+                    try:
+                        with Image.open(init_path) as init_im:
+                            init_im.load()
+                            w = max(64, (init_im.width // 64) * 64)
+                            h = max(64, (init_im.height // 64) * 64)
+                    except (UnidentifiedImageError, OSError) as exc:
+                        raise MaskValidationError(
+                            f"Corrupt or unreadable active render image {act_ren.image_path}: {exc}"
+                        ) from exc
+                    inpaint_req = InpaintRequest(
+                        page_number=pnum,
+                        engine_id=args.get("engine_id"),
+                        mask_b64=args.get("mask_b64"),
+                        mask_path=args.get("mask_path"),
+                        region=args.get("region"),
+                        prompt=args.get("prompt"),
+                        negative_prompt=args.get("negative_prompt"),
+                        strength=_coerce_strict_float(
+                            args.get("strength"), field_name="strength", default=0.42
+                        ),
+                        seed=args.get("seed"),
+                        model=args.get("model"),
+                        steps=args.get("steps"),
+                        cfg_scale=args.get("cfg_scale"),
+                        sampler=args.get("sampler"),
+                        auto_align=bool(args.get("auto_align", False)),
+                        override_locked=override_locked,
+                    )
+                    _, _, pending_mask_im = prepare_inpaint_mask_image(
+                        req=inpaint_req,
+                        pdir=pdir,
+                        init_image_path=init_path,
+                        target_width=w,
+                        target_height=h,
+                    )
+                    if pending_mask_im is not None:
+                        pending_mask_im.close()
+            if act_ren is not None or (pnum, target_slot.slot_id) in simulated_rendered_slots:
+                eng, adapter = render_service._resolve_engine(
+                    args.get("engine_id"), target_slot, sim_project
+                )
+                chosen_model = args.get("model") or target_slot.model or eng.default_model
+                if _is_video_model(chosen_model):
+                    raise ValueError(
+                        f"Video model {chosen_model!r} is rejected for still panel rendering"
+                    )
+                render_service._check_protected_node(
+                    engine=eng,
+                    adapter=adapter,
+                    model_name=chosen_model,
+                    panel_id=target_slot.panel_id,
+                    job_id=None,
+                    slug=slug,
+                    slot_id=target_slot.slot_id,
+                    page_number=pnum,
+                )
+                _check_simulated_panel_lease(
+                    eng, target_slot.panel_id, simulated_consumed_panels, engine_registry
+                )
+            continue
+
+        if tool == "audit_panel_qa":
+            mr_val = _coerce_strict_int(
+                args.get("max_rerolls"), field_name="max_rerolls", default=2
+            )
+            _coerce_strict_int(
+                args.get("seed_bump"),
+                field_name="seed_bump",
+                default=17,
+                min_value=1,
+                max_value=100000,
+            )
+            max_rerolls = max(0, min(3, mr_val))
+            if max_rerolls <= 0:
+                continue
+            pnum = _coerce_page_number(args.get("page_number"))
+            sid = str(args.get("slot_id") or "")
+            _, target_slot = _resolve_target_slot_safe(sim_project, sid, pnum)
+            if target_slot is None:
+                continue
+            if not (target_slot.renders or (pnum, target_slot.slot_id) in simulated_rendered_slots):
+                continue
+            raw_eid = args.get("engine_id")
+            img_eid: str | None = None
+            if raw_eid:
+                req_eng = config_manager.get_engine(str(raw_eid))
+                if req_eng is None:
+                    raise UnknownEngineError(f"Unknown engine: {raw_eid!r}")
+                if not req_eng.enabled:
+                    raise EngineUnavailableError(f"Engine {raw_eid!r} is disabled")
+                if req_eng.role in {"image", "both"}:
+                    img_eid = req_eng.id
+            eng, adapter = render_service._resolve_engine(img_eid, target_slot, sim_project)
+            chosen_model = target_slot.model or eng.default_model
+            if _is_video_model(chosen_model):
+                raise ValueError(
+                    f"Video model {chosen_model!r} is rejected for still panel rendering"
+                )
+            render_service._check_protected_node(
+                engine=eng,
+                adapter=adapter,
+                model_name=chosen_model,
+                panel_id=target_slot.panel_id,
+                job_id=None,
+                slug=slug,
+                slot_id=target_slot.slot_id,
+                page_number=pnum,
+            )
+            _check_simulated_panel_lease(
+                eng, target_slot.panel_id, simulated_consumed_panels, engine_registry
+            )
+
+
+def _rollback_scoped_changes(
+    project_store: ProjectStore,
+    slug: str,
+    pre_apply_backup: ProjectState,
+    actions: list[PlannedAction],
+    *,
+    added_snapshots: list[tuple[int, str]] | None = None,
+    succeeded_count: int | None = None,
+) -> None:
+    """
+    Roll back ONLY the pages/slots/metadata touched by `actions` from `pre_apply_backup`
+    onto the latest persisted project state so concurrent human locks/edits on unrelated
+    slots, pages, cast, or plans are preserved.
+    """
+    if succeeded_count is None:
+        completed_actions = actions
+        attempted_actions = actions
+    else:
+        clamped = max(0, min(succeeded_count, len(actions)))
+        completed_actions = actions[:clamped]
+        attempted_actions = actions[: min(len(actions), clamped + 1)]
+
+    with project_store.get_lock(slug):
+        latest = project_store.get_project(slug)
+        restored = latest.model_copy(deep=True)
+
+        for pnum, snap_id in added_snapshots or ():
+            if 1 <= pnum <= len(restored.pages):
+                restored.pages[pnum - 1].snapshots = [
+                    s for s in restored.pages[pnum - 1].snapshots if s.snapshot_id != snap_id
+                ]
+
+        has_structural_pages = any(
+            act.tool_name in {"plan_issue_pages", "reset_workspace"}
+            or (
+                act.tool_name == "manage_page"
+                and str(act.tool_args.get("action") or "").strip().lower()
+                in {"add", "clone", "delete", "reorder"}
+            )
+            for act in completed_actions
+        )
+
+        if has_structural_pages:
+            touched_panel_ids: set[str] = set()
+            touched_origin_slots: set[tuple[int, str]] = set()
+            sim_proj = pre_apply_backup.model_copy(deep=True)
+            page_origins: list[int | None] = list(range(len(pre_apply_backup.pages)))
+            for act_idx, act in enumerate(attempted_actions):
+                try:
+                    for pnum, s in _target_slots_for_action(
+                        act.tool_name,
+                        act.tool_args,
+                        sim_proj,
+                        target_page=act.target_page,
+                        target_slot_id=act.target_slot_id,
+                    ):
+                        if 1 <= pnum <= len(page_origins):
+                            orig_idx = page_origins[pnum - 1]
+                            if orig_idx is not None:
+                                touched_origin_slots.add((orig_idx, s.slot_id))
+                        if s.panel_id:
+                            touched_panel_ids.add(s.panel_id)
+                except Exception:
+                    pass
+                if act_idx >= len(completed_actions):
+                    continue
+                act_args = dict(act.tool_args)
+                if act.tool_name in {
+                    "update_project_metadata",
+                    "manage_character_profile",
+                    "plan_issue_pages",
+                    "manage_page",
+                    "write_page_panels",
+                    "update_panel_slot",
+                    "update_cover_typography",
+                    "swap_models",
+                    "reset_workspace",
+                } or (
+                    act.tool_name == "configure_engines_and_inpaint"
+                    and str(act_args.get("action") or "").lower()
+                    in {"configure", "set_default_engines", "recenter_crop"}
+                ):
+                    try:
+                        prev_len = len(page_origins)
+                        _apply_state_mutation_in_place(sim_proj, act.tool_name, act_args)
+                        if act.tool_name == "plan_issue_pages":
+                            if bool(act_args.get("replace_existing", True)):
+                                page_origins = [None] * len(sim_proj.pages)
+                            else:
+                                page_origins.extend(
+                                    [None] * max(0, len(sim_proj.pages) - prev_len)
+                                )
+                        elif act.tool_name == "reset_workspace":
+                            page_origins = [None] * len(sim_proj.pages)
+                        elif act.tool_name == "manage_page":
+                            sub = str(act_args.get("action") or "").strip().lower()
+                            if sub == "add":
+                                insert_at = act_args.get("insert_at")
+                                idx = (
+                                    prev_len
+                                    if insert_at is None
+                                    else max(
+                                        0,
+                                        min(
+                                            _coerce_strict_int(
+                                                insert_at, field_name="insert_at"
+                                            )
+                                            - 1,
+                                            prev_len,
+                                        ),
+                                    )
+                                )
+                                page_origins.insert(idx, None)
+                            elif sub == "clone":
+                                raw_src = act_args.get("clone_from_page")
+                                if raw_src is None:
+                                    raw_src = act_args.get("page_number")
+                                src_num = _coerce_strict_int(
+                                    raw_src, field_name="clone_from_page"
+                                )
+                                insert_at = act_args.get("insert_at")
+                                idx = (
+                                    src_num
+                                    if insert_at is None
+                                    else max(
+                                        0,
+                                        min(
+                                            _coerce_strict_int(
+                                                insert_at, field_name="insert_at"
+                                            )
+                                            - 1,
+                                            prev_len,
+                                        ),
+                                    )
+                                )
+                                page_origins.insert(idx, None)
+                            elif sub == "delete":
+                                pnum_int = _coerce_page_number(act_args.get("page_number"))
+                                if 1 <= pnum_int <= len(page_origins):
+                                    page_origins.pop(pnum_int - 1)
+                            elif sub == "reorder":
+                                new_order = act_args.get("new_order")
+                                if new_order is not None:
+                                    order_ints = [
+                                        _coerce_strict_int(x, field_name="new_order")
+                                        for x in new_order
+                                    ]
+                                    page_origins = [
+                                        page_origins[pos - 1] for pos in order_ints
+                                    ]
+                                else:
+                                    src = _coerce_page_number(act_args["page_number"])
+                                    raw_dst = (
+                                        act_args.get("insert_at")
+                                        if act_args.get("insert_at") is not None
+                                        else act_args["move_to"]
+                                    )
+                                    dst = _coerce_strict_int(raw_dst, field_name="insert_at")
+                                    target_idx = max(0, min(dst - 1, prev_len - 1))
+                                    moved_orig = page_origins.pop(src - 1)
+                                    page_origins.insert(target_idx, moved_orig)
+                    except Exception:
+                        pass
+            restored.pages = copy.deepcopy(pre_apply_backup.pages)
+            if len(latest.pages) == len(page_origins):
+                for sim_idx, orig_idx in enumerate(page_origins):
+                    if orig_idx is None or not (0 <= orig_idx < len(restored.pages)):
+                        continue
+                    l_page = latest.pages[sim_idx]
+                    r_page = restored.pages[orig_idx]
+                    for sid, r_slot in list(r_page.slots.items()):
+                        l_slot = l_page.slots.get(sid)
+                        if l_slot is None and r_slot.panel_id:
+                            l_slot = next(
+                                (
+                                    ls
+                                    for ls in l_page.slots.values()
+                                    if ls.panel_id == r_slot.panel_id
+                                ),
+                                None,
+                            )
+                        if l_slot is None:
+                            continue
+                        if (orig_idx, sid) not in touched_origin_slots:
+                            orig_panel_id = r_slot.panel_id
+                            copied_slot = copy.deepcopy(l_slot)
+                            if orig_panel_id:
+                                copied_slot.panel_id = orig_panel_id
+                            r_page.slots[sid] = copied_slot
+                        else:
+                            r_slot.locked = l_slot.locked
+                            r_slot.approval_state = l_slot.approval_state
+            else:
+                active_orig_indices = {oi for oi in page_origins if oi is not None}
+                latest_by_pid = {
+                    s.panel_id: s
+                    for p in latest.pages
+                    for s in p.slots.values()
+                    if s.panel_id
+                }
+                for orig_idx, r_page in enumerate(restored.pages):
+                    if orig_idx not in active_orig_indices:
+                        continue
+                    for sid, r_slot in list(r_page.slots.items()):
+                        l_slot = latest_by_pid.get(r_slot.panel_id)
+                        if l_slot is None:
+                            continue
+                        if (orig_idx, sid) not in touched_origin_slots and (
+                            not r_slot.panel_id or r_slot.panel_id not in touched_panel_ids
+                        ):
+                            orig_panel_id = r_slot.panel_id
+                            copied_slot = copy.deepcopy(l_slot)
+                            if orig_panel_id:
+                                copied_slot.panel_id = orig_panel_id
+                            r_page.slots[sid] = copied_slot
+                        else:
+                            r_slot.locked = l_slot.locked
+                            r_slot.approval_state = l_slot.approval_state
+            if any(act.tool_name == "reset_workspace" for act in completed_actions):
+                restored.title = pre_apply_backup.title
+                restored.subtitle = pre_apply_backup.subtitle
+                restored.issue_badge = pre_apply_backup.issue_badge
+                restored.synopsis = pre_apply_backup.synopsis
+                restored.pdf_path = pre_apply_backup.pdf_path
+                restored.continuity_sheet_path = pre_apply_backup.continuity_sheet_path
+
+        def _restore_slot(pnum: int, sid: str) -> None:
+            if not (1 <= pnum <= len(pre_apply_backup.pages) and 1 <= pnum <= len(restored.pages)):
+                return
+            b_slot = pre_apply_backup.pages[pnum - 1].slots.get(sid)
+            if b_slot is None:
+                return
+            r_slot = restored.pages[pnum - 1].slots.get(sid)
+            reverted = copy.deepcopy(b_slot)
+            if r_slot is not None:
+                reverted.locked = r_slot.locked
+                reverted.approval_state = r_slot.approval_state
+            restored.pages[pnum - 1].slots[sid] = reverted
+
+        def _restore_page_layout(pnum: int) -> None:
+            if not (1 <= pnum <= len(pre_apply_backup.pages) and 1 <= pnum <= len(restored.pages)):
+                return
+            cur_snaps = restored.pages[pnum - 1].snapshots
+            cur_locks = {
+                sid: (sl.locked, sl.approval_state)
+                for sid, sl in restored.pages[pnum - 1].slots.items()
+            }
+            restored.pages[pnum - 1] = copy.deepcopy(pre_apply_backup.pages[pnum - 1])
+            restored.pages[pnum - 1].snapshots = cur_snaps
+            for sid, (lk, ast) in cur_locks.items():
+                if sid in restored.pages[pnum - 1].slots:
+                    restored.pages[pnum - 1].slots[sid].locked = lk
+                    restored.pages[pnum - 1].slots[sid].approval_state = ast
+
+        for act in attempted_actions:
+            tool = act.tool_name
+            args = dict(act.tool_args)
+
+            if tool == "update_project_metadata":
+                restored.title = pre_apply_backup.title
+                restored.subtitle = pre_apply_backup.subtitle
+                restored.issue_badge = pre_apply_backup.issue_badge
+                restored.synopsis = pre_apply_backup.synopsis
+                restored.autonomy_level = pre_apply_backup.autonomy_level
+                if not has_structural_pages and args.get("sync_covers", True):
+                    for idx in range(min(len(pre_apply_backup.pages), len(restored.pages))):
+                        if KOMA_TEMPLATES.get(pre_apply_backup.pages[idx].template_id, {}).get("is_cover"):
+                            restored.pages[idx].cover_meta = copy.deepcopy(
+                                pre_apply_backup.pages[idx].cover_meta
+                            )
+                continue
+
+            if tool == "manage_character_profile":
+                sub = str(args.get("action") or "upsert").strip().lower()
+                if sub in {"upsert", "delete"}:
+                    restored.cast = copy.deepcopy(pre_apply_backup.cast)
+                elif sub == "apply" and not has_structural_pages:
+                    for pnum, s in _target_slots_for_action(
+                        tool,
+                        args,
+                        pre_apply_backup,
+                        target_page=act.target_page,
+                        target_slot_id=act.target_slot_id,
+                    ):
+                        _restore_slot(pnum, s.slot_id)
+                continue
+
+            if tool == "manage_page":
+                if has_structural_pages:
+                    continue
+                sub = str(args.get("action") or "").strip().lower()
+                if sub not in {"switch_template", "update"}:
+                    continue
+                pnum = _coerce_page_number(args.get("page_number"))
+                tpl_raw = args.get("template_id") or args.get("koma_template")
+                if sub == "switch_template" or (sub == "update" and tpl_raw):
+                    _restore_page_layout(pnum)
+                elif 1 <= pnum <= len(pre_apply_backup.pages) and 1 <= pnum <= len(restored.pages):
+                    restored.pages[pnum - 1].scene_header = pre_apply_backup.pages[pnum - 1].scene_header
+                    restored.pages[pnum - 1].cover_meta = copy.deepcopy(
+                        pre_apply_backup.pages[pnum - 1].cover_meta
+                    )
+                continue
+
+            if tool == "write_page_panels":
+                if has_structural_pages:
+                    continue
+                pnum = _coerce_page_number(args.get("page_number"))
+                if 1 <= pnum <= len(pre_apply_backup.pages) and 1 <= pnum <= len(restored.pages):
+                    if pre_apply_backup.pages[pnum - 1].template_id != restored.pages[pnum - 1].template_id:
+                        _restore_page_layout(pnum)
+                    else:
+                        restored.pages[pnum - 1].scene_header = pre_apply_backup.pages[pnum - 1].scene_header
+                        restored.pages[pnum - 1].cover_meta = copy.deepcopy(
+                            pre_apply_backup.pages[pnum - 1].cover_meta
+                        )
+                        for spnum, s in _target_slots_for_action(
+                            tool,
+                            args,
+                            pre_apply_backup,
+                            target_page=act.target_page,
+                            target_slot_id=act.target_slot_id,
+                        ):
+                            _restore_slot(spnum, s.slot_id)
+                continue
+
+            if tool == "update_panel_slot":
+                if has_structural_pages:
+                    continue
+                for pnum, s in _target_slots_for_action(
+                    tool,
+                    args,
+                    pre_apply_backup,
+                    target_page=act.target_page,
+                    target_slot_id=act.target_slot_id,
+                ):
+                    _restore_slot(pnum, s.slot_id)
+                    if args.get("recomposite") and 1 <= pnum <= len(restored.pages):
+                        restored.pages[pnum - 1].composite_path = pre_apply_backup.pages[
+                            pnum - 1
+                        ].composite_path
+                continue
+
+            if tool == "update_cover_typography":
+                if has_structural_pages:
+                    continue
+                for idx in range(min(len(pre_apply_backup.pages), len(restored.pages))):
+                    if KOMA_TEMPLATES.get(pre_apply_backup.pages[idx].template_id, {}).get("is_cover"):
+                        restored.pages[idx].cover_meta = copy.deepcopy(
+                            pre_apply_backup.pages[idx].cover_meta
+                        )
+                        if args.get("recomposite"):
+                            restored.pages[idx].composite_path = pre_apply_backup.pages[
+                                idx
+                            ].composite_path
+                continue
+
+            if tool == "swap_models":
+                sub = str(args.get("action") or "").strip().lower()
+                if sub == "swap_llm":
+                    restored.default_writer_engine_id = pre_apply_backup.default_writer_engine_id
+                elif sub in {"set_render_model", "clear_render_model"}:
+                    scope = str(args.get("scope") or "").strip().lower()
+                    if scope == "project" or (
+                        not args.get("slot_id") and "page_number" not in args
+                    ):
+                        restored.default_image_engine_id = pre_apply_backup.default_image_engine_id
+                    if not has_structural_pages:
+                        for pnum, s in _target_slots_for_action(
+                            tool,
+                            args,
+                            pre_apply_backup,
+                            target_page=act.target_page,
+                            target_slot_id=act.target_slot_id,
+                        ):
+                            _restore_slot(pnum, s.slot_id)
+                continue
+
+            if tool == "configure_engines_and_inpaint":
+                sub = str(args.get("action") or "").strip().lower()
+                if sub in {"configure", "set_default_engines"}:
+                    sid = str(args.get("slot_id") or "").strip() or None
+                    scope = str(args.get("scope") or ("slot" if sid else "project")).strip().lower()
+                    if scope == "slot" and sid:
+                        if not has_structural_pages:
+                            for pnum, s in _target_slots_for_action(
+                                tool,
+                                args,
+                                pre_apply_backup,
+                                target_page=act.target_page,
+                                target_slot_id=act.target_slot_id,
+                            ):
+                                _restore_slot(pnum, s.slot_id)
+                    else:
+                        restored.default_image_engine_id = pre_apply_backup.default_image_engine_id
+                        restored.default_writer_engine_id = pre_apply_backup.default_writer_engine_id
+                elif sub in {"recenter_crop", "inpaint_slot"} and not has_structural_pages:
+                    for pnum, s in _target_slots_for_action(
+                        tool,
+                        args,
+                        pre_apply_backup,
+                        target_page=act.target_page,
+                        target_slot_id=act.target_slot_id,
+                    ):
+                        _restore_slot(pnum, s.slot_id)
+                continue
+
+            if tool == "render_and_composite":
+                sub = str(args.get("action") or "").lower()
+                if sub == "render_slot":
+                    if not has_structural_pages:
+                        for pnum, s in _resolve_render_slot_targets(
+                            pre_apply_backup,
+                            args,
+                            target_page=act.target_page,
+                            target_slot_id=act.target_slot_id,
+                            require_match=False,
+                        ):
+                            _restore_slot(pnum, s.slot_id)
+                elif sub == "composite_page":
+                    if not has_structural_pages:
+                        pnum = _coerce_page_number(args.get("page_number"))
+                        if 1 <= pnum <= len(pre_apply_backup.pages) and 1 <= pnum <= len(restored.pages):
+                            restored.pages[pnum - 1].composite_path = pre_apply_backup.pages[
+                                pnum - 1
+                            ].composite_path
+                elif sub == "export_pdf":
+                    restored.pdf_path = pre_apply_backup.pdf_path
+                    if not has_structural_pages:
+                        for idx in range(min(len(pre_apply_backup.pages), len(restored.pages))):
+                            restored.pages[idx].composite_path = pre_apply_backup.pages[
+                                idx
+                            ].composite_path
+                elif sub == "export_continuity":
+                    restored.continuity_sheet_path = pre_apply_backup.continuity_sheet_path
+                continue
+
+            if tool == "audit_panel_qa":
+                if has_structural_pages:
+                    continue
+                for pnum, s in _target_slots_for_action(
+                    tool,
+                    args,
+                    pre_apply_backup,
+                    target_page=act.target_page,
+                    target_slot_id=act.target_slot_id,
+                ):
+                    _restore_slot(pnum, s.slot_id)
+                continue
+
+        project_store.save_project(restored)
+
+
+def _apply_selected_actions_transactionally(
+    slug: str,
+    actions: list[PlannedAction],
+    *,
+    override_locked: bool,
+    config_manager: ConfigManager,
+    project_store: ProjectStore,
+    sse_bus: SSEBus,
+    engine_registry: EngineRegistry,
+    render_service: RenderService,
+    added_snapshots_out: list[tuple[int, str]] | None = None,
+) -> list[dict[str, Any]]:
+    with project_store.get_lock(slug):
+        baseline_check = project_store.get_project(slug)
+        _check_actions_locks_on_project(actions, baseline_check, override_locked=override_locked)
+
+    _prevalidate_actions_before_apply(
+        slug,
+        actions,
+        baseline_check,
+        override_locked=override_locked,
+        config_manager=config_manager,
+        project_store=project_store,
+        engine_registry=engine_registry,
+        render_service=render_service,
+    )
+
+    added_snapshots: list[tuple[int, str]] = []
+    with project_store.get_lock(slug):
+        baseline = project_store.get_project(slug)
+        pre_apply_backup = baseline.model_copy(deep=True)
+        _check_actions_locks_on_project(actions, baseline, override_locked=override_locked)
+
+        # Record one PageSnapshot(reason="showrunner_apply") per affected page BEFORE apply
+        affected_pages = _affected_pages_for_actions(actions, baseline)
+        for pnum in affected_pages:
+            snap = project_store._record_page_snapshot_unlocked(
+                baseline, pnum, reason="showrunner_apply"
+            )
+            added_snapshots.append((pnum, snap.snapshot_id))
+            if added_snapshots_out is not None:
+                added_snapshots_out.append((pnum, snap.snapshot_id))
+        project_store.save_project(baseline)
+
+    results: list[dict[str, Any]] = []
+    try:
+        for act in actions:
+            res = _execute_single_action(
+                act,
+                slug=slug,
+                override_locked=override_locked,
+                config_manager=config_manager,
+                project_store=project_store,
+                sse_bus=sse_bus,
+                engine_registry=engine_registry,
+                render_service=render_service,
+            )
+            results.append(res)
+        return results
+    except Exception:
+        _rollback_scoped_changes(
+            project_store,
+            slug,
+            pre_apply_backup,
+            actions,
+            added_snapshots=added_snapshots,
+            succeeded_count=len(results),
+        )
+        raise
+
+
+def approve_plan(
+    *,
+    slug: str,
+    plan_id: str,
+    req: Any,
+    config_manager: ConfigManager,
+    project_store: ProjectStore,
+    sse_bus: SSEBus,
+    engine_registry: EngineRegistry,
+    render_service: RenderService,
+) -> dict[str, Any]:
+    clean_slug = validate_slug(slug)
+    with _get_plan_execution_lock(clean_slug):
+        with project_store.get_lock(clean_slug):
+            project = project_store.get_project(clean_slug)
+            plan = project_store.get_action_plan(clean_slug, plan_id)
+            if plan.status not in {"proposed", "approved"}:
+                raise ActionPlanStateError(
+                    f"ActionPlan {plan_id!r} cannot be approved from status {plan.status!r}"
+                )
+
+            actions_copy = [a.model_copy(deep=True) for a in plan.actions]
+            action_ids = getattr(req, "action_ids", None)
+            edited_actions = getattr(req, "edited_actions", None) or {}
+            override_locked = bool(getattr(req, "override_locked", False))
+
+            if action_ids is not None:
+                if len(action_ids) == 0:
+                    raise ValueError("action_ids must not be empty when provided")
+                by_id = {a.action_id: a for a in actions_copy}
+                missing = [aid for aid in action_ids if aid not in by_id]
+                if missing:
+                    raise ValueError(f"Unknown action_ids: {missing}")
+                selected_set = set(action_ids)
+                selected_actions = [a for a in actions_copy if a.action_id in selected_set]
+            else:
+                selected_actions = actions_copy
+
+            for act in selected_actions:
+                patch = edited_actions.get(act.action_id)
+                if isinstance(patch, dict) and patch:
+                    raw_patch = (
+                        patch["tool_args"]
+                        if isinstance(patch.get("tool_args"), dict)
+                        else patch
+                    )
+                    sanitized_patch = {
+                        k: v for k, v in raw_patch.items() if k != "override_locked"
+                    }
+                    merged = {**act.tool_args, **sanitized_patch}
+                    act.tool_args = sanitize_for_json(merged)
+                    if act.tool_args.get("model") is not None and _is_video_model(
+                        str(act.tool_args["model"])
+                    ):
+                        raise ValueError(
+                            f"Video model {act.tool_args['model']!r} is rejected for still panel rendering"
+                        )
+                    if "page_number" in act.tool_args:
+                        if act.tool_args["page_number"] is None:
+                            act.target_page = None
+                        else:
+                            pnum = _coerce_page_number(
+                                act.tool_args["page_number"], min_value=1
+                            )
+                            act.target_page = pnum
+                            act.tool_args["page_number"] = pnum
+                    if act.tool_name == "audit_panel_qa":
+                        if "max_rerolls" in act.tool_args and act.tool_args["max_rerolls"] is not None:
+                            mr_val = _coerce_strict_int(
+                                act.tool_args["max_rerolls"],
+                                field_name="max_rerolls",
+                            )
+                            act.tool_args["max_rerolls"] = max(0, min(3, mr_val))
+                        if "seed_bump" in act.tool_args and act.tool_args["seed_bump"] is not None:
+                            act.tool_args["seed_bump"] = _coerce_strict_int(
+                                act.tool_args["seed_bump"],
+                                field_name="seed_bump",
+                                min_value=1,
+                                max_value=100000,
+                            )
+                    if act.tool_args.get("all_pages"):
+                        act.target_page = None
+                    if "slot_id" in act.tool_args:
+                        act.target_slot_id = (
+                            None
+                            if act.tool_args["slot_id"] is None
+                            else (str(act.tool_args["slot_id"]).strip() or None)
+                        )
+                    if act.tool_name in {"swap_models", "configure_engines_and_inpaint"}:
+                        eff_scope = str(act.tool_args.get("scope") or "").strip().lower()
+                        if eff_scope == "project":
+                            act.target_page = None
+                            act.target_slot_id = None
+                        elif eff_scope == "page":
+                            act.target_slot_id = None
+                        elif (
+                            act.tool_name == "swap_models"
+                            and act.target_slot_id is None
+                            and "page_number" not in act.tool_args
+                        ):
+                            act.target_page = None
+
+            _check_actions_locks_on_project(
+                selected_actions, project, override_locked=override_locked
+            )
+            pre_apply_backup = project.model_copy(deep=True)
+
+        added_snaps: list[tuple[int, str]] = []
+        applied_ok = False
+        try:
+            results = _apply_selected_actions_transactionally(
+                clean_slug,
+                selected_actions,
+                override_locked=override_locked,
+                config_manager=config_manager,
+                project_store=project_store,
+                sse_bus=sse_bus,
+                engine_registry=engine_registry,
+                render_service=render_service,
+                added_snapshots_out=added_snaps,
+            )
+            applied_ok = True
+
+            with project_store.get_lock(clean_slug):
+                updated_plan, saved_project = project_store.update_action_plan_status(
+                    clean_slug,
+                    plan_id,
+                    "applied",
+                    allowed_from={"proposed", "approved"},
+                    actions=actions_copy,
+                    requires_approval=False,
+                )
+        except Exception:
+            if applied_ok:
+                _rollback_scoped_changes(
+                    project_store,
+                    clean_slug,
+                    pre_apply_backup,
+                    selected_actions,
+                    added_snapshots=added_snaps,
+                    succeeded_count=len(selected_actions),
+                )
+            raise
+
+    return sanitize_for_json(
+        {
+            "ok": True,
+            "plan": updated_plan.model_dump(mode="json"),
+            "results": results,
+            "project": saved_project.model_dump(mode="json"),
+        }
+    )
+
+
+def reject_plan(
+    *,
+    slug: str,
+    plan_id: str,
+    req: Any,
+    project_store: ProjectStore,
+) -> dict[str, Any]:
+    clean_slug = validate_slug(slug)
+    reason = str(getattr(req, "reason", None) or "").strip()
+    with _get_plan_execution_lock(clean_slug):
+        with project_store.get_lock(clean_slug):
+            current = project_store.get_action_plan(clean_slug, plan_id)
+            if current.status not in {"proposed", "approved"}:
+                raise ActionPlanStateError(
+                    f"ActionPlan {plan_id!r} cannot be rejected from status {current.status!r}"
+                )
+            reasons = list(current.approval_reasons)
+            if reason:
+                reasons.append(f"rejected:{reason}")
+            updated_plan, saved_project = project_store.update_action_plan_status(
+                clean_slug,
+                plan_id,
+                "rejected",
+                allowed_from={"proposed", "approved"},
+                approval_reasons=reasons,
+            )
+    return sanitize_for_json(
+        {
+            "ok": True,
+            "plan": updated_plan.model_dump(mode="json"),
+            "project": saved_project.model_dump(mode="json"),
+        }
+    )
+
+
+# ---------------------------------------------------------------------------
+# Showrunner Autonomous Tool Loop (`run_showrunner_turn`)
+# ---------------------------------------------------------------------------
+
+
+def _build_system_prompt(project: ProjectState, autonomy: int, active_page: int | None, active_slot: str | None) -> str:
+    cast_names = ", ".join(f"{cid} ({m.name})" for cid, m in project.cast.items()) or "none"
+    return (
+        "You are the PanelPress Comic Showrunner.\n"
+        f"Project: {project.title!r} (slug={project.slug}, pages={len(project.pages)}, autonomy=L{autonomy}).\n"
+        f"Active focus: page={active_page or 1}, slot={active_slot or 'auto'}. Cast: {cast_names}.\n"
+        "Use the provided studio tools to inspect state, edit 4-chunk prompts/metadata/cast/layout, "
+        "and stage renders or QA checks. Never repeat identical read-only calls consecutively. "
+        "Environment panels must not use character LoRAs and must include 'no humans'. "
+        "Reject video checkpoints for still comic panels."
+    )
+
+
+def _select_writer_engine(
+    config_manager: ConfigManager,
+    project: ProjectState,
+    requested_engine_id: str | None,
+) -> EngineConfig | None:
+    cfg = config_manager.load()
+    target_id = requested_engine_id or project.default_writer_engine_id
+    if target_id:
+        match = next(
+            (
+                e
+                for e in cfg.engines
+                if e.id == target_id and e.enabled and e.role in {"writer", "both"}
+            ),
+            None,
+        )
+        if match is not None:
+            return match
+    return next(
+        (e for e in cfg.engines if e.enabled and e.role in {"writer", "both"}),
+        None,
+    )
+
+
+def _is_readonly_call(canon_name: str, args: dict[str, Any]) -> bool:
+    if canon_name == "inspect_studio_state":
+        return True
+    if canon_name == "swap_models" and str(args.get("action") or "list").lower() == "list":
+        return True
+    if canon_name == "configure_engines_and_inpaint" and str(args.get("action") or "").lower() == "inspect":
+        return True
+    if canon_name == "audit_panel_qa":
+        wants_reroll = bool(
+            args.get("reroll_on_defect") or args.get("force_reroll") or args.get("auto_reroll")
+        )
+        return not wants_reroll
+    return False
+
+
+def run_showrunner_turn(
+    *,
+    slug: str,
+    req: ShowrunnerTurnRequest,
+    config_manager: ConfigManager,
+    project_store: ProjectStore,
+    sse_bus: SSEBus,
+    engine_registry: EngineRegistry,
+    render_service: RenderService,
+) -> dict[str, Any]:
+    clean_slug = validate_slug(slug)
+    persisted_project = project_store.get_project(clean_slug)
+
+    user_text = (req.prompt or "").strip()
+    if not user_text and req.messages:
+        for msg in reversed(req.messages):
+            if msg.get("role") == "user" and str(msg.get("content", "")).strip():
+                user_text = str(msg["content"]).strip()
+                break
+    if not user_text:
+        raise EmptyPromptError(
+            "Either 'prompt' or a non-empty user message in 'messages' is required"
+        )
+
+    t0 = time.monotonic()
+    req_turn_id = (
+        req.turn_id.strip()
+        if isinstance(req.turn_id, str) and req.turn_id.strip()
+        else None
+    )
+    turn_id_extra = {"turn_id": req_turn_id} if req_turn_id is not None else {}
+    autonomy: AutonomyLevel = (
+        req.autonomy_level if req.autonomy_level is not None else persisted_project.autonomy_level
+    )
+    eff_max_steps = max(1, min(18, int(req.max_steps)))
+    selected_engine = _select_writer_engine(config_manager, persisted_project, req.engine_id)
+    writer_adapter = (
+        engine_registry.get_writer_adapter(selected_engine.adapter)
+        if selected_engine is not None
+        else None
+    )
+
+    working_project = persisted_project.model_copy(deep=True)
+    staged_actions: list[PlannedAction] = []
+    tool_trace: list[ToolTraceEntry] = []
+    reasoning_parts: list[str] = []
+
+    mode = "offline_fallback"
+    model_name = (
+        req.model
+        or (selected_engine.default_model if selected_engine else None)
+        or "offline-preview"
+    )
+    steps_taken = 0
+    final_content = ""
+
+    if selected_engine is not None and writer_adapter is not None:
+        system_msg = {
+            "role": "system",
+            "content": _build_system_prompt(
+                working_project,
+                int(autonomy),
+                req.active_page_number,
+                req.active_slot_id,
+            ),
+        }
+        base_history: list[dict[str, Any]] = [system_msg]
+        if req.messages:
+            for msg in req.messages:
+                role = str(msg.get("role") or "user")
+                if role == "system":
+                    continue
+                clean_txt, _ = strip_llm_thinking(str(msg.get("content") or ""))
+                base_history.append({"role": role, "content": clean_txt})
+            prompt_text = (req.prompt or "").strip()
+            if prompt_text:
+                last_m = base_history[-1] if base_history else {}
+                if not (
+                    last_m.get("role") == "user"
+                    and str(last_m.get("content") or "").strip() == prompt_text
+                ):
+                    base_history.append({"role": "user", "content": prompt_text})
+        else:
+            base_history.append({"role": "user", "content": user_text})
+
+        step_turn_groups: list[list[dict[str, Any]]] = []
+        completed_step_summaries: list[list[str]] = []
+        last_ro_sig: str | None = None
+        ro_dup_streak = 0
+        had_successful_llm_step = False
+        ended_with_tools = False
+        dup_blocked = False
+
+        for step_idx in range(1, eff_max_steps + 1):
+            loop_messages = list(base_history)
+            if len(step_turn_groups) > 4:
+                older_count = len(step_turn_groups) - 4
+                earlier_list = [
+                    item
+                    for step_items in completed_step_summaries[:-4]
+                    for item in step_items
+                ]
+                loop_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"[Earlier completed actions this turn ({older_count} steps, do not repeat): "
+                            + "; ".join(earlier_list)
+                            + "]"
+                        ),
+                    }
+                )
+                for grp in step_turn_groups[-4:]:
+                    loop_messages.extend(grp)
+            else:
+                for grp in step_turn_groups:
+                    loop_messages.extend(grp)
+
+            if selected_engine.adapter == "ollama":
+                loop_messages = _normalize_ollama_history_messages(loop_messages)
+
+            try:
+                reply = writer_adapter.chat(
+                    selected_engine,
+                    loop_messages,
+                    model=req.model,
+                    tools=SHOWRUNNER_TOOLS,
+                    temperature=req.temperature,
+                    max_tokens=req.max_tokens,
+                )
+            except Exception as exc:
+                if not had_successful_llm_step:
+                    mode = "offline_fallback"
+                    final_content = (
+                        f"[Showrunner offline fallback — {selected_engine.name} unavailable: {exc}] "
+                        f"Prepared non-mutating plan preview for '{persisted_project.title}'."
+                    )
+                    staged_actions = []
+                    tool_trace = []
+                else:
+                    final_content = (
+                        f"Completed {steps_taken} step(s) before writer error: {exc}"
+                    )
+                ended_with_tools = False
+                break
+
+            had_successful_llm_step = True
+            steps_taken = step_idx
+            mode = str(reply.get("mode") or selected_engine.adapter)
+            model_name = str(reply.get("model") or model_name)
+
+            raw_content = str(reply.get("raw_content") or reply.get("content") or "")
+            raw_visible, inline_thought = strip_llm_thinking(raw_content)
+            step_reasoning = str(reply.get("reasoning") or inline_thought or "").strip()
+            if step_reasoning:
+                reasoning_parts.append(step_reasoning)
+                sse_bus.publish(
+                    clean_slug,
+                    "showrunner.thought",
+                    {
+                        "project_slug": clean_slug,
+                        "step": step_idx,
+                        "thought": step_reasoning,
+                        "reasoning": step_reasoning,
+                        **turn_id_extra,
+                    },
+                )
+
+            tool_calls = list(reply.get("tool_calls") or [])
+            if not tool_calls:
+                tool_calls = _parse_inline_tool_calls(raw_visible)
+
+            if not tool_calls:
+                clean_reply, _ = strip_llm_thinking(str(reply.get("content") or raw_visible))
+                clean_reply = _strip_tool_call_tags(clean_reply).strip()
+                final_content = clean_reply or "Showrunner turn completed."
+                sse_bus.publish(
+                    clean_slug,
+                    "showrunner.token",
+                    {
+                        "project_slug": clean_slug,
+                        "step": step_idx,
+                        "token": final_content,
+                        **turn_id_extra,
+                    },
+                )
+                ended_with_tools = False
+                break
+
+            ended_with_tools = True
+            # Strip thinking and inline <tool_call> tags from assistant tool-call history message
+            tc_history_content = _strip_tool_call_tags(raw_visible).strip()
+            normalized_tcs: list[dict[str, Any]] = []
+            tool_msgs: list[dict[str, Any]] = []
+            step_summaries: list[str] = []
+
+            for tc_i, tc in enumerate(tool_calls, start=1):
+                if not isinstance(tc, dict):
+                    continue
+                tc_id = str(tc.get("id") or f"call_{step_idx}_{tc_i}")
+                fn = tc.get("function")
+                if not isinstance(fn, dict):
+                    continue
+                raw_name = str(fn.get("name") or "").strip()
+                if not raw_name:
+                    continue
+                try:
+                    parsed_args = _parse_tool_arguments(fn.get("arguments"))
+                except Exception as exc:
+                    parsed_args = {}
+                    canon_name, call_args = _resolve_tool_name(raw_name, parsed_args)
+                    res_payload: dict[str, Any] = {
+                        "ok": False,
+                        "error": f"Invalid tool arguments: {exc}",
+                    }
+                    staged_kind: str | None = None
+                else:
+                    canon_name, call_args = _resolve_tool_name(raw_name, parsed_args)
+                    staged_kind = None
+                    if canon_name not in _CANONICAL_TOOL_NAMES:
+                        res_payload = {"ok": False, "error": f"Unknown tool: {raw_name!r}"}
+                    elif _is_readonly_call(canon_name, call_args):
+                        sig = _canonical_ro_signature(canon_name, call_args)
+                        if sig == last_ro_sig:
+                            ro_dup_streak += 1
+                        else:
+                            last_ro_sig = sig
+                            ro_dup_streak = 0
+                        if ro_dup_streak >= 2:
+                            res_payload = {
+                                "ok": False,
+                                "error": "duplicate_call_blocked",
+                                "summary": f"duplicate_call_blocked: {canon_name}",
+                                "message": f"Blocked repeated identical read-only call to {canon_name}.",
+                            }
+                            dup_blocked = True
+                        else:
+                            try:
+                                res_payload = _execute_readonly_tool(
+                                    canon_name,
+                                    call_args,
+                                    working_project=working_project,
+                                    config_manager=config_manager,
+                                    project_store=project_store,
+                                    engine_registry=engine_registry,
+                                    render_service=render_service,
+                                )
+                            except Exception as exc:
+                                res_payload = {"ok": False, "error": str(exc)}
+                    else:
+                        last_ro_sig = None
+                        ro_dup_streak = 0
+                        try:
+                            planned_action, res_payload = _stage_action_from_tool(
+                                canon_name,
+                                call_args,
+                                working_project=working_project,
+                                persisted_project=persisted_project,
+                                config_manager=config_manager,
+                            )
+                            staged_actions.append(planned_action)
+                            staged_kind = planned_action.kind
+                        except Exception as exc:
+                            res_payload = {"ok": False, "error": str(exc)}
+
+                res_ok = bool(res_payload.get("ok", False))
+                short_summary = str(
+                    res_payload.get("summary")
+                    or res_payload.get("error")
+                    or f"{canon_name}({'ok' if res_ok else 'error'})"
+                )[:240]
+                tool_trace.append(
+                    ToolTraceEntry(name=canon_name, ok=res_ok, summary=short_summary)
+                )
+                step_summaries.append(f"{canon_name}: {short_summary[:80]}")
+
+                safe_args = sanitize_for_json(call_args)
+                sse_bus.publish(
+                    clean_slug,
+                    "showrunner.tool_call",
+                    {
+                        "project_slug": clean_slug,
+                        "step": step_idx,
+                        "tool_name": canon_name,
+                        "arguments": safe_args,
+                        "ok": res_ok,
+                        "summary": short_summary,
+                        "kind": staged_kind,
+                        **turn_id_extra,
+                    },
+                )
+
+                normalized_tcs.append(
+                    {
+                        "id": tc_id,
+                        "type": "function",
+                        "function": {
+                            "name": raw_name,
+                            "arguments": json.dumps(
+                                safe_args, ensure_ascii=False, allow_nan=False
+                            ),
+                        },
+                    }
+                )
+                tool_msgs.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "name": canon_name,
+                        "content": _serialize_tool_result_for_llm(res_payload, max_chars=4800),
+                    }
+                )
+
+            assistant_tc_msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": tc_history_content,
+                "tool_calls": normalized_tcs,
+            }
+            step_turn_groups.append([assistant_tc_msg, *tool_msgs])
+            completed_step_summaries.append(step_summaries)
+
+            if dup_blocked:
+                final_content = (
+                    f"Stopped loop after duplicate read-only call (duplicate_call_blocked) at step {step_idx}."
+                )
+                ended_with_tools = False
+                break
+
+        if ended_with_tools and not final_content:
+            final_content = (
+                f"Reached step limit ({eff_max_steps} max steps) while staging actions."
+            )
+    else:
+        final_content = (
+            f"[Showrunner offline fallback] No enabled writer engine for '{persisted_project.title}' "
+            f"(Autonomy L{autonomy}). Staged 0 actions for: {user_text}"
+        )
+
+    if not final_content:
+        final_content = "Showrunner turn completed."
+
+    # Compile & evaluate ActionPlan
+    plan_summary = (
+        "; ".join(a.summary for a in staged_actions[:3])
+        if staged_actions
+        else f"No mutations staged ({mode})"
+    )
+    if len(staged_actions) > 3:
+        plan_summary += f" (+{len(staged_actions) - 3} more)"
+
+    plan = ActionPlan(
+        plan_id=f"plan_{uuid4().hex[:8]}",
+        summary=plan_summary,
+        autonomy_level=autonomy,
+        actions=staged_actions,
+        requires_approval=bool(staged_actions),
+        approval_reasons=[],
+        status="proposed",
+        created_at=utc_now_iso(),
+    )
+    fresh_project = project_store.get_project(clean_slug)
+    evaluate_plan(
+        plan,
+        autonomy,
+        fresh_project,
+        config_manager=config_manager,
+        engine_registry=engine_registry,
+    )
+
+    applied_results: list[dict[str, Any]] = []
+    auto_applied = False
+    elapsed_sec = round(time.monotonic() - t0, 3)
+    combined_reasoning = "\n\n".join(p for p in reasoning_parts if p).strip() or None
+
+    user_turn = ChatTurn(role="user", content=user_text)
+
+    with _get_plan_execution_lock(clean_slug):
+        if not plan.actions:
+            plan.requires_approval = False
+            plan.status = "applied"
+        elif not plan.requires_approval:
+            try:
+                applied_results = _apply_selected_actions_transactionally(
+                    clean_slug,
+                    plan.actions,
+                    override_locked=False,
+                    config_manager=config_manager,
+                    project_store=project_store,
+                    sse_bus=sse_bus,
+                    engine_registry=engine_registry,
+                    render_service=render_service,
+                )
+                plan.status = "applied"
+                auto_applied = True
+            except (
+                ApprovalRequiredError,
+                SlotLockedError,
+                HeadroomIneligibleError,
+                EngineUnavailableError,
+                TiinyBusyError,
+                RenderCancelledError,
+                RuntimeError,
+                OSError,
+                LookupError,
+            ) as exc:
+                is_expected_policy_pause = isinstance(
+                    exc,
+                    (
+                        ApprovalRequiredError,
+                        SlotLockedError,
+                        HeadroomIneligibleError,
+                        EngineUnavailableError,
+                        TiinyBusyError,
+                        RenderCancelledError,
+                    ),
+                )
+                latest_project = project_store.get_project(clean_slug)
+                evaluate_plan(
+                    plan,
+                    autonomy,
+                    latest_project,
+                    config_manager=config_manager,
+                    engine_registry=engine_registry,
+                )
+                plan.requires_approval = True
+                plan.approval_reasons = list(dict.fromkeys(plan.approval_reasons + [str(exc)]))
+                plan.status = "proposed"
+                auto_applied = False
+                if not is_expected_policy_pause and str(exc) and str(exc) not in final_content:
+                    final_content = f"{final_content} (Auto-apply failed: {exc})".strip()
+
+        assistant_turn = ChatTurn(
+            role="assistant",
+            content=final_content,
+            model=model_name,
+            engine_id=selected_engine.id if selected_engine else None,
+            mode=mode,
+            elapsed_sec=elapsed_sec,
+            reasoning=combined_reasoning,
+            tool_trace=tool_trace[-20:],
+            plan_id=plan.plan_id,
+        )
+
+        with project_store.get_lock(clean_slug):
+            fresh = project_store.get_project(clean_slug)
+            if req.autonomy_level is not None:
+                fresh.autonomy_level = req.autonomy_level
+            fresh.chat_history = (fresh.chat_history + [user_turn, assistant_turn])[-60:]
+            fresh.action_plans = (fresh.action_plans + [plan])[-40:]
+            saved_project = project_store.save_project(fresh)
+
+    plan_payload = sanitize_for_json(plan.model_dump(mode="json"))
+    sse_bus.publish(
+        clean_slug,
+        "showrunner.plan_proposed",
+        {
+            "project_slug": clean_slug,
+            "plan": plan_payload,
+            "auto_applied": auto_applied,
+            **turn_id_extra,
+        },
+    )
+
+    return sanitize_for_json(
+        {
+            "ok": True,
+            "turn": assistant_turn.model_dump(mode="json"),
+            "plan": plan_payload,
+            "auto_applied": auto_applied,
+            "mode": mode,
+            "model": model_name,
+            "steps": steps_taken,
+            "elapsed_sec": elapsed_sec,
+            "content": final_content,
+            "reasoning": combined_reasoning,
+            "tool_trace": [t.model_dump(mode="json") for t in tool_trace],
+            "applied_results": applied_results,
+            "project": saved_project.model_dump(mode="json"),
+        }
+    )

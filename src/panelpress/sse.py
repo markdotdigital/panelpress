@@ -11,6 +11,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from panelpress.json_utils import sanitize_for_json
+
 SSE_EVENT_TYPES: tuple[str, ...] = (
     "render.signpost",
     "render.preview",
@@ -34,7 +36,12 @@ class SSEEvent:
     created_at: float
 
     def format_sse(self) -> str:
-        payload = json.dumps(self.data, separators=(",", ":"), ensure_ascii=False)
+        payload = json.dumps(
+            sanitize_for_json(self.data),
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
         return f"id: {self.id}\nevent: {self.event}\ndata: {payload}\n\n"
 
 
@@ -68,7 +75,7 @@ class ProjectSSEChannel:
             ev = SSEEvent(
                 id=ev_id,
                 event=event_type,
-                data=dict(data),
+                data=sanitize_for_json(dict(data)),
                 created_at=time.time(),
             )
             self._buffer.append(ev)

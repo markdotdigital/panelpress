@@ -1,0 +1,1882 @@
+"""Unit & FastAPI tests for Milestone M2: Showrunner Plan-Then-Apply, Autonomy 1-5, & ActionPlan APIs."""
+
+from __future__ import annotations
+
+import ast
+import base64
+import io
+import json
+import threading
+import time
+from pathlib import Path
+from typing import Any, ClassVar
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from panelpress.adapters.base import (
+    AdapterRenderRequest,
+    AdapterRenderResult,
+    EngineProbeResult,
+)
+from panelpress.app import create_app
+from panelpress.config import ConfigManager
+from panelpress.models import (
+    ActionPlan,
+    EngineConfig,
+    PlannedAction,
+)
+from panelpress.showrunner import (
+    SHOWRUNNER_TOOLS,
+    TOOL_NAME_ALIASES,
+    _is_video_model,
+    _parse_inline_tool_calls,
+    _serialize_tool_result_for_llm,
+    evaluate_plan,
+)
+from panelpress.sse import SSEEvent
+
+
+def _make_client(tmp_path: Path) -> TestClient:
+    cfg_path = tmp_path / "studio.yaml"
+    cfg_path.write_text(
+        "server:\n"
+        "  host: 127.0.0.1\n"
+        "  port: 8090\n"
+        f"  projects_dir: {tmp_path / 'projects'}\n"
+        "engines:\n"
+        "  - id: blueprint-local\n"
+        "    name: Blueprint Local\n"
+        "    role: image\n"
+        "    adapter: blueprint\n"
+        "    enabled: true\n",
+        encoding="utf-8",
+    )
+    app = create_app(
+        config_path=cfg_path,
+        local_config_path=tmp_path / "studio.local.yaml",
+        projects_dir=tmp_path / "projects",
+    )
+    return TestClient(app)
+
+
+class _ScriptedWriter:
+    adapter_type: ClassVar[str] = "lm_studio"
+
+    def __init__(self, steps: list[dict[str, Any]] | None = None, *, mode: str = "lm_studio") -> None:
+        self.steps = list(steps or [])
+        self.mode = mode
+        self.calls: list[dict[str, Any]] = []
+
+    def probe(self, engine: EngineConfig) -> EngineProbeResult:
+        return EngineProbeResult(
+            engine_id=engine.id,
+            adapter=engine.adapter,
+            status="online",
+            online=True,
+            models=["qwen3-coder"],
+        )
+
+    def chat(
+        self,
+        engine: EngineConfig,
+        messages: list[dict[str, Any]],
+        *,
+        model: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        self.calls.append(
+            {
+                "engine_id": engine.id,
+                "messages": messages,
+                "model": model,
+                "tools": tools,
+                "kwargs": dict(kwargs),
+            }
+        )
+        if not self.steps:
+            return {"model": model or "qwen3-coder", "content": "Done.", "mode": self.mode, "tool_calls": []}
+        nxt = self.steps.pop(0)
+        if "raise" in nxt:
+            raise nxt["raise"]
+        return {
+            "model": nxt.get("model", model or "qwen3-coder"),
+            "content": nxt.get("content", ""),
+            "raw_content": nxt.get("raw_content", nxt.get("content", "")),
+            "reasoning": nxt.get("reasoning"),
+            "tool_calls": nxt.get("tool_calls", []),
+            "mode": nxt.get("mode", self.mode),
+        }
+
+
+def _make_mask_b64(w: int, h: int, active_pixels: int) -> str:
+    im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    px = im.load()
+    count = 0
+    for y in range(h):
+        for x in range(w):
+            if count >= active_pixels:
+                break
+            px[x, y] = (255, 255, 255, 255)
+            count += 1
+        if count >= active_pixels:
+            break
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def test_showrunner_module_has_zero_asserts_and_clean_room_tools() -> None:
+    src_path = Path(__file__).resolve().parent.parent / "src" / "panelpress" / "showrunner.py"
+    tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    asserts = [node for node in ast.walk(tree) if isinstance(node, ast.Assert)]
+    assert asserts == [], f"Found assert statements in showrunner.py under -O risk: {asserts}"
+
+    names = [t["function"]["name"] for t in SHOWRUNNER_TOOLS]
+    assert len(names) == 13
+    assert "save_or_load_storyboard" not in names
+    assert TOOL_NAME_ALIASES["inspect_state"] == "inspect_studio_state"
+    assert TOOL_NAME_ALIASES["edit_panel_slot"] == "update_panel_slot"
+    assert TOOL_NAME_ALIASES["update_cover"] == "update_cover_typography"
+    assert TOOL_NAME_ALIASES["audit_panel_image"] == "audit_panel_qa"
+    assert TOOL_NAME_ALIASES["recenter_crop"] == "configure_engines_and_inpaint"
+    assert TOOL_NAME_ALIASES["swap_llm"] == "swap_models"
+
+
+def test_inline_xml_tool_call_parsing_and_malformed_safety() -> None:
+    raw = (
+        '<tool_call>{"name": "update_project_metadata", "arguments": {"title": "OK"}}</tool_call>'
+        "<tool_call>{broken json</tool_call>"
+        " Clean follow-up text."
+    )
+    calls = _parse_inline_tool_calls(raw)
+    assert len(calls) == 1
+    assert calls[0]["function"]["name"] == "update_project_metadata"
+    assert json.loads(calls[0]["function"]["arguments"]) == {"title": "OK"}
+
+
+def test_compaction_4800_chars_and_nan_inf_sse_sanitization() -> None:
+    huge = {"ok": True, "big": "x" * 10000, "vals": [float("nan"), float("inf"), 0.5]}
+    compacted = _serialize_tool_result_for_llm(huge, max_chars=4800)
+    assert len(compacted) <= 4800
+    parsed = json.loads(compacted)
+    assert parsed["ok"] is True
+
+    ev = SSEEvent(
+        id=1,
+        event="showrunner.tool_call",
+        data={"tool_name": "configure_engines_and_inpaint", "arguments": {"crop_center": [float("nan"), 0.5]}},
+        created_at=1.0,
+    )
+    sse_str = ev.format_sse()
+    json_part = sse_str.split("data: ", 1)[1].strip()
+    assert "NaN" not in json_part
+    assert json.loads(json_part)["arguments"]["crop_center"] == ["nan", 0.5]
+
+
+def test_video_model_rejection_includes_wan_2_2_t2v() -> None:
+    assert _is_video_model("wan_2.2_t2v.ckpt") is True
+    assert _is_video_model("hunyuan_video_720p.ckpt") is True
+    assert _is_video_model("nova_anime_xl_f16.ckpt") is False
+
+
+def test_evaluate_plan_autonomy_l1_to_l5_and_hard_invariants(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    client.post("/api/projects", json={"slug": "eval-proj", "title": "Eval"})
+    store = client.app.state.project_store
+    cfg_mgr: ConfigManager = client.app.state.config_manager
+    registry = client.app.state.engine_registry
+
+    client.post(
+        "/api/engines",
+        json={
+            "id": "pnode",
+            "name": "Protected",
+            "role": "image",
+            "adapter": "draw_things_grpc",
+            "endpoint": "127.0.0.1:7859",
+            "guard_policy": {"require_human_approval": True},
+        },
+    )
+    proj = store.get_project("eval-proj")
+
+    all_kinds = [
+        "edit_metadata",
+        "edit_cast",
+        "edit_text_prompt",
+        "edit_layout",
+        "render_empty_or_draft",
+        "reroll_render",
+        "batch_multi_page",
+        "vlm_auto_reroll",
+    ]
+    expected_auto = {
+        1: set(),
+        2: {"edit_metadata", "edit_cast", "edit_text_prompt"},
+        3: {"edit_metadata", "edit_cast", "edit_text_prompt", "edit_layout", "render_empty_or_draft"},
+        4: {
+            "edit_metadata",
+            "edit_cast",
+            "edit_text_prompt",
+            "edit_layout",
+            "render_empty_or_draft",
+            "reroll_render",
+            "batch_multi_page",
+        },
+        5: set(all_kinds),
+    }
+
+    for lvl in (1, 2, 3, 4, 5):
+        for kind in all_kinds:
+            plan = ActionPlan(
+                plan_id=f"p_{lvl}_{kind}",
+                summary=kind,
+                autonomy_level=lvl,  # type: ignore[arg-type]
+                actions=[
+                    PlannedAction(
+                        action_id="a1",
+                        kind=kind,  # type: ignore[arg-type]
+                        target_page=1,
+                        target_slot_id="s1",
+                        summary=kind,
+                        tool_name="update_panel_slot" if kind.startswith("edit_") else "render_and_composite",
+                        tool_args={"page_number": 1, "slot_id": "s1", "engine_id": "blueprint-local"},
+                    )
+                ],
+            )
+            res = evaluate_plan(plan, lvl, proj, cfg_mgr, registry)
+            should_auto = kind in expected_auto[lvl]
+            assert res.requires_approval is (not should_auto), f"lvl={lvl} kind={kind}"
+
+    # Hard invariant 1: L5 still pauses on locked slot
+    store.toggle_slot_lock("eval-proj", "s1", page_number=1, locked=True)
+    proj_locked = store.get_project("eval-proj")
+    locked_plan = ActionPlan(
+        plan_id="p_locked",
+        summary="edit locked",
+        autonomy_level=5,
+        actions=[
+            PlannedAction(
+                action_id="a1",
+                kind="edit_text_prompt",
+                target_page=1,
+                target_slot_id="s1",
+                summary="edit s1",
+                tool_name="update_panel_slot",
+                tool_args={"page_number": 1, "slot_id": "s1", "chunk1_identity": "x"},
+            )
+        ],
+    )
+    eval_locked = evaluate_plan(locked_plan, 5, proj_locked, cfg_mgr, registry)
+    assert eval_locked.requires_approval is True
+
+    # Hard invariant 2: L5 still pauses on unapproved Protected Node
+    prot_plan = ActionPlan(
+        plan_id="p_prot",
+        summary="render pnode",
+        autonomy_level=5,
+        actions=[
+            PlannedAction(
+                action_id="a2",
+                kind="render_empty_or_draft",
+                target_page=1,
+                target_slot_id="s2",
+                summary="render s2",
+                tool_name="render_and_composite",
+                tool_args={"action": "render_slot", "page_number": 1, "slot_id": "s2", "engine_id": "pnode"},
+            )
+        ],
+    )
+    eval_prot = evaluate_plan(prot_plan, 5, proj_locked, cfg_mgr, registry)
+    assert eval_prot.requires_approval is True
+    assert any("protected_node_gate:pnode" in r for r in eval_prot.approval_reasons)
+
+
+def test_showrunner_turn_offline_fallback_and_director_chat_compat(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    client.post("/api/projects", json={"slug": "sr-off", "title": "Offline Comic"})
+
+    # Empty prompt -> 422
+    r422 = client.post("/api/projects/sr-off/showrunner/turn", json={"prompt": "   ", "messages": []})
+    assert r422.status_code == 422
+
+    # Offline fallback -> 200
+    r200 = client.post("/api/projects/sr-off/showrunner/turn", json={"prompt": "Inspect"})
+    assert r200.status_code == 200
+    d = r200.json()
+    assert d["ok"] is True
+    assert d["mode"] == "offline_fallback"
+    assert len(d["project"]["chat_history"]) == 2
+
+    # Director chat remains non-mutating
+    pages_before = d["project"]["pages"]
+    dc = client.post("/api/projects/sr-off/director/chat", json={"prompt": "Brainstorm"})
+    assert dc.status_code == 200
+    assert dc.json()["project"]["pages"] == pages_before
+    assert dc.json()["plan_preview"]["requires_approval"] is True
+
+
+def test_partial_chunk_patch_env_rule_and_panel_id_preservation(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    writer = _ScriptedWriter(
+        [
+            {
+                "content": "<think>plan</think>",
+                "reasoning": "step1",
+                "tool_calls": [
+                    {
+                        "id": "tc1",
+                        "type": "function",
+                        "function": {
+                            "name": "update_panel_slot",
+                            "arguments": json.dumps(
+                                {"page_number": 1, "slot_id": "s1", "chunk2_wardrobe": "crimson coat"}
+                            ),
+                        },
+                    },
+                    {
+                        "id": "tc2",
+                        "type": "function",
+                        "function": {
+                            "name": "update_panel_slot",
+                            "arguments": json.dumps(
+                                {
+                                    "page_number": 1,
+                                    "slot_id": "s2",
+                                    "panel_type": "environment",
+                                    "chunk1_identity": "1girl, solo",
+                                    "chunk4_environment": "neon street",
+                                }
+                            ),
+                        },
+                    },
+                ],
+            },
+            {"content": "Updated slots."},
+        ]
+    )
+    client.app.state.engine_registry.register_writer_adapter("lm_studio", writer)
+    client.post(
+        "/api/engines",
+        json={
+            "id": "w-lms",
+            "name": "Local LMS",
+            "role": "writer",
+            "adapter": "lm_studio",
+            "endpoint": "http://127.0.0.1:1234",
+        },
+    )
+    client.post(
+        "/api/projects",
+        json={"slug": "patch-test", "title": "Patch", "autonomy_level": 3, "default_writer_engine_id": "w-lms"},
+    )
+    client.patch(
+        "/api/projects/patch-test/pages/1",
+        json={
+            "slots": {
+                "s1": {
+                    "chunks": ["1girl", "navy blazer", "close_up", "rooftop"],
+                    "balloons": [{"id": "b1", "speaker": "Kuro", "text": "Hi"}],
+                },
+                "s2": {"lora_name": "char.safetensors", "lora_strength": 0.9},
+            }
+        },
+    )
+    orig_p1_s1_id = client.get("/api/projects/patch-test").json()["project"]["pages"][0]["slots"]["s1"]["panel_id"]
+
+    turn = client.post("/api/projects/patch-test/showrunner/turn", json={"prompt": "Patch s1 and s2"})
+    assert turn.status_code == 200
+    proj = turn.json()["project"]
+    assert proj["pages"][0]["slots"]["s1"]["chunks"] == ["1girl", "crimson coat", "close_up", "rooftop"]
+    assert proj["pages"][0]["slots"]["s1"]["balloons"][0]["text"] == "Hi"
+    s2 = proj["pages"][0]["slots"]["s2"]
+    assert s2["panel_type"] == "environment"
+    assert s2["lora_name"] is None
+    assert s2["lora_strength"] == 0.0
+    assert "no humans" in " ".join(s2["chunks"]).lower()
+
+    # Check LM Studio never got response_format and assistant tc message had no reasoning_content
+    assert all("response_format" not in c["kwargs"] for c in writer.calls)
+    for m in writer.calls[1]["messages"]:
+        if m.get("role") == "assistant":
+            assert "reasoning_content" not in m
+            assert "<think>" not in str(m.get("content") or "")
+
+    # Insert page at position 1 and verify existing panel_id preserved
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "tc3",
+                    "type": "function",
+                    "function": {
+                        "name": "manage_page",
+                        "arguments": json.dumps({"action": "add", "insert_at": 1, "template_id": "turning_point_4panel"}),
+                    },
+                }
+            ]
+        },
+        {"content": "Added page at 1."},
+    ]
+    t2 = client.post("/api/projects/patch-test/showrunner/turn", json={"prompt": "Insert page 1"})
+    assert t2.status_code == 200
+    pages = t2.json()["project"]["pages"]
+    assert len(pages) == 2
+    assert pages[1]["slots"]["s1"]["panel_id"] == orig_p1_s1_id
+
+
+def test_ollama_tool_args_converted_to_dict_and_ro_dup_breaker(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    writer = _ScriptedWriter(
+        [
+            {"tool_calls": [{"id": "c1", "type": "function", "function": {"name": "inspect_studio_state", "arguments": "{}"}}]},
+            {"tool_calls": [{"id": "c2", "type": "function", "function": {"name": "inspect_studio_state", "arguments": "{}"}}]},
+            {"tool_calls": [{"id": "c3", "type": "function", "function": {"name": "inspect_studio_state", "arguments": "{}"}}]},
+            {"tool_calls": [{"id": "c4", "type": "function", "function": {"name": "inspect_studio_state", "arguments": "{}"}}]},
+        ],
+        mode="ollama",
+    )
+    client.app.state.engine_registry.register_writer_adapter("ollama", writer)
+    client.post(
+        "/api/engines",
+        json={
+            "id": "w-oll",
+            "name": "Local Ollama",
+            "role": "writer",
+            "adapter": "ollama",
+            "endpoint": "http://127.0.0.1:11434",
+        },
+    )
+    client.post(
+        "/api/projects",
+        json={"slug": "oll-dup", "title": "Oll", "default_writer_engine_id": "w-oll"},
+    )
+    resp = client.post("/api/projects/oll-dup/showrunner/turn", json={"prompt": "Inspect", "max_steps": 8})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["steps"] == 3
+    assert "duplicate_call_blocked" in data["content"]
+    # Verify Ollama received dict arguments in assistant history
+    for m in writer.calls[1]["messages"]:
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            assert isinstance(m["tool_calls"][0]["function"]["arguments"], dict)
+
+
+def test_approve_snapshot_survives_switch_template_and_directive5_mask_422(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    writer = _ScriptedWriter(
+        [
+            {
+                "tool_calls": [
+                    {
+                        "id": "t1",
+                        "type": "function",
+                        "function": {
+                            "name": "manage_page",
+                            "arguments": json.dumps(
+                                {"action": "switch_template", "page_number": 1, "template_id": "turning_point_4panel"}
+                            ),
+                        },
+                    },
+                    {
+                        "id": "t2",
+                        "type": "function",
+                        "function": {
+                            "name": "render_and_composite",
+                            "arguments": json.dumps({"action": "render_slot", "page_number": 1, "slot_id": "s1"}),
+                        },
+                    },
+                ]
+            },
+            {"content": "Staged template switch and render."},
+        ]
+    )
+    client.app.state.engine_registry.register_writer_adapter("lm_studio", writer)
+    client.post(
+        "/api/engines",
+        json={
+            "id": "w-lms",
+            "name": "LMS",
+            "role": "writer",
+            "adapter": "lm_studio",
+            "endpoint": "http://127.0.0.1:1234",
+        },
+    )
+    client.post(
+        "/api/projects",
+        json={"slug": "snap-proj", "title": "Snap", "autonomy_level": 2, "default_writer_engine_id": "w-lms"},
+    )
+    turn = client.post("/api/projects/snap-proj/showrunner/turn", json={"prompt": "Switch and render"})
+    plan = turn.json()["plan"]
+    assert turn.json()["auto_applied"] is False
+
+    app_res = client.post(f"/api/projects/snap-proj/plans/{plan['plan_id']}/approve", json={})
+    assert app_res.status_code == 200
+    proj = app_res.json()["project"]
+    assert proj["pages"][0]["snapshots"][-1]["reason"] == "showrunner_apply"
+    assert len(proj["pages"][0]["slots"]["s1"]["renders"]) == 1
+
+    # Double approve -> 409
+    assert client.post(f"/api/projects/snap-proj/plans/{plan['plan_id']}/approve", json={}).status_code == 409
+
+    # Directive 5 tiny mask inpaint -> 422 before Protected Node gate
+    client.post(
+        "/api/engines",
+        json={
+            "id": "pnode",
+            "name": "Protected",
+            "role": "image",
+            "adapter": "draw_things_grpc",
+            "endpoint": "127.0.0.1:7859",
+            "guard_policy": {"require_human_approval": True},
+        },
+    )
+    tiny_mask = _make_mask_b64(768, 640, 20)
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "tinp",
+                    "type": "function",
+                    "function": {
+                        "name": "inpaint_slot",
+                        "arguments": json.dumps(
+                            {
+                                "page_number": 1,
+                                "slot_id": "s1",
+                                "engine_id": "pnode",
+                                "mask_b64": tiny_mask,
+                                "prompt": "fix",
+                            }
+                        ),
+                    },
+                }
+            ]
+        },
+        {"content": "Staged inpaint."},
+    ]
+    t_inp = client.post("/api/projects/snap-proj/showrunner/turn", json={"prompt": "Inpaint"})
+    p_inp = t_inp.json()["plan"]["plan_id"]
+    res_inp = client.post(f"/api/projects/snap-proj/plans/{p_inp}/approve", json={})
+    assert res_inp.status_code == 422
+
+
+def _setup_writer_and_project(
+    client: TestClient,
+    slug: str,
+    steps: list[dict[str, Any]],
+    *,
+    autonomy_level: int = 5,
+) -> _ScriptedWriter:
+    writer = _ScriptedWriter(steps)
+    client.app.state.engine_registry.register_writer_adapter("lm_studio", writer)
+    client.post(
+        "/api/engines",
+        json={
+            "id": "w-lms",
+            "name": "Local LMS",
+            "role": "writer",
+            "adapter": "lm_studio",
+            "endpoint": "http://127.0.0.1:1234",
+        },
+    )
+    client.post(
+        "/api/projects",
+        json={
+            "slug": slug,
+            "title": "Regression",
+            "autonomy_level": autonomy_level,
+            "default_writer_engine_id": "w-lms",
+        },
+    )
+    return writer
+
+
+def test_lock_and_approved_enforcement_across_evaluate_l5_and_approve(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    writer = _setup_writer_and_project(client, "lock-reg", [], autonomy_level=5)
+    store = client.app.state.project_store
+    cfg_mgr = client.app.state.config_manager
+    registry = client.app.state.engine_registry
+
+    # Lock s4 and approve s2 on page 1
+    store.toggle_slot_lock("lock-reg", "s4", page_number=1, locked=True)
+    proj = store.get_project("lock-reg")
+    proj.pages[0].slots["s2"].approval_state = "approved"
+    proj.cast["aoi"] = proj.cast.get("aoi") or __import__("panelpress.models", fromlist=["CastMember"]).CastMember(
+        id="aoi", name="Aoi", canonical_hair_lock="silver bob"
+    )
+    store.save_project(proj)
+
+    # 1. Direct evaluate_plan at L5 must flag locks for all multi-slot / layout / swap tools
+    for tool_name, tool_args, kind in [
+        ("swap_models", {"action": "set_render_model", "model": "evil.ckpt"}, "edit_metadata"),
+        ("swap_models", {"action": "clear_render_model", "scope": "page", "page_number": 1}, "edit_text_prompt"),
+        ("manage_page", {"action": "update", "page_number": 1, "template_id": "front_cover_hero"}, "edit_layout"),
+        ("manage_character_profile", {"action": "apply", "profile_id": "aoi", "target_pages": [1], "target_slots": ["s2"]}, "edit_cast"),
+        ("plan_issue_pages", {"replace_existing": True, "pages": [{"template_id": "front_cover_hero"}]}, "edit_layout"),
+        ("write_page_panels", {"page_number": 1, "template_id": "front_cover_hero", "panels": {"s1": {"chunk1_identity": "x"}}}, "edit_layout"),
+    ]:
+        plan = ActionPlan(
+            plan_id=f"p_{tool_name}",
+            summary=tool_name,
+            autonomy_level=5,
+            actions=[
+                PlannedAction(
+                    action_id="a1",
+                    kind=kind,  # type: ignore[arg-type]
+                    target_page=1 if tool_name in {"manage_page", "write_page_panels"} else None,
+                    summary=tool_name,
+                    tool_name=tool_name,
+                    tool_args=tool_args,
+                )
+            ],
+        )
+        evaluated = evaluate_plan(plan, 5, store.get_project("lock-reg"), cfg_mgr, registry)
+        assert evaluated.requires_approval is True, f"Expected pause for {tool_name} {tool_args}"
+        assert evaluated.actions[0].targets_locked_or_approved is True
+
+    # 2. L5 showrunner/turn with project-wide swap_models & manage_page(update, template_id=...) must pause (auto_applied=False)
+    for tc_name, tc_args in [
+        ("swap_models", {"action": "set_render_model", "model": "evil_override.ckpt"}),
+        ("manage_page", {"action": "update", "page_number": 1, "template_id": "front_cover_hero"}),
+    ]:
+        writer.steps = [
+            {
+                "tool_calls": [
+                    {
+                        "id": "tc1",
+                        "type": "function",
+                        "function": {"name": tc_name, "arguments": json.dumps(tc_args)},
+                    }
+                ]
+            },
+            {"content": "Proposed."},
+        ]
+        res = client.post("/api/projects/lock-reg/showrunner/turn", json={"prompt": tc_name})
+        assert res.status_code == 200
+        body = res.json()
+        assert body["auto_applied"] is False, f"{tc_name} bypassed lock at L5"
+        assert body["plan"]["requires_approval"] is True
+        assert body["plan"]["status"] == "proposed"
+        p1 = body["project"]["pages"][0]
+        assert "s4" in p1["slots"]
+        assert p1["slots"]["s4"]["model"] is None
+        assert p1["slots"]["s2"]["model"] is None
+
+        # 3. Approve with override_locked=False -> 409; no mutation
+        app_409 = client.post(
+            f"/api/projects/lock-reg/plans/{body['plan']['plan_id']}/approve",
+            json={"override_locked": False},
+        )
+        assert app_409.status_code == 409
+
+    # 4. Also verify 409 on approve(override_locked=False) for character apply, plan_issue_pages, page swap_models, write_page_panels template drop
+    for tc_name, tc_args in [
+        ("manage_character_profile", {"action": "apply", "profile_id": "aoi", "target_pages": [1], "target_slots": ["s2"]}),
+        ("plan_issue_pages", {"replace_existing": True, "pages": [{"template_id": "front_cover_hero"}]}),
+        ("swap_models", {"action": "set_render_model", "page_number": 1, "model": "other.ckpt"}),
+        ("write_page_panels", {"page_number": 1, "template_id": "front_cover_hero", "panels": {"s1": {"chunk1_identity": "x"}}}),
+    ]:
+        writer.steps = [
+            {
+                "tool_calls": [
+                    {
+                        "id": "tc1",
+                        "type": "function",
+                        "function": {"name": tc_name, "arguments": json.dumps(tc_args)},
+                    }
+                ]
+            },
+            {"content": "Proposed."},
+        ]
+        res = client.post("/api/projects/lock-reg/showrunner/turn", json={"prompt": tc_name})
+        assert res.json()["auto_applied"] is False
+        pid = res.json()["plan"]["plan_id"]
+        app_409 = client.post(
+            f"/api/projects/lock-reg/plans/{pid}/approve",
+            json={"override_locked": False},
+        )
+        assert app_409.status_code == 409, f"Expected 409 for {tc_name}"
+        latest = store.get_project("lock-reg")
+        assert "s4" in latest.pages[0].slots
+        assert latest.pages[0].slots["s2"].chunks[0] == ""
+        assert latest.pages[0].slots["s2"].model is None
+
+
+def test_concurrent_approve_and_reject_are_atomically_serialized(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+
+    class _SlowImageAdapter:
+        adapter_type: ClassVar[str] = "draw_things_grpc"
+
+        def __init__(self) -> None:
+            self.render_calls = 0
+
+        def probe(self, engine: EngineConfig) -> EngineProbeResult:
+            return EngineProbeResult(
+                engine_id=engine.id,
+                adapter=engine.adapter,
+                status="online",
+                online=True,
+                models=["nova.ckpt"],
+            )
+
+        def render_panel(
+            self,
+            engine: EngineConfig,
+            req: AdapterRenderRequest,
+            emit_event: Any = None,
+        ) -> AdapterRenderResult:
+            self.render_calls += 1
+            time.sleep(0.12)
+            req.out_path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (req.width, req.height), (20, 40, 80)).save(req.out_path, format="PNG")
+            return AdapterRenderResult(
+                render_id=req.render_id,
+                image_path=req.out_path,
+                width=req.width,
+                height=req.height,
+                seed=req.seed,
+                engine_id=engine.id,
+                model=req.model or "nova.ckpt",
+            )
+
+        def cancel(self, engine_id: str, job_id: str | None = None) -> int:
+            return 0
+
+    slow_ad = _SlowImageAdapter()
+    client.app.state.engine_registry.register_image_adapter("draw_things_grpc", slow_ad)
+    client.post(
+        "/api/engines",
+        json={
+            "id": "slow-img",
+            "name": "Slow",
+            "role": "image",
+            "adapter": "draw_things_grpc",
+            "endpoint": "127.0.0.1:7859",
+        },
+    )
+    writer = _setup_writer_and_project(client, "race-proj", [], autonomy_level=2)
+
+    # Plan 1: concurrent approve + approve
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "r1",
+                    "type": "function",
+                    "function": {
+                        "name": "render_and_composite",
+                        "arguments": json.dumps({"action": "render_slot", "page_number": 1, "slot_id": "s1", "engine_id": "slow-img"}),
+                    },
+                }
+            ]
+        },
+        {"content": "Staged render."},
+    ]
+    t1 = client.post("/api/projects/race-proj/showrunner/turn", json={"prompt": "Render s1"})
+    plan1_id = t1.json()["plan"]["plan_id"]
+
+    barrier1 = threading.Barrier(2)
+    codes1: list[int] = []
+
+    def _call_approve(pid: str, barrier: threading.Barrier, out: list[int]) -> None:
+        barrier.wait()
+        r = client.post(f"/api/projects/race-proj/plans/{pid}/approve", json={})
+        out.append(r.status_code)
+
+    th_a = threading.Thread(target=_call_approve, args=(plan1_id, barrier1, codes1))
+    th_b = threading.Thread(target=_call_approve, args=(plan1_id, barrier1, codes1))
+    th_a.start()
+    th_b.start()
+    th_a.join()
+    th_b.join()
+    assert sorted(codes1) == [200, 409]
+    assert slow_ad.render_calls == 1
+
+    # Plan 2: concurrent approve + reject
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "u1",
+                    "type": "function",
+                    "function": {
+                        "name": "update_panel_slot",
+                        "arguments": json.dumps({"page_number": 1, "slot_id": "s2", "chunk1_identity": "RACE MUTATED"}),
+                    },
+                },
+                {
+                    "id": "r2",
+                    "type": "function",
+                    "function": {
+                        "name": "render_and_composite",
+                        "arguments": json.dumps({"action": "render_slot", "page_number": 1, "slot_id": "s2", "engine_id": "slow-img"}),
+                    },
+                },
+            ]
+        },
+        {"content": "Staged edit + render."},
+    ]
+    t2 = client.post("/api/projects/race-proj/showrunner/turn", json={"prompt": "Edit and render s2"})
+    plan2_id = t2.json()["plan"]["plan_id"]
+
+    barrier2 = threading.Barrier(2)
+    res_map: dict[str, int] = {}
+
+    def _do_app() -> None:
+        barrier2.wait()
+        res_map["approve"] = client.post(f"/api/projects/race-proj/plans/{plan2_id}/approve", json={}).status_code
+
+    def _do_rej() -> None:
+        barrier2.wait()
+        res_map["reject"] = client.post(f"/api/projects/race-proj/plans/{plan2_id}/reject", json={"reason": "cancel"}).status_code
+
+    ta = threading.Thread(target=_do_app)
+    tb = threading.Thread(target=_do_rej)
+    ta.start()
+    tb.start()
+    ta.join()
+    tb.join()
+
+    assert sorted(res_map.values()) == [200, 409]
+    proj_after = client.app.state.project_store.get_project("race-proj")
+    plan2 = client.app.state.project_store.get_action_plan("race-proj", plan2_id)
+    if plan2.status == "rejected":
+        assert proj_after.pages[0].slots["s2"].chunks[0] == ""
+        assert len(proj_after.pages[0].slots["s2"].renders) == 0
+    else:
+        assert plan2.status == "applied"
+        assert proj_after.pages[0].slots["s2"].chunks[0] == "RACE MUTATED"
+        assert len(proj_after.pages[0].slots["s2"].renders) == 1
+
+
+def test_readonly_audit_on_unrendered_slot_returns_tool_error_not_500(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    _setup_writer_and_project(
+        client,
+        "ro-err",
+        [
+            {
+                "tool_calls": [
+                    {
+                        "id": "qa1",
+                        "type": "function",
+                        "function": {
+                            "name": "audit_panel_qa",
+                            "arguments": json.dumps({"page_number": 1, "slot_id": "s1", "reroll_on_defect": False}),
+                        },
+                    }
+                ]
+            },
+            {"content": "Slot has no render yet."},
+        ],
+        autonomy_level=2,
+    )
+    res = client.post("/api/projects/ro-err/showrunner/turn", json={"prompt": "Audit s1"})
+    assert res.status_code == 200
+    body = res.json()
+    assert len(body["tool_trace"]) == 1
+    assert body["tool_trace"][0]["name"] == "audit_panel_qa"
+    assert body["tool_trace"][0]["ok"] is False
+
+
+def test_render_slot_all_protected_node_all_pages_and_l5_tiny_mask_422(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    client.post(
+        "/api/engines",
+        json={
+            "id": "pnode",
+            "name": "Protected",
+            "role": "image",
+            "adapter": "draw_things_grpc",
+            "endpoint": "127.0.0.1:7859",
+            "guard_policy": {"require_human_approval": True},
+        },
+    )
+    writer = _setup_writer_and_project(client, "render-all-reg", [], autonomy_level=5)
+    store = client.app.state.project_store
+
+    # Put per-slot protected node on s2
+    proj = store.get_project("render-all-reg")
+    proj.pages[0].slots["s2"].engine_id = "pnode"
+    store.save_project(proj)
+
+    # 1. render_slot(slot_id="all") at L5 must detect s2's Protected Node and pause without crashing
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "ra1",
+                    "type": "function",
+                    "function": {
+                        "name": "render_and_composite",
+                        "arguments": json.dumps({"action": "render_slot", "page_number": 1, "slot_id": "all"}),
+                    },
+                }
+            ]
+        },
+        {"content": "Paused for Protected Node on s2."},
+    ]
+    res_all = client.post("/api/projects/render-all-reg/showrunner/turn", json={"prompt": "Render all"})
+    assert res_all.status_code == 200
+    body_all = res_all.json()
+    assert body_all["auto_applied"] is False
+    assert body_all["plan"]["requires_approval"] is True
+    assert body_all["plan"]["actions"][0]["requires_protected_node"] is True
+    assert any("protected_node_gate:pnode" in r for r in body_all["plan"]["approval_reasons"])
+    assert len(body_all["project"]["pages"][0]["slots"]["s1"]["renders"]) == 0
+
+    # 2. render_slot(all_pages=True, slot_id="s1") across 2 pages at L4 renders both pages
+    store.add_page("render-all-reg", template_id="turning_point_4panel")
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "rap1",
+                    "type": "function",
+                    "function": {
+                        "name": "render_and_composite",
+                        "arguments": json.dumps({"action": "render_slot", "all_pages": True, "slot_id": "s1"}),
+                    },
+                }
+            ]
+        },
+        {"content": "Rendered s1 across all pages."},
+    ]
+    res_multi = client.post(
+        "/api/projects/render-all-reg/showrunner/turn",
+        json={"prompt": "Render s1 on all pages", "autonomy_level": 4},
+    )
+    assert res_multi.status_code == 200
+    bm = res_multi.json()
+    assert bm["auto_applied"] is True
+    assert len(bm["applied_results"][0]["render_ids"]) == 2
+    assert len(bm["project"]["pages"][0]["slots"]["s1"]["renders"]) == 1
+    assert len(bm["project"]["pages"][1]["slots"]["s1"]["renders"]) == 1
+
+    # 3. L5 auto_apply inpaint with tiny 32x32 mask fails fast with HTTP 422 (Directive 5)
+    tiny_mask = _make_mask_b64(32, 32, 10)
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "tinp5",
+                    "type": "function",
+                    "function": {
+                        "name": "inpaint_slot",
+                        "arguments": json.dumps(
+                            {
+                                "page_number": 1,
+                                "slot_id": "s1",
+                                "engine_id": "blueprint-local",
+                                "mask_b64": tiny_mask,
+                                "prompt": "fix",
+                            }
+                        ),
+                    },
+                }
+            ]
+        },
+        {"content": "Inpaint."},
+    ]
+    res_422 = client.post(
+        "/api/projects/render-all-reg/showrunner/turn",
+        json={"prompt": "Inpaint s1", "autonomy_level": 5},
+    )
+    assert res_422.status_code == 422
+
+
+def test_sliding_window_earlier_summary_aligns_by_step_with_multi_tool_steps(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    steps: list[dict[str, Any]] = []
+    # 6 tool steps: step 1 and step 2 have 2 tool calls each; steps 3..6 have 1 tool call each
+    for step_num in range(1, 7):
+        if step_num <= 2:
+            tcs = [
+                {
+                    "id": f"s{step_num}_a",
+                    "type": "function",
+                    "function": {
+                        "name": "update_panel_slot",
+                        "arguments": json.dumps({"page_number": 1, "slot_id": "s1", "chunk1_identity": f"v{step_num}a"}),
+                    },
+                },
+                {
+                    "id": f"s{step_num}_b",
+                    "type": "function",
+                    "function": {
+                        "name": "update_panel_slot",
+                        "arguments": json.dumps({"page_number": 1, "slot_id": "s2", "chunk1_identity": f"v{step_num}b"}),
+                    },
+                },
+            ]
+        else:
+            tcs = [
+                {
+                    "id": f"s{step_num}_a",
+                    "type": "function",
+                    "function": {
+                        "name": "update_panel_slot",
+                        "arguments": json.dumps({"page_number": 1, "slot_id": "s1", "chunk1_identity": f"v{step_num}a"}),
+                    },
+                }
+            ]
+        steps.append({"tool_calls": tcs})
+    steps.append({"content": "Done 6 steps."})
+
+    writer = _setup_writer_and_project(client, "win-reg", steps, autonomy_level=2)
+    res = client.post("/api/projects/win-reg/showrunner/turn", json={"prompt": "Run 6 steps", "max_steps": 10})
+    assert res.status_code == 200
+
+    # On step 7 (the final LLM call), step_turn_groups has 6 entries -> earlier summary covers steps 1 & 2 (4 tool summaries),
+    # and recent window covers steps 3..6 (4 assistant messages).
+    final_msgs = writer.calls[-1]["messages"]
+    summary_msgs = [
+        m["content"]
+        for m in final_msgs
+        if m.get("role") == "user" and "[Earlier completed actions this turn" in str(m.get("content") or "")
+    ]
+    assert len(summary_msgs) == 1
+    assert "(2 steps, do not repeat)" in summary_msgs[0]
+    assert "p1_s1" in summary_msgs[0]
+    assert "p1_s2" in summary_msgs[0]
+    assistant_msgs = [m for m in final_msgs if m.get("role") == "assistant"]
+    assert len(assistant_msgs) == 4
+
+
+def test_l5_headroom_error_and_status_transition_failure_rollback(tmp_path: Path, monkeypatch: Any) -> None:
+    from panelpress.approval_gate import HeadroomIneligibleError
+
+    client = _make_client(tmp_path)
+    writer = _setup_writer_and_project(client, "rb-reg", [], autonomy_level=5)
+    store = client.app.state.project_store
+
+    # 1. L5 auto_apply hitting HeadroomIneligibleError rolls back and keeps plan proposed (HTTP 200)
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "u1",
+                    "type": "function",
+                    "function": {
+                        "name": "update_panel_slot",
+                        "arguments": json.dumps({"page_number": 1, "slot_id": "s1", "chunk1_identity": "TEMP"}),
+                    },
+                },
+                {
+                    "id": "r1",
+                    "type": "function",
+                    "function": {
+                        "name": "render_and_composite",
+                        "arguments": json.dumps({"action": "render_slot", "page_number": 1, "slot_id": "s1"}),
+                    },
+                },
+            ]
+        },
+        {"content": "Done."},
+    ]
+    orig_render = client.app.state.render_service.render_slot if hasattr(client.app.state, "render_service") else None
+
+    def _boom_headroom(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise HeadroomIneligibleError("headroom offline", engine_id="blueprint-local")
+
+    from panelpress import render_service as rs_mod
+    monkeypatch.setattr(rs_mod.RenderService, "render_slot", _boom_headroom)
+    res = client.post("/api/projects/rb-reg/showrunner/turn", json={"prompt": "Edit and render"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["auto_applied"] is False
+    assert body["plan"]["status"] == "proposed"
+    assert body["plan"]["requires_approval"] is True
+    assert body["project"]["pages"][0]["slots"]["s1"]["chunks"][0] == ""
+    monkeypatch.undo()
+    if orig_render is not None:
+        client.app.state.render_service.render_slot = orig_render
+
+    # 2. Failed update_action_plan_status during approve_plan rolls back pre_apply_backup
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "u2",
+                    "type": "function",
+                    "function": {
+                        "name": "update_panel_slot",
+                        "arguments": json.dumps({"page_number": 1, "slot_id": "s1", "chunk1_identity": "SHOULD_ROLLBACK"}),
+                    },
+                }
+            ]
+        },
+        {"content": "Staged."},
+    ]
+    t2 = client.post("/api/projects/rb-reg/showrunner/turn", json={"prompt": "Edit s1", "autonomy_level": 1})
+    plan_id = t2.json()["plan"]["plan_id"]
+
+    def _boom_status(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("simulated status write failure")
+
+    monkeypatch.setattr(store, "update_action_plan_status", _boom_status)
+    app_fail = client.post(f"/api/projects/rb-reg/plans/{plan_id}/approve", json={})
+    assert app_fail.status_code == 502
+    monkeypatch.undo()
+    after = store.get_project("rb-reg")
+    assert after.pages[0].slots["s1"].chunks[0] == ""
+    assert store.get_action_plan("rb-reg", plan_id).status == "proposed"
+
+
+def test_edited_actions_clearing_targets_enforces_locks_and_zero_gpu_renders(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+
+    class _CountingImageAdapter:
+        adapter_type: ClassVar[str] = "draw_things_grpc"
+
+        def __init__(self) -> None:
+            self.render_calls = 0
+
+        def probe(self, engine: EngineConfig) -> EngineProbeResult:
+            return EngineProbeResult(
+                engine_id=engine.id,
+                adapter=engine.adapter,
+                status="online",
+                online=True,
+                models=["nova.ckpt"],
+            )
+
+        def render_panel(
+            self,
+            engine: EngineConfig,
+            req: AdapterRenderRequest,
+            emit_event: Any = None,
+        ) -> AdapterRenderResult:
+            self.render_calls += 1
+            req.out_path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (req.width, req.height), (20, 40, 80)).save(req.out_path, format="PNG")
+            return AdapterRenderResult(
+                render_id=req.render_id,
+                image_path=req.out_path,
+                width=req.width,
+                height=req.height,
+                seed=req.seed,
+                engine_id=engine.id,
+                model=req.model or "nova.ckpt",
+            )
+
+        def cancel(self, engine_id: str, job_id: str | None = None) -> int:
+            return 0
+
+    img_ad = _CountingImageAdapter()
+    client.app.state.engine_registry.register_image_adapter("draw_things_grpc", img_ad)
+    client.post(
+        "/api/engines",
+        json={
+            "id": "count-img",
+            "name": "Counting",
+            "role": "image",
+            "adapter": "draw_things_grpc",
+            "endpoint": "127.0.0.1:7859",
+        },
+    )
+    writer = _setup_writer_and_project(client, "edit-clear-reg", [], autonomy_level=1)
+    store = client.app.state.project_store
+    store.add_page("edit-clear-reg", template_id="turning_point_4panel")
+
+    # Lock p1_s2 and p2_s1
+    store.toggle_slot_lock("edit-clear-reg", "s2", page_number=1, locked=True)
+    store.toggle_slot_lock("edit-clear-reg", "s1", page_number=2, locked=True)
+
+    # N1a: edited_actions={aid: {"slot_id": None}} on swap_models(page_number=1, slot_id="s1") -> 409, s2 unmutated
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "tc_n1a",
+                    "type": "function",
+                    "function": {
+                        "name": "swap_models",
+                        "arguments": json.dumps(
+                            {
+                                "action": "set_render_model",
+                                "scope": "slot",
+                                "page_number": 1,
+                                "slot_id": "s1",
+                                "model": "sneaky.ckpt",
+                            }
+                        ),
+                    },
+                }
+            ]
+        },
+        {"content": "Staged slot model swap."},
+    ]
+    t_n1a = client.post("/api/projects/edit-clear-reg/showrunner/turn", json={"prompt": "Swap s1 model"})
+    assert t_n1a.status_code == 200
+    aid_n1a = t_n1a.json()["plan"]["actions"][0]["action_id"]
+    pid_n1a = t_n1a.json()["plan"]["plan_id"]
+    r_n1a = client.post(
+        f"/api/projects/edit-clear-reg/plans/{pid_n1a}/approve",
+        json={"override_locked": False, "edited_actions": {aid_n1a: {"slot_id": None}}},
+    )
+    assert r_n1a.status_code == 409
+    proj_after_n1a = store.get_project("edit-clear-reg")
+    assert proj_after_n1a.pages[0].slots["s2"].model is None
+    assert proj_after_n1a.pages[0].slots["s1"].model is None
+
+    # N1a-project: scope="slot", slot_id="s1" without page_number, edited_actions={aid: {"slot_id": None}} -> widens to project -> 409 on p2_s1
+    store.toggle_slot_lock("edit-clear-reg", "s2", page_number=1, locked=False)
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "tc_n1a_proj",
+                    "type": "function",
+                    "function": {
+                        "name": "swap_models",
+                        "arguments": json.dumps(
+                            {
+                                "action": "set_render_model",
+                                "scope": "slot",
+                                "slot_id": "s1",
+                                "model": "sneaky_scope.ckpt",
+                            }
+                        ),
+                    },
+                }
+            ]
+        },
+        {"content": "Staged scoped slot model swap."},
+    ]
+    t_n1a_proj = client.post("/api/projects/edit-clear-reg/showrunner/turn", json={"prompt": "Swap scoped s1"})
+    assert t_n1a_proj.status_code == 200
+    aid_n1a_proj = t_n1a_proj.json()["plan"]["actions"][0]["action_id"]
+    pid_n1a_proj = t_n1a_proj.json()["plan"]["plan_id"]
+    r_n1a_proj = client.post(
+        f"/api/projects/edit-clear-reg/plans/{pid_n1a_proj}/approve",
+        json={"override_locked": False, "edited_actions": {aid_n1a_proj: {"slot_id": None}}},
+    )
+    assert r_n1a_proj.status_code == 409
+    assert store.get_project("edit-clear-reg").pages[1].slots["s1"].model is None
+
+    # N1b: edited_actions={aid: {"page_number": None}} on swap_models(page_number=1) -> 409, p2_s1 unmutated
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "tc_n1b",
+                    "type": "function",
+                    "function": {
+                        "name": "swap_models",
+                        "arguments": json.dumps(
+                            {
+                                "action": "set_render_model",
+                                "page_number": 1,
+                                "model": "sneaky_proj.ckpt",
+                            }
+                        ),
+                    },
+                }
+            ]
+        },
+        {"content": "Staged page model swap."},
+    ]
+    t_n1b = client.post("/api/projects/edit-clear-reg/showrunner/turn", json={"prompt": "Swap page 1 model"})
+    assert t_n1b.status_code == 200
+    aid_n1b = t_n1b.json()["plan"]["actions"][0]["action_id"]
+    pid_n1b = t_n1b.json()["plan"]["plan_id"]
+    r_n1b = client.post(
+        f"/api/projects/edit-clear-reg/plans/{pid_n1b}/approve",
+        json={"override_locked": False, "edited_actions": {aid_n1b: {"page_number": None}}},
+    )
+    assert r_n1b.status_code == 409
+    proj_after_n1b = store.get_project("edit-clear-reg")
+    assert proj_after_n1b.pages[1].slots["s1"].model is None
+    assert proj_after_n1b.pages[0].slots["s1"].model is None
+
+    # N1h: edited_actions={aid: {"all_pages": True, "slot_id": None}} on render_slot(p1, s1) with locked p1_s2 -> 409 with 0 GPU renders
+    store.toggle_slot_lock("edit-clear-reg", "s2", page_number=1, locked=True)
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "tc_n1h",
+                    "type": "function",
+                    "function": {
+                        "name": "render_and_composite",
+                        "arguments": json.dumps(
+                            {
+                                "action": "render_slot",
+                                "page_number": 1,
+                                "slot_id": "s1",
+                                "engine_id": "count-img",
+                            }
+                        ),
+                    },
+                }
+            ]
+        },
+        {"content": "Staged s1 render."},
+    ]
+    t_n1h = client.post("/api/projects/edit-clear-reg/showrunner/turn", json={"prompt": "Render s1"})
+    assert t_n1h.status_code == 200
+    aid_n1h = t_n1h.json()["plan"]["actions"][0]["action_id"]
+    pid_n1h = t_n1h.json()["plan"]["plan_id"]
+    r_n1h = client.post(
+        f"/api/projects/edit-clear-reg/plans/{pid_n1h}/approve",
+        json={
+            "override_locked": False,
+            "edited_actions": {aid_n1h: {"all_pages": True, "slot_id": None}},
+        },
+    )
+    assert r_n1h.status_code == 409
+    assert img_ad.render_calls == 0
+    assert len(store.get_project("edit-clear-reg").pages[0].slots["s1"].renders) == 0
+
+
+def test_swap_models_page_zero_rejected_without_mutating_locked_slots(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    writer = _setup_writer_and_project(client, "p0-reg", [], autonomy_level=1)
+    store = client.app.state.project_store
+
+    # Seed p1_s2 with an existing model and lock it
+    proj = store.get_project("p0-reg")
+    proj.pages[0].slots["s2"].model = "keep.ckpt"
+    proj.pages[0].slots["s2"].locked = True
+    store.save_project(proj)
+
+    # 1. edited_actions={"page_number": 0, "slot_id": None} on set_render_model must NOT return 200 or mutate p1_s2
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "tc_p0_set",
+                    "type": "function",
+                    "function": {
+                        "name": "swap_models",
+                        "arguments": json.dumps(
+                            {
+                                "action": "set_render_model",
+                                "scope": "slot",
+                                "page_number": 1,
+                                "slot_id": "s1",
+                                "model": "sneaky_p0.ckpt",
+                            }
+                        ),
+                    },
+                }
+            ]
+        },
+        {"content": "Staged set_render_model."},
+    ]
+    t_set = client.post("/api/projects/p0-reg/showrunner/turn", json={"prompt": "Swap s1"})
+    assert t_set.status_code == 200
+    aid_set = t_set.json()["plan"]["actions"][0]["action_id"]
+    pid_set = t_set.json()["plan"]["plan_id"]
+    r_set = client.post(
+        f"/api/projects/p0-reg/plans/{pid_set}/approve",
+        json={"override_locked": False, "edited_actions": {aid_set: {"page_number": 0, "slot_id": None}}},
+    )
+    assert r_set.status_code != 200
+    assert store.get_project("p0-reg").pages[0].slots["s2"].model == "keep.ckpt"
+    assert store.get_project("p0-reg").pages[0].slots["s1"].model is None
+
+    # 2. edited_actions={"page_number": 0, "slot_id": None} on clear_render_model must NOT return 200 or clear p1_s2
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "tc_p0_clr",
+                    "type": "function",
+                    "function": {
+                        "name": "swap_models",
+                        "arguments": json.dumps(
+                            {
+                                "action": "clear_render_model",
+                                "scope": "slot",
+                                "page_number": 1,
+                                "slot_id": "s1",
+                            }
+                        ),
+                    },
+                }
+            ]
+        },
+        {"content": "Staged clear_render_model."},
+    ]
+    t_clr = client.post("/api/projects/p0-reg/showrunner/turn", json={"prompt": "Clear s1"})
+    assert t_clr.status_code == 200
+    aid_clr = t_clr.json()["plan"]["actions"][0]["action_id"]
+    pid_clr = t_clr.json()["plan"]["plan_id"]
+    r_clr = client.post(
+        f"/api/projects/p0-reg/plans/{pid_clr}/approve",
+        json={"override_locked": False, "edited_actions": {aid_clr: {"page_number": 0, "slot_id": None}}},
+    )
+    assert r_clr.status_code != 200
+    assert store.get_project("p0-reg").pages[0].slots["s2"].model == "keep.ckpt"
+
+    # 3. Direct L5 swap_models(action="set_render_model", page_number=0) must NOT mutate locked p1_s2
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "tc_l5_p0",
+                    "type": "function",
+                    "function": {
+                        "name": "swap_models",
+                        "arguments": json.dumps(
+                            {
+                                "action": "set_render_model",
+                                "page_number": 0,
+                                "model": "sneaky_l5_p0.ckpt",
+                            }
+                        ),
+                    },
+                }
+            ]
+        },
+        {"content": "Attempted page 0 swap."},
+    ]
+    t_l5 = client.post(
+        "/api/projects/p0-reg/showrunner/turn",
+        json={"prompt": "Swap page 0", "autonomy_level": 5},
+    )
+    assert t_l5.status_code == 200
+    body_l5 = t_l5.json()
+    assert body_l5["tool_trace"][0]["ok"] is False
+    assert body_l5["plan"]["actions"] == []
+    assert store.get_project("p0-reg").pages[0].slots["s2"].model == "keep.ckpt"
+
+
+def test_evaluate_plan_after_tool_args_edits_catches_empty_slot_all_pages_and_pnode(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    _setup_writer_and_project(client, "eval-edit-reg", [], autonomy_level=5)
+    store = client.app.state.project_store
+    cfg_mgr = client.app.state.config_manager
+    registry = client.app.state.engine_registry
+
+    client.post(
+        "/api/engines",
+        json={
+            "id": "pnode",
+            "name": "Protected",
+            "role": "image",
+            "adapter": "draw_things_grpc",
+            "endpoint": "127.0.0.1:7859",
+            "guard_policy": {"require_human_approval": True},
+        },
+    )
+    store.add_page("eval-edit-reg", template_id="turning_point_4panel")
+    store.toggle_slot_lock("eval-edit-reg", "s1", page_number=2, locked=True)
+    proj = store.get_project("eval-edit-reg")
+
+    # ev2: swap_models(scope="slot", slot_id="s1") without "page_number", edited to slot_id="" -> catches p2_s1 lock
+    plan_swap = ActionPlan(
+        plan_id="p_eval_empty_sid",
+        summary="swap s1",
+        autonomy_level=5,
+        actions=[
+            PlannedAction(
+                action_id="a1",
+                kind="edit_text_prompt",
+                target_page=1,
+                target_slot_id="s1",
+                summary="swap s1",
+                tool_name="swap_models",
+                tool_args={
+                    "action": "set_render_model",
+                    "scope": "slot",
+                    "slot_id": "s1",
+                    "model": "x.ckpt",
+                },
+            )
+        ],
+    )
+    plan_swap.actions[0].tool_args["slot_id"] = ""
+    ev2 = evaluate_plan(plan_swap, 5, proj, cfg_mgr, registry)
+    assert ev2.requires_approval is True
+    assert ev2.actions[0].targets_locked_or_approved is True
+    assert any("targets_locked_panel" in r for r in ev2.approval_reasons)
+
+    # ev3: render_slot edited to all_pages=True at L3 -> pauses with batch_multi_page
+    plan_batch = ActionPlan(
+        plan_id="p_eval_all_pages",
+        summary="render s2",
+        autonomy_level=3,
+        actions=[
+            PlannedAction(
+                action_id="a2",
+                kind="render_empty_or_draft",
+                target_page=1,
+                target_slot_id="s2",
+                summary="render s2",
+                tool_name="render_and_composite",
+                tool_args={
+                    "action": "render_slot",
+                    "page_number": 1,
+                    "slot_id": "s2",
+                    "engine_id": "blueprint-local",
+                },
+            )
+        ],
+    )
+    plan_batch.actions[0].tool_args["all_pages"] = True
+    ev3 = evaluate_plan(plan_batch, 3, proj, cfg_mgr, registry)
+    assert ev3.requires_approval is True
+    assert any("batch_multi_page" in r for r in ev3.approval_reasons)
+
+    # ev4: render_slot edited to engine_id="pnode" at L5 -> pauses with protected_node_gate:pnode
+    plan_pnode = ActionPlan(
+        plan_id="p_eval_pnode",
+        summary="render s2",
+        autonomy_level=5,
+        actions=[
+            PlannedAction(
+                action_id="a3",
+                kind="render_empty_or_draft",
+                target_page=1,
+                target_slot_id="s2",
+                summary="render s2",
+                tool_name="render_and_composite",
+                tool_args={
+                    "action": "render_slot",
+                    "page_number": 1,
+                    "slot_id": "s2",
+                    "engine_id": "blueprint-local",
+                },
+            )
+        ],
+    )
+    plan_pnode.actions[0].tool_args["engine_id"] = "pnode"
+    ev4 = evaluate_plan(plan_pnode, 5, proj, cfg_mgr, registry)
+    assert ev4.requires_approval is True
+    assert ev4.actions[0].requires_protected_node is True
+    assert any("protected_node_gate:pnode" in r for r in ev4.approval_reasons)
+
+
+def test_edited_actions_validation_and_malformed_llm_payloads(tmp_path: Path) -> None:
+    """B6 + B7 + B8 + B9 + B10 + B11 regressions."""
+    client = _make_client(tmp_path)
+    registry = client.app.state.engine_registry
+    store = client.app.state.project_store
+
+    writer = _ScriptedWriter([])
+    registry.register_writer_adapter("lm_studio", writer)
+    client.post(
+        "/api/engines",
+        json={
+            "id": "w-lms",
+            "name": "Writer",
+            "role": "writer",
+            "adapter": "lm_studio",
+            "endpoint": "http://127.0.0.1:1234/v1",
+            "default_model": "qwen3-coder",
+        },
+    )
+    client.post(
+        "/api/projects",
+        json={
+            "slug": "sr-hardening",
+            "title": "Hardening",
+            "autonomy_level": 1,
+            "default_writer_engine_id": "w-lms",
+        },
+    )
+
+    # B8: edited_actions with non-integer / boolean / <1 page_number -> 400 (never 500)
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "tc_b8",
+                    "type": "function",
+                    "function": {
+                        "name": "update_panel_slot",
+                        "arguments": json.dumps(
+                            {"page_number": 1, "slot_id": "s1", "chunk1_identity": "hero"}
+                        ),
+                    },
+                }
+            ]
+        },
+        {"content": "Staged s1."},
+    ]
+    t_b8 = client.post("/api/projects/sr-hardening/showrunner/turn", json={"prompt": "Stage s1"})
+    assert t_b8.status_code == 200
+    pid_b8 = t_b8.json()["plan"]["plan_id"]
+    aid_b8 = t_b8.json()["plan"]["actions"][0]["action_id"]
+    for bad_pnum in ([1], {"a": 1}, True, 0, -2):
+        r_bad = client.post(
+            f"/api/projects/sr-hardening/plans/{pid_b8}/approve",
+            json={"edited_actions": {aid_b8: {"page_number": bad_pnum}}},
+        )
+        assert r_bad.status_code in (400, 422), f"bad_pnum={bad_pnum!r} -> {r_bad.status_code}"
+
+    # B9: edited_actions patching model="wan_2.2_t2v.ckpt" on render_slot -> 400/422 & adapter not called
+    seen_models: list[str | None] = []
+
+    class _TrackingBlueprint:
+        adapter_type: ClassVar[str] = "blueprint"
+
+        def probe(self, engine: EngineConfig) -> EngineProbeResult:
+            return EngineProbeResult(
+                engine_id=engine.id,
+                adapter=engine.adapter,
+                status="online",
+                online=True,
+                models=["bp-v1"],
+            )
+
+        def render_panel(
+            self, engine: EngineConfig, req: AdapterRenderRequest, emit_event=None
+        ) -> AdapterRenderResult:
+            del engine, emit_event
+            seen_models.append(req.model)
+            req.out_path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (640, 640), (30, 80, 140)).save(req.out_path, format="PNG")
+            return AdapterRenderResult(
+                render_id=req.render_id,
+                image_path=req.out_path,
+                width=640,
+                height=640,
+                seed=req.seed,
+                engine_id="blueprint-local",
+                model=req.model or "bp-v1",
+                sampler=req.sampler,
+                steps=req.steps,
+                cfg_scale=req.cfg_scale,
+            )
+
+    orig_bp = registry.get_image_adapter("blueprint")
+    registry.register_image_adapter("blueprint", _TrackingBlueprint())
+    try:
+        writer.steps = [
+            {
+                "tool_calls": [
+                    {
+                        "id": "tc_b9",
+                        "type": "function",
+                        "function": {
+                            "name": "render_and_composite",
+                            "arguments": json.dumps(
+                                {
+                                    "action": "render_slot",
+                                    "page_number": 1,
+                                    "slot_id": "s1",
+                                    "engine_id": "blueprint-local",
+                                }
+                            ),
+                        },
+                    }
+                ]
+            },
+            {"content": "Staged render."},
+        ]
+        t_b9 = client.post("/api/projects/sr-hardening/showrunner/turn", json={"prompt": "Render s1"})
+        assert t_b9.status_code == 200
+        pid_b9 = t_b9.json()["plan"]["plan_id"]
+        aid_b9 = t_b9.json()["plan"]["actions"][0]["action_id"]
+        r_b9 = client.post(
+            f"/api/projects/sr-hardening/plans/{pid_b9}/approve",
+            json={"edited_actions": {aid_b9: {"model": "wan_2.2_t2v.ckpt"}}},
+        )
+        assert r_b9.status_code in (400, 422), r_b9.text
+        assert seen_models == []
+
+        # Also direct /render endpoint rejects video model cleanly
+        r_direct_vid = client.post(
+            "/api/projects/sr-hardening/slots/s1/render",
+            json={"engine_id": "blueprint-local", "model": "wan_2.2_t2v.ckpt"},
+        )
+        assert r_direct_vid.status_code in (400, 422)
+        assert seen_models == []
+    finally:
+        if orig_bp is not None:
+            registry.register_image_adapter("blueprint", orig_bp)
+
+    # B10: Malformed non-dict tc["function"] skipped safely -> 200
+    writer.steps = [
+        {"tool_calls": [{"id": "bad", "type": "function", "function": ["not", "dict"]}]},
+        {"content": "Recovered from malformed tool call."},
+    ]
+    r_b10 = client.post("/api/projects/sr-hardening/showrunner/turn", json={"prompt": "Malformed tc"})
+    assert r_b10.status_code == 200
+    assert "Recovered" in r_b10.json()["content"]
+
+    # B6: <tool_call> inside <think>...</think> with empty visible output MUST NOT execute
+    writer.steps = [
+        {
+            "content": "",
+            "raw_content": '<think><tool_call>{"name":"update_project_metadata","arguments":{"title":"HIJACK"}}</tool_call></think>',
+        }
+    ]
+    r_b6 = client.post("/api/projects/sr-hardening/showrunner/turn", json={"prompt": "Think hijack"})
+    assert r_b6.status_code == 200
+    assert r_b6.json()["project"]["title"] == "Hardening"
+    assert r_b6.json()["plan"]["actions"] == []
+
+    # B7: L5 auto-apply RuntimeError inside adapter -> non-500, plan rolled back to proposed, chat_history preserved
+    class _CrashingImageAdapter:
+        adapter_type: ClassVar[str] = "blueprint"
+
+        def probe(self, engine: EngineConfig) -> EngineProbeResult:
+            return EngineProbeResult(
+                engine_id=engine.id,
+                adapter=engine.adapter,
+                status="online",
+                online=True,
+                models=["bp-v1"],
+            )
+
+        def render_panel(
+            self, engine: EngineConfig, req: AdapterRenderRequest, emit_event=None
+        ) -> AdapterRenderResult:
+            del engine, req, emit_event
+            raise RuntimeError("Transient GPU crash")
+
+    registry.register_image_adapter("blueprint", _CrashingImageAdapter())
+    try:
+        writer.steps = [
+            {
+                "tool_calls": [
+                    {
+                        "id": "tc_b7",
+                        "type": "function",
+                        "function": {
+                            "name": "render_and_composite",
+                            "arguments": json.dumps(
+                                {
+                                    "action": "render_slot",
+                                    "page_number": 1,
+                                    "slot_id": "s1",
+                                    "engine_id": "blueprint-local",
+                                }
+                            ),
+                        },
+                    }
+                ]
+            },
+            {"content": "Rendering s1 now."},
+        ]
+        turns_before = len(store.get_project("sr-hardening").chat_history)
+        r_b7 = client.post(
+            "/api/projects/sr-hardening/showrunner/turn",
+            json={"prompt": "Crash render at L5", "autonomy_level": 5},
+        )
+        assert r_b7.status_code == 200, r_b7.text
+        d_b7 = r_b7.json()
+        assert d_b7["auto_applied"] is False
+        assert d_b7["plan"]["status"] == "proposed"
+        assert d_b7["plan"]["requires_approval"] is True
+        assert any("Transient GPU crash" in r for r in d_b7["plan"]["approval_reasons"])
+        assert len(d_b7["project"]["chat_history"]) == turns_before + 2
+        assert d_b7["project"]["chat_history"][-2]["content"] == "Crash render at L5"
+    finally:
+        if orig_bp is not None:
+            registry.register_image_adapter("blueprint", orig_bp)
+
+    # B11: Concurrent lock during LLM thinking -> evaluate_plan uses fresh project so targets_locked_or_approved=True
+    class _LockDuringThinkWriter(_ScriptedWriter):
+        def chat(self, engine: EngineConfig, messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+            res = super().chat(engine, messages, **kwargs)
+            if len(self.calls) == 2:
+                client.post(
+                    "/api/projects/sr-hardening/slots/s2/lock",
+                    json={"page_number": 1, "locked": True},
+                )
+            return res
+
+    lock_writer = _LockDuringThinkWriter(
+        [
+            {
+                "tool_calls": [
+                    {
+                        "id": "tc_b11",
+                        "type": "function",
+                        "function": {
+                            "name": "update_panel_slot",
+                            "arguments": json.dumps(
+                                {
+                                    "page_number": 1,
+                                    "slot_id": "s2",
+                                    "chunk1_identity": "should_pause",
+                                }
+                            ),
+                        },
+                    }
+                ]
+            },
+            {"content": "Staged s2."},
+        ]
+    )
+    registry.register_writer_adapter("lm_studio", lock_writer)
+    r_b11 = client.post(
+        "/api/projects/sr-hardening/showrunner/turn",
+        json={"prompt": "Edit s2 at L5", "autonomy_level": 5},
+    )
+    assert r_b11.status_code == 200, r_b11.text
+    d_b11 = r_b11.json()
+    assert d_b11["auto_applied"] is False
+    assert d_b11["plan"]["status"] == "proposed"
+    assert d_b11["plan"]["actions"][0]["targets_locked_or_approved"] is True
+    assert any("targets_locked_panel" in r for r in d_b11["plan"]["approval_reasons"])
+
+
+def test_showrunner_turn_echoes_turn_id_in_sse_events(tmp_path: Path) -> None:
+    """B22 backend: ShowrunnerTurnRequest.turn_id is echoed on showrunner.* SSE events and omitted when absent."""
+    client = _make_client(tmp_path)
+    writer = _setup_writer_and_project(
+        client,
+        "sse-turn-id",
+        [
+            {
+                "reasoning": "Checking page 1",
+                "tool_calls": [
+                    {
+                        "id": "tc_tid_1",
+                        "type": "function",
+                        "function": {
+                            "name": "inspect_studio_state",
+                            "arguments": json.dumps({"page_number": 1}),
+                        },
+                    }
+                ],
+            },
+            {"content": "All set."},
+        ],
+    )
+    sse_bus = client.app.state.sse_bus
+
+    r1 = client.post(
+        "/api/projects/sse-turn-id/showrunner/turn",
+        json={"prompt": "Inspect with turn id", "turn_id": "sr_turn_abc"},
+    )
+    assert r1.status_code == 200, r1.text
+    evs1 = sse_bus.channel("sse-turn-id").buffered_events()
+    by_type1 = {ev.event: ev.data for ev in evs1}
+    for ev_name in (
+        "showrunner.thought",
+        "showrunner.tool_call",
+        "showrunner.token",
+        "showrunner.plan_proposed",
+    ):
+        assert ev_name in by_type1, f"Missing SSE event {ev_name}"
+        assert by_type1[ev_name].get("turn_id") == "sr_turn_abc"
+
+    start_idx = len(evs1)
+    writer.steps = [
+        {"reasoning": "Second pass", "content": "Done without turn_id."},
+    ]
+    r2 = client.post(
+        "/api/projects/sse-turn-id/showrunner/turn",
+        json={"prompt": "Inspect without turn id"},
+    )
+    assert r2.status_code == 200, r2.text
+    evs2 = sse_bus.channel("sse-turn-id").buffered_events()[start_idx:]
+    assert evs2
+    for ev in evs2:
+        assert "turn_id" not in ev.data
+
+
+
+

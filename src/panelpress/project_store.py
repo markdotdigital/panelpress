@@ -8,15 +8,19 @@ import os
 import re
 import tempfile
 import threading
+from collections.abc import Collection
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from panelpress.models import (
+    ActionPlan,
+    ActionPlanStatus,
     CoverMeta,
     Page,
     PagePatchRequest,
     PageSnapshot,
+    PlannedAction,
     ProjectPatchRequest,
     ProjectState,
     Slot,
@@ -42,6 +46,14 @@ class ProjectNotFoundError(FileNotFoundError):
 
 class ProjectExistsError(FileExistsError):
     """Raised when attempting to create a project whose slug already exists."""
+
+
+class ActionPlanNotFoundError(KeyError):
+    """Raised when an action plan_id does not exist on the project."""
+
+
+class ActionPlanStateError(RuntimeError):
+    """Raised when an ActionPlan transition is invalid for its current status."""
 
 
 def validate_slug(raw_slug: str) -> str:
@@ -552,6 +564,46 @@ class ProjectStore:
             self._cleanup_orphaned_page_composites(self.project_dir(clean_slug), saved)
             return saved
 
+    def _record_page_snapshot_unlocked(
+        self,
+        project: ProjectState,
+        page_number: int,
+        *,
+        reason: Literal[
+            "template_switch", "manual", "slot_batch_edit", "showrunner_apply"
+        ] = "showrunner_apply",
+    ) -> PageSnapshot:
+        if page_number < 1 or page_number > len(project.pages):
+            raise SlotNotFoundError(f"Page {page_number} not found")
+        page = project.pages[page_number - 1]
+        snap = PageSnapshot(
+            reason=reason,
+            template_id=page.template_id,
+            scene_header=page.scene_header,
+            cover_meta=copy.deepcopy(page.cover_meta),
+            slots=copy.deepcopy(page.slots),
+        )
+        page.snapshots = (page.snapshots + [snap])[-20:]
+        return snap
+
+    def record_page_snapshot(
+        self,
+        slug: str,
+        page_number: int,
+        *,
+        reason: Literal[
+            "template_switch", "manual", "slot_batch_edit", "showrunner_apply"
+        ] = "showrunner_apply",
+    ) -> tuple[PageSnapshot, ProjectState]:
+        clean_slug = validate_slug(slug)
+        with self.get_lock(clean_slug):
+            project = self._load_unlocked(clean_slug)
+            snap = self._record_page_snapshot_unlocked(
+                project, page_number, reason=reason
+            )
+            saved = self._save_unlocked(project)
+            return snap, saved
+
     def _apply_template_switch_unlocked(
         self,
         project: ProjectState,
@@ -565,14 +617,9 @@ class ProjectStore:
         page = project.pages[page_number - 1]
 
         # Record pre-mutation snapshot
-        snap = PageSnapshot(
-            reason="template_switch",
-            template_id=page.template_id,
-            scene_header=page.scene_header,
-            cover_meta=copy.deepcopy(page.cover_meta),
-            slots=copy.deepcopy(page.slots),
+        self._record_page_snapshot_unlocked(
+            project, page_number, reason="template_switch"
         )
-        page.snapshots = (page.snapshots + [snap])[-20:]
 
         used_ids = {
             slot.panel_id
@@ -772,3 +819,94 @@ class ProjectStore:
             updated_page = next(p for p in saved.pages if p.page_number == page.page_number)
             updated_slot = updated_page.slots[slot.slot_id]
             return updated_page, updated_slot, saved
+
+    # ------------------------------------------------------------------
+    # ActionPlan Persistence Helpers
+    # ------------------------------------------------------------------
+
+    def list_action_plans(self, slug: str) -> list[ActionPlan]:
+        clean_slug = validate_slug(slug)
+        with self.get_lock(clean_slug):
+            project = self._load_unlocked(clean_slug)
+            return list(project.action_plans)
+
+    def get_action_plan(self, slug: str, plan_id: str) -> ActionPlan:
+        clean_slug = validate_slug(slug)
+        with self.get_lock(clean_slug):
+            project = self._load_unlocked(clean_slug)
+            for plan in project.action_plans:
+                if plan.plan_id == plan_id:
+                    return plan
+            raise ActionPlanNotFoundError(f"ActionPlan {plan_id!r} not found")
+
+    def save_action_plan(
+        self, slug: str, plan: ActionPlan | dict[str, Any]
+    ) -> tuple[ActionPlan, ProjectState]:
+        clean_slug = validate_slug(slug)
+        validated = ActionPlan.model_validate(plan)
+        with self.get_lock(clean_slug):
+            project = self._load_unlocked(clean_slug)
+            replaced = False
+            next_plans: list[ActionPlan] = []
+            for existing in project.action_plans:
+                if existing.plan_id == validated.plan_id:
+                    next_plans.append(validated)
+                    replaced = True
+                else:
+                    next_plans.append(existing)
+            if not replaced:
+                next_plans.append(validated)
+            project.action_plans = next_plans[-40:]
+            saved = self._save_unlocked(project)
+            stored = next(
+                (p for p in saved.action_plans if p.plan_id == validated.plan_id),
+                validated,
+            )
+            return stored, saved
+
+    def update_action_plan_status(
+        self,
+        slug: str,
+        plan_id: str,
+        status: ActionPlanStatus,
+        *,
+        allowed_from: Collection[ActionPlanStatus] | None = None,
+        actions: list[PlannedAction] | None = None,
+        summary: str | None = None,
+        requires_approval: bool | None = None,
+        approval_reasons: list[str] | None = None,
+    ) -> tuple[ActionPlan, ProjectState]:
+        clean_slug = validate_slug(slug)
+        allowed_set = set(allowed_from) if allowed_from is not None else None
+        with self.get_lock(clean_slug):
+            project = self._load_unlocked(clean_slug)
+            target_idx = next(
+                (i for i, p in enumerate(project.action_plans) if p.plan_id == plan_id),
+                None,
+            )
+            if target_idx is None:
+                raise ActionPlanNotFoundError(f"ActionPlan {plan_id!r} not found")
+            current = project.action_plans[target_idx]
+            if allowed_set is not None and current.status not in allowed_set:
+                raise ActionPlanStateError(
+                    f"ActionPlan {plan_id!r} is in status {current.status!r}, "
+                    f"expected one of {sorted(allowed_set)}"
+                )
+            patch: dict[str, Any] = {"status": status}
+            if actions is not None:
+                patch["actions"] = actions
+            if summary is not None:
+                patch["summary"] = summary
+            if requires_approval is not None:
+                patch["requires_approval"] = requires_approval
+            if approval_reasons is not None:
+                patch["approval_reasons"] = approval_reasons
+            updated = current.model_copy(update=patch)
+            validated = ActionPlan.model_validate(updated.model_dump(mode="python"))
+            project.action_plans[target_idx] = validated
+            saved = self._save_unlocked(project)
+            stored = next(
+                (p for p in saved.action_plans if p.plan_id == validated.plan_id),
+                validated,
+            )
+            return stored, saved

@@ -101,6 +101,11 @@ export interface VlmQaReport {
   defects: string[];
   reroll_recommended: boolean;
   notes: string;
+  created_at?: string;
+}
+
+export function isQaPassed(qa: VlmQaReport | null | undefined): boolean {
+  return Boolean(qa && (qa.passed ?? qa.pass ?? false));
 }
 
 export interface DossierField {
@@ -222,17 +227,26 @@ export interface ChatTurn {
   created_at: string;
 }
 
+export type ActionKind =
+  | "edit_metadata"
+  | "edit_cast"
+  | "edit_text_prompt"
+  | "edit_layout"
+  | "render_empty_or_draft"
+  | "reroll_render"
+  | "batch_multi_page"
+  | "vlm_auto_reroll";
+
+export type ActionPlanStatus =
+  | "proposed"
+  | "approved"
+  | "applied"
+  | "rejected"
+  | "expired";
+
 export interface PlannedAction {
   action_id: string;
-  kind:
-    | "edit_metadata"
-    | "edit_cast"
-    | "edit_text_prompt"
-    | "edit_layout"
-    | "render_empty_or_draft"
-    | "reroll_render"
-    | "batch_multi_page"
-    | "vlm_auto_reroll";
+  kind: ActionKind;
   target_page: number | null;
   target_slot_id: string | null;
   targets_locked_or_approved: boolean;
@@ -250,7 +264,7 @@ export interface ActionPlan {
   actions: PlannedAction[];
   requires_approval: boolean;
   approval_reasons: string[];
-  status: "proposed" | "approved" | "applied" | "rejected" | "expired";
+  status: ActionPlanStatus;
   created_at: string;
 }
 
@@ -267,6 +281,7 @@ export interface ProjectState {
   cast: Record<string, CastMember>;
   pages: Page[];
   chat_history: ChatTurn[];
+  action_plans?: ActionPlan[];
   pdf_path: string | null;
   continuity_sheet_path: string | null;
   created_at: string;
@@ -435,6 +450,141 @@ export interface DirectorChatResponse {
   project: ProjectState;
 }
 
+export interface ShowrunnerTurnRequest {
+  prompt: string;
+  messages?: Array<{ role: string; content: string }>;
+  model?: string | null;
+  engine_id?: string | null;
+  autonomy_level?: AutonomyLevel;
+  active_page_number?: number | null;
+  active_slot_id?: string | null;
+  turn_id?: string | null;
+  max_steps?: number;
+}
+
+export interface ShowrunnerTurnResponse {
+  ok: boolean;
+  turn: ChatTurn;
+  plan: ActionPlan;
+  auto_applied: boolean;
+  mode: string;
+  model: string;
+  steps: number;
+  elapsed_sec: number;
+  content: string;
+  reasoning: string | null;
+  tool_trace: ToolTraceEntry[];
+  applied_results: Array<Record<string, unknown>>;
+  project: ProjectState;
+}
+
+export interface ActionPlanApproveRequest {
+  action_ids?: string[];
+  override_locked?: boolean;
+  edited_actions?: Record<string, Record<string, unknown>>;
+}
+
+export interface ActionPlanApproveResponse {
+  ok: boolean;
+  plan: ActionPlan;
+  results: Array<Record<string, unknown>>;
+  project: ProjectState;
+}
+
+export interface ActionPlanRejectRequest {
+  reason?: string;
+}
+
+export interface ActionPlanRejectResponse {
+  ok: boolean;
+  plan: ActionPlan;
+  project: ProjectState;
+}
+
+export interface SlotQaRequest {
+  page_number?: number;
+  use_vlm?: boolean;
+  vlm_model?: string | null;
+  engine_id?: string | null;
+  auto_reroll?: boolean;
+  max_rerolls?: number;
+  seed_bump?: number;
+  override_locked?: boolean;
+}
+
+export interface SlotQaResponse {
+  ok: boolean;
+  page_number: number;
+  slot_id: string;
+  render_id: string;
+  qa_report: VlmQaReport;
+  rerolled: boolean;
+  attempts: number;
+  reroll_history: Array<Record<string, unknown>>;
+  slot: Slot;
+  project: ProjectState;
+}
+
+export interface ApprovalRequiredPayload {
+  ok?: boolean;
+  status?: string;
+  approval_needed?: boolean;
+  approval_required?: boolean;
+  engine_id?: string;
+  panel_id?: string | null;
+  job_id?: string | null;
+  scope?: ApprovalScope;
+  error?: string;
+  reason?: string;
+  detail?: string | Record<string, unknown>;
+  headroom?: HeadroomEvaluation | null;
+  approval?: ApprovalState | null;
+  [k: string]: unknown;
+}
+
+export interface ShowrunnerThoughtEvent {
+  project_slug: string;
+  step: number;
+  thought: string;
+  reasoning?: string | null;
+  turn_id?: string | null;
+}
+
+export interface ShowrunnerTokenEvent {
+  project_slug: string;
+  step: number;
+  token: string;
+  turn_id?: string | null;
+}
+
+export interface ShowrunnerToolCallEvent {
+  project_slug?: string;
+  step: number;
+  tool_name: string;
+  arguments?: Record<string, unknown>;
+  ok: boolean;
+  summary: string;
+  kind?: string;
+  turn_id?: string | null;
+}
+
+export interface ShowrunnerPlanProposedEvent {
+  project_slug: string;
+  plan: ActionPlan;
+  auto_applied: boolean;
+  turn_id?: string | null;
+}
+
+export interface ShowrunnerStreamState {
+  active: boolean;
+  currentStep: number;
+  thoughts: Array<{ step: number; thought: string; reasoning?: string | null }>;
+  tokens: string;
+  toolCalls: ShowrunnerToolCallEvent[];
+  latestPlan: ActionPlan | null;
+  autoApplied: boolean;
+}
+
 export interface RenderProgressState {
   job_id: string;
   slot_id: string;
@@ -455,6 +605,15 @@ export interface ApprovalAlert {
     slotId: string;
     action: "render" | "inpaint";
     payload: Record<string, unknown>;
+  };
+  retryPlan?: {
+    planId: string;
+    payload: ActionPlanApproveRequest;
+  };
+  retryQa?: {
+    pageNumber: number;
+    slotId: string;
+    payload: SlotQaRequest;
   };
 }
 

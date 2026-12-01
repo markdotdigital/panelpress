@@ -206,6 +206,7 @@ def manage_engine_approval(
             query_human_confirmed=human_confirmed,
             header_showrunner_tool=request.headers.get("x-showrunner-tool"),
             header_agent_caller=request.headers.get("x-agent-caller"),
+            header_tool_caller=request.headers.get("x-tool-caller"),
         )
     except AgentBoundaryError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
@@ -331,6 +332,7 @@ def revoke_engine_approval(
             query_human_confirmed=human_confirmed,
             header_showrunner_tool=request.headers.get("x-showrunner-tool"),
             header_agent_caller=request.headers.get("x-agent-caller"),
+            header_tool_caller=request.headers.get("x-tool-caller"),
         )
     except AgentBoundaryError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc

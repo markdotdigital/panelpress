@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import concurrent.futures
+import copy
 import json
 import os
 import re
@@ -11,6 +13,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Sequence
+from pathlib import Path
 from typing import Any, ClassVar, Literal
 
 from panelpress.adapters.base import EngineProbeResult, WriterEngineAdapter
@@ -23,6 +27,7 @@ VLM_HEURISTIC_TOKENS: tuple[str, ...] = (
     "minicpm",
     "pixtral",
     "gemma3",
+    "gemma-3",
     "moondream",
     "bakllava",
     "qwen3.5",
@@ -160,6 +165,138 @@ def _normalize_message_content(raw_content: Any) -> str:
             if isinstance(part, dict) and part.get("type") in ("text", "output_text", None)
         )
     return str(raw_content or "")
+
+
+def _sniff_image_mime(raw_bytes: bytes) -> str:
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    if raw_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    return "image/png"
+
+
+def _encode_image_to_b64_and_data_url(item: str | bytes | Path) -> tuple[str, str]:
+    if isinstance(item, Path):
+        raw_bytes = item.read_bytes()
+        mime = _sniff_image_mime(raw_bytes)
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        return b64, f"data:{mime};base64,{b64}"
+
+    if isinstance(item, (bytes, bytearray)):
+        raw_bytes = bytes(item)
+        mime = _sniff_image_mime(raw_bytes)
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        return b64, f"data:{mime};base64,{b64}"
+
+    stripped = str(item or "").strip()
+    if stripped[:5].lower() == "data:" and "," in stripped:
+        header, b64_part = stripped.split(",", 1)
+        if ";base64" in header.lower():
+            b64_clean = b64_part.strip()
+            mime_raw = header[5:].split(";", 1)[0].strip().lower()
+            mime = mime_raw or "image/png"
+            return b64_clean, f"data:{mime};base64,{b64_clean}"
+
+    if len(stripped) < 512 and "\n" not in stripped and "\r" not in stripped:
+        try:
+            cand = Path(stripped)
+            if cand.is_file():
+                raw_bytes = cand.read_bytes()
+                mime = _sniff_image_mime(raw_bytes)
+                b64 = base64.b64encode(raw_bytes).decode("ascii")
+                return b64, f"data:{mime};base64,{b64}"
+        except OSError:
+            pass
+
+    mime = "image/png"
+    try:
+        prefix = base64.b64decode(stripped[:32] + "===", validate=False)
+        mime = _sniff_image_mime(prefix)
+    except Exception:
+        pass
+    return stripped, f"data:{mime};base64,{stripped}"
+
+
+def prepare_openai_multimodal_messages(
+    messages: list[dict[str, Any]],
+    images: Sequence[str | bytes | Path] | None = None,
+) -> list[dict[str, Any]]:
+    prepared = copy.deepcopy(messages)
+    if not images:
+        return prepared
+
+    img_parts = [
+        {"type": "image_url", "image_url": {"url": data_url}}
+        for _, data_url in (_encode_image_to_b64_and_data_url(img) for img in images)
+    ]
+    for msg in reversed(prepared):
+        if msg.get("role") == "user":
+            cur_content = msg.get("content")
+            if isinstance(cur_content, list):
+                msg["content"] = list(cur_content) + img_parts
+            else:
+                text_str = str(cur_content or "")
+                msg["content"] = [{"type": "text", "text": text_str}, *img_parts]
+            return prepared
+
+    prepared.append({"role": "user", "content": img_parts})
+    return prepared
+
+
+def prepare_ollama_messages(
+    messages: list[dict[str, Any]],
+    images: Sequence[str | bytes | Path] | None = None,
+) -> list[dict[str, Any]]:
+    prepared = copy.deepcopy(messages)
+    for msg in prepared:
+        raw_content = msg.get("content")
+        msg_images: list[str] = []
+        existing_images = msg.get("images")
+        if isinstance(existing_images, list):
+            for im in existing_images:
+                b64, _ = _encode_image_to_b64_and_data_url(im)
+                if b64:
+                    msg_images.append(b64)
+
+        if isinstance(raw_content, list):
+            text_parts: list[str] = []
+            for part in raw_content:
+                if isinstance(part, dict):
+                    ptype = part.get("type")
+                    if ptype in ("text", "output_text", None) and "text" in part:
+                        text_parts.append(str(part.get("text") or ""))
+                    elif ptype == "image_url":
+                        iu = part.get("image_url")
+                        url = iu.get("url") if isinstance(iu, dict) else str(iu or "")
+                        if url:
+                            b64, _ = _encode_image_to_b64_and_data_url(url)
+                            if b64:
+                                msg_images.append(b64)
+                elif isinstance(part, str):
+                    text_parts.append(part)
+            msg["content"] = "\n".join(text_parts)
+        else:
+            msg["content"] = str(raw_content or "")
+
+        if msg_images:
+            msg["images"] = msg_images
+
+    if images:
+        extra_b64 = [_encode_image_to_b64_and_data_url(img)[0] for img in images]
+        attached = False
+        for msg in reversed(prepared):
+            if msg.get("role") == "user":
+                msg["images"] = list(msg.get("images") or []) + extra_b64
+                attached = True
+                break
+        if not attached:
+            prepared.append({"role": "user", "content": "", "images": extra_b64})
+
+    return prepared
 
 
 # ---------------------------------------------------------------------------
@@ -599,6 +736,7 @@ class LMStudioAdapter(WriterEngineAdapter):
         *,
         model: str | None = None,
         tools: list[dict[str, Any]] | None = None,
+        images: Sequence[str | bytes | Path] | None = None,
         temperature: float = 0.4,
         max_tokens: int = 2048,
         priority: Literal["interactive", "background"] = "interactive",
@@ -645,9 +783,10 @@ class LMStudioAdapter(WriterEngineAdapter):
             int(max_tokens),
             max(1024, ctx_len - (1536 if json_mode else 2048)),
         )
+        prepared_messages = prepare_openai_multimodal_messages(messages, images=images)
         payload: dict[str, Any] = {
             "model": target_model,
-            "messages": messages,
+            "messages": prepared_messages,
             "temperature": float(temperature),
             "max_tokens": eff_max_tokens,
             "stream": False,
@@ -774,6 +913,7 @@ class OllamaAdapter(WriterEngineAdapter):
         *,
         model: str | None = None,
         tools: list[dict[str, Any]] | None = None,
+        images: Sequence[str | bytes | Path] | None = None,
         temperature: float = 0.4,
         max_tokens: int = 2048,
         priority: Literal["interactive", "background"] = "interactive",
@@ -804,9 +944,10 @@ class OllamaAdapter(WriterEngineAdapter):
 
         json_mode = bool(kwargs.get("json_mode", False))
         num_ctx = int((engine.extra or {}).get("num_ctx") or 32768)
+        prepared_messages = prepare_ollama_messages(messages, images=images)
         payload: dict[str, Any] = {
             "model": target_model,
-            "messages": messages,
+            "messages": prepared_messages,
             "stream": False,
             "keep_alive": -1,
             "options": {
@@ -943,6 +1084,7 @@ class OpenAICompatAdapter(WriterEngineAdapter):
         *,
         model: str | None = None,
         tools: list[dict[str, Any]] | None = None,
+        images: Sequence[str | bytes | Path] | None = None,
         temperature: float = 0.4,
         max_tokens: int = 2048,
         priority: Literal["interactive", "background"] = "interactive",
@@ -958,9 +1100,10 @@ class OpenAICompatAdapter(WriterEngineAdapter):
             pr = self.probe(engine)
             target_model = pr.active_model or (pr.models[0] if pr.models else "default")
 
+        prepared_messages = prepare_openai_multimodal_messages(messages, images=images)
         payload: dict[str, Any] = {
             "model": target_model,
-            "messages": messages,
+            "messages": prepared_messages,
             "temperature": float(temperature),
             "max_tokens": int(max_tokens),
             "stream": False,

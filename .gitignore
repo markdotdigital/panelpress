@@ -23,6 +23,7 @@ output/
 
 # Frontend build deps (built assets live in src/panelpress/static/)
 frontend/node_modules/
+/node_modules/
 frontend/dist/
 *.tsbuildinfo
 

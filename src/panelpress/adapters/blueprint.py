@@ -41,9 +41,10 @@ def _synthesize_blueprint_image(
     is_inpaint: bool = False,
 ) -> Image.Image:
     """Synthesize a 64px-aligned Blueprint test card with focal reticle and HUD."""
-    assert width >= 64 and height >= 64 and width % 64 == 0 and height % 64 == 0, (
-        f"Blueprint dimensions {(width, height)} must be >= 64 and 64px aligned"
-    )
+    if width < 64 or height < 64 or width % 64 != 0 or height % 64 != 0:
+        raise ValueError(
+            f"Blueprint dimensions {(width, height)} must be >= 64 and 64px aligned"
+        )
     bg_color = "#161d31" if is_inpaint else "#121624"
     grid_color = "#232e4d" if is_inpaint else "#1c2236"
     diag_color = "#2e3c63" if is_inpaint else "#232c47"
@@ -72,11 +73,29 @@ def _synthesize_blueprint_image(
         cy0 = max(0, min(height - 512, fy - 256))
         draw.rectangle([cx0, cy0, cx0 + 512, cy0 + 512], outline="#ffa502", width=2)
 
+    is_cover_splash = (width, height) == (896, 1280)
+    mode_tag = "INPAINT • " if is_inpaint else ""
+    if width < 192 or height < 192:
+        micro_font = get_comic_font(10, bold=True)
+        box_x0, box_y0 = 6, 6
+        box_x1, box_y1 = max(box_x0, width - 6), max(box_y0, min(height - 6, 36))
+        draw.rectangle(
+            [box_x0, box_y0, box_x1, box_y1],
+            fill="#090b10",
+            outline="#2a3045",
+            width=1,
+        )
+        draw.text(
+            (10, 10),
+            f"{mode_tag}{panel_id.upper()} {width}x{height}",
+            font=micro_font,
+            fill="#00cec9",
+        )
+        return img
+
     title_font = get_title_font(26)
     meta_font = get_comic_font(14, bold=True)
-    is_cover_splash = (width, height) == (896, 1280)
     top_y = 252 if is_cover_splash else 16
-    mode_tag = "INPAINT • " if is_inpaint else ""
     draw.rectangle([16, top_y, width - 16, top_y + 82], fill="#090b10", outline="#2a3045", width=2)
     draw.text(
         (28, top_y + 8),
@@ -92,21 +111,23 @@ def _synthesize_blueprint_image(
     )
 
     y_cursor = (height - 304) if is_cover_splash else (height - 150)
+    bot_box_y0 = max(top_y + 92, y_cursor - 10)
     bot_box_y1 = (y_cursor + 124) if is_cover_splash else (height - 16)
-    draw.rectangle(
-        [16, max(top_y + 92, y_cursor - 10), width - 16, bot_box_y1],
-        fill="#090b10",
-        outline="#2a3045",
-        width=2,
-    )
-    for idx, ch in enumerate(list(chunks or [])[:4], start=1):
-        snippet = (ch or "").strip().replace("\n", " ")[:68]
-        draw.text(
-            (28, max(top_y + 98, y_cursor + (idx - 1) * 28)),
-            f"C{idx}: {snippet}",
-            font=meta_font,
-            fill="#dfe6e9",
+    if width - 16 >= 16 and bot_box_y1 >= bot_box_y0:
+        draw.rectangle(
+            [16, bot_box_y0, width - 16, bot_box_y1],
+            fill="#090b10",
+            outline="#2a3045",
+            width=2,
         )
+        for idx, ch in enumerate(list(chunks or [])[:4], start=1):
+            snippet = (ch or "").strip().replace("\n", " ")[:68]
+            draw.text(
+                (28, max(top_y + 98, y_cursor + (idx - 1) * 28)),
+                f"C{idx}: {snippet}",
+                font=meta_font,
+                fill="#dfe6e9",
+            )
 
     return img
 

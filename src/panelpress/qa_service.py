@@ -1,0 +1,1036 @@
+"""Deterministic CV + 6-point multimodal VLM Panel QA & bounded auto-reroll service."""
+
+from __future__ import annotations
+
+import math
+import shutil
+import threading
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+from uuid import uuid4
+
+import numpy as np
+from PIL import Image, UnidentifiedImageError
+
+from panelpress.adapters.registry import EngineRegistry
+from panelpress.adapters.tiiny import TiinyBusyError, is_tiiny_art_mode_active
+from panelpress.adapters.writer import (
+    VLM_HEURISTIC_TOKENS,
+    _encode_image_to_b64_and_data_url,
+    extract_json_object,
+)
+from panelpress.compositor.lettering import detect_face_and_eye_regions as _detect_faces_rgb
+from panelpress.config import ConfigManager
+from panelpress.models import EngineConfig, ProjectState, Slot, SlotQaRequest, VlmQaReport
+from panelpress.project_store import ProjectStore, resolve_safe_repo_path, validate_slug
+from panelpress.render_service import (
+    EngineUnavailableError,
+    RenderCancelledError,
+    SlotLockedError,
+    UnknownEngineError,
+    extract_512_audit_crop,
+    fresh_face_detection_panel_data,
+    resolve_slot_reference_images,
+)
+
+if TYPE_CHECKING:
+    from panelpress.render_service import RenderService
+
+_VLM_MODE_BY_ADAPTER: dict[str, str] = {
+    "tiiny_ai": "tiiny_vlm",
+    "lm_studio": "lmstudio_vlm",
+    "ollama": "ollama_vlm",
+    "openai_compat": "openai_compat_vlm",
+}
+
+_PREFIX_TO_ADAPTER: dict[str, str] = {
+    "tiiny": "tiiny_ai",
+    "tiiny_ai": "tiiny_ai",
+    "lmstudio": "lm_studio",
+    "lm_studio": "lm_studio",
+    "ollama": "ollama",
+    "openai_compat": "openai_compat",
+}
+
+_ADAPTER_PRIORITY: dict[str, int] = {
+    "tiiny_ai": 0,
+    "lm_studio": 1,
+    "ollama": 2,
+    "openai_compat": 3,
+}
+
+
+class QaImageValidationError(ValueError):
+    """Raised when a panel image is unreadable or smaller than 512x512 (maps to HTTP 422)."""
+
+
+def is_qwen21_model(model_name: str | None) -> bool:
+    low = (model_name or "").strip().lower()
+    return "qwen_image_2.1" in low or "qwen-image-2.1" in low
+
+
+def _is_default_crop_center(crop_center: tuple[float, float] | list[float] | None) -> bool:
+    if not crop_center or len(crop_center) < 2:
+        return True
+    return (round(float(crop_center[0]), 2), round(float(crop_center[1]), 2)) == (0.5, 0.35)
+
+
+def _crop_center_from_bbox(face_bbox: list[float] | tuple[float, ...]) -> tuple[float, float]:
+    cx = (float(face_bbox[0]) + float(face_bbox[2])) * 0.5
+    cy = (float(face_bbox[1]) + float(face_bbox[3])) * 0.5
+    return (
+        round(max(0.10, min(0.90, cx)), 2),
+        round(max(0.10, min(0.90, cy)), 2),
+    )
+
+
+def _parse_valid_norm_rect(raw: Any) -> tuple[float, float, float, float] | None:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        return None
+    try:
+        x0, y0, x1, y1 = (float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3]))
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (x0, y0, x1, y1)):
+        return None
+    if not (0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0):
+        return None
+    return (round(x0, 4), round(y0, 4), round(x1, 4), round(y1, 4))
+
+
+def _parse_valid_norm_point(raw: Any) -> tuple[float, float] | None:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        return None
+    try:
+        x, y = float(raw[0]), float(raw[1])
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return None
+    if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+        return None
+    return (round(x, 4), round(y, 4))
+
+
+def _coerce_vlm_bool(raw: Any, default: bool) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in {"false", "0", "no", "off"}:
+            return False
+        if low in {"true", "1", "yes", "on"}:
+            return True
+        return default
+    if isinstance(raw, (int, float)):
+        if isinstance(raw, float) and not math.isfinite(raw):
+            return default
+        return bool(raw)
+    return bool(raw)
+
+
+def compute_image_cv_metrics(
+    image_path: Path,
+    slot_or_data: Slot | dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute deterministic pixel stats, 64px alignment, and 6-tier face/eye regions."""
+    try:
+        with Image.open(image_path) as im:
+            rgb = im.convert("RGB")
+    except (UnidentifiedImageError, OSError) as exc:
+        raise QaImageValidationError(
+            f"Corrupt or unreadable panel image {image_path}: {exc}"
+        ) from exc
+
+    try:
+        w, h = rgb.size
+        if w < 512 or h < 512:
+            raise QaImageValidationError(
+                f"Panel {w}x{h} is smaller than 512x512 minimum for QA audit"
+            )
+
+        arr = np.asarray(rgb, dtype=np.float32)
+        luma = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+        mean_luma = round(float(np.mean(luma)), 2)
+        std_luma = round(float(np.std(luma)), 2)
+        gx = float(np.mean(np.abs(np.diff(arr, axis=1)))) if arr.shape[1] > 1 else 0.0
+        gy = float(np.mean(np.abs(np.diff(arr, axis=0)))) if arr.shape[0] > 1 else 0.0
+        edge_energy = round((gx + gy) / 255.0, 4)
+
+        latent_aligned_64px = (w % 64 == 0) and (h % 64 == 0)
+        defects: list[str] = []
+        if not latent_aligned_64px:
+            defects.append(f"non_64px_dimensions_{w}x{h}")
+        if std_luma < 3.5 or mean_luma < 3.5 or mean_luma > 251.5:
+            defects.append("blank_or_flat_canvas")
+
+        det = _detect_faces_rgb(rgb, fresh_face_detection_panel_data(slot_or_data))
+    finally:
+        rgb.close()
+
+    face_bbox = _parse_valid_norm_rect(det.get("face_bbox"))
+    eye_band_bbox = _parse_valid_norm_rect(det.get("eye_band_bbox"))
+    all_face_bboxes = [
+        r for item in (det.get("all_face_bboxes") or []) if (r := _parse_valid_norm_rect(item)) is not None
+    ]
+    all_eye_band_bboxes = [
+        r for item in (det.get("all_eye_band_bboxes") or []) if (r := _parse_valid_norm_rect(item)) is not None
+    ]
+    tail_target = _parse_valid_norm_point(det.get("tail_target"))
+    face_method = str(det.get("method") or "") or None
+    raw_conf = det.get("confidence")
+    face_confidence = (
+        round(max(0.0, min(1.0, float(raw_conf))), 2)
+        if raw_conf is not None
+        else None
+    )
+
+    if face_bbox is not None:
+        recommended_crop_center = _crop_center_from_bbox(face_bbox)
+    elif isinstance(slot_or_data, Slot):
+        recommended_crop_center = slot_or_data.crop_center
+    elif isinstance(slot_or_data, dict) and _parse_valid_norm_point(slot_or_data.get("crop_center")):
+        recommended_crop_center = _parse_valid_norm_point(slot_or_data.get("crop_center")) or (0.5, 0.35)
+    else:
+        recommended_crop_center = (0.5, 0.35)
+
+    return {
+        "width": w,
+        "height": h,
+        "latent_aligned_64px": latent_aligned_64px,
+        "mean_luma": mean_luma,
+        "std_luma": std_luma,
+        "edge_energy": edge_energy,
+        "defects": defects,
+        "face_bbox": face_bbox,
+        "eye_band_bbox": eye_band_bbox,
+        "all_face_bboxes": all_face_bboxes,
+        "all_eye_band_bboxes": all_eye_band_bboxes,
+        "tail_target": tail_target,
+        "face_detection_method": face_method,
+        "face_confidence": face_confidence,
+        "recommended_crop_center": recommended_crop_center,
+    }
+
+
+def _resolve_cast_reference_sheet(
+    slot: Slot | None,
+    project: ProjectState | None,
+    project_dir: Path | None,
+) -> Path | None:
+    if slot is None or project is None or project_dir is None:
+        return None
+    if slot.panel_type == "environment":
+        return None
+    ref_paths, _ = resolve_slot_reference_images(slot, project, project_dir)
+    for p in ref_paths:
+        if p.is_file():
+            return p
+    return None
+
+
+def build_vlm_critic_messages(
+    panel_path: Path,
+    crop_path: Path | None,
+    slot: Slot | None,
+    reference_sheet_path: Path | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Build 6-point multimodal VLM critic messages `[panel, 512_crop, cast_sheet?]`."""
+    panel_type = slot.panel_type if slot is not None else "character"
+    shot_scale = slot.shot_scale if slot is not None else "medium_shot"
+    chunks = [c.strip() for c in (slot.chunks if slot is not None else []) if c and c.strip()]
+    prompt_summary = ", ".join(chunks) if chunks else "(no prompt chunks specified)"
+
+    include_ref = (
+        panel_type != "environment"
+        and reference_sheet_path is not None
+        and reference_sheet_path.is_file()
+    )
+
+    sys_prompt = (
+        "You are an Adversarial Comic Art Quality Critic. Inspect the provided panel images "
+        "carefully across all 6 checkpoints and respond ONLY with a single JSON object:\n"
+        "1. finger_anatomy_ok (bool): Check hands and fingers for extra/fused/missing/deformed digits.\n"
+        "2. facial_coherence_ok (bool): Check eyes, pupils, nose, mouth alignment, and expression.\n"
+        "3. face_bbox ([x0, y0, x1, y1] | null): Normalized 0..1 bounding box of the primary character face "
+        "in Image 1 (or null for pure environment / no-human scenes).\n"
+        "4. style & framing (score 0..100, defects list[str]): Flag artifacts, blur, anatomical errors, or text watermarks.\n"
+        "5. prompt_adherence_ok (bool): Verify the rendered composition matches the requested prompt and shot scale.\n"
+        "6. identity_match_ok (bool): When a cast reference sheet is attached, verify hair/face/wardrobe identity "
+        "matches the cast sheet (set true for environment panels or when no reference sheet is supplied).\n\n"
+        "Required JSON schema:\n"
+        '{"pass": bool, "score": int, "finger_anatomy_ok": bool, "facial_coherence_ok": bool, '
+        '"prompt_adherence_ok": bool, "identity_match_ok": bool, '
+        '"face_bbox": [x0, y0, x1, y1] | null, "defects": [str], '
+        '"reroll_recommended": bool, "notes": str}'
+    )
+
+    image_descriptions = ["Image 1: Full rendered comic panel."]
+    attached_paths: list[Path] = [panel_path]
+    if crop_path is not None and crop_path.is_file():
+        image_descriptions.append("Image 2: 512x512 native-resolution detail audit crop.")
+        attached_paths.append(crop_path)
+    if include_ref and reference_sheet_path is not None:
+        image_descriptions.append(
+            f"Image {len(attached_paths) + 1}: Character cast reference sheet for identity verification."
+        )
+        attached_paths.append(reference_sheet_path)
+
+    user_text = (
+        f"Panel type: {panel_type}\n"
+        f"Shot scale: {shot_scale}\n"
+        f"Expected prompt: {prompt_summary}\n"
+        f"Attached images:\n- " + "\n- ".join(image_descriptions) + "\n"
+        "Evaluate all 6 points strictly and return valid JSON only."
+    )
+
+    user_content: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
+    for img_path in attached_paths:
+        _, data_url = _encode_image_to_b64_and_data_url(img_path)
+        user_content.append({"type": "image_url", "image_url": {"url": data_url}})
+
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": user_content},
+    ]
+    return messages, len(attached_paths)
+
+
+def _discover_vlm_candidates(
+    config_manager: ConfigManager,
+    engine_registry: EngineRegistry,
+    *,
+    requested_engine_id: str | None = None,
+    vlm_model: str | None = None,
+) -> tuple[list[tuple[EngineConfig, str]], str | None, str]:
+    """
+    Discover online enabled writer/both VLM candidates in priority order.
+    Returns `(candidates, vlm_warning, status_mode)`.
+    """
+    cfg = config_manager.load()
+    art_mode_active = is_tiiny_art_mode_active()
+
+    raw_req = (vlm_model or "").strip()
+    prefix_adapter: str | None = None
+    requested_clean = raw_req
+    if ":" in raw_req:
+        prefix, rest = raw_req.split(":", 1)
+        mapped = _PREFIX_TO_ADAPTER.get(prefix.strip().lower())
+        if mapped:
+            prefix_adapter = mapped
+            requested_clean = rest.strip()
+
+    all_writer_engines = [
+        eng
+        for eng in cfg.engines
+        if eng.enabled
+        and eng.role in {"writer", "both"}
+        and engine_registry.get_writer_adapter(eng.adapter) is not None
+    ]
+
+    if requested_engine_id:
+        req_eng = config_manager.get_engine(requested_engine_id)
+        if req_eng is None:
+            raise UnknownEngineError(f"Unknown VLM engine: {requested_engine_id!r}")
+        if not req_eng.enabled:
+            raise EngineUnavailableError(f"Engine {requested_engine_id!r} is disabled")
+        if req_eng.role not in {"writer", "both"}:
+            raise EngineUnavailableError(
+                f"Engine {requested_engine_id!r} has role={req_eng.role!r} and cannot run VLM QA"
+            )
+        if req_eng.adapter == "tiiny_ai" and art_mode_active:
+            return (
+                [],
+                "Tiiny Art Mode is active; VLM QA on Tiiny NPU deferred until Art Mode exits.",
+                "deferred_tiiny_art_mode",
+            )
+        all_writer_engines = [req_eng] + [
+            e for e in all_writer_engines if e.id != req_eng.id
+        ]
+
+    tiiny_skipped_due_to_art_mode = False
+    online_writers = 0
+    exact_matches: list[tuple[EngineConfig, str]] = []
+    req_loaded: list[tuple[EngineConfig, str]] = []
+    req_unloaded: list[tuple[EngineConfig, str]] = []
+    other_loaded: list[tuple[EngineConfig, str]] = []
+    other_unloaded: list[tuple[EngineConfig, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+
+    def _ordered_engines() -> list[EngineConfig]:
+        def _rank(eng: EngineConfig) -> tuple[int, int]:
+            pref_rank = 0 if (requested_engine_id and eng.id == requested_engine_id) else 1
+            prefix_rank = 0 if (prefix_adapter and eng.adapter == prefix_adapter) else 1
+            adapter_rank = _ADAPTER_PRIORITY.get(eng.adapter, 99)
+            return (pref_rank, prefix_rank * 10 + adapter_rank)
+
+        return sorted(all_writer_engines, key=_rank)
+
+    for eng in _ordered_engines():
+        if eng.adapter == "tiiny_ai" and art_mode_active:
+            tiiny_skipped_due_to_art_mode = True
+            continue
+        try:
+            probe = engine_registry.probe(eng)
+        except Exception:
+            continue
+        if not probe.online:
+            continue
+        online_writers += 1
+
+        extra_vlms = [
+            str(m).strip()
+            for m in ((eng.extra or {}).get("vlm_models") or [])
+            if str(m or "").strip()
+        ]
+        vlm_models: list[str] = []
+        for m in [*(probe.vlm_models or []), *extra_vlms]:
+            if m and m not in vlm_models:
+                vlm_models.append(m)
+
+        if not vlm_models and requested_clean:
+            if any(tok in requested_clean.lower() for tok in VLM_HEURISTIC_TOKENS) and (
+                not probe.models or requested_clean in probe.models
+            ):
+                vlm_models.append(requested_clean)
+
+        if not vlm_models:
+            continue
+
+        running_set = set(probe.loaded_models or [])
+        details = probe.details or {}
+        for key in ("running_vlm_models", "running_chat_models", "running_models"):
+            raw_list = details.get(key)
+            if isinstance(raw_list, list):
+                running_set.update(str(m) for m in raw_list if m)
+
+        if requested_clean and requested_clean in vlm_models:
+            pair = (eng.id, requested_clean)
+            if pair not in seen_pairs:
+                seen_pairs.add(pair)
+                exact_matches.append((eng, requested_clean))
+
+        is_requested_engine = bool(requested_engine_id and eng.id == requested_engine_id)
+        for mid in vlm_models:
+            pair = (eng.id, mid)
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            if mid in running_set:
+                if is_requested_engine:
+                    req_loaded.append((eng, mid))
+                else:
+                    other_loaded.append((eng, mid))
+            else:
+                if is_requested_engine:
+                    req_unloaded.append((eng, mid))
+                else:
+                    other_unloaded.append((eng, mid))
+
+    candidates = [
+        *exact_matches,
+        *req_loaded,
+        *req_unloaded,
+        *other_loaded,
+        *other_unloaded,
+    ]
+    if not candidates:
+        if art_mode_active and tiiny_skipped_due_to_art_mode:
+            return (
+                [],
+                "Tiiny Art Mode is active and no independent VLM engine is available; VLM audit deferred.",
+                "deferred_tiiny_art_mode",
+            )
+        if online_writers == 0:
+            return (
+                [],
+                "No online writer/VLM engine reachable; using local CV metrics.",
+                "local_fallback_offline",
+            )
+        return (
+            [],
+            "Online writer engines expose no vision-capable VLM model; using local CV metrics.",
+            "local_fallback_no_vlm_model",
+        )
+
+    warning: str | None = None
+    if requested_clean and not exact_matches:
+        chosen_model = candidates[0][1]
+        warning = (
+            f"Requested model '{requested_clean}' is text-only or unavailable as vision; "
+            f"auto-selected vision model '{chosen_model}'."
+        )
+    return candidates, warning, "ok"
+
+
+def audit_panel_image(
+    *,
+    image_path: Path,
+    crop_path: Path | None = None,
+    slot: Slot | None = None,
+    project: ProjectState | None = None,
+    project_dir: Path | None = None,
+    config_manager: ConfigManager | None = None,
+    engine_registry: EngineRegistry | None = None,
+    use_vlm: bool = True,
+    vlm_model: str | None = None,
+    vlm_engine_id: str | None = None,
+    priority: Literal["interactive", "background"] = "interactive",
+    defer_vlm: bool = False,
+) -> VlmQaReport:
+    """Run deterministic CV checks + optional 6-point multimodal VLM QA audit."""
+    cv = compute_image_cv_metrics(image_path, slot)
+    defects: list[str] = list(cv["defects"])
+    passed = len(defects) == 0
+    score = 92 if passed else 20
+    reroll_recommended = not passed
+    notes = ""
+
+    finger_anatomy_ok = True
+    facial_coherence_ok = True
+    prompt_adherence_ok = True
+    identity_match_ok = True
+
+    face_bbox = cv["face_bbox"]
+    eye_band_bbox = cv["eye_band_bbox"]
+    all_face_bboxes = cv["all_face_bboxes"]
+    all_eye_band_bboxes = cv["all_eye_band_bboxes"]
+    tail_target = cv["tail_target"]
+    face_method = cv["face_detection_method"]
+    face_confidence = cv["face_confidence"]
+    recommended_crop_center = cv["recommended_crop_center"]
+
+    vlm_mode = "deterministic_local"
+    chosen_vlm_model: str | None = None
+    vlm_warning: str | None = None
+
+    if use_vlm:
+        if defer_vlm:
+            vlm_mode = "deferred_tiiny_art_mode"
+            vlm_warning = "VLM audit deferred while Tiiny Art Mode is active."
+        elif config_manager is None or engine_registry is None:
+            vlm_mode = "local_fallback_offline"
+            vlm_warning = "Engine registry unavailable; using local CV metrics."
+        else:
+            candidates, disc_warning, status_mode = _discover_vlm_candidates(
+                config_manager,
+                engine_registry,
+                requested_engine_id=vlm_engine_id,
+                vlm_model=vlm_model,
+            )
+            vlm_warning = disc_warning
+            if status_mode != "ok":
+                vlm_mode = status_mode
+            else:
+                ref_sheet_path = _resolve_cast_reference_sheet(slot, project, project_dir)
+                messages, _ = build_vlm_critic_messages(
+                    panel_path=image_path,
+                    crop_path=crop_path,
+                    slot=slot,
+                    reference_sheet_path=ref_sheet_path,
+                )
+                last_err: Exception | None = None
+                parsed_vlm: dict[str, Any] | None = None
+                used_engine: EngineConfig | None = None
+                used_model_id: str | None = None
+
+                for eng, model_id in candidates:
+                    if eng.adapter == "tiiny_ai" and is_tiiny_art_mode_active():
+                        continue
+                    adapter = engine_registry.get_writer_adapter(eng.adapter)
+                    if adapter is None:
+                        continue
+                    try:
+                        reply = adapter.chat(
+                            eng,
+                            messages,
+                            model=model_id,
+                            temperature=0.15,
+                            max_tokens=1536,
+                            priority=priority,
+                            json_mode=(eng.adapter in {"ollama", "openai_compat"}),
+                            enable_thinking=False,
+                        )
+                        raw_text = str(reply.get("content") or reply.get("raw_content") or "")
+                        parsed_vlm = extract_json_object(raw_text)
+                        used_engine = eng
+                        used_model_id = str(reply.get("model") or model_id)
+                        break
+                    except TiinyBusyError as exc:
+                        last_err = exc
+                        continue
+                    except Exception as exc:
+                        last_err = exc
+                        continue
+
+                if parsed_vlm is None or used_engine is None:
+                    if is_tiiny_art_mode_active() and isinstance(last_err, TiinyBusyError):
+                        vlm_mode = "deferred_tiiny_art_mode"
+                        vlm_warning = str(last_err)
+                    else:
+                        vlm_mode = "local_fallback_after_vlm_error"
+                        vlm_warning = (
+                            f"VLM audit failed ({last_err}); using local CV metrics."
+                            if last_err
+                            else "VLM audit failed; using local CV metrics."
+                        )
+                else:
+                    vlm_mode = _VLM_MODE_BY_ADAPTER.get(used_engine.adapter, "openai_compat_vlm")
+                    chosen_vlm_model = used_model_id
+
+                    finger_anatomy_ok = _coerce_vlm_bool(parsed_vlm.get("finger_anatomy_ok"), True)
+                    facial_coherence_ok = _coerce_vlm_bool(parsed_vlm.get("facial_coherence_ok"), True)
+                    prompt_adherence_ok = _coerce_vlm_bool(parsed_vlm.get("prompt_adherence_ok"), True)
+                    identity_match_ok = _coerce_vlm_bool(parsed_vlm.get("identity_match_ok"), True)
+
+                    raw_vlm_defects = parsed_vlm.get("defects")
+                    if isinstance(raw_vlm_defects, list):
+                        for item in raw_vlm_defects:
+                            s = str(item or "").strip()
+                            if s and s not in defects:
+                                defects.append(s)
+
+                    if not prompt_adherence_ok and "prompt_adherence_mismatch" not in defects:
+                        defects.append("prompt_adherence_mismatch")
+                    if not identity_match_ok and "character_identity_drift" not in defects:
+                        defects.append("character_identity_drift")
+
+                    raw_score = parsed_vlm.get("score")
+                    if raw_score is None or isinstance(raw_score, bool):
+                        vlm_score = score
+                    else:
+                        try:
+                            raw_score_float = float(raw_score)
+                            if not math.isfinite(raw_score_float):
+                                vlm_score = score
+                            else:
+                                vlm_score = int(round(raw_score_float))
+                        except (TypeError, ValueError, OverflowError, ArithmeticError):
+                            vlm_score = score
+                    vlm_score = max(0, min(100, vlm_score))
+                    if "blank_or_flat_canvas" in cv["defects"]:
+                        score = min(vlm_score, 20)
+                    elif not cv["latent_aligned_64px"]:
+                        score = min(vlm_score, 45)
+                    else:
+                        score = vlm_score
+
+                    raw_pass = parsed_vlm.get("pass")
+                    if raw_pass is None:
+                        raw_pass = parsed_vlm.get("passed")
+                    passed = _coerce_vlm_bool(raw_pass, True) and (len(cv["defects"]) == 0)
+                    raw_notes = parsed_vlm.get("notes")
+                    notes = "" if raw_notes is None else str(raw_notes).strip()
+
+                    raw_vlm_fb = parsed_vlm.get("face_bbox")
+                    valid_vlm_fb = _parse_valid_norm_rect(raw_vlm_fb)
+                    if valid_vlm_fb is not None:
+                        try:
+                            with Image.open(image_path) as im:
+                                rgb = im.convert("RGB")
+                            try:
+                                vlm_det = _detect_faces_rgb(rgb, {"face_bbox": list(valid_vlm_fb)})
+                            finally:
+                                rgb.close()
+                            face_bbox = _parse_valid_norm_rect(vlm_det.get("face_bbox")) or valid_vlm_fb
+                            eye_band_bbox = _parse_valid_norm_rect(vlm_det.get("eye_band_bbox"))
+                            all_face_bboxes = [
+                                r
+                                for item in (vlm_det.get("all_face_bboxes") or [face_bbox])
+                                if (r := _parse_valid_norm_rect(item)) is not None
+                            ]
+                            all_eye_band_bboxes = [
+                                r
+                                for item in (vlm_det.get("all_eye_band_bboxes") or [])
+                                if (r := _parse_valid_norm_rect(item)) is not None
+                            ]
+                            tail_target = _parse_valid_norm_point(vlm_det.get("tail_target"))
+                            face_method = "vlm_critic"
+                            face_confidence = 0.96
+                            recommended_crop_center = _crop_center_from_bbox(face_bbox)
+                        except Exception:
+                            pass
+
+                    reroll_recommended = (
+                        _coerce_vlm_bool(parsed_vlm.get("reroll_recommended"), False)
+                        or (not passed)
+                        or (not finger_anatomy_ok)
+                        or (not facial_coherence_ok)
+                        or (not prompt_adherence_ok)
+                        or (not identity_match_ok)
+                        or (score < 70)
+                    )
+
+    return VlmQaReport(
+        passed=passed,
+        score=score,
+        vlm_mode=vlm_mode,
+        vlm_model=chosen_vlm_model,
+        vlm_warning=vlm_warning,
+        finger_anatomy_ok=finger_anatomy_ok,
+        facial_coherence_ok=facial_coherence_ok,
+        prompt_adherence_ok=prompt_adherence_ok,
+        identity_match_ok=identity_match_ok,
+        width=cv["width"],
+        height=cv["height"],
+        latent_aligned_64px=cv["latent_aligned_64px"],
+        mean_luma=cv["mean_luma"],
+        std_luma=cv["std_luma"],
+        edge_energy=cv["edge_energy"],
+        face_bbox=face_bbox,
+        eye_band_bbox=eye_band_bbox,
+        all_face_bboxes=all_face_bboxes,
+        all_eye_band_bboxes=all_eye_band_bboxes,
+        tail_target=tail_target,
+        face_detection_method=face_method,
+        face_confidence=face_confidence,
+        recommended_crop_center=recommended_crop_center,
+        defects=defects,
+        reroll_recommended=reroll_recommended,
+        notes=notes,
+    )
+
+
+def run_slot_qa(
+    *,
+    slug: str,
+    slot_id_or_panel_id: str,
+    req: SlotQaRequest,
+    config_manager: ConfigManager,
+    project_store: ProjectStore,
+    engine_registry: EngineRegistry,
+    render_service: RenderService,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Audit active render on a slot and optionally execute bounded auto-rerolls."""
+    clean_slug = validate_slug(slug)
+    project = project_store.get_project(clean_slug)
+    page, slot = project_store.resolve_slot(
+        project, slot_id_or_panel_id, page_number=req.page_number
+    )
+    active_render = next(
+        (r for r in slot.renders if r.render_id == slot.active_render_id),
+        slot.renders[-1] if slot.renders else None,
+    )
+    if active_render is None:
+        raise FileNotFoundError(
+            f"Slot {slot.panel_id} has no rendered image to audit."
+        )
+
+    pdir = project_store.project_dir(clean_slug)
+    active_img_path = resolve_safe_repo_path(active_render.image_path, pdir)
+    if active_img_path is None:
+        raise PermissionError("Active render image path escapes project root")
+    if not active_img_path.is_file():
+        raise FileNotFoundError(
+            f"Active render image not found: {active_render.image_path}"
+        )
+
+    if req.auto_reroll and (slot.locked or slot.approval_state == "approved") and not req.override_locked:
+        raise SlotLockedError(
+            f"Slot {slot.panel_id} is locked/approved; pass override_locked=True to auto-reroll."
+        )
+
+    vlm_engine_id: str | None = None
+    image_engine_id: str | None = None
+    if req.engine_id:
+        req_eng = config_manager.get_engine(req.engine_id)
+        if req_eng is None:
+            raise UnknownEngineError(f"Unknown engine: {req.engine_id!r}")
+        if req_eng.role == "image":
+            if req.auto_reroll and not req_eng.enabled:
+                raise EngineUnavailableError(f"Engine {req.engine_id!r} is disabled")
+            image_engine_id = req_eng.id
+        elif req_eng.role == "writer":
+            if req.use_vlm and not req_eng.enabled:
+                raise EngineUnavailableError(f"Engine {req.engine_id!r} is disabled")
+            vlm_engine_id = req_eng.id
+        else:
+            if (req.auto_reroll or req.use_vlm) and not req_eng.enabled:
+                raise EngineUnavailableError(f"Engine {req.engine_id!r} is disabled")
+            vlm_engine_id = req_eng.id
+            image_engine_id = req_eng.id
+
+    crop_path = (
+        resolve_safe_repo_path(active_render.crop_512_path, pdir)
+        if active_render.crop_512_path
+        else None
+    )
+    if crop_path is None:
+        crop_path = pdir / "crops" / f"{slot.panel_id}_crop_{active_render.render_id}.png"
+
+    staged_crop_tmp_paths: list[Path] = []
+    init_tmp_crop: Path | None = None
+    staged_crop_path: Path | None = None
+    try:
+        if crop_path.is_file():
+            audit_crop_path = crop_path
+        else:
+            init_tmp_crop = pdir / "crops" / f".tmp_{slot.panel_id}_{uuid4().hex[:8]}.png"
+            staged_crop_tmp_paths.append(init_tmp_crop)
+            try:
+                extract_512_audit_crop(active_img_path, slot.crop_center, init_tmp_crop)
+            except (ValueError, UnidentifiedImageError, OSError) as exc:
+                raise QaImageValidationError(str(exc)) from exc
+            audit_crop_path = init_tmp_crop
+
+        qa_report = audit_panel_image(
+            image_path=active_img_path,
+            crop_path=audit_crop_path,
+            slot=slot,
+            project=project,
+            project_dir=pdir,
+            config_manager=config_manager,
+            engine_registry=engine_registry,
+            use_vlm=req.use_vlm,
+            vlm_model=req.vlm_model,
+            vlm_engine_id=vlm_engine_id,
+        )
+
+        can_update_crop = (not slot.locked and slot.approval_state != "approved") or req.override_locked
+        best_crop_center = slot.crop_center
+        crop_auto_aligned = False
+        if qa_report.face_bbox is not None and _is_default_crop_center(slot.crop_center) and can_update_crop:
+            best_crop_center = qa_report.recommended_crop_center
+            crop_auto_aligned = True
+            staged_crop_path = pdir / "crops" / f".staged_{slot.panel_id}_{uuid4().hex[:8]}.png"
+            staged_crop_tmp_paths.append(staged_crop_path)
+            try:
+                extract_512_audit_crop(active_img_path, best_crop_center, staged_crop_path)
+            except (ValueError, UnidentifiedImageError, OSError) as exc:
+                raise QaImageValidationError(str(exc)) from exc
+
+        reroll_history: list[dict[str, Any]] = [
+            {
+                "attempt": 1,
+                "render_id": active_render.render_id,
+                "seed": active_render.seed,
+                "score": qa_report.score,
+                "passed": qa_report.passed,
+                "reroll_recommended": qa_report.reroll_recommended,
+                "defects": list(qa_report.defects),
+                "vlm_mode": qa_report.vlm_mode,
+            }
+        ]
+
+        best_score = qa_report.score
+        best_report = qa_report
+        best_candidate: dict[str, Any] | None = None
+        rerolled = False
+        clamped_max_rerolls = max(0, min(3, int(req.max_rerolls)))
+
+        if (
+            req.auto_reroll
+            and (not qa_report.passed or qa_report.reroll_recommended)
+            and clamped_max_rerolls > 0
+        ):
+            img_engine, img_adapter = render_service._resolve_engine(image_engine_id, slot, project)
+            chosen_img_model = slot.model or img_engine.default_model
+            max_total_attempts = (
+                min(1 + clamped_max_rerolls, 2)
+                if is_qwen21_model(chosen_img_model)
+                else (1 + clamped_max_rerolls)
+            )
+            base_seed = (
+                active_render.seed
+                if active_render.seed is not None
+                else (slot.seed if slot.seed is not None else 888201)
+            )
+            temp_paths: list[Path] = []
+            executed_protected_render = False
+            try:
+                for attempt_idx in range(1, max_total_attempts):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise RenderCancelledError("Auto-reroll cancelled")
+
+                    cand_seed = int(base_seed) + attempt_idx * int(req.seed_bump)
+                    tmp_tag = uuid4().hex[:6]
+                    cand_render_id = f"ren_{uuid4().hex[:10]}"
+                    cand_job_id = f"qa_{uuid4().hex[:8]}"
+                    cand_panel_path = pdir / "panels" / f"{slot.panel_id}_try_{attempt_idx}_{tmp_tag}.png"
+                    cand_crop_path = pdir / "crops" / f"{slot.panel_id}_crop_try_{attempt_idx}_{tmp_tag}.png"
+                    temp_paths.extend([cand_panel_path, cand_crop_path])
+
+                    cand_result = render_service._execute_candidate_render(
+                        slug=clean_slug,
+                        page=page,
+                        slot=slot,
+                        project=project,
+                        pdir=pdir,
+                        engine=img_engine,
+                        adapter=img_adapter,
+                        chosen_model=chosen_img_model,
+                        render_id=cand_render_id,
+                        job_id=cand_job_id,
+                        out_path=cand_panel_path,
+                        seed=cand_seed,
+                        cancel_event=cancel_event,
+                    )
+                    executed_protected_render = True
+
+                    try:
+                        extract_512_audit_crop(cand_result.image_path, slot.crop_center, cand_crop_path)
+                    except (ValueError, UnidentifiedImageError, OSError) as exc:
+                        raise QaImageValidationError(str(exc)) from exc
+                    cand_report = audit_panel_image(
+                        image_path=cand_result.image_path,
+                        crop_path=cand_crop_path,
+                        slot=slot,
+                        project=project,
+                        project_dir=pdir,
+                        config_manager=config_manager,
+                        engine_registry=engine_registry,
+                        use_vlm=req.use_vlm,
+                        vlm_model=req.vlm_model,
+                        vlm_engine_id=vlm_engine_id,
+                    )
+
+                    cand_crop_center = slot.crop_center
+                    if (
+                        cand_report.face_bbox is not None
+                        and _is_default_crop_center(slot.crop_center)
+                        and can_update_crop
+                    ):
+                        cand_crop_center = cand_report.recommended_crop_center
+
+                    reroll_history.append(
+                        {
+                            "attempt": attempt_idx + 1,
+                            "render_id": cand_render_id,
+                            "seed": cand_seed,
+                            "score": cand_report.score,
+                            "passed": cand_report.passed,
+                            "reroll_recommended": cand_report.reroll_recommended,
+                            "defects": list(cand_report.defects),
+                            "vlm_mode": cand_report.vlm_mode,
+                        }
+                    )
+
+                    if (cand_report.passed, cand_report.score) >= (
+                        best_report.passed,
+                        best_score,
+                    ):
+                        best_score = cand_report.score
+                        best_report = cand_report
+                        best_candidate = {
+                            "result": cand_result,
+                            "panel_path": cand_result.image_path,
+                            "render_id": cand_render_id,
+                            "job_id": cand_job_id,
+                            "crop_center": cand_crop_center,
+                            "report": cand_report,
+                        }
+
+                    if cand_report.passed and not cand_report.reroll_recommended:
+                        break
+
+                if best_candidate is not None:
+                    final_panel_path = (
+                        pdir / "panels" / f"{slot.panel_id}_{best_candidate['render_id']}.png"
+                    )
+                    final_panel_path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(best_candidate["panel_path"], final_panel_path)
+                    best_result = best_candidate["result"].model_copy(
+                        update={"image_path": final_panel_path}
+                    )
+                    updated_slot, final_render = render_service._finalize_and_persist(
+                        slug=clean_slug,
+                        pdir=pdir,
+                        page_number=page.page_number,
+                        slot_id=slot.slot_id,
+                        panel_id=slot.panel_id,
+                        render_id=best_candidate["render_id"],
+                        job_id=best_candidate["job_id"],
+                        out_path=final_panel_path,
+                        crop_center=best_candidate["crop_center"],
+                        result=best_result,
+                        engine=img_engine,
+                        slot=slot,
+                        project=project,
+                        precomputed_qa_report=best_candidate["report"],
+                        override_locked=req.override_locked,
+                    )
+                    saved_project = project_store.get_project(clean_slug)
+                    final_report = final_render.qa_report or best_candidate["report"]
+                    rerolled = True
+            finally:
+                if (
+                    executed_protected_render
+                    and img_engine.guard_policy
+                    and img_engine.guard_policy.require_human_approval
+                ):
+                    engine_registry.approval_gate.consume_panel_approval(
+                        img_engine.id, slot.panel_id
+                    )
+                for tp in temp_paths:
+                    try:
+                        tp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+        if not rerolled:
+            with project_store.get_lock(clean_slug):
+                fresh = project_store.get_project(clean_slug)
+                _, target_slot = project_store.resolve_slot(
+                    fresh, slot.slot_id, page_number=page.page_number
+                )
+                if not target_slot.renders:
+                    raise FileNotFoundError(
+                        f"Slot {target_slot.panel_id} has no rendered image to update."
+                    )
+                target_render = (
+                    next(
+                        (r for r in target_slot.renders if r.render_id == active_render.render_id),
+                        None,
+                    )
+                    or target_slot.renders[-1]
+                )
+                allow_crop_commit = (
+                    (not target_slot.locked and target_slot.approval_state != "approved")
+                    or req.override_locked
+                )
+                if crop_auto_aligned and allow_crop_commit and staged_crop_path is not None and staged_crop_path.is_file():
+                    crop_path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(staged_crop_path, crop_path)
+                    target_slot.crop_center = best_crop_center
+                elif not crop_path.is_file() and init_tmp_crop is not None and init_tmp_crop.is_file():
+                    crop_path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(init_tmp_crop, crop_path)
+                target_render.qa_report = best_report
+                target_render.crop_512_path = str(crop_path.resolve().relative_to(pdir.resolve()))
+                saved_project = project_store.save_project(fresh)
+                updated_page = next(p for p in saved_project.pages if p.page_number == page.page_number)
+                updated_slot = updated_page.slots[target_slot.slot_id]
+                if not updated_slot.renders:
+                    raise FileNotFoundError(
+                        f"Slot {updated_slot.panel_id} has no rendered image to update."
+                    )
+                final_render = (
+                    next(
+                        (r for r in updated_slot.renders if r.render_id == active_render.render_id),
+                        None,
+                    )
+                    or updated_slot.renders[-1]
+                )
+                final_report = final_render.qa_report or best_report
+    finally:
+        for tp in staged_crop_tmp_paths:
+            try:
+                tp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    return {
+        "ok": True,
+        "page_number": page.page_number,
+        "slot_id": updated_slot.slot_id,
+        "render_id": final_render.render_id,
+        "qa_report": final_report.model_dump(mode="json"),
+        "rerolled": rerolled,
+        "attempts": len(reroll_history),
+        "reroll_history": reroll_history,
+        "slot": updated_slot.model_dump(mode="json"),
+        "project": saved_project.model_dump(mode="json"),
+    }

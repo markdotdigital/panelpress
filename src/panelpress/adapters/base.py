@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Protocol, runtime_checkable
 
@@ -196,6 +196,7 @@ class WriterEngineAdapter(Protocol):
         *,
         model: str | None = None,
         tools: list[dict[str, Any]] | None = None,
+        images: Sequence[str | bytes | Path] | None = None,
         temperature: float = 0.4,
         max_tokens: int = 2048,
         priority: Literal["interactive", "background"] = "interactive",

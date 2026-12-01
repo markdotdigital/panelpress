@@ -14,7 +14,13 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from pydantic import ValidationError
 
-from panelpress.adapters.base import AdapterInpaintRequest, EngineProbeResult, extract_mask_luma
+from panelpress.adapters.base import (
+    AdapterInpaintRequest,
+    AdapterRenderRequest,
+    AdapterRenderResult,
+    EngineProbeResult,
+    extract_mask_luma,
+)
 from panelpress.adapters.blueprint import BlueprintAdapter
 from panelpress.adapters.drawthings_client import DrawThingsGrpcAdapter
 from panelpress.adapters.drawthings_grpc import encode_mask_to_ccv_tensor
@@ -24,7 +30,14 @@ from panelpress.approval_gate import clear_headroom_cache
 from panelpress.compositor.export import extract_512_audit_crop
 from panelpress.compositor.lettering import render_panel_lettering
 from panelpress.config import ConfigManager, ConfigWriteError
-from panelpress.models import Balloon, InpaintRequest, PanelRender
+from panelpress.models import (
+    ActionPlan,
+    Balloon,
+    EngineConfig,
+    InpaintRequest,
+    PanelRender,
+    PlannedAction,
+)
 from panelpress.render_service import MaskValidationError, prepare_inpaint_mask_image
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -841,3 +854,1223 @@ def test_t5_patch_page_reorder_and_template_switch_unlink_orphaned_composites(
     assert pages_after[1]["composite_path"] == "pages/page_002.png"
     assert not (pages_dir / "page_001.png").exists()
     assert (pages_dir / "page_002.png").is_file()
+
+
+# ---------------------------------------------------------------------------
+# 15. Slice 3 Tier 5 Adversarial Regressions (B1–B5)
+# ---------------------------------------------------------------------------
+
+
+def _setup_protected_node_for_t5(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    engine_id: str = "pnode",
+) -> None:
+    clear_headroom_cache()
+    monkeypatch.setattr(
+        "panelpress.approval_gate.probe_node_headroom",
+        lambda url, **_kw: {
+            "reachable": True,
+            "url": url or "http://127.0.0.1:7862/status",
+            "power_source": "ac",
+            "battery_pct": 100,
+            "lid_closed": False,
+            "total_ram_gb": 64.0,
+            "memory_free_pct": 70,
+            "memory_available_gb": 48.0,
+            "lmstudio_loaded_models": [],
+            "lmstudio_loaded": False,
+            "drawthings_running": True,
+        },
+    )
+    resp = client.post(
+        "/api/engines",
+        json={
+            "id": engine_id,
+            "name": "Protected Node",
+            "role": "image",
+            "adapter": "draw_things_grpc",
+            "endpoint": "127.0.0.1:7859",
+            "default_model": "nova_anime_xl.ckpt",
+            "guard_policy": {
+                "require_human_approval": True,
+                "headroom_url": "http://127.0.0.1:7862/status",
+            },
+        },
+    )
+    assert resp.status_code == 201, resp.text
+
+
+def test_t5_x_tool_caller_header_blocked_on_approval_post_and_delete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B1: AGENTS.md §3 requires X-Tool-Caller header to return 403 on POST and DELETE."""
+    client, _, _, _ = _make_client(tmp_path)
+    _setup_protected_node_for_t5(client, monkeypatch, "pnode")
+    gate = client.app.state.engine_registry.approval_gate
+
+    r_post = client.post(
+        "/api/engines/pnode/approval",
+        headers={"X-Tool-Caller": "true"},
+        json={"action": "grant", "scope": "window", "duration_minutes": 30},
+    )
+    assert r_post.status_code == 403
+    assert gate.is_approved("pnode") is False
+
+    r_human_grant = client.post(
+        "/api/engines/pnode/approval",
+        json={"action": "grant", "scope": "window", "duration_minutes": 30},
+    )
+    assert r_human_grant.status_code == 200
+    assert gate.is_approved("pnode") is True
+
+    r_del = client.delete(
+        "/api/engines/pnode/approval",
+        headers={"X-Tool-Caller": "true"},
+    )
+    assert r_del.status_code == 403
+    assert gate.is_approved("pnode") is True
+
+
+def test_t5_showrunner_toctou_lock_and_scoped_rollback_preserves_unrelated_slot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B2 + B3: Concurrent slot lock before action execution must 409, and rollback must not clobber unrelated locked slots."""
+    client, _, _, _ = _make_client(tmp_path)
+    store = client.app.state.project_store
+    registry = client.app.state.engine_registry
+
+    assert (
+        client.post(
+            "/api/projects",
+            json={"slug": "toctou-rb", "title": "TOCTOU Rollback", "autonomy_level": 2},
+        ).status_code
+        == 201
+    )
+
+    # 1) B2: Hold barrier right before _execute_single_action acquires project_store.get_lock;
+    #    concurrently lock s1 -> approve_plan must return 409 and s1.chunks[0] must remain unchanged.
+    plan_b2 = ActionPlan(
+        plan_id="plan_b2",
+        summary="Update s1",
+        autonomy_level=2,
+        actions=[
+            PlannedAction(
+                action_id="act_b2",
+                kind="edit_text_prompt",
+                target_page=1,
+                target_slot_id="s1",
+                summary="Patch s1",
+                tool_name="update_panel_slot",
+                tool_args={
+                    "page_number": 1,
+                    "slot_id": "s1",
+                    "chunk1_identity": "OVERWROTE_LOCKED",
+                },
+            )
+        ],
+    )
+    store.save_action_plan("toctou-rb", plan_b2)
+
+    from panelpress import showrunner as sr_mod
+
+    orig_exec_single = sr_mod._execute_single_action
+    injected = {"done": False}
+
+    def _racing_exec_single(*args: object, **kwargs: object) -> dict[str, object]:
+        if not injected["done"]:
+            injected["done"] = True
+            lock_resp = client.post(
+                "/api/projects/toctou-rb/slots/s1/lock",
+                json={"page_number": 1, "locked": True},
+            )
+            assert lock_resp.status_code == 200
+        return orig_exec_single(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sr_mod, "_execute_single_action", _racing_exec_single)
+    r_b2 = client.post("/api/projects/toctou-rb/plans/plan_b2/approve", json={})
+    assert r_b2.status_code == 409, r_b2.text
+    proj_after_b2 = store.get_project("toctou-rb")
+    assert proj_after_b2.pages[0].slots["s1"].locked is True
+    assert proj_after_b2.pages[0].slots["s1"].chunks[0] != "OVERWROTE_LOCKED"
+    monkeypatch.undo()
+
+    # 2) B3: Plan with [render_slot(s1), render_slot(s2)] where s1 succeeds and concurrently
+    #    human locks s3, then s2 raises RuntimeError -> 502; rollback must NOT erase s3.locked!
+    class _RacingFailImageAdapter:
+        adapter_type = "blueprint"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def probe(self, engine: EngineConfig) -> EngineProbeResult:
+            return EngineProbeResult(
+                engine_id=engine.id,
+                adapter=engine.adapter,
+                status="online",
+                online=True,
+                models=["bp-v1"],
+            )
+
+        def render_panel(
+            self, engine: EngineConfig, req: AdapterRenderRequest, emit_event=None
+        ) -> AdapterRenderResult:
+            del engine, emit_event
+            self.calls += 1
+            if self.calls == 1:
+                # Concurrent human lock on unrelated slot s3 while s1 renders
+                r_lock_s3 = client.post(
+                    "/api/projects/toctou-rb/slots/s3/lock",
+                    json={"page_number": 1, "locked": True},
+                )
+                assert r_lock_s3.status_code == 200
+                req.out_path.parent.mkdir(parents=True, exist_ok=True)
+                Image.new("RGB", (640, 640), (30, 80, 140)).save(req.out_path, format="PNG")
+                return AdapterRenderResult(
+                    render_id=req.render_id,
+                    image_path=req.out_path,
+                    width=640,
+                    height=640,
+                    seed=req.seed,
+                    engine_id="blueprint-local",
+                    model="bp-v1",
+                    sampler=req.sampler,
+                    steps=req.steps,
+                    cfg_scale=req.cfg_scale,
+                )
+            raise RuntimeError("Simulated GPU failure on s2")
+
+    orig_bp = registry.get_image_adapter("blueprint")
+    registry.register_image_adapter("blueprint", _RacingFailImageAdapter())
+    try:
+        plan_b3 = ActionPlan(
+            plan_id="plan_b3",
+            summary="Render s1 and s2",
+            autonomy_level=3,
+            actions=[
+                PlannedAction(
+                    action_id="a_s1",
+                    kind="render_empty_or_draft",
+                    target_page=1,
+                    target_slot_id="s1",
+                    summary="Render s1",
+                    tool_name="render_and_composite",
+                    tool_args={
+                        "action": "render_slot",
+                        "page_number": 1,
+                        "slot_id": "s1",
+                        "engine_id": "blueprint-local",
+                    },
+                ),
+                PlannedAction(
+                    action_id="a_s2",
+                    kind="render_empty_or_draft",
+                    target_page=1,
+                    target_slot_id="s2",
+                    summary="Render s2",
+                    tool_name="render_and_composite",
+                    tool_args={
+                        "action": "render_slot",
+                        "page_number": 1,
+                        "slot_id": "s2",
+                        "engine_id": "blueprint-local",
+                    },
+                ),
+            ],
+        )
+        # Unlock s1 first so s1 renders
+        client.post(
+            "/api/projects/toctou-rb/slots/s1/lock",
+            json={"page_number": 1, "locked": False},
+        )
+        store.save_action_plan("toctou-rb", plan_b3)
+        snaps_before = len(store.get_project("toctou-rb").pages[0].snapshots)
+
+        r_b3 = client.post("/api/projects/toctou-rb/plans/plan_b3/approve", json={})
+        assert r_b3.status_code == 502, r_b3.text
+        proj_after_b3 = store.get_project("toctou-rb")
+        assert proj_after_b3.pages[0].slots["s1"].renders == []
+        assert proj_after_b3.pages[0].slots["s2"].renders == []
+        assert proj_after_b3.pages[0].slots["s3"].locked is True
+        assert len(proj_after_b3.pages[0].snapshots) == snaps_before
+    finally:
+        if orig_bp is not None:
+            registry.register_image_adapter("blueprint", orig_bp)
+
+
+def test_t5_single_use_panel_lease_reroll_consume_and_multislot_202_preserve(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B4 + B5:
+    B4: Declining auto_reroll (rerolled=False) after >=1 Protected Node renders MUST consume panel lease.
+    B5: Multi-slot plan failing 202 on p1_s2 MUST NOT burn p1_s1's single-use panel lease.
+    """
+    client, _, _, _ = _make_client(tmp_path)
+    _setup_protected_node_for_t5(client, monkeypatch, "pnode")
+    registry = client.app.state.engine_registry
+    store = client.app.state.project_store
+    gate = registry.approval_gate
+
+    class _FakeProtectedGrpc:
+        adapter_type = "draw_things_grpc"
+
+        def __init__(self) -> None:
+            self.render_calls: list[str] = []
+
+        def probe(self, engine: EngineConfig) -> EngineProbeResult:
+            return EngineProbeResult(
+                engine_id=engine.id,
+                adapter=engine.adapter,
+                status="online",
+                online=True,
+                active_model="nova_anime_xl.ckpt",
+                models=["nova_anime_xl.ckpt"],
+            )
+
+        def cancel(self, engine_id: str) -> int:
+            del engine_id
+            return 0
+
+        def render_panel(
+            self, engine: EngineConfig, req: AdapterRenderRequest, emit_event=None
+        ) -> AdapterRenderResult:
+            del engine, emit_event
+            self.render_calls.append(req.panel_id)
+            req.out_path.parent.mkdir(parents=True, exist_ok=True)
+            # Flat dark 768x896 PNG -> low CV score, fails QA
+            Image.new("RGB", (768, 896), (5, 5, 5)).save(req.out_path, format="PNG")
+            return AdapterRenderResult(
+                render_id=req.render_id,
+                image_path=req.out_path,
+                width=768,
+                height=896,
+                seed=req.seed,
+                engine_id="pnode",
+                model="nova_anime_xl.ckpt",
+                sampler=req.sampler,
+                steps=req.steps,
+                cfg_scale=req.cfg_scale,
+            )
+
+    class _DecliningVlm:
+        adapter_type = "lm_studio"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def probe(self, engine: EngineConfig) -> EngineProbeResult:
+            return EngineProbeResult(
+                engine_id=engine.id,
+                adapter=engine.adapter,
+                status="online",
+                online=True,
+                models=["qwen-vl"],
+                vlm_models=["qwen-vl"],
+                loaded_models=["qwen-vl"],
+            )
+
+        def chat(self, engine: EngineConfig, messages: list[dict[str, object]], **kwargs: object) -> dict[str, object]:
+            del engine, messages, kwargs
+            self.calls += 1
+            score = 62 if self.calls == 1 else 25
+            return {
+                "model": "qwen-vl",
+                "content": json.dumps(
+                    {
+                        "pass": False,
+                        "score": score,
+                        "finger_anatomy_ok": False,
+                        "reroll_recommended": True,
+                    }
+                ),
+                "mode": "lm_studio",
+            }
+
+    fake_grpc = _FakeProtectedGrpc()
+    orig_grpc = registry.get_image_adapter("draw_things_grpc")
+    orig_lms = registry.get_writer_adapter("lm_studio")
+    registry.register_image_adapter("draw_things_grpc", fake_grpc)
+    registry.register_writer_adapter("lm_studio", _DecliningVlm())
+
+    try:
+        client.post(
+            "/api/engines",
+            json={
+                "id": "vlm-qa",
+                "name": "VLM QA",
+                "role": "writer",
+                "adapter": "lm_studio",
+                "endpoint": "http://127.0.0.1:1234/v1",
+                "default_model": "qwen-vl",
+            },
+        )
+        client.post(
+            "/api/projects",
+            json={
+                "slug": "lease-t5",
+                "title": "Lease T5",
+                "default_image_engine_id": "pnode",
+                "default_writer_engine_id": "vlm-qa",
+            },
+        )
+
+        # B4: Grant single-use panel lease for p1_s1, render initial via blueprint-local (seed s1),
+        # then run auto_reroll=True on pnode where reroll scores lower (rerolled=False) -> lease MUST be consumed!
+        r_init = client.post(
+            "/api/projects/lease-t5/slots/s1/render",
+            json={"engine_id": "blueprint-local", "run_qa": False},
+        )
+        assert r_init.status_code == 200
+        assert (
+            client.post(
+                "/api/engines/pnode/approval",
+                json={"scope": "panel", "panel_id": "p1_s1"},
+            ).status_code
+            == 200
+        )
+        assert gate.is_approved("pnode", panel_id="p1_s1") is True
+
+        r_qa = client.post(
+            "/api/projects/lease-t5/slots/s1/qa",
+            json={
+                "page_number": 1,
+                "use_vlm": True,
+                "engine_id": "pnode",
+                "auto_reroll": True,
+                "max_rerolls": 1,
+            },
+        )
+        assert r_qa.status_code == 200, r_qa.text
+        d_qa = r_qa.json()
+        assert d_qa["rerolled"] is False
+        assert d_qa["attempts"] == 2
+        assert fake_grpc.render_calls == ["p1_s1"]
+        assert gate.is_approved("pnode", panel_id="p1_s1") is False
+
+        # B5: Multi-slot render_slot(slot_id="all") on pnode; grant panel lease for p1_s1 ONLY ->
+        #     approve_plan MUST fail 202 for p1_s2 without rendering p1_s1 or burning p1_s1's lease!
+        fake_grpc.render_calls.clear()
+        plan_b5 = ActionPlan(
+            plan_id="plan_b5",
+            summary="Render all on pnode",
+            autonomy_level=3,
+            actions=[
+                PlannedAction(
+                    action_id="act_all",
+                    kind="reroll_render",
+                    target_page=1,
+                    target_slot_id="all",
+                    requires_protected_node=True,
+                    summary="Render all",
+                    tool_name="render_and_composite",
+                    tool_args={
+                        "action": "render_slot",
+                        "page_number": 1,
+                        "slot_id": "all",
+                        "engine_id": "pnode",
+                    },
+                )
+            ],
+        )
+        store.save_action_plan("lease-t5", plan_b5)
+        assert (
+            client.post(
+                "/api/engines/pnode/approval",
+                json={"scope": "panel", "panel_id": "p1_s1"},
+            ).status_code
+            == 200
+        )
+
+        r_b5 = client.post("/api/projects/lease-t5/plans/plan_b5/approve", json={})
+        assert r_b5.status_code == 202, r_b5.text
+        assert r_b5.json()["panel_id"] == "p1_s2"
+        assert fake_grpc.render_calls == []
+        assert gate.is_approved("pnode", panel_id="p1_s1") is True
+    finally:
+        if orig_grpc is not None:
+            registry.register_image_adapter("draw_things_grpc", orig_grpc)
+        if orig_lms is not None:
+            registry.register_writer_adapter("lm_studio", orig_lms)
+
+
+def test_t5_mixed_structural_metadata_cast_rollback_preserves_unrelated_lock(
+    tmp_path: Path,
+) -> None:
+    """Reviewer Finding 1: Mixed structural page + metadata + cast + engine-default plan must roll back all mutations while preserving concurrent locks on unrelated slots."""
+    client, _, _, _ = _make_client(tmp_path)
+    store = client.app.state.project_store
+    registry = client.app.state.engine_registry
+
+    assert (
+        client.post(
+            "/api/engines",
+            json={
+                "id": "w-alt",
+                "name": "Alt Writer",
+                "role": "writer",
+                "adapter": "ollama",
+                "endpoint": "http://127.0.0.1:11434",
+                "default_model": "llama3",
+            },
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            "/api/projects",
+            json={
+                "slug": "mixed-rb",
+                "title": "Original Title",
+                "subtitle": "Original Sub",
+                "autonomy_level": 2,
+            },
+        ).status_code
+        == 201
+    )
+    orig_proj = store.get_project("mixed-rb")
+    orig_writer_id = orig_proj.default_writer_engine_id
+    snaps_before = len(orig_proj.pages[0].snapshots)
+    assert len(orig_proj.pages) == 1
+    assert orig_proj.cast == {}
+
+    class _LockThenFailAdapter:
+        adapter_type = "blueprint"
+
+        def probe(self, engine: EngineConfig) -> EngineProbeResult:
+            return EngineProbeResult(
+                engine_id=engine.id,
+                adapter=engine.adapter,
+                status="online",
+                online=True,
+                models=["bp-v1"],
+            )
+
+        def render_panel(
+            self, engine: EngineConfig, req: AdapterRenderRequest, emit_event=None
+        ) -> AdapterRenderResult:
+            del engine, req, emit_event
+            r_lock = client.post(
+                "/api/projects/mixed-rb/slots/s3/lock",
+                json={"page_number": 1, "locked": True},
+            )
+            assert r_lock.status_code == 200
+            raise RuntimeError("Simulated render failure on page 2")
+
+    orig_bp = registry.get_image_adapter("blueprint")
+    registry.register_image_adapter("blueprint", _LockThenFailAdapter())
+    try:
+        mixed_plan = ActionPlan(
+            plan_id="plan_mixed_rb",
+            summary="Metadata + cast + writer default + add page + failing render",
+            autonomy_level=3,
+            actions=[
+                PlannedAction(
+                    action_id="a_meta",
+                    kind="edit_metadata",
+                    summary="Update title",
+                    tool_name="update_project_metadata",
+                    tool_args={
+                        "title": "Mutated Title",
+                        "subtitle": "Mutated Sub",
+                        "autonomy_level": 4,
+                    },
+                ),
+                PlannedAction(
+                    action_id="a_cast",
+                    kind="edit_cast",
+                    summary="Upsert hero_a",
+                    tool_name="manage_character_profile",
+                    tool_args={
+                        "action": "upsert",
+                        "profile_id": "hero_a",
+                        "name": "Hero A",
+                        "canonical_hair_lock": "silver bob",
+                    },
+                ),
+                PlannedAction(
+                    action_id="a_eng",
+                    kind="edit_metadata",
+                    summary="Set default writer",
+                    tool_name="configure_engines_and_inpaint",
+                    tool_args={
+                        "action": "set_default_engines",
+                        "scope": "project",
+                        "default_writer_engine_id": "w-alt",
+                    },
+                ),
+                PlannedAction(
+                    action_id="a_add_page",
+                    kind="edit_layout",
+                    summary="Add page 2",
+                    tool_name="manage_page",
+                    tool_args={
+                        "action": "add",
+                        "template_id": "turning_point_4panel",
+                        "scene_header": "PAGE 2",
+                    },
+                ),
+                PlannedAction(
+                    action_id="a_render_p2",
+                    kind="render_empty_or_draft",
+                    target_page=2,
+                    target_slot_id="s1",
+                    summary="Render p2_s1",
+                    tool_name="render_and_composite",
+                    tool_args={
+                        "action": "render_slot",
+                        "page_number": 2,
+                        "slot_id": "s1",
+                        "engine_id": "blueprint-local",
+                    },
+                ),
+            ],
+        )
+        store.save_action_plan("mixed-rb", mixed_plan)
+
+        resp = client.post("/api/projects/mixed-rb/plans/plan_mixed_rb/approve", json={})
+        assert resp.status_code == 502, resp.text
+
+        after = store.get_project("mixed-rb")
+        assert after.title == "Original Title"
+        assert after.subtitle == "Original Sub"
+        assert after.autonomy_level == 2
+        assert after.cast == {}
+        assert after.default_writer_engine_id == orig_writer_id
+        assert len(after.pages) == 1
+        assert after.pages[0].slots["s3"].locked is True
+        assert len(after.pages[0].snapshots) == snaps_before
+    finally:
+        if orig_bp is not None:
+            registry.register_image_adapter("blueprint", orig_bp)
+
+
+def test_t5_edited_actions_audit_panel_qa_rejects_non_int_with_400(
+    tmp_path: Path,
+) -> None:
+    """Reviewer Finding 2: Non-int max_rerolls / seed_bump in edited_actions must return 400 (never 500)."""
+    client, _, _, _ = _make_client(tmp_path)
+    store = client.app.state.project_store
+
+    assert (
+        client.post(
+            "/api/projects",
+            json={"slug": "qa-int-edge", "title": "QA Int Edge"},
+        ).status_code
+        == 201
+    )
+    assert client.post("/api/projects/qa-int-edge/slots/s1/render", json={}).status_code == 200
+
+    plan_qa = ActionPlan(
+        plan_id="plan_qa_int",
+        summary="QA reroll p1_s1",
+        autonomy_level=3,
+        actions=[
+            PlannedAction(
+                action_id="a_qa",
+                kind="vlm_auto_reroll",
+                target_page=1,
+                target_slot_id="s1",
+                summary="QA s1",
+                tool_name="audit_panel_qa",
+                tool_args={
+                    "page_number": 1,
+                    "slot_id": "s1",
+                    "use_vlm": False,
+                    "auto_reroll": True,
+                    "max_rerolls": 1,
+                    "seed_bump": 17,
+                },
+            )
+        ],
+    )
+    store.save_action_plan("qa-int-edge", plan_qa)
+
+    for bad_val in ([1], {"a": 1}, True, False, 1.5, "abc", ""):
+        r_mr = client.post(
+            "/api/projects/qa-int-edge/plans/plan_qa_int/approve",
+            json={"edited_actions": {"a_qa": {"max_rerolls": bad_val}}},
+        )
+        assert r_mr.status_code == 400, f"max_rerolls={bad_val!r} -> {r_mr.status_code} {r_mr.text}"
+
+        r_sb = client.post(
+            "/api/projects/qa-int-edge/plans/plan_qa_int/approve",
+            json={"edited_actions": {"a_qa": {"seed_bump": bad_val}}},
+        )
+        assert r_sb.status_code == 400, f"seed_bump={bad_val!r} -> {r_sb.status_code} {r_sb.text}"
+
+    r_sb_zero = client.post(
+        "/api/projects/qa-int-edge/plans/plan_qa_int/approve",
+        json={"edited_actions": {"a_qa": {"seed_bump": 0}}},
+    )
+    assert r_sb_zero.status_code == 400, r_sb_zero.text
+
+
+def test_t5_shifted_page_rollback_after_add_delete_reorder_and_edited_actions_500_guards(
+    tmp_path: Path,
+) -> None:
+    """B19 + B20:
+    B19: Plans with manage_page(add insert_at=1 | delete | reorder) + update_panel_slot(shifted page)
+         + failing render_slot MUST roll back the shifted slot's mutation cleanly (502)
+         while preserving concurrent human locks on untouched slots.
+    B20: edited_actions with write_page_panels panels=[123] or manage_character_profile target_slots=123
+         MUST return 400/422 (never 500).
+    """
+    client, _, _, _ = _make_client(tmp_path)
+    no_raise_client = TestClient(client.app, raise_server_exceptions=False)
+    store = client.app.state.project_store
+    registry = client.app.state.engine_registry
+
+    assert (
+        client.post(
+            "/api/projects",
+            json={"slug": "shift-rb", "title": "Shift Rollback"},
+        ).status_code
+        == 201
+    )
+
+    lock_target: dict[str, int] = {"page_number": 1}
+
+    class _LockS2ThenFailAdapter:
+        adapter_type = "blueprint"
+
+        def probe(self, engine: EngineConfig) -> EngineProbeResult:
+            return EngineProbeResult(
+                engine_id=engine.id,
+                adapter=engine.adapter,
+                status="online",
+                online=True,
+                models=["bp-v1"],
+            )
+
+        def render_panel(
+            self, engine: EngineConfig, req: AdapterRenderRequest, emit_event=None
+        ) -> AdapterRenderResult:
+            del engine, req, emit_event
+            client.post(
+                "/api/projects/shift-rb/slots/s2/lock",
+                json={"page_number": lock_target["page_number"], "locked": True},
+            )
+            raise RuntimeError("Simulated render failure after shifted slot mutation")
+
+    orig_bp = registry.get_image_adapter("blueprint")
+    try:
+        # B19a: 1 page; add(insert_at=1) + update_panel_slot(page=2, s1) + failing render_slot -> p1_s1.chunks[0] == ""
+        registry.register_image_adapter("blueprint", _LockS2ThenFailAdapter())
+        lock_target["page_number"] = 2
+        plan_b19a = ActionPlan(
+            plan_id="plan_b19a",
+            summary="Add insert_at=1 then mutate shifted page 2 then fail render",
+            autonomy_level=3,
+            actions=[
+                PlannedAction(
+                    action_id="a1",
+                    kind="edit_layout",
+                    summary="Insert page at 1",
+                    tool_name="manage_page",
+                    tool_args={
+                        "action": "add",
+                        "insert_at": 1,
+                        "template_id": "turning_point_4panel",
+                    },
+                ),
+                PlannedAction(
+                    action_id="a2",
+                    kind="edit_text_prompt",
+                    target_page=2,
+                    target_slot_id="s1",
+                    summary="Mutate shifted page 2 s1",
+                    tool_name="update_panel_slot",
+                    tool_args={
+                        "page_number": 2,
+                        "slot_id": "s1",
+                        "chunk1_identity": "MUTATED_SHIFTED",
+                    },
+                ),
+                PlannedAction(
+                    action_id="a3",
+                    kind="render_empty_or_draft",
+                    target_page=2,
+                    target_slot_id="s1",
+                    summary="Fail render on shifted page 2 s1",
+                    tool_name="render_and_composite",
+                    tool_args={
+                        "action": "render_slot",
+                        "page_number": 2,
+                        "slot_id": "s1",
+                        "engine_id": "blueprint-local",
+                    },
+                ),
+            ],
+        )
+        store.save_action_plan("shift-rb", plan_b19a)
+        res_a = no_raise_client.post("/api/projects/shift-rb/plans/plan_b19a/approve", json={})
+        assert res_a.status_code == 502, res_a.text
+        proj_a = store.get_project("shift-rb")
+        assert len(proj_a.pages) == 1
+        assert proj_a.pages[0].slots["s1"].chunks[0] == ""
+        assert proj_a.pages[0].slots["s2"].locked is True
+
+        # Unlock s2, add page 2 and render p2_s1 with real blueprint adapter so p2_s1 preserves its panel_id
+        assert (
+            client.post(
+                "/api/projects/shift-rb/slots/s2/lock",
+                json={"page_number": 1, "locked": False},
+            ).status_code
+            == 200
+        )
+        if orig_bp is not None:
+            registry.register_image_adapter("blueprint", orig_bp)
+        assert (
+            client.post(
+                "/api/projects/shift-rb/pages/2",
+                json={"template_id": "turning_point_4panel"},
+            ).status_code
+            == 201
+        )
+        assert (
+            client.post(
+                "/api/projects/shift-rb/slots/s1/render",
+                json={"page_number": 2, "run_qa": False},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/api/projects/shift-rb/slots/s2/render",
+                json={"page_number": 2, "run_qa": False},
+            ).status_code
+            == 200
+        )
+
+        # B19b: 2 pages with rendered p2_s1; delete(page=1) + update_panel_slot(page=1, s1) + failing render_slot
+        registry.register_image_adapter("blueprint", _LockS2ThenFailAdapter())
+        lock_target["page_number"] = 1
+        plan_b19b = ActionPlan(
+            plan_id="plan_b19b",
+            summary="Delete page 1 then mutate shifted page 1 then fail render",
+            autonomy_level=3,
+            actions=[
+                PlannedAction(
+                    action_id="d1",
+                    kind="edit_layout",
+                    target_page=1,
+                    summary="Delete page 1",
+                    tool_name="manage_page",
+                    tool_args={"action": "delete", "page_number": 1},
+                ),
+                PlannedAction(
+                    action_id="d2",
+                    kind="edit_text_prompt",
+                    target_page=1,
+                    target_slot_id="s1",
+                    summary="Mutate shifted page 1 s1",
+                    tool_name="update_panel_slot",
+                    tool_args={
+                        "page_number": 1,
+                        "slot_id": "s1",
+                        "chunk1_identity": "MUTATED_AFTER_DEL",
+                    },
+                ),
+                PlannedAction(
+                    action_id="d3",
+                    kind="reroll_render",
+                    target_page=1,
+                    target_slot_id="s1",
+                    summary="Fail render on shifted page 1 s1",
+                    tool_name="render_and_composite",
+                    tool_args={
+                        "action": "render_slot",
+                        "page_number": 1,
+                        "slot_id": "s1",
+                        "engine_id": "blueprint-local",
+                    },
+                ),
+            ],
+        )
+        store.save_action_plan("shift-rb", plan_b19b)
+        res_b = no_raise_client.post("/api/projects/shift-rb/plans/plan_b19b/approve", json={})
+        assert res_b.status_code == 502, res_b.text
+        proj_b = store.get_project("shift-rb")
+        assert len(proj_b.pages) == 2
+        assert proj_b.pages[1].slots["s1"].panel_id == "p2_s1"
+        assert proj_b.pages[1].slots["s1"].chunks[0] == ""
+        assert proj_b.pages[1].slots["s2"].locked is True
+
+        # B19c: 2 pages; reorder([2, 1]) + update_panel_slot(page=1, s1) + failing render_slot
+        assert (
+            client.post(
+                "/api/projects/shift-rb/slots/s2/lock",
+                json={"page_number": 2, "locked": False},
+            ).status_code
+            == 200
+        )
+        plan_b19c = ActionPlan(
+            plan_id="plan_b19c",
+            summary="Reorder pages [2, 1] then mutate page 1 s1 then fail render",
+            autonomy_level=3,
+            actions=[
+                PlannedAction(
+                    action_id="r1",
+                    kind="edit_layout",
+                    summary="Reorder [2, 1]",
+                    tool_name="manage_page",
+                    tool_args={"action": "reorder", "new_order": [2, 1]},
+                ),
+                PlannedAction(
+                    action_id="r2",
+                    kind="edit_text_prompt",
+                    target_page=1,
+                    target_slot_id="s1",
+                    summary="Mutate reordered page 1 s1",
+                    tool_name="update_panel_slot",
+                    tool_args={
+                        "page_number": 1,
+                        "slot_id": "s1",
+                        "chunk1_identity": "MUTATED_REORDER",
+                    },
+                ),
+                PlannedAction(
+                    action_id="r3",
+                    kind="reroll_render",
+                    target_page=1,
+                    target_slot_id="s1",
+                    summary="Fail render on reordered page 1 s1",
+                    tool_name="render_and_composite",
+                    tool_args={
+                        "action": "render_slot",
+                        "page_number": 1,
+                        "slot_id": "s1",
+                        "engine_id": "blueprint-local",
+                    },
+                ),
+            ],
+        )
+        store.save_action_plan("shift-rb", plan_b19c)
+        res_c = no_raise_client.post("/api/projects/shift-rb/plans/plan_b19c/approve", json={})
+        assert res_c.status_code == 502, res_c.text
+        proj_c = store.get_project("shift-rb")
+        assert len(proj_c.pages) == 2
+        assert proj_c.pages[1].slots["s1"].chunks[0] == ""
+    finally:
+        if orig_bp is not None:
+            registry.register_image_adapter("blueprint", orig_bp)
+
+    # B20: edited_actions with malformed write_page_panels.panels and manage_character_profile.target_slots -> 400/422
+    plan_wpp = ActionPlan(
+        plan_id="plan_b20_wpp",
+        summary="Write page panels",
+        autonomy_level=2,
+        actions=[
+            PlannedAction(
+                action_id="a_wpp",
+                kind="edit_text_prompt",
+                target_page=1,
+                summary="Write page 1",
+                tool_name="write_page_panels",
+                tool_args={"page_number": 1, "panels": {"s1": {"chunk1_identity": "hero"}}},
+            )
+        ],
+    )
+    store.save_action_plan("shift-rb", plan_wpp)
+    for bad_panels in ([123], 123, "not_panels"):
+        r_wpp = no_raise_client.post(
+            "/api/projects/shift-rb/plans/plan_b20_wpp/approve",
+            json={"edited_actions": {"a_wpp": {"panels": bad_panels}}},
+        )
+        assert r_wpp.status_code in (400, 422), (
+            f"panels={bad_panels!r} -> {r_wpp.status_code} {r_wpp.text}"
+        )
+
+    plan_mcp = ActionPlan(
+        plan_id="plan_b20_mcp",
+        summary="Apply character profile",
+        autonomy_level=2,
+        actions=[
+            PlannedAction(
+                action_id="a_mcp",
+                kind="edit_cast",
+                summary="Apply cast",
+                tool_name="manage_character_profile",
+                tool_args={"action": "upsert", "profile_id": "hero", "name": "Hero"},
+            )
+        ],
+    )
+    store.save_action_plan("shift-rb", plan_mcp)
+    for override_flag in (False, True):
+        r_mcp = no_raise_client.post(
+            "/api/projects/shift-rb/plans/plan_b20_mcp/approve",
+            json={
+                "override_locked": override_flag,
+                "edited_actions": {"a_mcp": {"action": "apply", "target_slots": 123}},
+            },
+        )
+        assert r_mcp.status_code in (400, 422), (
+            f"override={override_flag} -> {r_mcp.status_code} {r_mcp.text}"
+        )
+
+    r_bans = no_raise_client.post(
+        "/api/projects/shift-rb/plans/plan_b20_mcp/approve",
+        json={"edited_actions": {"a_mcp": {"negative_hair_bans": 123}}},
+    )
+    assert r_bans.status_code in (400, 422), r_bans.text
+
+    plan_ups = ActionPlan(
+        plan_id="plan_b20_ups",
+        summary="Update panel slot",
+        autonomy_level=2,
+        actions=[
+            PlannedAction(
+                action_id="a_ups",
+                kind="edit_text_prompt",
+                target_page=1,
+                target_slot_id="s1",
+                summary="Update s1",
+                tool_name="update_panel_slot",
+                tool_args={"page_number": 1, "slot_id": "s1", "chunk1_identity": "hero"},
+            )
+        ],
+    )
+    store.save_action_plan("shift-rb", plan_ups)
+    for bad_patch in (
+        {"character_profile_ids": 123},
+        {"reference_images": 123},
+        {"append_reference_images": 123},
+    ):
+        r_ups = no_raise_client.post(
+            "/api/projects/shift-rb/plans/plan_b20_ups/approve",
+            json={"edited_actions": {"a_ups": bad_patch}},
+        )
+        assert r_ups.status_code in (400, 422), (
+            f"patch={bad_patch!r} -> {r_ups.status_code} {r_ups.text}"
+        )
+
+
+def test_t5_unrendered_delete_rollback_preserves_concurrent_lock_on_surviving_page(
+    tmp_path: Path,
+) -> None:
+    """B23: manage_page(delete, page_number=1) on an unrendered 2-page project renumbers
+    Page 2's unlocked s2 -> p1_s2. If a human concurrently locks s2 on surviving Page 1
+    while a subsequent render_slot fails (502), rollback MUST preserve the lock on
+    restored Page 2 (p2_s2.locked is True) and MUST NOT lock deleted Page 1 (p1_s2.locked is False).
+    Also verifies unrendered shifted update_panel_slot rollback and pre-delete render failure.
+    """
+    client, _, _, _ = _make_client(tmp_path)
+    no_raise_client = TestClient(client.app, raise_server_exceptions=False)
+    store = client.app.state.project_store
+    registry = client.app.state.engine_registry
+
+    assert (
+        client.post(
+            "/api/projects",
+            json={"slug": "unren-del-rb", "title": "Unrendered Delete Rollback"},
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            "/api/projects/unren-del-rb/pages/2",
+            json={"template_id": "escalation_hero_insets"},
+        ).status_code
+        == 201
+    )
+
+    init_proj = store.get_project("unren-del-rb")
+    assert len(init_proj.pages) == 2
+    assert init_proj.pages[0].slots["s1"].panel_id == "p1_s1"
+    assert init_proj.pages[0].slots["s2"].panel_id == "p1_s2"
+    assert init_proj.pages[1].slots["s1"].panel_id == "p2_s1"
+    assert init_proj.pages[1].slots["s2"].panel_id == "p2_s2"
+
+    lock_target: dict[str, int] = {"page_number": 1}
+
+    class _LockS2AndBoomAdapter:
+        adapter_type = "blueprint"
+
+        def probe(self, engine: EngineConfig) -> EngineProbeResult:
+            return EngineProbeResult(
+                engine_id=engine.id,
+                adapter=engine.adapter,
+                status="online",
+                online=True,
+                models=["bp-v1"],
+            )
+
+        def render_panel(
+            self, engine: EngineConfig, req: AdapterRenderRequest, emit_event=None
+        ) -> AdapterRenderResult:
+            del engine, req, emit_event
+            resp = client.post(
+                "/api/projects/unren-del-rb/slots/s2/lock",
+                json={"page_number": lock_target["page_number"], "locked": True},
+            )
+            assert resp.status_code == 200, resp.text
+            raise RuntimeError("boom")
+
+    orig_bp = registry.get_image_adapter("blueprint")
+    registry.register_image_adapter("blueprint", _LockS2AndBoomAdapter())
+    try:
+        # 1) B23 core: delete page 1 + failing render_slot on surviving page 1 s1
+        plan_b23 = ActionPlan(
+            plan_id="plan_b23_core",
+            summary="Delete page 1 then fail render on surviving page 1 s1",
+            autonomy_level=3,
+            actions=[
+                PlannedAction(
+                    action_id="b23_1",
+                    kind="edit_layout",
+                    target_page=1,
+                    summary="Delete page 1",
+                    tool_name="manage_page",
+                    tool_args={"action": "delete", "page_number": 1},
+                ),
+                PlannedAction(
+                    action_id="b23_2",
+                    kind="render_empty_or_draft",
+                    target_page=1,
+                    target_slot_id="s1",
+                    summary="Fail render on surviving page 1 s1",
+                    tool_name="render_and_composite",
+                    tool_args={
+                        "action": "render_slot",
+                        "page_number": 1,
+                        "slot_id": "s1",
+                        "engine_id": "blueprint-local",
+                    },
+                ),
+            ],
+        )
+        store.save_action_plan("unren-del-rb", plan_b23)
+        res_1 = no_raise_client.post(
+            "/api/projects/unren-del-rb/plans/plan_b23_core/approve",
+            json={},
+        )
+        assert res_1.status_code == 502, res_1.text
+        proj_1 = store.get_project("unren-del-rb")
+        assert len(proj_1.pages) == 2
+        assert proj_1.pages[0].slots["s2"].panel_id == "p1_s2"
+        assert proj_1.pages[0].slots["s2"].locked is False
+        assert proj_1.pages[1].slots["s2"].panel_id == "p2_s2"
+        assert proj_1.pages[1].slots["s2"].locked is True
+
+        # Reset lock on p2_s2 before sub-case 2
+        assert (
+            client.post(
+                "/api/projects/unren-del-rb/slots/s2/lock",
+                json={"page_number": 2, "locked": False},
+            ).status_code
+            == 200
+        )
+
+        # 2) Unrendered delete + shifted update_panel_slot(page=1, s1) + failing render_slot
+        plan_b23_mut = ActionPlan(
+            plan_id="plan_b23_mut",
+            summary="Delete page 1, mutate renumbered page 1 s1, then fail render",
+            autonomy_level=3,
+            actions=[
+                PlannedAction(
+                    action_id="m1",
+                    kind="edit_layout",
+                    target_page=1,
+                    summary="Delete page 1",
+                    tool_name="manage_page",
+                    tool_args={"action": "delete", "page_number": 1},
+                ),
+                PlannedAction(
+                    action_id="m2",
+                    kind="edit_text_prompt",
+                    target_page=1,
+                    target_slot_id="s1",
+                    summary="Mutate renumbered page 1 s1",
+                    tool_name="update_panel_slot",
+                    tool_args={
+                        "page_number": 1,
+                        "slot_id": "s1",
+                        "chunk1_identity": "MUTATED_UNRENDERED",
+                    },
+                ),
+                PlannedAction(
+                    action_id="m3",
+                    kind="render_empty_or_draft",
+                    target_page=1,
+                    target_slot_id="s1",
+                    summary="Fail render on renumbered page 1 s1",
+                    tool_name="render_and_composite",
+                    tool_args={
+                        "action": "render_slot",
+                        "page_number": 1,
+                        "slot_id": "s1",
+                        "engine_id": "blueprint-local",
+                    },
+                ),
+            ],
+        )
+        store.save_action_plan("unren-del-rb", plan_b23_mut)
+        res_2 = no_raise_client.post(
+            "/api/projects/unren-del-rb/plans/plan_b23_mut/approve",
+            json={},
+        )
+        assert res_2.status_code == 502, res_2.text
+        proj_2 = store.get_project("unren-del-rb")
+        assert len(proj_2.pages) == 2
+        assert proj_2.pages[1].slots["s1"].panel_id == "p2_s1"
+        assert proj_2.pages[1].slots["s1"].chunks[0] == ""
+        assert proj_2.pages[0].slots["s2"].locked is False
+        assert proj_2.pages[1].slots["s2"].locked is True
+
+        # Reset lock on p2_s2 before sub-case 3
+        assert (
+            client.post(
+                "/api/projects/unren-del-rb/slots/s2/lock",
+                json={"page_number": 2, "locked": False},
+            ).status_code
+            == 200
+        )
+
+        # 3) render_slot fails BEFORE unexecuted manage_page(delete) -> must not misalign page_origins
+        lock_target["page_number"] = 2
+        plan_pre_del_fail = ActionPlan(
+            plan_id="plan_b23_pre_del_fail",
+            summary="Fail render on page 1 before unexecuted delete page 1",
+            autonomy_level=3,
+            actions=[
+                PlannedAction(
+                    action_id="p1",
+                    kind="render_empty_or_draft",
+                    target_page=1,
+                    target_slot_id="s1",
+                    summary="Fail render on page 1 s1",
+                    tool_name="render_and_composite",
+                    tool_args={
+                        "action": "render_slot",
+                        "page_number": 1,
+                        "slot_id": "s1",
+                        "engine_id": "blueprint-local",
+                    },
+                ),
+                PlannedAction(
+                    action_id="p2",
+                    kind="edit_layout",
+                    target_page=1,
+                    summary="Delete page 1 (never runs)",
+                    tool_name="manage_page",
+                    tool_args={"action": "delete", "page_number": 1},
+                ),
+            ],
+        )
+        store.save_action_plan("unren-del-rb", plan_pre_del_fail)
+        res_3 = no_raise_client.post(
+            "/api/projects/unren-del-rb/plans/plan_b23_pre_del_fail/approve",
+            json={},
+        )
+        assert res_3.status_code == 502, res_3.text
+        proj_3 = store.get_project("unren-del-rb")
+        assert len(proj_3.pages) == 2
+        assert proj_3.pages[0].slots["s2"].locked is False
+        assert proj_3.pages[1].slots["s2"].panel_id == "p2_s2"
+        assert proj_3.pages[1].slots["s2"].locked is True
+    finally:
+        if orig_bp is not None:
+            registry.register_image_adapter("blueprint", orig_bp)

@@ -1,5 +1,11 @@
 import type {
+  ActionPlan,
+  ActionPlanApproveRequest,
+  ActionPlanApproveResponse,
+  ActionPlanRejectRequest,
+  ActionPlanRejectResponse,
   AdapterType,
+  ApprovalRequiredPayload,
   ApprovalScope,
   ApprovalState,
   AutonomyLevel,
@@ -16,8 +22,12 @@ import type {
   Page,
   ProjectState,
   ProjectSummary,
+  ShowrunnerTurnRequest,
+  ShowrunnerTurnResponse,
   Slot,
   SlotApprovalState,
+  SlotQaRequest,
+  SlotQaResponse,
 } from "../types/api";
 
 export class ApiError extends Error {
@@ -46,6 +56,12 @@ function extractErrorMessage(status: number, data: unknown): string {
         return first.msg;
       }
     }
+    if (rec.detail && typeof rec.detail === "object" && !Array.isArray(rec.detail)) {
+      const d = rec.detail as Record<string, unknown>;
+      if (typeof d.message === "string" && d.message.trim()) return d.message;
+      if (typeof d.reason === "string" && d.reason.trim()) return d.reason;
+      if (typeof d.error === "string" && d.error.trim()) return d.error;
+    }
     if (typeof rec.message === "string" && rec.message.trim()) {
       return rec.message;
     }
@@ -57,6 +73,20 @@ function extractErrorMessage(status: number, data: unknown): string {
     }
   }
   return `Request failed (${status})`;
+}
+
+export function isApprovalRequiredResponse(
+  status: number,
+  data: unknown
+): data is ApprovalRequiredPayload {
+  if (status === 202) return true;
+  if (!data || typeof data !== "object") return false;
+  const rec = data as Record<string, unknown>;
+  return (
+    rec.approval_needed === true ||
+    rec.approval_required === true ||
+    rec.status === "approval_needed"
+  );
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<{ status: number; data: T }> {
@@ -386,6 +416,7 @@ export interface RenderSlotInput {
   clip_skip?: number | null;
   shift?: number | null;
   override_locked?: boolean;
+  run_qa?: boolean;
 }
 
 export async function renderSlot(
@@ -469,4 +500,74 @@ export async function sendDirectorChat(
     }
   );
   return data;
+}
+
+export async function runShowrunnerTurn(
+  slug: string,
+  payload: ShowrunnerTurnRequest
+): Promise<ShowrunnerTurnResponse> {
+  const { data } = await requestJson<ShowrunnerTurnResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/showrunner/turn`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+  return data;
+}
+
+export async function listPlans(slug: string): Promise<ActionPlan[]> {
+  const { data } = await requestJson<{ ok: boolean; plans: ActionPlan[] }>(
+    `/api/projects/${encodeURIComponent(slug)}/plans`
+  );
+  return data.plans;
+}
+
+export async function approvePlan(
+  slug: string,
+  planId: string,
+  payload?: ActionPlanApproveRequest
+): Promise<{
+  status: number;
+  data: ActionPlanApproveResponse | ApprovalRequiredPayload;
+}> {
+  return requestJson<ActionPlanApproveResponse | ApprovalRequiredPayload>(
+    `/api/projects/${encodeURIComponent(slug)}/plans/${encodeURIComponent(planId)}/approve`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    }
+  );
+}
+
+export async function rejectPlan(
+  slug: string,
+  planId: string,
+  payload?: ActionPlanRejectRequest
+): Promise<ActionPlanRejectResponse> {
+  const { data } = await requestJson<ActionPlanRejectResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/plans/${encodeURIComponent(planId)}/reject`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    }
+  );
+  return data;
+}
+
+export async function runSlotQa(
+  slug: string,
+  slotId: string,
+  payload?: SlotQaRequest
+): Promise<{
+  status: number;
+  data: SlotQaResponse | ApprovalRequiredPayload;
+}> {
+  return requestJson<SlotQaResponse | ApprovalRequiredPayload>(
+    `/api/projects/${encodeURIComponent(slug)}/slots/${encodeURIComponent(slotId)}/qa`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    }
+  );
 }

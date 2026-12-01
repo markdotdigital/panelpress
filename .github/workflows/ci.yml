@@ -35,7 +35,9 @@ jobs:
             tests/test_drawthings_grpc.py \
             tests/test_tiiny_adapter.py \
             tests/test_protected_node_gate.py \
-            tests/test_tier5_adversarial.py
+            tests/test_tier5_adversarial.py \
+            tests/test_qa_and_plans.py \
+            tests/test_showrunner.py
 
   frontend:
     runs-on: ubuntu-latest

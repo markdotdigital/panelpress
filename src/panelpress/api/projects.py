@@ -8,21 +8,28 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request, status
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
+from panelpress.adapters.tiiny import TiinyBusyError
+from panelpress.approval_gate import ApprovalRequiredError, HeadroomIneligibleError
 from panelpress.json_utils import validation_error_detail
 from panelpress.models import (
     ActionPlan,
+    ActionPlanApproveRequest,
+    ActionPlanRejectRequest,
     ChatTurn,
     DirectorChatRequest,
     PageCreateRequest,
     PagePatchRequest,
     ProjectCreateRequest,
     ProjectPatchRequest,
+    ShowrunnerTurnRequest,
     SlotLockRequest,
 )
 from panelpress.project_store import (
+    ActionPlanNotFoundError,
+    ActionPlanStateError,
     AmbiguousSlotError,
     ProjectExistsError,
     ProjectNotFoundError,
@@ -30,8 +37,55 @@ from panelpress.project_store import (
     resolve_safe_repo_path,
     validate_slug,
 )
+from panelpress.qa_service import QaImageValidationError
+from panelpress.render_service import (
+    EngineUnavailableError,
+    MaskValidationError,
+    RenderCancelledError,
+    RenderService,
+    SlotLockedError,
+    UnknownEngineError,
+)
+from panelpress.showrunner import (
+    EmptyPromptError,
+    approve_plan,
+    reject_plan,
+    run_showrunner_turn,
+)
 
 router = APIRouter(tags=["projects"])
+
+
+def _get_render_service(request: Request) -> RenderService:
+    svc = getattr(request.app.state, "render_service", None)
+    if isinstance(svc, RenderService):
+        return svc
+    svc = RenderService(
+        config_manager=request.app.state.config_manager,
+        project_store=request.app.state.project_store,
+        sse_bus=request.app.state.sse_bus,
+        engine_registry=request.app.state.engine_registry,
+    )
+    request.app.state.render_service = svc
+    return svc
+
+
+def _approval_required_response(exc: ApprovalRequiredError) -> JSONResponse:
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content={
+            "ok": False,
+            "status": "approval_needed",
+            "approval_needed": True,
+            "engine_id": exc.engine_id,
+            "panel_id": exc.panel_id,
+            "job_id": exc.job_id,
+            "scope": exc.scope,
+            "error": exc.reason,
+            "headroom": exc.headroom.model_dump(mode="json") if exc.headroom else None,
+            "approval": exc.approval.model_dump(mode="json") if exc.approval else None,
+        },
+    )
 
 
 @router.get("/api/projects")
@@ -433,3 +487,175 @@ def director_chat(
         "plan_preview": plan_preview.model_dump(mode="json"),
         "project": saved.model_dump(mode="json"),
     }
+
+
+@router.post("/api/projects/{slug}/showrunner/turn")
+def showrunner_turn_endpoint(
+    request: Request,
+    slug: str,
+    body: ShowrunnerTurnRequest,
+) -> Any:
+    try:
+        return run_showrunner_turn(
+            slug=slug,
+            req=body,
+            config_manager=request.app.state.config_manager,
+            project_store=request.app.state.project_store,
+            sse_bus=request.app.state.sse_bus,
+            engine_registry=request.app.state.engine_registry,
+            render_service=_get_render_service(request),
+        )
+    except EmptyPromptError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+    except (MaskValidationError, QaImageValidationError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=validation_error_detail(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except ProjectNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except (RuntimeError, OSError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Showrunner turn failed: {exc}",
+        ) from exc
+
+
+@router.get("/api/projects/{slug}/plans")
+def list_action_plans_endpoint(request: Request, slug: str) -> dict[str, Any]:
+    store = request.app.state.project_store
+    try:
+        plans = store.list_action_plans(slug)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except ProjectNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    return {
+        "ok": True,
+        "plans": [p.model_dump(mode="json") for p in plans],
+    }
+
+
+@router.post("/api/projects/{slug}/plans/{plan_id}/approve")
+def approve_action_plan_endpoint(
+    request: Request,
+    slug: str,
+    plan_id: str,
+    body: ActionPlanApproveRequest | None = Body(default=None),
+) -> Any:
+    req = body or ActionPlanApproveRequest()
+    try:
+        return approve_plan(
+            slug=slug,
+            plan_id=plan_id,
+            req=req,
+            config_manager=request.app.state.config_manager,
+            project_store=request.app.state.project_store,
+            sse_bus=request.app.state.sse_bus,
+            engine_registry=request.app.state.engine_registry,
+            render_service=_get_render_service(request),
+        )
+    except ApprovalRequiredError as exc:
+        return _approval_required_response(exc)
+    except (MaskValidationError, QaImageValidationError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=validation_error_detail(exc),
+        ) from exc
+    except (
+        ActionPlanStateError,
+        SlotLockedError,
+        HeadroomIneligibleError,
+        TiinyBusyError,
+        EngineUnavailableError,
+        RenderCancelledError,
+    ) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except (
+        ProjectNotFoundError,
+        ActionPlanNotFoundError,
+        SlotNotFoundError,
+        UnknownEngineError,
+        FileNotFoundError,
+    ) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+    except (AmbiguousSlotError, ValueError, NotImplementedError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except (RuntimeError, OSError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"ActionPlan execution failed: {exc}",
+        ) from exc
+
+
+@router.post("/api/projects/{slug}/plans/{plan_id}/reject")
+def reject_action_plan_endpoint(
+    request: Request,
+    slug: str,
+    plan_id: str,
+    body: ActionPlanRejectRequest | None = Body(default=None),
+) -> Any:
+    req = body or ActionPlanRejectRequest()
+    try:
+        return reject_plan(
+            slug=slug,
+            plan_id=plan_id,
+            req=req,
+            project_store=request.app.state.project_store,
+        )
+    except ActionPlanStateError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except (ProjectNotFoundError, ActionPlanNotFoundError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc

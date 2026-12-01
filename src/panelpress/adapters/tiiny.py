@@ -14,7 +14,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
@@ -27,7 +27,10 @@ from panelpress.adapters.base import (
     EngineProbeResult,
     EventEmitter,
 )
-from panelpress.adapters.writer import strip_llm_thinking
+from panelpress.adapters.writer import (
+    prepare_openai_multimodal_messages,
+    strip_llm_thinking,
+)
 from panelpress.models import EngineConfig
 
 TIINY_NPU_CAP = 88
@@ -1543,9 +1546,10 @@ def generate_tiiny_image(
         rgb.save(out_path, "PNG")
 
     with Image.open(out_path) as saved_im:
-        assert saved_im.size == (width, height), (
-            f"Saved Tiiny image size {saved_im.size} != expected {(width, height)}"
-        )
+        if saved_im.size != (width, height):
+            raise RuntimeError(
+                f"Saved Tiiny image size {saved_im.size} != expected {(width, height)}"
+            )
 
     return {
         "ok": True,
@@ -1922,11 +1926,16 @@ class TiinyAdapter:
         *,
         model: str | None = None,
         tools: list[dict[str, Any]] | None = None,
+        images: Sequence[str | bytes | Path] | None = None,
         temperature: float = 0.4,
         max_tokens: int = 2048,
         priority: Literal["interactive", "background"] = "interactive",
         **kwargs: Any,
     ) -> dict[str, Any]:
+        if is_tiiny_art_mode_active():
+            raise TiinyBusyError(
+                "Tiiny NPU is occupied by active Art Mode; defer chat/VLM calls until Art Mode exits."
+            )
         urls = self._urls_for_engine(engine)
         api_key = self._api_key_for_engine(engine)
         caller = self._caller_for_engine(engine)
@@ -1985,9 +1994,10 @@ class TiinyAdapter:
                     raise
 
         enable_thinking = bool(kwargs.get("enable_thinking", False))
+        prepared_messages = prepare_openai_multimodal_messages(messages, images=images)
         raw_res = call_tiiny_chat(
             base_url=base_url,
-            messages=messages,
+            messages=prepared_messages,
             model=target_model,
             tools=tools,
             tool_choice=str(kwargs.get("tool_choice") or "auto"),

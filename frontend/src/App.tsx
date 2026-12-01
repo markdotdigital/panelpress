@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Plus, ShieldAlert, X } from "lucide-react";
 import * as api from "./api/client";
-import { ApiError, projectFileUrl } from "./api/client";
+import { ApiError, isApprovalRequiredResponse, projectFileUrl } from "./api/client";
 import { useProjectStream } from "./hooks/useProjectStream";
 import type {
   ActionPlan,
+  ActionPlanApproveRequest,
+  ActionPlanApproveResponse,
   ApprovalScope,
   AutonomyLevel,
   Balloon,
@@ -20,9 +22,13 @@ import type {
   ProjectSummary,
   SfxItem,
   Slot,
+  SlotQaRequest,
+  SlotQaResponse,
   StudioView,
   ToastItem,
 } from "./types/api";
+import { isQaPassed } from "./types/api";
+import { buildApprovalAlertFrom202 } from "./utils/slice3";
 import { TopBar } from "./components/TopBar";
 import { ProjectModal } from "./components/ProjectModal";
 import { PageStrip } from "./components/PageStrip";
@@ -31,7 +37,7 @@ import { B5Canvas } from "./components/B5Canvas";
 import { ModePill } from "./components/ModePill";
 import { SlotSheet } from "./components/SlotSheet";
 import { EnginesDrawer } from "./components/EnginesDrawer";
-import { DirectorChatPane } from "./components/DirectorChatPane";
+import { DirectorChatPane, type PlanNotice } from "./components/DirectorChatPane";
 import { CoverMetaModal } from "./components/CoverMetaModal";
 
 const ACTIVE_SLUG_KEY = "panelpress.activeSlug";
@@ -59,7 +65,10 @@ export function App() {
   const [coverModalOpen, setCoverModalOpen] = useState(false);
 
   const [lastPlanPreview, setLastPlanPreview] = useState<ActionPlan | null>(null);
+  const [planNotices, setPlanNotices] = useState<Record<string, PlanNotice>>({});
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [busyPlanId, setBusyPlanId] = useState<string | null>(null);
+  const [qaBusySlotKey, setQaBusySlotKey] = useState<string | null>(null);
   const [cacheBust, setCacheBust] = useState<number>(() => Date.now());
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [bootLoading, setBootLoading] = useState(true);
@@ -148,15 +157,21 @@ export function App() {
     };
   }, [loadProjectBySlug, pushToast]);
 
-  const { renderProgress, approvalAlert, setApprovalAlert } = useProjectStream(
-    project?.slug ?? null,
-    {
-      onProjectRefresh: () => void refreshActiveProject(),
-      onEnginesRefresh: () => void refreshEnginesAndHealth(),
-      onCompositeBust: () => setCacheBust(Date.now()),
-      onToast: pushToast,
-    }
-  );
+  const {
+    renderProgress,
+    approvalAlert,
+    setApprovalAlert,
+    showrunnerStream,
+    beginShowrunnerTurn,
+    completeShowrunnerTurn,
+    resetShowrunnerStream,
+  } = useProjectStream(project?.slug ?? null, {
+    onProjectRefresh: () => void refreshActiveProject(),
+    onEnginesRefresh: () => void refreshEnginesAndHealth(),
+    onCompositeBust: () => setCacheBust(Date.now()),
+    onToast: pushToast,
+    onShowrunnerPlan: (plan) => setLastPlanPreview(plan),
+  });
 
   const activePage = useMemo(() => {
     if (!project) return null;
@@ -202,11 +217,23 @@ export function App() {
     [pushToast]
   );
 
+  const clearPlanNotice = useCallback((planId: string) => {
+    setPlanNotices((prev) => {
+      if (!(planId in prev)) return prev;
+      const next = { ...prev };
+      delete next[planId];
+      return next;
+    });
+  }, []);
+
   const handleSelectProject = async (slug: string) => {
     try {
       await loadProjectBySlug(slug);
       setSlotSheetOpen(false);
       setLastPlanPreview(null);
+      setPlanNotices({});
+      setApprovalAlert(null);
+      resetShowrunnerStream();
     } catch (err) {
       handleApiError(err, "Failed to open project");
     }
@@ -222,6 +249,9 @@ export function App() {
     setActiveSlotId(Object.keys(created.pages[0]?.slots ?? {})[0] ?? "s1");
     setSlotSheetOpen(false);
     setLastPlanPreview(null);
+    setPlanNotices({});
+    setApprovalAlert(null);
+    resetShowrunnerStream();
     pushToast("success", `Created project '${created.title}'`);
   };
 
@@ -345,7 +375,12 @@ export function App() {
   const handleRenderSlot = async (
     pageNumber: number,
     slotId: string,
-    opts: { engineId?: string | null; seed?: number | null; overrideLocked?: boolean }
+    opts: {
+      engineId?: string | null;
+      seed?: number | null;
+      overrideLocked?: boolean;
+      runQa?: boolean;
+    }
   ) => {
     if (!project) return;
     const payload: api.RenderSlotInput = {
@@ -353,25 +388,17 @@ export function App() {
       engine_id: opts.engineId ?? project.default_image_engine_id ?? "blueprint-local",
       seed: opts.seed ?? null,
       override_locked: opts.overrideLocked ?? false,
+      run_qa: opts.runQa ?? false,
     };
     try {
       const { status, data } = await api.renderSlot(project.slug, slotId, payload);
-      if (status === 202 || data.approval_needed) {
-        const engineId = String(
-          data.engine_id ?? payload.engine_id ?? "protected-node"
+      if (isApprovalRequiredResponse(status, data)) {
+        const alert = buildApprovalAlertFrom202(
+          data,
+          payload.engine_id ?? "protected-node"
         );
-        const scope: ApprovalScope =
-          data.scope === "panel" || data.scope === "batch" || data.scope === "window"
-            ? data.scope
-            : "panel";
         setApprovalAlert({
-          engine_id: engineId,
-          scope,
-          panel_id: typeof data.panel_id === "string" ? data.panel_id : null,
-          job_id: typeof data.job_id === "string" ? data.job_id : null,
-          reason: String(
-            data.error ?? data.reason ?? "Protected node requires human approval"
-          ),
+          ...alert,
           retrySlot: {
             pageNumber,
             slotId,
@@ -379,13 +406,165 @@ export function App() {
             payload: payload as unknown as Record<string, unknown>,
           },
         });
-        pushToast("warning", `Approval needed for ${engineId}`);
+        pushToast("warning", `Approval needed for ${alert.engine_id}`);
         return;
       }
       setCacheBust(Date.now());
       await loadProjectBySlug(project.slug);
     } catch (err) {
       handleApiError(err, "Slot render failed");
+    }
+  };
+
+  const handleRunSlotQa = async (
+    pageNumber: number,
+    slotId: string,
+    opts: {
+      autoReroll: boolean;
+      overrideLocked?: boolean;
+      engineId?: string | null;
+    }
+  ) => {
+    if (!project) return;
+    const key = `${pageNumber}:${slotId}`;
+    const targetPage = project.pages.find((p) => p.page_number === pageNumber);
+    const targetSlot = targetPage?.slots[slotId];
+    const resolvedEngineId =
+      opts.engineId !== undefined
+        ? opts.engineId
+        : (targetSlot?.engine_id ?? project.default_image_engine_id ?? null);
+    const payload: SlotQaRequest = {
+      page_number: pageNumber,
+      use_vlm: true,
+      engine_id: resolvedEngineId,
+      auto_reroll: opts.autoReroll,
+      override_locked: opts.overrideLocked ?? false,
+    };
+    setQaBusySlotKey(key);
+    try {
+      const { status, data } = await api.runSlotQa(project.slug, slotId, payload);
+      if (isApprovalRequiredResponse(status, data)) {
+        const alert = buildApprovalAlertFrom202(
+          data,
+          resolvedEngineId ?? "protected-node"
+        );
+        setApprovalAlert({
+          ...alert,
+          retryQa: { pageNumber, slotId, payload },
+        });
+        pushToast("warning", `Approval needed for ${alert.engine_id}`);
+        void refreshEnginesAndHealth();
+        return;
+      }
+      const qaRes = data as SlotQaResponse;
+      setProject(qaRes.project);
+      setCacheBust(Date.now());
+      const passed = isQaPassed(qaRes.qa_report);
+      pushToast(
+        passed ? "success" : "warning",
+        `QA ${qaRes.qa_report.score}/100 (${passed ? "PASS" : "FAIL"})${
+          qaRes.rerolled ? ` · rerolled ×${qaRes.attempts}` : ""
+        }`
+      );
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        void refreshActiveProject();
+      }
+      handleApiError(err, "VLM QA failed");
+      throw err;
+    } finally {
+      setQaBusySlotKey((prev) => (prev === key ? null : prev));
+    }
+  };
+
+  const handleApprovePlan = async (
+    planId: string,
+    opts?: ActionPlanApproveRequest
+  ): Promise<{ status: number; approvalNeeded?: boolean; error?: string }> => {
+    if (!project) return { status: 404, error: "No active project" };
+    setBusyPlanId(planId);
+    clearPlanNotice(planId);
+    try {
+      const { status, data } = await api.approvePlan(project.slug, planId, opts);
+      if (isApprovalRequiredResponse(status, data)) {
+        const alert = buildApprovalAlertFrom202(
+          data,
+          project.default_image_engine_id ?? "protected-node"
+        );
+        const approvalMessage =
+          alert.reason ||
+          "Protected node requires human approval — grant lease in the banner above, or wait for automatic retry.";
+        setApprovalAlert({
+          ...alert,
+          retryPlan: { planId, payload: opts ?? {} },
+        });
+        setPlanNotices((prev) => ({
+          ...prev,
+          [planId]: { kind: "approval", message: approvalMessage },
+        }));
+        pushToast("warning", `Approval needed for ${alert.engine_id}`);
+        void refreshEnginesAndHealth();
+        void refreshActiveProject();
+        return { status: 202, approvalNeeded: true, error: alert.reason };
+      }
+      const approved = data as ActionPlanApproveResponse;
+      setProject(approved.project);
+      setLastPlanPreview(approved.plan);
+      clearPlanNotice(planId);
+      setCacheBust(Date.now());
+      pushToast("success", `ActionPlan ${approved.plan.status}`);
+      return { status };
+    } catch (err) {
+      const status = err instanceof ApiError ? err.status : 0;
+      const message = err instanceof Error ? err.message : "Failed to apply ActionPlan";
+      setPlanNotices((prev) => ({
+        ...prev,
+        [planId]: {
+          kind: status === 409 ? "conflict" : "error",
+          message,
+        },
+      }));
+      if (err instanceof ApiError && err.status === 409) {
+        await refreshActiveProject();
+      }
+      handleApiError(err, "Failed to apply ActionPlan");
+      throw err;
+    } finally {
+      setBusyPlanId((prev) => (prev === planId ? null : prev));
+    }
+  };
+
+  const handleRejectPlan = async (planId: string, reason?: string) => {
+    if (!project) return;
+    setBusyPlanId(planId);
+    clearPlanNotice(planId);
+    try {
+      const res = await api.rejectPlan(
+        project.slug,
+        planId,
+        reason ? { reason } : {}
+      );
+      setProject(res.project);
+      setLastPlanPreview(res.plan);
+      clearPlanNotice(planId);
+      pushToast("info", "ActionPlan rejected");
+    } catch (err) {
+      const status = err instanceof ApiError ? err.status : 0;
+      const message = err instanceof Error ? err.message : "Failed to reject ActionPlan";
+      setPlanNotices((prev) => ({
+        ...prev,
+        [planId]: {
+          kind: status === 409 ? "conflict" : "error",
+          message,
+        },
+      }));
+      if (err instanceof ApiError && err.status === 409) {
+        await refreshActiveProject();
+      }
+      handleApiError(err, "Failed to reject ActionPlan");
+      throw err;
+    } finally {
+      setBusyPlanId((prev) => (prev === planId ? null : prev));
     }
   };
 
@@ -413,20 +592,13 @@ export function App() {
     };
     try {
       const { status, data } = await api.inpaintSlot(project.slug, slotId, payload);
-      if (status === 202 || data.approval_needed) {
-        const engineId = String(data.engine_id ?? payload.engine_id ?? "protected-node");
-        const scope: ApprovalScope =
-          data.scope === "panel" || data.scope === "batch" || data.scope === "window"
-            ? data.scope
-            : "panel";
+      if (isApprovalRequiredResponse(status, data)) {
+        const alert = buildApprovalAlertFrom202(
+          data,
+          payload.engine_id ?? "protected-node"
+        );
         setApprovalAlert({
-          engine_id: engineId,
-          scope,
-          panel_id: typeof data.panel_id === "string" ? data.panel_id : null,
-          job_id: typeof data.job_id === "string" ? data.job_id : null,
-          reason: String(
-            data.error ?? data.reason ?? "Protected node requires human approval"
-          ),
+          ...alert,
           retrySlot: {
             pageNumber,
             slotId,
@@ -434,7 +606,7 @@ export function App() {
             payload: payload as unknown as Record<string, unknown>,
           },
         });
-        pushToast("warning", `Approval needed for ${engineId}`);
+        pushToast("warning", `Approval needed for ${alert.engine_id}`);
         return;
       }
       setCacheBust(Date.now());
@@ -581,25 +753,40 @@ export function App() {
       pushToast("success", `Approved ${engineId} (${scope} ${durationMinutes}m)`);
 
       if (matchingAlert) {
-        const retry = matchingAlert.retrySlot;
+        const retrySlot = matchingAlert.retrySlot;
+        const retryPlan = matchingAlert.retryPlan;
+        const retryQa = matchingAlert.retryQa;
         setApprovalAlert(null);
-        if (retry && project) {
-          if (retry.action === "render") {
-            await handleRenderSlot(retry.pageNumber, retry.slotId, {
-              engineId: String(retry.payload.engine_id ?? engineId),
-              seed: retry.payload.seed as number | null | undefined,
-              overrideLocked: Boolean(retry.payload.override_locked),
-            });
-          } else {
-            await handleSubmitInpaint(retry.pageNumber, retry.slotId, {
-              mask_b64: String(retry.payload.mask_b64 ?? ""),
-              prompt: String(retry.payload.prompt ?? ""),
-              negative_prompt: String(retry.payload.negative_prompt ?? ""),
-              strength: Number(retry.payload.strength ?? 0.42),
-              engine_id: engineId,
-              override_locked: Boolean(retry.payload.override_locked),
+        try {
+          if (retrySlot && project) {
+            if (retrySlot.action === "render") {
+              await handleRenderSlot(retrySlot.pageNumber, retrySlot.slotId, {
+                engineId: String(retrySlot.payload.engine_id ?? engineId),
+                seed: retrySlot.payload.seed as number | null | undefined,
+                overrideLocked: Boolean(retrySlot.payload.override_locked),
+                runQa: Boolean(retrySlot.payload.run_qa),
+              });
+            } else {
+              await handleSubmitInpaint(retrySlot.pageNumber, retrySlot.slotId, {
+                mask_b64: String(retrySlot.payload.mask_b64 ?? ""),
+                prompt: String(retrySlot.payload.prompt ?? ""),
+                negative_prompt: String(retrySlot.payload.negative_prompt ?? ""),
+                strength: Number(retrySlot.payload.strength ?? 0.42),
+                engine_id: engineId,
+                override_locked: Boolean(retrySlot.payload.override_locked),
+              });
+            }
+          } else if (retryPlan && project) {
+            await handleApprovePlan(retryPlan.planId, retryPlan.payload);
+          } else if (retryQa && project) {
+            await handleRunSlotQa(retryQa.pageNumber, retryQa.slotId, {
+              autoReroll: Boolean(retryQa.payload.auto_reroll),
+              overrideLocked: Boolean(retryQa.payload.override_locked),
+              engineId: retryQa.payload.engine_id,
             });
           }
+        } catch {
+          // handleApprovePlan and handleRunSlotQa already report errors via handleApiError before rethrowing
         }
       }
     } catch (err) {
@@ -803,11 +990,16 @@ export function App() {
               progress={activeSlot ? renderProgress[activeSlot.slot_id] : undefined}
               cacheBust={cacheBust}
               isDesktop={true}
+              qaBusy={
+                qaBusySlotKey ===
+                `${activePage.page_number}:${activeSlot?.slot_id ?? ""}`
+              }
               onClose={() => setSlotSheetOpen(false)}
               onSaveSlot={handleSaveSlot}
               onToggleLock={handleToggleSlotLock}
               onRenderSlot={handleRenderSlot}
               onRecenterCrop={handleRecenterCrop}
+              onRunSlotQa={handleRunSlotQa}
             />
           )}
 
@@ -825,6 +1017,9 @@ export function App() {
                 activePageNumber={activePage.page_number}
                 activeSlotId={activeSlot?.slot_id ?? null}
                 lastPlanPreview={lastPlanPreview}
+                showrunnerStream={showrunnerStream}
+                busyPlanId={busyPlanId}
+                planNotices={planNotices}
                 onChangeAutonomy={async (level: AutonomyLevel) => {
                   const updated = await api.patchProject(project.slug, {
                     autonomy_level: level,
@@ -838,16 +1033,34 @@ export function App() {
                   setProject(updated);
                 }}
                 onSendChat={async (text) => {
-                  const res = await api.sendDirectorChat(project.slug, {
-                    prompt: text,
-                    engine_id: project.default_writer_engine_id,
-                    active_page_number: activePage.page_number,
-                    active_slot_id: activeSlot?.slot_id ?? null,
-                    autonomy_level: project.autonomy_level,
-                  });
-                  setProject(res.project);
-                  setLastPlanPreview(res.plan_preview);
+                  const turnId =
+                    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+                      ? `sr_${crypto.randomUUID()}`
+                      : `sr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+                  beginShowrunnerTurn(turnId);
+                  try {
+                    const res = await api.runShowrunnerTurn(project.slug, {
+                      prompt: text,
+                      engine_id: project.default_writer_engine_id,
+                      active_page_number: activePage.page_number,
+                      active_slot_id: activeSlot?.slot_id ?? null,
+                      autonomy_level: project.autonomy_level,
+                      turn_id: turnId,
+                    });
+                    setProject(res.project);
+                    setLastPlanPreview(res.plan);
+                    if (res.auto_applied) {
+                      setCacheBust(Date.now());
+                    }
+                    completeShowrunnerTurn(true, turnId);
+                  } catch (err) {
+                    completeShowrunnerTurn(false, turnId);
+                    handleApiError(err, "Showrunner turn failed");
+                    throw err;
+                  }
                 }}
+                onApprovePlan={handleApprovePlan}
+                onRejectPlan={handleRejectPlan}
               />
             </aside>
           )}
@@ -864,11 +1077,16 @@ export function App() {
               progress={activeSlot ? renderProgress[activeSlot.slot_id] : undefined}
               cacheBust={cacheBust}
               isDesktop={false}
+              qaBusy={
+                qaBusySlotKey ===
+                `${activePage.page_number}:${activeSlot?.slot_id ?? ""}`
+              }
               onClose={() => setSlotSheetOpen(false)}
               onSaveSlot={handleSaveSlot}
               onToggleLock={handleToggleSlotLock}
               onRenderSlot={handleRenderSlot}
               onRecenterCrop={handleRecenterCrop}
+              onRunSlotQa={handleRunSlotQa}
             />
           )}
         </div>

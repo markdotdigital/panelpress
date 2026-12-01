@@ -1,6 +1,8 @@
 @import "tailwindcss";
 
 :root {
+  color-scheme: dark;
+  accent-color: #E5484D;
   --bg-canvas: #0B0C0F;
   --bg-shell: #12141A;
   --bg-card: #181B22;

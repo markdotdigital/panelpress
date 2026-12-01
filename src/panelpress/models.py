@@ -229,6 +229,7 @@ class VlmQaReport(BaseModel):
     defects: list[str] = Field(default_factory=list)
     reroll_recommended: bool = False
     notes: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
 
     @field_validator("face_bbox", "eye_band_bbox")
     @classmethod
@@ -584,6 +585,7 @@ class ProjectState(BaseModel):
     cast: dict[str, CastMember] = Field(default_factory=dict)
     pages: list[Page] = Field(min_length=1)
     chat_history: list[ChatTurn] = Field(default_factory=list)
+    action_plans: list[ActionPlan] = Field(default_factory=list)
     pdf_path: str | None = None
     continuity_sheet_path: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
@@ -601,6 +603,11 @@ class ProjectState(BaseModel):
     @classmethod
     def _cap_chat_history(cls, v: list[ChatTurn]) -> list[ChatTurn]:
         return v[-60:]
+
+    @field_validator("action_plans")
+    @classmethod
+    def _cap_action_plans(cls, v: list[ActionPlan]) -> list[ActionPlan]:
+        return v[-40:]
 
 
 # ---------------------------------------------------------------------------
@@ -926,3 +933,62 @@ class DirectorChatRequest(BaseModel):
     autonomy_level: AutonomyLevel | None = None
     temperature: float = Field(default=0.4, ge=0.0, le=2.0)
     max_tokens: int = Field(default=2048, ge=64, le=16384)
+
+
+def _clamp_int_input(v: Any, *, default: int, lo: int, hi: int, field_name: str) -> int:
+    if v is None:
+        return default
+    if isinstance(v, bool):
+        raise ValueError(f"{field_name} must be an integer, not bool")
+    if isinstance(v, float) and not math.isfinite(v):
+        raise ValueError(f"{field_name} must be finite")
+    try:
+        parsed = int(v)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{field_name} must be an integer") from exc
+    return max(lo, min(hi, parsed))
+
+
+class ShowrunnerTurnRequest(BaseModel):
+    messages: list[dict[str, Any]] = Field(default_factory=list)
+    prompt: str | None = None
+    engine_id: str | None = None
+    model: str | None = None
+    autonomy_level: AutonomyLevel | None = None
+    active_page_number: int | None = Field(default=None, ge=1)
+    active_slot_id: str | None = None
+    turn_id: str | None = None
+    max_steps: int = 14
+    temperature: float = Field(default=0.4, ge=0.0, le=2.0)
+    max_tokens: int = Field(default=2048, ge=64, le=16384)
+
+    @field_validator("max_steps", mode="before")
+    @classmethod
+    def _clamp_max_steps(cls, v: Any) -> int:
+        return _clamp_int_input(v, default=14, lo=1, hi=18, field_name="max_steps")
+
+
+class ActionPlanApproveRequest(BaseModel):
+    action_ids: list[str] | None = None
+    override_locked: bool = False
+    edited_actions: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+
+class ActionPlanRejectRequest(BaseModel):
+    reason: str | None = None
+
+
+class SlotQaRequest(BaseModel):
+    page_number: int | None = Field(default=None, ge=1)
+    use_vlm: bool = True
+    vlm_model: str | None = None
+    engine_id: str | None = None
+    auto_reroll: bool = False
+    max_rerolls: int = 2
+    seed_bump: int = Field(default=17, ge=1, le=100000)
+    override_locked: bool = False
+
+    @field_validator("max_rerolls", mode="before")
+    @classmethod
+    def _clamp_max_rerolls(cls, v: Any) -> int:
+        return _clamp_int_input(v, default=2, lo=0, hi=3, field_name="max_rerolls")

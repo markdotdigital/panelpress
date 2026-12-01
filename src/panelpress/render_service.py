@@ -7,7 +7,7 @@ import io
 import re
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 import numpy as np
@@ -24,6 +24,7 @@ from panelpress.adapters.drawthings_client import (
     compile_drawthings_prompt,
     is_drawthings_wedge_error,
 )
+from panelpress.adapters.drawthings_grpc import is_video_model_spec
 from panelpress.adapters.registry import EngineRegistry
 from panelpress.approval_gate import (
     ApprovalRequiredError,
@@ -69,12 +70,81 @@ class EngineUnavailableError(RuntimeError):
     """Raised when a requested engine is disabled, wrong role, or lacks a registered adapter."""
 
 
-def detect_face_and_eye_regions(image_path: Path) -> dict[str, Any] | None:
+_EXTRA_VIDEO_TOKENS: tuple[str, ...] = (
+    "wan_",
+    "wan2",
+    "wan-2",
+    "_t2v",
+    "_i2v",
+    "t2v",
+    "i2v",
+    "_video",
+    "hunyuan_video",
+    "ltx",
+    "svd",
+)
+
+
+def is_video_model_name(model_name: str | None) -> bool:
+    """Return True if `model_name` identifies a video generation checkpoint (rejected for still panels)."""
+    if not model_name:
+        return False
+    if is_video_model_spec(model_name):
+        return True
+    low = str(model_name).strip().lower()
+    return any(tok in low for tok in _EXTRA_VIDEO_TOKENS)
+
+
+def fresh_face_detection_panel_data(
+    slot_or_data: Slot | dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Extract non-stale panel metadata for fresh face detection, stripping prior QA bboxes."""
+    if slot_or_data is None:
+        return None
+    if isinstance(slot_or_data, Slot):
+        return {
+            "panel_type": slot_or_data.panel_type,
+            "shot_scale": slot_or_data.shot_scale,
+            "chunks": list(slot_or_data.chunks),
+            "positive_chunks": list(slot_or_data.chunks),
+            "crop_center": list(slot_or_data.crop_center),
+        }
+    if isinstance(slot_or_data, dict):
+        cleaned = dict(slot_or_data)
+        for stale_key in (
+            "renders",
+            "active_render_id",
+            "qa_report",
+            "face_bbox",
+            "face_bboxes",
+            "eye_band_bbox",
+            "eye_band_bboxes",
+        ):
+            cleaned.pop(stale_key, None)
+        if "positive_chunks" not in cleaned and "chunks" in cleaned:
+            cleaned["positive_chunks"] = list(cleaned.get("chunks") or [])
+        return cleaned
+    return None
+
+
+def detect_face_and_eye_regions(
+    image_path: Path,
+    panel_data: dict[str, Any] | Slot | None = None,
+) -> dict[str, Any] | None:
     """Delegate face/eye detection to M2 compositor when available, else return None."""
     try:
-        from panelpress.compositor.lettering import detect_face_and_eye_regions as _m2_detect  # type: ignore
+        from panelpress.compositor.lettering import detect_face_and_eye_regions as _m2_detect
 
-        return _m2_detect(image_path)
+        with Image.open(image_path) as im:
+            rgb = im.convert("RGB")
+            det = _m2_detect(rgb, panel_data)
+        if isinstance(det, dict) and det.get("face_bbox") and not det.get("recommended_crop_center"):
+            fb = det["face_bbox"]
+            if isinstance(fb, (list, tuple)) and len(fb) == 4:
+                cx = round(max(0.10, min(0.90, (float(fb[0]) + float(fb[2])) * 0.5)), 2)
+                cy = round(max(0.10, min(0.90, (float(fb[1]) + float(fb[3])) * 0.5)), 2)
+                det["recommended_crop_center"] = (cx, cy)
+        return det
     except Exception:
         return None
 
@@ -86,7 +156,7 @@ def extract_512_audit_crop(
 ) -> Path:
     """Delegate 512x512 native-resolution audit crop to M2 compositor or Pillow fallback."""
     try:
-        from panelpress.compositor.export import extract_512_audit_crop as _m2_crop  # type: ignore
+        from panelpress.compositor.export import extract_512_audit_crop as _m2_crop
 
         return _m2_crop(panel_path, tuple(crop_center), out_path)
     except ImportError:
@@ -95,9 +165,10 @@ def extract_512_audit_crop(
     with Image.open(panel_path) as img:
         rgb = img.convert("RGB")
         w, h = rgb.size
-        assert w >= 512 and h >= 512, (
-            f"Panel {w}x{h} too small for 512x512 native audit crop"
-        )
+        if w < 512 or h < 512:
+            raise ValueError(
+                f"Panel {w}x{h} too small for 512x512 native audit crop"
+            )
         cx = int(round(float(crop_center[0]) * w))
         cy = int(round(float(crop_center[1]) * h))
         x0 = max(0, min(w - 512, cx - 256))
@@ -214,7 +285,8 @@ def prepare_inpaint_mask_image(
     else:
         return False, None, None
 
-    assert mask_im is not None
+    if mask_im is None:
+        raise MaskValidationError("Inpaint mask could not be decoded")
     w, h = mask_im.size
     if w < 64 or h < 64:
         raise MaskValidationError(
@@ -284,7 +356,8 @@ def validate_and_prepare_inpaint_mask(
         return False, None
     if existing_mask_path is not None:
         return True, existing_mask_path
-    assert pending_mask_im is not None
+    if pending_mask_im is None:
+        raise MaskValidationError("Pending inpaint mask image is missing")
     masks_dir = pdir / "masks"
     masks_dir.mkdir(parents=True, exist_ok=True)
     saved_mask_path = masks_dir / f"{panel_id}_mask_{render_id}.png"
@@ -661,24 +734,73 @@ class RenderService:
         crop_center: tuple[float, float],
         result: AdapterRenderResult,
         engine: EngineConfig,
+        run_qa: bool = False,
+        slot: Slot | None = None,
+        project: ProjectState | None = None,
+        priority: Literal["interactive", "background"] = "interactive",
+        precomputed_qa_report: VlmQaReport | None = None,
+        override_locked: bool = False,
     ) -> tuple[Slot, PanelRender]:
         crop_path = pdir / "crops" / f"{panel_id}_crop_{render_id}.png"
         resolved_cc = crop_center
-        if (round(crop_center[0], 2), round(crop_center[1], 2)) == (0.5, 0.35):
-            det = detect_face_and_eye_regions(out_path)
-            if isinstance(det, dict) and det.get("recommended_crop_center"):
-                rc = det["recommended_crop_center"]
-                resolved_cc = (float(rc[0]), float(rc[1]))
+        can_auto_center = (
+            slot is None
+            or (not slot.locked and slot.approval_state != "approved")
+            or override_locked
+        )
+        is_default_cc = (round(crop_center[0], 2), round(crop_center[1], 2)) == (0.5, 0.35)
 
-        extract_512_audit_crop(out_path, resolved_cc, crop_path)
+        if precomputed_qa_report is not None:
+            qa_rep = precomputed_qa_report
+            if qa_rep.face_bbox is not None and is_default_cc and can_auto_center:
+                resolved_cc = qa_rep.recommended_crop_center
+            extract_512_audit_crop(out_path, resolved_cc, crop_path)
+        elif run_qa:
+            if is_default_cc and can_auto_center:
+                det = detect_face_and_eye_regions(out_path, fresh_face_detection_panel_data(slot))
+                if isinstance(det, dict) and det.get("recommended_crop_center"):
+                    rc = det["recommended_crop_center"]
+                    resolved_cc = (float(rc[0]), float(rc[1]))
+            extract_512_audit_crop(out_path, resolved_cc, crop_path)
+
+            from panelpress.qa_service import audit_panel_image
+
+            qa_rep = audit_panel_image(
+                image_path=out_path,
+                crop_path=crop_path,
+                slot=slot,
+                project=project,
+                project_dir=pdir,
+                config_manager=self.config_manager,
+                engine_registry=self.engine_registry,
+                use_vlm=True,
+                priority=priority,
+            )
+            if qa_rep.face_bbox is not None and is_default_cc and can_auto_center:
+                new_cc = qa_rep.recommended_crop_center
+                if (round(new_cc[0], 2), round(new_cc[1], 2)) != (
+                    round(resolved_cc[0], 2),
+                    round(resolved_cc[1], 2),
+                ):
+                    resolved_cc = new_cc
+                    extract_512_audit_crop(out_path, resolved_cc, crop_path)
+        else:
+            if is_default_cc and can_auto_center:
+                det = detect_face_and_eye_regions(out_path, fresh_face_detection_panel_data(slot))
+                if isinstance(det, dict) and det.get("recommended_crop_center"):
+                    rc = det["recommended_crop_center"]
+                    resolved_cc = (float(rc[0]), float(rc[1]))
+
+            extract_512_audit_crop(out_path, resolved_cc, crop_path)
+            qa_rep = VlmQaReport(
+                width=result.width,
+                height=result.height,
+                latent_aligned_64px=(result.width % 64 == 0 and result.height % 64 == 0),
+                recommended_crop_center=resolved_cc,
+            )
 
         rel_img = str(out_path.resolve().relative_to(pdir.resolve()))
         rel_crop = str(crop_path.resolve().relative_to(pdir.resolve()))
-        qa_rep = VlmQaReport(
-            width=result.width,
-            height=result.height,
-            recommended_crop_center=resolved_cc,
-        )
         panel_render = PanelRender(
             render_id=render_id,
             image_path=rel_img,
@@ -695,20 +817,25 @@ class RenderService:
             qa_report=qa_rep,
         )
 
-        with self.project_store.get_lock(slug):
-            fresh = self.project_store.get_project(slug)
-            _, target_slot = self.project_store.resolve_slot(
-                fresh, slot_id, page_number=page_number
-            )
-            target_slot.crop_center = resolved_cc
-            target_slot.renders.append(panel_render)
-            target_slot.active_render_id = render_id
-            saved = self.project_store.save_project(fresh)
-            updated_page = next(p for p in saved.pages if p.page_number == page_number)
-            updated_slot = updated_page.slots[target_slot.slot_id]
-
-        if engine.guard_policy and engine.guard_policy.require_human_approval:
-            self.engine_registry.approval_gate.consume_panel_approval(engine.id, panel_id)
+        try:
+            with self.project_store.get_lock(slug):
+                fresh = self.project_store.get_project(slug)
+                _, target_slot = self.project_store.resolve_slot(
+                    fresh, slot_id, page_number=page_number
+                )
+                if (target_slot.locked or target_slot.approval_state == "approved") and not override_locked:
+                    raise SlotLockedError(
+                        f"Slot {target_slot.panel_id} is locked/approved; pass override_locked=True to modify."
+                    )
+                target_slot.crop_center = resolved_cc
+                target_slot.renders.append(panel_render)
+                target_slot.active_render_id = render_id
+                saved = self.project_store.save_project(fresh)
+                updated_page = next(p for p in saved.pages if p.page_number == page_number)
+                updated_slot = updated_page.slots[target_slot.slot_id]
+        finally:
+            if engine.guard_policy and engine.guard_policy.require_human_approval:
+                self.engine_registry.approval_gate.consume_panel_approval(engine.id, panel_id)
 
         self.sse_bus.publish(
             slug,
@@ -722,6 +849,164 @@ class RenderService:
             },
         )
         return updated_slot, panel_render
+
+    def _execute_candidate_render(
+        self,
+        *,
+        slug: str,
+        page: Page,
+        slot: Slot,
+        project: ProjectState,
+        pdir: Path,
+        engine: EngineConfig,
+        adapter: Any,
+        chosen_model: str | None,
+        render_id: str,
+        job_id: str,
+        out_path: Path,
+        seed: int,
+        sampler: str | None = None,
+        steps: int | None = None,
+        cfg_scale: float | None = None,
+        clip_skip: int | None = None,
+        shift: float | None = None,
+        hires_fix: bool = False,
+        upscaler: str | None = None,
+        loras: list[dict[str, Any]] | None = None,
+        priority: Literal["interactive", "background"] = "interactive",
+        force_raw_knobs: bool = False,
+        cancel_event: threading.Event | None = None,
+    ) -> AdapterRenderResult:
+        if is_video_model_name(chosen_model):
+            raise ValueError(
+                f"Video model {chosen_model!r} is rejected for still panel rendering"
+            )
+
+        self._check_protected_node(
+            engine=engine,
+            adapter=adapter,
+            model_name=chosen_model,
+            panel_id=slot.panel_id,
+            job_id=job_id,
+            slug=slug,
+            slot_id=slot.slot_id,
+            page_number=page.page_number,
+        )
+
+        width, height = self._slot_native_dims(page, slot)
+        ref_paths, ref_labels = resolve_slot_reference_images(slot, project, pdir)
+        pos_prompt, neg_prompt = self._compile_prompts(
+            engine=engine,
+            slot=slot,
+            project=project,
+            model_name=chosen_model,
+            ref_labels=ref_labels,
+        )
+
+        eff_loras: list[dict[str, Any]] = list(loras or [])
+        if not eff_loras and slot.panel_type != "environment" and slot.lora_name:
+            eff_loras = [{"file": slot.lora_name, "weight": slot.lora_strength, "mode": "all"}]
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+
+        def _emit(event_type: str, data: dict[str, Any]) -> None:
+            payload = dict(data)
+            payload.setdefault("job_id", job_id)
+            payload.setdefault("slot_id", slot.slot_id)
+            payload.setdefault("panel_id", slot.panel_id)
+            if event_type == "render.signpost":
+                payload.setdefault("page_number", page.page_number)
+            self.sse_bus.publish(slug, event_type, payload)
+
+        eng_lock = self._get_engine_lock(engine)
+        lock_ctx = (
+            acquire_drawthings_render_lock(
+                engine,
+                slot.panel_id,
+                cancel_event=cancel_event,
+                model=chosen_model,
+            )
+            if engine.adapter == "draw_things_grpc"
+            else eng_lock
+        )
+
+        with lock_ctx:
+            self._reverify_protected_node_in_lock(
+                engine=engine,
+                model_name=chosen_model,
+                panel_id=slot.panel_id,
+                job_id=job_id,
+                slug=slug,
+            )
+            with self.engine_registry.approval_gate.render_cancel_scope(
+                engine.id, cancel_event
+            ) as eff_cancel:
+                adapter_req = AdapterRenderRequest(
+                    job_id=job_id,
+                    project_slug=slug,
+                    page_number=page.page_number,
+                    slot_id=slot.slot_id,
+                    panel_id=slot.panel_id,
+                    render_id=render_id,
+                    out_path=out_path,
+                    width=width,
+                    height=height,
+                    chunks=(
+                        slot.chunks[0],
+                        slot.chunks[1],
+                        slot.chunks[2],
+                        slot.chunks[3],
+                    ),
+                    prompt=pos_prompt,
+                    negative_prompt=neg_prompt,
+                    panel_type=slot.panel_type,
+                    shot_scale=slot.shot_scale,
+                    seed=int(seed),
+                    model=chosen_model,
+                    sampler=sampler or slot.sampler or "DPM++ 2M AYS",
+                    steps=int(steps if steps is not None else (slot.steps if slot.steps is not None else 24)),
+                    cfg_scale=float(cfg_scale if cfg_scale is not None else (slot.cfg_scale if slot.cfg_scale is not None else 5.5)),
+                    clip_skip=int(clip_skip if clip_skip is not None else (slot.clip_skip if slot.clip_skip is not None else 2)),
+                    shift=float(shift if shift is not None else (slot.shift if slot.shift is not None else 1.0)),
+                    hires_fix=hires_fix,
+                    upscaler=upscaler,
+                    loras=eff_loras,
+                    reference_images=ref_paths,
+                    reference_labels=ref_labels,
+                    crop_center=slot.crop_center,
+                    priority=priority,
+                    force_raw_knobs=force_raw_knobs,
+                    cancel_event=eff_cancel,
+                )
+                try:
+                    result = adapter.render_panel(engine, adapter_req, emit_event=_emit)
+                    self.engine_registry.clear_wedged(engine.id)
+                    return result
+                except Exception as exc:
+                    wedged = is_drawthings_wedge_error(exc)
+                    is_cancelled = eff_cancel.is_set() or (
+                        "cancelled" in str(exc).lower() or "revoked" in str(exc).lower()
+                    )
+                    if wedged and not is_cancelled:
+                        self.engine_registry.mark_wedged(
+                            engine.id, str(exc), panel_id=slot.panel_id
+                        )
+                    self.sse_bus.publish(
+                        slug,
+                        "render.failed",
+                        {
+                            "job_id": job_id,
+                            "slot_id": slot.slot_id,
+                            "panel_id": slot.panel_id,
+                            "page_number": page.page_number,
+                            "error": str(exc),
+                            "wedged": wedged and not is_cancelled,
+                            "cancelled": is_cancelled,
+                        },
+                    )
+                    if is_cancelled:
+                        raise RenderCancelledError(str(exc)) from exc
+                    raise
 
     def render_slot(
         self,
@@ -743,135 +1028,45 @@ class RenderService:
 
         engine, adapter = self._resolve_engine(req.engine_id, slot, project)
         chosen_model = req.model or slot.model or engine.default_model
+        if is_video_model_name(chosen_model):
+            raise ValueError(
+                f"Video model {chosen_model!r} is rejected for still panel rendering"
+            )
         job_id = req.job_id or f"job_{uuid4().hex[:8]}"
         render_id = f"ren_{uuid4().hex[:10]}"
-
-        self._check_protected_node(
-            engine=engine,
-            adapter=adapter,
-            model_name=chosen_model,
-            panel_id=slot.panel_id,
-            job_id=job_id,
-            slug=clean_slug,
-            slot_id=slot.slot_id,
-            page_number=page.page_number,
+        pdir = self.project_store.project_dir(clean_slug)
+        out_path = pdir / "panels" / f"{slot.panel_id}_{render_id}.png"
+        eff_seed = int(
+            req.seed
+            if req.seed is not None
+            else (slot.seed if slot.seed is not None else 888201)
         )
 
-        pdir = self.project_store.project_dir(clean_slug)
-        width, height = self._slot_native_dims(page, slot)
-        ref_paths, ref_labels = resolve_slot_reference_images(slot, project, pdir)
-        pos_prompt, neg_prompt = self._compile_prompts(
-            engine=engine,
+        result = self._execute_candidate_render(
+            slug=clean_slug,
+            page=page,
             slot=slot,
             project=project,
-            model_name=chosen_model,
-            ref_labels=ref_labels,
+            pdir=pdir,
+            engine=engine,
+            adapter=adapter,
+            chosen_model=chosen_model,
+            render_id=render_id,
+            job_id=job_id,
+            out_path=out_path,
+            seed=eff_seed,
+            sampler=req.sampler,
+            steps=req.steps,
+            cfg_scale=req.cfg_scale,
+            clip_skip=req.clip_skip,
+            shift=req.shift,
+            hires_fix=req.hires_fix,
+            upscaler=req.upscaler,
+            loras=req.loras,
+            priority=req.priority,
+            force_raw_knobs=req.force_raw_knobs,
+            cancel_event=cancel_event,
         )
-
-        loras: list[dict[str, Any]] = list(req.loras or [])
-        if not loras and slot.panel_type != "environment" and slot.lora_name:
-            loras = [{"file": slot.lora_name, "weight": slot.lora_strength, "mode": "all"}]
-
-        out_path = pdir / "panels" / f"{slot.panel_id}_{render_id}.png"
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-
-        def _emit(event_type: str, data: dict[str, Any]) -> None:
-            payload = dict(data)
-            payload.setdefault("job_id", job_id)
-            payload.setdefault("slot_id", slot.slot_id)
-            payload.setdefault("panel_id", slot.panel_id)
-            if event_type == "render.signpost":
-                payload.setdefault("page_number", page.page_number)
-            self.sse_bus.publish(clean_slug, event_type, payload)
-
-        eng_lock = self._get_engine_lock(engine)
-        lock_ctx = (
-            acquire_drawthings_render_lock(
-                engine,
-                slot.panel_id,
-                cancel_event=cancel_event,
-                model=chosen_model,
-            )
-            if engine.adapter == "draw_things_grpc"
-            else eng_lock
-        )
-
-        with lock_ctx:
-            self._reverify_protected_node_in_lock(
-                engine=engine,
-                model_name=chosen_model,
-                panel_id=slot.panel_id,
-                job_id=job_id,
-                slug=clean_slug,
-            )
-            with self.engine_registry.approval_gate.render_cancel_scope(
-                engine.id, cancel_event
-            ) as eff_cancel:
-                adapter_req = AdapterRenderRequest(
-                    job_id=job_id,
-                    project_slug=clean_slug,
-                    page_number=page.page_number,
-                    slot_id=slot.slot_id,
-                    panel_id=slot.panel_id,
-                    render_id=render_id,
-                    out_path=out_path,
-                    width=width,
-                    height=height,
-                    chunks=(
-                        slot.chunks[0],
-                        slot.chunks[1],
-                        slot.chunks[2],
-                        slot.chunks[3],
-                    ),
-                    prompt=pos_prompt,
-                    negative_prompt=neg_prompt,
-                    panel_type=slot.panel_type,
-                    shot_scale=slot.shot_scale,
-                    seed=int(req.seed if req.seed is not None else (slot.seed if slot.seed is not None else 888201)),
-                    model=chosen_model,
-                    sampler=req.sampler or slot.sampler or "DPM++ 2M AYS",
-                    steps=int(req.steps if req.steps is not None else (slot.steps if slot.steps is not None else 24)),
-                    cfg_scale=float(req.cfg_scale if req.cfg_scale is not None else (slot.cfg_scale if slot.cfg_scale is not None else 5.5)),
-                    clip_skip=int(req.clip_skip if req.clip_skip is not None else (slot.clip_skip if slot.clip_skip is not None else 2)),
-                    shift=float(req.shift if req.shift is not None else (slot.shift if slot.shift is not None else 1.0)),
-                    hires_fix=req.hires_fix,
-                    upscaler=req.upscaler,
-                    loras=loras,
-                    reference_images=ref_paths,
-                    reference_labels=ref_labels,
-                    crop_center=slot.crop_center,
-                    priority=req.priority,
-                    force_raw_knobs=req.force_raw_knobs,
-                    cancel_event=eff_cancel,
-                )
-                try:
-                    result = adapter.render_panel(engine, adapter_req, emit_event=_emit)
-                    self.engine_registry.clear_wedged(engine.id)
-                except Exception as exc:
-                    wedged = is_drawthings_wedge_error(exc)
-                    is_cancelled = eff_cancel.is_set() or (
-                        "cancelled" in str(exc).lower() or "revoked" in str(exc).lower()
-                    )
-                    if wedged and not is_cancelled:
-                        self.engine_registry.mark_wedged(
-                            engine.id, str(exc), panel_id=slot.panel_id
-                        )
-                    self.sse_bus.publish(
-                        clean_slug,
-                        "render.failed",
-                        {
-                            "job_id": job_id,
-                            "slot_id": slot.slot_id,
-                            "panel_id": slot.panel_id,
-                            "page_number": page.page_number,
-                            "error": str(exc),
-                            "wedged": wedged and not is_cancelled,
-                            "cancelled": is_cancelled,
-                        },
-                    )
-                    if is_cancelled:
-                        raise RenderCancelledError(str(exc)) from exc
-                    raise
 
         updated_slot, panel_render = self._finalize_and_persist(
             slug=clean_slug,
@@ -885,6 +1080,11 @@ class RenderService:
             crop_center=slot.crop_center,
             result=result,
             engine=engine,
+            run_qa=req.run_qa,
+            slot=slot,
+            project=project,
+            priority=req.priority,
+            override_locked=req.override_locked,
         )
         return {
             "ok": True,
@@ -953,6 +1153,10 @@ class RenderService:
 
         engine, adapter = self._resolve_engine(req.engine_id, slot, project)
         chosen_model = req.model or slot.model or engine.default_model
+        if is_video_model_name(chosen_model):
+            raise ValueError(
+                f"Video model {chosen_model!r} is rejected for still panel rendering"
+            )
 
         self._check_protected_node(
             engine=engine,
@@ -1093,6 +1297,7 @@ class RenderService:
             crop_center=slot.crop_center,
             result=result,
             engine=engine,
+            override_locked=req.override_locked,
         )
         return {
             "ok": True,

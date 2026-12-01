@@ -562,6 +562,7 @@ class ProtectedNodeGate:
         query_human_confirmed: bool = True,
         header_showrunner_tool: str | None = None,
         header_agent_caller: str | None = None,
+        header_tool_caller: str | None = None,
     ) -> None:
         for src in (body_source, query_source):
             if src and src.strip().lower() in _FORBIDDEN_AGENT_SOURCES:
@@ -572,7 +573,11 @@ class ProtectedNodeGate:
             raise AgentBoundaryError(
                 "Protected Node approval cannot be modified by tool callers (`from_tool=True`)."
             )
-        if _is_truthy_header(header_showrunner_tool) or _is_truthy_header(header_agent_caller):
+        if (
+            _is_truthy_header(header_showrunner_tool)
+            or _is_truthy_header(header_agent_caller)
+            or _is_truthy_header(header_tool_caller)
+        ):
             raise AgentBoundaryError(
                 "Protected Node approval rejected due to agent/tool caller header."
             )

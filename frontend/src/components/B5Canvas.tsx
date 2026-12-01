@@ -24,6 +24,7 @@ import type {
   SfxItem,
   Slot,
 } from "../types/api";
+import { isQaPassed } from "../types/api";
 import { projectFileUrl } from "../api/client";
 import {
   B5_HEIGHT,
@@ -1241,7 +1242,18 @@ export function B5Canvas({
               const isSelected = meta.slot_id === resolvedSlotId;
               const isLocked = Boolean(slot?.locked || slot?.approval_state === "approved");
               const prog = renderProgress[meta.slot_id];
-              const [x0, y0] = meta.bbox;
+              const [x0, y0, x1] = meta.bbox;
+              const activeRender = slot
+                ? slot.renders.find((r) => r.render_id === slot.active_render_id) ??
+                  slot.renders[slot.renders.length - 1] ??
+                  null
+                : null;
+              const qa = activeRender?.qa_report ?? null;
+              const qaPassed = isQaPassed(qa);
+              const qaBadgeWidth = 92;
+              const canPlaceQaTopRight = x1 - x0 >= (isLocked ? 304 : 180);
+              const qaX = canPlaceQaTopRight ? x1 - qaBadgeWidth - 12 : x0 + 12;
+              const qaY = canPlaceQaTopRight ? y0 + 12 : prog ? y0 + 96 : y0 + 54;
 
               return (
                 <g key={`overlay-${meta.slot_id}`}>
@@ -1303,6 +1315,33 @@ export function B5Canvas({
                     </g>
                   )}
 
+                  {/* Subtle VLM QA Score Badge */}
+                  {qa && (
+                    <g>
+                      <rect
+                        x={qaX}
+                        y={qaY}
+                        width={qaBadgeWidth}
+                        height={36}
+                        rx={8}
+                        fill="rgba(11,12,15,0.84)"
+                        stroke={qaPassed ? "#10B981" : "#E5484D"}
+                        strokeWidth={2}
+                      />
+                      <text
+                        x={qaX + qaBadgeWidth / 2}
+                        y={qaY + 24}
+                        textAnchor="middle"
+                        fill={qaPassed ? "#6EE7B7" : "#E5484D"}
+                        fontSize={18}
+                        fontWeight="700"
+                        fontFamily="monospace"
+                      >
+                        QA {qa.score}
+                      </text>
+                    </g>
+                  )}
+
                   {/* Active SSE Progress Badge */}
                   {prog && (
                     <g>
@@ -1337,11 +1376,19 @@ export function B5Canvas({
             slotMetaList.map((meta) => {
               const slot = page.slots[meta.slot_id];
               const isLocked = Boolean(slot?.locked || slot?.approval_state === "approved");
+              const activeRender = slot
+                ? slot.renders.find((r) => r.render_id === slot.active_render_id) ??
+                  slot.renders[slot.renders.length - 1] ??
+                  null
+                : null;
+              const qa = activeRender?.qa_report ?? null;
               return (
                 <div
                   key={`hit-${meta.slot_id}`}
                   data-testid={`panel-slot-${meta.slot_id}`}
                   data-locked={isLocked ? "true" : "false"}
+                  data-qa-score={qa ? String(qa.score) : undefined}
+                  data-qa-passed={qa ? String(isQaPassed(qa)) : undefined}
                   style={{
                     left: `${(meta.bbox[0] / B5_WIDTH) * 100}%`,
                     top: `${(meta.bbox[1] / B5_HEIGHT) * 100}%`,
@@ -1357,6 +1404,14 @@ export function B5Canvas({
                       className="sr-only"
                     >
                       Locked
+                    </span>
+                  )}
+                  {qa && (
+                    <span
+                      data-testid={`qa-badge-${meta.slot_id}`}
+                      className="sr-only"
+                    >
+                      QA {qa.score}
                     </span>
                   )}
                 </div>

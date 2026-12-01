@@ -1,11 +1,117 @@
-import { useEffect, useRef, useState } from "react";
-import type { ApprovalAlert, RenderProgressState } from "../types/api";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type {
+  ActionPlan,
+  ApprovalAlert,
+  RenderProgressState,
+  ShowrunnerStreamState,
+  ShowrunnerToolCallEvent,
+} from "../types/api";
+
+export const INITIAL_SHOWRUNNER_STREAM: ShowrunnerStreamState = {
+  active: false,
+  currentStep: 0,
+  thoughts: [],
+  tokens: "",
+  toolCalls: [],
+  latestPlan: null,
+  autoApplied: false,
+};
+
+export function reduceShowrunnerEvent(
+  prev: ShowrunnerStreamState,
+  eventType: string,
+  data: Record<string, unknown>
+): ShowrunnerStreamState {
+  if (
+    eventType === "showrunner.thought" ||
+    eventType === "showrunner.token" ||
+    eventType === "showrunner.tool_call"
+  ) {
+    const base: ShowrunnerStreamState = prev.active
+      ? prev
+      : { ...INITIAL_SHOWRUNNER_STREAM, active: true };
+    const rawStep = Number(data.step ?? base.currentStep);
+    const step = Number.isFinite(rawStep)
+      ? Math.max(0, Math.trunc(rawStep))
+      : base.currentStep;
+    const currentStep = Math.max(base.currentStep, step);
+
+    if (eventType === "showrunner.thought") {
+      const thought = typeof data.thought === "string" ? data.thought : "";
+      const reasoning = typeof data.reasoning === "string" ? data.reasoning : null;
+      if (!thought && !reasoning) {
+        return { ...base, active: true, currentStep };
+      }
+      return {
+        ...base,
+        active: true,
+        currentStep,
+        thoughts: [...base.thoughts, { step, thought, reasoning }],
+      };
+    }
+
+    if (eventType === "showrunner.token") {
+      const token = typeof data.token === "string" ? data.token : "";
+      if (token.length === 0) {
+        return { ...base, active: true, currentStep };
+      }
+      return {
+        ...base,
+        active: true,
+        currentStep,
+        tokens: base.tokens + token,
+      };
+    }
+
+    const tool_name =
+      typeof data.tool_name === "string" && data.tool_name ? data.tool_name : "tool";
+    const argumentsObj =
+      data.arguments && typeof data.arguments === "object" && !Array.isArray(data.arguments)
+        ? (data.arguments as Record<string, unknown>)
+        : {};
+    const ok = data.ok === undefined ? true : Boolean(data.ok);
+    const summary = typeof data.summary === "string" ? data.summary : "";
+    const kind = typeof data.kind === "string" ? data.kind : undefined;
+    const entry: ShowrunnerToolCallEvent = {
+      ...(typeof data.project_slug === "string"
+        ? { project_slug: data.project_slug }
+        : {}),
+      step,
+      tool_name,
+      arguments: argumentsObj,
+      ok,
+      summary,
+      ...(kind !== undefined ? { kind } : {}),
+    };
+    return {
+      ...base,
+      active: true,
+      currentStep,
+      toolCalls: [...base.toolCalls, entry],
+    };
+  }
+
+  if (eventType === "showrunner.plan_proposed") {
+    const plan =
+      data.plan && typeof data.plan === "object" ? (data.plan as ActionPlan) : null;
+    const autoApplied = Boolean(data.auto_applied);
+    return {
+      ...prev,
+      active: false,
+      latestPlan: plan,
+      autoApplied,
+    };
+  }
+
+  return prev;
+}
 
 export interface StreamHandlers {
   onProjectRefresh: () => void;
   onEnginesRefresh: () => void;
   onCompositeBust: () => void;
   onToast: (kind: "info" | "success" | "warning" | "error", message: string) => void;
+  onShowrunnerPlan?: (plan: ActionPlan, autoApplied: boolean) => void;
 }
 
 export function useProjectStream(
@@ -15,11 +121,67 @@ export function useProjectStream(
   const [connected, setConnected] = useState(false);
   const [renderProgress, setRenderProgress] = useState<Record<string, RenderProgressState>>({});
   const [approvalAlert, setApprovalAlert] = useState<ApprovalAlert | null>(null);
+  const [showrunnerStream, setShowrunnerStream] = useState<ShowrunnerStreamState>(
+    INITIAL_SHOWRUNNER_STREAM
+  );
 
   const handlersRef = useRef(handlers);
   handlersRef.current = handlers;
+  const seenEventIdsRef = useRef<Set<string>>(new Set());
+  const lastEventIdRef = useRef<number | null>(null);
+  const turnActiveRef = useRef<boolean>(false);
+  const turnSettledRef = useRef<boolean>(false);
+  const activeTurnIdRef = useRef<string | null>(null);
+  const completedTurnIdsRef = useRef<Set<string>>(new Set());
+
+  const beginShowrunnerTurn = useCallback((turnId?: string) => {
+    turnActiveRef.current = true;
+    turnSettledRef.current = false;
+    activeTurnIdRef.current = turnId ?? null;
+    setShowrunnerStream({ ...INITIAL_SHOWRUNNER_STREAM, active: true });
+  }, []);
+
+  const completeShowrunnerTurn = useCallback((clearTrace = true, turnId?: string) => {
+    const resolvedTurnId = turnId ?? activeTurnIdRef.current;
+    if (resolvedTurnId) {
+      completedTurnIdsRef.current.add(resolvedTurnId);
+    }
+    if (
+      turnId &&
+      activeTurnIdRef.current &&
+      turnId !== activeTurnIdRef.current
+    ) {
+      return;
+    }
+    turnActiveRef.current = false;
+    turnSettledRef.current = true;
+    activeTurnIdRef.current = null;
+    if (clearTrace) {
+      setShowrunnerStream(INITIAL_SHOWRUNNER_STREAM);
+    } else {
+      setShowrunnerStream((prev) => ({ ...prev, active: false }));
+    }
+  }, []);
+
+  const resetShowrunnerStream = useCallback(() => {
+    turnActiveRef.current = false;
+    turnSettledRef.current = false;
+    activeTurnIdRef.current = null;
+    completedTurnIdsRef.current.clear();
+    setShowrunnerStream(INITIAL_SHOWRUNNER_STREAM);
+  }, []);
 
   useEffect(() => {
+    seenEventIdsRef.current.clear();
+    lastEventIdRef.current = null;
+    turnActiveRef.current = false;
+    turnSettledRef.current = false;
+    activeTurnIdRef.current = null;
+    completedTurnIdsRef.current.clear();
+    setRenderProgress({});
+    setApprovalAlert(null);
+    setShowrunnerStream(INITIAL_SHOWRUNNER_STREAM);
+
     if (!slug) {
       setConnected(false);
       return;
@@ -33,7 +195,11 @@ export function useProjectStream(
       if (es) {
         es.close();
       }
-      const url = `/api/projects/${encodeURIComponent(slug)}/stream`;
+      const query =
+        lastEventIdRef.current !== null
+          ? `?last_event_id=${encodeURIComponent(String(lastEventIdRef.current))}`
+          : "";
+      const url = `/api/projects/${encodeURIComponent(slug)}/stream${query}`;
       es = new EventSource(url);
 
       es.onopen = () => {
@@ -44,16 +210,47 @@ export function useProjectStream(
         setConnected(false);
       };
 
-      const parseJson = (ev: MessageEvent): Record<string, unknown> | null => {
+      const parseAndAccept = (ev: MessageEvent): Record<string, unknown> | null => {
+        if (ev.lastEventId) {
+          if (seenEventIdsRef.current.has(ev.lastEventId)) {
+            return null;
+          }
+          if (seenEventIdsRef.current.size >= 1000) {
+            let trimmed = 0;
+            for (const key of seenEventIdsRef.current) {
+              seenEventIdsRef.current.delete(key);
+              trimmed += 1;
+              if (trimmed >= 500) break;
+            }
+          }
+          seenEventIdsRef.current.add(ev.lastEventId);
+          const numericId = Number(ev.lastEventId);
+          if (Number.isFinite(numericId)) {
+            lastEventIdRef.current =
+              lastEventIdRef.current === null
+                ? numericId
+                : Math.max(lastEventIdRef.current, numericId);
+          }
+        }
+
+        let parsed: Record<string, unknown>;
         try {
-          return JSON.parse(ev.data) as Record<string, unknown>;
+          parsed = JSON.parse(ev.data) as Record<string, unknown>;
         } catch {
           return null;
         }
+        if (
+          typeof parsed.project_slug === "string" &&
+          parsed.project_slug.length > 0 &&
+          parsed.project_slug !== slug
+        ) {
+          return null;
+        }
+        return parsed;
       };
 
       es.addEventListener("render.signpost", (ev) => {
-        const data = parseJson(ev as MessageEvent);
+        const data = parseAndAccept(ev as MessageEvent);
         if (!data) return;
         const slotId = String(data.slot_id ?? "");
         if (!slotId) return;
@@ -71,7 +268,7 @@ export function useProjectStream(
       });
 
       es.addEventListener("render.preview", (ev) => {
-        const data = parseJson(ev as MessageEvent);
+        const data = parseAndAccept(ev as MessageEvent);
         if (!data) return;
         const slotId = String(data.slot_id ?? "");
         const b64 = typeof data.preview_b64_jpeg === "string" ? data.preview_b64_jpeg : undefined;
@@ -90,8 +287,9 @@ export function useProjectStream(
       });
 
       es.addEventListener("render.completed", (ev) => {
-        const data = parseJson(ev as MessageEvent);
-        const slotId = String(data?.slot_id ?? "");
+        const data = parseAndAccept(ev as MessageEvent);
+        if (!data) return;
+        const slotId = String(data.slot_id ?? "");
         if (slotId) {
           setRenderProgress((prev) => {
             const next = { ...prev };
@@ -107,8 +305,9 @@ export function useProjectStream(
       });
 
       es.addEventListener("render.failed", (ev) => {
-        const data = parseJson(ev as MessageEvent);
-        const slotId = String(data?.slot_id ?? "");
+        const data = parseAndAccept(ev as MessageEvent);
+        if (!data) return;
+        const slotId = String(data.slot_id ?? "");
         if (slotId) {
           setRenderProgress((prev) => {
             const next = { ...prev };
@@ -116,35 +315,106 @@ export function useProjectStream(
             return next;
           });
         }
-        const errMsg = String(data?.error ?? "Render failed");
+        const errMsg = String(data.error ?? "Render failed");
         handlersRef.current.onToast("error", slotId ? `${slotId}: ${errMsg}` : errMsg);
         handlersRef.current.onProjectRefresh();
       });
 
-      es.addEventListener("page.composited", () => {
+      es.addEventListener("page.composited", (ev) => {
+        const data = parseAndAccept(ev as MessageEvent);
+        if (!data) return;
         handlersRef.current.onCompositeBust();
         handlersRef.current.onProjectRefresh();
       });
 
       es.addEventListener("engine.approval_required", (ev) => {
-        const data = parseJson(ev as MessageEvent);
+        const data = parseAndAccept(ev as MessageEvent);
         if (!data) return;
         const engineId = String(data.engine_id ?? "");
         const reason = String(data.reason ?? "Protected node requires human approval");
         const scope = (data.scope as ApprovalAlert["scope"]) || "panel";
-        setApprovalAlert({
+        setApprovalAlert((prev) => ({
           engine_id: engineId,
           scope,
           job_id: data.job_id ? String(data.job_id) : null,
           panel_id: data.panel_id ? String(data.panel_id) : null,
           reason,
-        });
+          retrySlot: prev?.engine_id === engineId ? prev.retrySlot : undefined,
+          retryPlan: prev?.engine_id === engineId ? prev.retryPlan : undefined,
+          retryQa: prev?.engine_id === engineId ? prev.retryQa : undefined,
+        }));
         handlersRef.current.onEnginesRefresh();
         handlersRef.current.onToast("warning", `Approval needed: ${engineId || "engine"}`);
       });
 
-      es.addEventListener("engine.status", () => {
+      es.addEventListener("engine.status", (ev) => {
+        const data = parseAndAccept(ev as MessageEvent);
+        if (!data) return;
         handlersRef.current.onEnginesRefresh();
+      });
+
+      for (const srEvent of [
+        "showrunner.thought",
+        "showrunner.token",
+        "showrunner.tool_call",
+      ] as const) {
+        es.addEventListener(srEvent, (ev) => {
+          const data = parseAndAccept(ev as MessageEvent);
+          if (!data) return;
+          if (!turnActiveRef.current) {
+            return;
+          }
+          const evTurnId =
+            typeof data.turn_id === "string" && data.turn_id.length > 0
+              ? data.turn_id
+              : null;
+          if (evTurnId && completedTurnIdsRef.current.has(evTurnId)) {
+            return;
+          }
+          if (
+            activeTurnIdRef.current &&
+            evTurnId &&
+            evTurnId !== activeTurnIdRef.current
+          ) {
+            return;
+          }
+          setShowrunnerStream((prev) => reduceShowrunnerEvent(prev, srEvent, data));
+        });
+      }
+
+      es.addEventListener("showrunner.plan_proposed", (ev) => {
+        const data = parseAndAccept(ev as MessageEvent);
+        if (!data) return;
+        const evTurnId =
+          typeof data.turn_id === "string" && data.turn_id.length > 0
+            ? data.turn_id
+            : null;
+        if (evTurnId) {
+          completedTurnIdsRef.current.add(evTurnId);
+        }
+        const isMismatchedForActiveTurn = Boolean(
+          turnActiveRef.current &&
+            activeTurnIdRef.current &&
+            evTurnId !== activeTurnIdRef.current
+        );
+        if (!isMismatchedForActiveTurn) {
+          turnActiveRef.current = false;
+          turnSettledRef.current = true;
+          activeTurnIdRef.current = null;
+          setShowrunnerStream((prev) =>
+            reduceShowrunnerEvent(prev, "showrunner.plan_proposed", data)
+          );
+        }
+        if (data.plan && typeof data.plan === "object") {
+          handlersRef.current.onShowrunnerPlan?.(
+            data.plan as ActionPlan,
+            Boolean(data.auto_applied)
+          );
+        }
+        if (data.auto_applied) {
+          handlersRef.current.onCompositeBust();
+        }
+        handlersRef.current.onProjectRefresh();
       });
     };
 
@@ -171,6 +441,15 @@ export function useProjectStream(
         es.close();
       }
       setConnected(false);
+      seenEventIdsRef.current.clear();
+      lastEventIdRef.current = null;
+      turnActiveRef.current = false;
+      turnSettledRef.current = false;
+      activeTurnIdRef.current = null;
+      completedTurnIdsRef.current.clear();
+      setRenderProgress({});
+      setApprovalAlert(null);
+      setShowrunnerStream(INITIAL_SHOWRUNNER_STREAM);
     };
   }, [slug]);
 
@@ -180,5 +459,9 @@ export function useProjectStream(
     setRenderProgress,
     approvalAlert,
     setApprovalAlert,
+    showrunnerStream,
+    beginShowrunnerTurn,
+    completeShowrunnerTurn,
+    resetShowrunnerStream,
   };
 }

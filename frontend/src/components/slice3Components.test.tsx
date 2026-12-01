@@ -1,0 +1,572 @@
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import { B5Canvas } from "./B5Canvas";
+import { DirectorChatPane } from "./DirectorChatPane";
+import { SlotSheet } from "./SlotSheet";
+import type {
+  ActionPlan,
+  KomaTemplateMeta,
+  Page,
+  ProjectState,
+  Slot,
+  VlmQaReport,
+} from "../types/api";
+
+function makeQaReport(overrides: Partial<VlmQaReport> = {}): VlmQaReport {
+  return {
+    passed: true,
+    score: 88,
+    vlm_mode: "vision_critic",
+    vlm_model: "qwen-vl",
+    vlm_warning: null,
+    finger_anatomy_ok: true,
+    facial_coherence_ok: true,
+    prompt_adherence_ok: true,
+    identity_match_ok: true,
+    width: 1024,
+    height: 1024,
+    latent_aligned_64px: true,
+    mean_luma: 128.4,
+    std_luma: 42.1,
+    edge_energy: 19.7,
+    face_bbox: null,
+    eye_band_bbox: null,
+    all_face_bboxes: [],
+    all_eye_band_bboxes: [],
+    tail_target: null,
+    face_detection_method: null,
+    face_confidence: null,
+    recommended_crop_center: [0.5, 0.4],
+    defects: [],
+    reroll_recommended: false,
+    notes: "Clean anatomy and strong linework.",
+    ...overrides,
+  };
+}
+
+function makeSlot(overrides: Partial<Slot> = {}): Slot {
+  return {
+    slot_id: "s1",
+    panel_id: "p1_s1",
+    panel_type: "character",
+    shot_scale: "medium_shot",
+    chunks: ["heroine", "dark trenchcoat", "looking left", "rainy alley"],
+    negative_prompt: "extra fingers",
+    character_profile_ids: [],
+    reference_images: [],
+    lora_name: null,
+    lora_strength: 0.7,
+    crop_center: [0.5, 0.5],
+    approval_state: "draft",
+    locked: false,
+    active_render_id: "r1",
+    renders: [
+      {
+        render_id: "r1",
+        image_path: "renders/p1_s1_r1.png",
+        crop_512_path: "renders/p1_s1_r1_512.png",
+        width: 1024,
+        height: 1024,
+        seed: 42,
+        engine_id: "blueprint-local",
+        model: "sdxl",
+        sampler: "DPM++ 2M",
+        steps: 24,
+        cfg_scale: 5.5,
+        is_inpaint: false,
+        qa_report: makeQaReport(),
+        created_at: "2026-12-01T00:00:00Z",
+      },
+    ],
+    balloons: [],
+    captions: [],
+    sfx: [],
+    seed: 42,
+    engine_id: "blueprint-local",
+    model: null,
+    sampler: null,
+    steps: null,
+    cfg_scale: null,
+    clip_skip: null,
+    shift: null,
+    ...overrides,
+  };
+}
+
+function makeProject(overrides: Partial<ProjectState> = {}): ProjectState {
+  const slot1 = makeSlot();
+  const page1: Page = {
+    page_number: 1,
+    template_id: "turning_point_4panel",
+    scene_header: "Scene 1",
+    cover_meta: null,
+    composite_path: null,
+    slots: { s1: slot1 },
+    snapshots: [],
+  };
+  return {
+    schema_version: 1,
+    slug: "demo-comic",
+    title: "Demo Comic",
+    subtitle: "Issue 1",
+    issue_badge: "#1",
+    synopsis: "Test project",
+    autonomy_level: 3,
+    default_image_engine_id: "blueprint-local",
+    default_writer_engine_id: null,
+    cast: {},
+    pages: [page1],
+    chat_history: [],
+    action_plans: [],
+    pdf_path: null,
+    continuity_sheet_path: null,
+    created_at: "2026-12-01T00:00:00Z",
+    updated_at: "2026-12-01T00:00:00Z",
+    ...overrides,
+  };
+}
+
+const TEMPLATE_META: KomaTemplateMeta = {
+  description: "4-panel page",
+  is_cover: false,
+  cover_role: null,
+  slot_count: 1,
+  inset_slots: [],
+  slots: [
+    {
+      slot_id: "s1",
+      role: "Establishing Hero",
+      bbox: [40, 40, 620, 880],
+      polygon: [
+        [40, 40],
+        [620, 40],
+        [620, 880],
+        [40, 880],
+      ],
+      is_inset: false,
+      native_size: [1024, 1024],
+    },
+  ],
+};
+
+describe("Slice 3 components SSR rendering", () => {
+  it("renders DirectorChatPane live stream, tool_trace, and interactive ActionPlan cards", () => {
+    const plan: ActionPlan = {
+      plan_id: "plan_99",
+      summary: "Update P1 S1 prompt and render",
+      autonomy_level: 3,
+      actions: [
+        {
+          action_id: "act_a",
+          kind: "edit_text_prompt",
+          target_page: 1,
+          target_slot_id: "s1",
+          targets_locked_or_approved: true,
+          requires_protected_node: false,
+          summary: "Sharpen rain contrast in chunk 4",
+          diff_preview: { chunk_3: "heavy neon rain" },
+          tool_name: "update_panel_slot",
+          tool_args: {},
+        },
+        {
+          action_id: "act_b",
+          kind: "render_empty_or_draft",
+          target_page: 1,
+          target_slot_id: "s1",
+          targets_locked_or_approved: false,
+          requires_protected_node: true,
+          summary: "Render updated P1 S1",
+          diff_preview: {},
+          tool_name: "render_panel",
+          tool_args: {},
+        },
+      ],
+      requires_approval: true,
+      approval_reasons: ["Touches locked slot", "Requires Protected Node"],
+      status: "proposed",
+      created_at: "2026-12-01T00:00:00Z",
+    };
+
+    const project = makeProject({
+      chat_history: [
+        {
+          turn_id: "t1",
+          role: "assistant",
+          content: "Proposed prompt polish and render.",
+          model: "local-writer",
+          engine_id: "writer-1",
+          mode: "showrunner",
+          elapsed_sec: 1.2,
+          reasoning: "Checked slot lock",
+          tool_trace: [{ name: "inspect_page", ok: true, summary: "Read P1" }],
+          plan_id: "plan_99",
+          created_at: "2026-12-01T00:00:00Z",
+        },
+      ],
+      action_plans: [plan],
+    });
+
+    const html = renderToStaticMarkup(
+      <DirectorChatPane
+        project={project}
+        engines={[]}
+        activePageNumber={1}
+        activeSlotId="s1"
+        lastPlanPreview={null}
+        showrunnerStream={{
+          active: true,
+          currentStep: 2,
+          thoughts: [{ step: 2, thought: "Checking page layout" }],
+          tokens: "Evaluating panel 1",
+          toolCalls: [
+            {
+              step: 2,
+              tool_name: "inspect_page",
+              arguments: { page_number: 1 },
+              ok: true,
+              summary: "Page 1 loaded",
+              kind: "read",
+            },
+          ],
+          latestPlan: null,
+          autoApplied: false,
+        }}
+        onChangeAutonomy={async () => {}}
+        onChangeWriterEngine={async () => {}}
+        onSendChat={async () => {}}
+        onApprovePlan={async () => ({ status: 200 })}
+        onRejectPlan={async () => {}}
+      />
+    );
+
+    expect(html).not.toContain("Slice 3 Preview — Manual Apply");
+    expect(html).not.toContain("Non-Mutating Writer Workbench");
+    expect(html).toContain('data-testid="showrunner-live-stream"');
+    expect(html).toContain("Showrunner · Step 2");
+    expect(html).toContain('data-testid="turn-tool-trace-t1"');
+    expect(html).toContain("Tool Trace (1)");
+    expect(html).toContain('data-testid="plan-preview-card"');
+    expect(html).toContain('data-testid="action-plan-plan_99"');
+    expect(html).toContain("LOCKED");
+    expect(html).toContain("PROTECTED");
+    expect(html).toContain("Override locked/approved slots");
+    expect(html).toContain('type="checkbox"');
+    expect(html).toContain('data-testid="plan-approve-plan_99"');
+    expect(html).toContain('data-testid="plan-reject-plan_99"');
+  });
+
+  it("renders SlotSheet VLM QA report, defects, warning, and QA controls on initial render", () => {
+    const slotWithFailingQa = makeSlot({
+      renders: [
+        {
+          render_id: "r1",
+          image_path: "renders/p1_s1_r1.png",
+          crop_512_path: null,
+          width: 1024,
+          height: 1024,
+          seed: 42,
+          engine_id: "blueprint-local",
+          model: "sdxl",
+          sampler: "DPM++ 2M",
+          steps: 24,
+          cfg_scale: 5.5,
+          is_inpaint: false,
+          qa_report: makeQaReport({
+            passed: false,
+            score: 54,
+            vlm_warning: "Fallback CV mode active",
+            finger_anatomy_ok: false,
+            defects: ["extra_finger_left_hand"],
+            reroll_recommended: true,
+            notes: "Hand anatomy degraded.",
+          }),
+          created_at: "2026-12-01T00:00:00Z",
+        },
+      ],
+    });
+
+    const html = renderToStaticMarkup(
+      <SlotSheet
+        slug="demo-comic"
+        pageNumber={1}
+        slot={slotWithFailingQa}
+        slotRole="Establishing Hero"
+        engines={[]}
+        defaultImageEngineId="blueprint-local"
+        progress={undefined}
+        cacheBust={1}
+        isDesktop={false}
+        onClose={() => {}}
+        onSaveSlot={async () => {}}
+        onToggleLock={async () => {}}
+        onRenderSlot={async () => {}}
+        onRecenterCrop={async () => {}}
+        onRunSlotQa={async () => {}}
+      />
+    );
+
+    expect(html).toContain('data-testid="slot-sheet-mobile"');
+    expect(html).toContain('data-testid="slot-run-qa-toggle"');
+    expect(html).toContain('data-testid="slot-run-qa-btn"');
+    expect(html).toContain('data-testid="slot-qa-reroll-btn"');
+    expect(html).toContain('data-testid="slot-qa-report"');
+    expect(html).toContain('data-testid="slot-qa-score"');
+    expect(html).toContain("54/100");
+    expect(html).toContain("FAIL");
+    expect(html).toContain("Fallback CV mode active");
+    expect(html).toContain("extra_finger_left_hand");
+    expect(html).toContain("Reroll Suggested");
+    expect(html).toContain("Hand anatomy degraded.");
+  });
+
+  it("renders B5Canvas subtle QA badge and hit-target attributes", () => {
+    const project = makeProject();
+    const html = renderToStaticMarkup(
+      <B5Canvas
+        slug={project.slug}
+        page={project.pages[0]}
+        templateMeta={TEMPLATE_META}
+        mode="view"
+        activeSlotId="s1"
+        renderProgress={{}}
+        engines={[]}
+        defaultImageEngineId="blueprint-local"
+        cacheBust={1}
+        onSelectSlot={() => {}}
+        onSwipePage={() => {}}
+        onToggleSlotLock={async () => {}}
+        onCommitLettering={async () => {}}
+        onExitLetterMode={() => {}}
+        onSubmitInpaint={async () => {}}
+      />
+    );
+
+    expect(html).toContain("QA 88");
+    expect(html).toContain('data-qa-score="88"');
+    expect(html).toContain('data-qa-passed="true"');
+    expect(html).toContain('data-testid="qa-badge-s1"');
+  });
+
+  it("places QA badge without overlapping LOCKED badge on harem_ensemble_spread s2-s5 (290-292px wide)", () => {
+    const haremMeta: KomaTemplateMeta = {
+      description: "Harem ensemble spread",
+      is_cover: false,
+      cover_role: null,
+      slot_count: 5,
+      inset_slots: [],
+      slots: [
+        {
+          slot_id: "s1",
+          role: "top_panoramic_anchor",
+          bbox: [32, 68, 1248, 920],
+          polygon: [
+            [32, 68],
+            [1248, 68],
+            [1248, 896],
+            [32, 920],
+          ],
+          is_inset: false,
+          native_size: [1024, 704],
+        },
+        {
+          slot_id: "s2",
+          role: "bottom_col_1",
+          bbox: [32, 932, 322, 1784],
+          polygon: [
+            [32, 938],
+            [322, 932],
+            [322, 1784],
+            [32, 1784],
+          ],
+          is_inset: false,
+          native_size: [640, 1152],
+        },
+        {
+          slot_id: "s3",
+          role: "bottom_col_2",
+          bbox: [340, 924, 630, 1784],
+          polygon: [
+            [340, 930],
+            [630, 924],
+            [630, 1784],
+            [340, 1784],
+          ],
+          is_inset: false,
+          native_size: [640, 1152],
+        },
+        {
+          slot_id: "s4",
+          role: "bottom_col_3",
+          bbox: [648, 916, 938, 1784],
+          polygon: [
+            [648, 922],
+            [938, 916],
+            [938, 1784],
+            [648, 1784],
+          ],
+          is_inset: false,
+          native_size: [640, 1152],
+        },
+        {
+          slot_id: "s5",
+          role: "bottom_col_4",
+          bbox: [956, 908, 1248, 1784],
+          polygon: [
+            [956, 914],
+            [1248, 908],
+            [1248, 1784],
+            [956, 1784],
+          ],
+          is_inset: false,
+          native_size: [640, 1152],
+        },
+      ],
+    };
+
+    const slots: Record<string, Slot> = {};
+    for (const meta of haremMeta.slots) {
+      slots[meta.slot_id] = makeSlot({
+        slot_id: meta.slot_id,
+        panel_id: `p1_${meta.slot_id}`,
+        locked: true,
+        renders: [
+          {
+            render_id: `r_${meta.slot_id}`,
+            image_path: `renders/p1_${meta.slot_id}.png`,
+            crop_512_path: null,
+            width: 640,
+            height: 1152,
+            seed: 42,
+            engine_id: "blueprint-local",
+            model: "sdxl",
+            sampler: "DPM++ 2M",
+            steps: 24,
+            cfg_scale: 5.5,
+            is_inpaint: false,
+            qa_report: makeQaReport({ score: 88 }),
+            created_at: "2026-12-01T00:00:00Z",
+          },
+        ],
+      });
+    }
+
+    const page: Page = {
+      page_number: 1,
+      template_id: "harem_ensemble_spread",
+      scene_header: "Ensemble",
+      cover_meta: null,
+      composite_path: null,
+      slots,
+      snapshots: [],
+    };
+
+    const html = renderToStaticMarkup(
+      <B5Canvas
+        slug="demo-comic"
+        page={page}
+        templateMeta={haremMeta}
+        mode="view"
+        activeSlotId="s2"
+        renderProgress={{}}
+        engines={[]}
+        defaultImageEngineId="blueprint-local"
+        cacheBust={1}
+        onSelectSlot={() => {}}
+        onSwipePage={() => {}}
+        onToggleSlotLock={async () => {}}
+        onCommitLettering={async () => {}}
+        onExitLetterMode={() => {}}
+        onSubmitInpaint={async () => {}}
+      />
+    );
+
+    interface RectBox {
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+    }
+
+    const parseRect = (attrs: string): RectBox => {
+      const num = (name: string) => {
+        const m = attrs.match(new RegExp(`${name}="([\\d.]+)"`));
+        return m ? Number(m[1]) : NaN;
+      };
+      return {
+        x: num("x"),
+        y: num("y"),
+        width: num("width"),
+        height: num("height"),
+      };
+    };
+
+    const lockedRects = Array.from(
+      html.matchAll(/<g><rect([^>]+?)(?:\/>|><\/rect>)<text[^>]*>LOCKED<\/text><\/g>/g)
+    ).map((m) => parseRect(m[1]));
+
+    const qaRects = Array.from(
+      html.matchAll(/<g><rect([^>]+?)(?:\/>|><\/rect>)<text[^>]*>QA 88<\/text><\/g>/g)
+    ).map((m) => parseRect(m[1]));
+
+    expect(lockedRects).toHaveLength(5);
+    expect(qaRects).toHaveLength(5);
+
+    const intersects = (a: RectBox, b: RectBox) =>
+      a.x < b.x + b.width &&
+      a.x + a.width > b.x &&
+      a.y < b.y + b.height &&
+      a.y + a.height > b.y;
+
+    for (let i = 0; i < 5; i++) {
+      expect(intersects(lockedRects[i], qaRects[i])).toBe(false);
+    }
+
+    // s2..s5 (indices 1..4) drop QA below row 1 at y0 + 54 so it never overlaps LOCKED
+    for (let i = 1; i <= 4; i++) {
+      const slotMeta = haremMeta.slots[i];
+      expect(qaRects[i].x).toBe(slotMeta.bbox[0] + 12);
+      expect(qaRects[i].y).toBe(slotMeta.bbox[1] + 54);
+    }
+  });
+
+  it("renders static muted indicator and Showrunner Trace label when stream.active is false", () => {
+    const project = makeProject();
+    const html = renderToStaticMarkup(
+      <DirectorChatPane
+        project={project}
+        engines={[]}
+        activePageNumber={1}
+        activeSlotId="s1"
+        lastPlanPreview={null}
+        showrunnerStream={{
+          active: false,
+          currentStep: 2,
+          thoughts: [{ step: 2, thought: "Completed step 2" }],
+          tokens: "",
+          toolCalls: [
+            {
+              step: 2,
+              tool_name: "inspect_page",
+              arguments: { page_number: 1 },
+              ok: true,
+              summary: "Page 1 loaded",
+              kind: "read",
+            },
+          ],
+          latestPlan: null,
+          autoApplied: false,
+        }}
+        onChangeAutonomy={async () => {}}
+        onChangeWriterEngine={async () => {}}
+        onSendChat={async () => {}}
+        onApprovePlan={async () => ({ status: 200 })}
+        onRejectPlan={async () => {}}
+      />
+    );
+
+    expect(html).toContain('data-testid="showrunner-live-stream"');
+    expect(html).toContain("Showrunner Trace · Step 2");
+    expect(html).not.toContain("Showrunner Live");
+    expect(html).not.toContain("animate-pulse");
+  });
+});
