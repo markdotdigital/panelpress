@@ -352,4 +352,192 @@ describe("Slice 4 UI & SSE components", () => {
     expect(html).toContain('data-testid="toggle-models-dt-workstation"');
     expect(html).toContain('data-testid="unload-models-dt-workstation"');
   });
+
+  it("separates Checkpoints, LoRAs, Catalog, Support tabs and hides Load button on LoRAs", () => {
+    const engines = makeEngines();
+    const modelsResp: EngineModelsResponse = {
+      ok: true,
+      engine_id: "dt-workstation",
+      adapter: "draw_things_grpc",
+      status: "online",
+      online: true,
+      active_model: "nova_anime_xl_il_v6_q8p.ckpt",
+      default_model: "nova_anime_xl_il_v6_q8p.ckpt",
+      node_agent_configured: false,
+      installed_count: 1,
+      catalog_count: 1,
+      lora_installed_count: 1,
+      lora_catalog_count: 1,
+      support_count: 1,
+      catalog_source: "remote",
+      models: [
+        {
+          file: "nova_anime_xl_il_v6_q8p.ckpt",
+          name: "Nova Anime XL",
+          family: "sdxl",
+          asset_kind: "checkpoint",
+          media_type: "image",
+          installed: true,
+          loaded: true,
+          source: "both",
+        },
+      ],
+      loras: [
+        {
+          file: "style_lora_f16.ckpt",
+          name: "Style LoRA",
+          family: "qwen",
+          asset_kind: "lora",
+          media_type: "image",
+          installed: true,
+          loaded: false,
+          source: "installed",
+        },
+      ],
+      support_assets: [
+        {
+          file: "qwen_image_2.1_vae_f16.ckpt",
+          name: "qwen_image_2.1_vae_f16.ckpt",
+          family: "qwen",
+          asset_kind: "support",
+          media_type: "image",
+          installed: true,
+          loaded: false,
+          source: "installed",
+        },
+      ],
+      active_downloads: [],
+    };
+
+    const htmlLoras = renderToStaticMarkup(
+      <EnginesDrawer
+        open={true}
+        onClose={() => {}}
+        engines={engines}
+        defaultExpandedModelsId="dt-workstation"
+        defaultModelTab="loras"
+        initialModelsByEngine={{ "dt-workstation": modelsResp }}
+        modelDownloads={{
+          "dt-workstation:bad_model.ckpt": {
+            job_id: "dl_fail",
+            engine_id: "dt-workstation",
+            model: "bad_model.ckpt",
+            status: "failed",
+            bytes_done: 0,
+            bytes_total: 0,
+            pct: 0,
+            message: "HTTP 404 Not Found",
+          },
+        }}
+        onProbeEngine={async () => {}}
+        onToggleEnabled={async () => {}}
+        onDeleteEngine={async () => {}}
+        onCreateEngine={async () => {}}
+        onApproveEngine={async () => {}}
+        onRevokeApproval={async () => {}}
+      />
+    );
+
+    expect(htmlLoras).toContain('data-testid="models-tab-installed-dt-workstation"');
+    expect(htmlLoras).toContain("Checkpoints (1)");
+    expect(htmlLoras).toContain('data-testid="models-tab-loras-dt-workstation"');
+    expect(htmlLoras).toContain("LoRAs (1)");
+    expect(htmlLoras).toContain('data-testid="models-tab-support-dt-workstation"');
+    expect(htmlLoras).toContain("Support (1)");
+    expect(htmlLoras).toContain("Installed LoRA");
+    expect(htmlLoras).not.toContain('data-testid="load-model-dt-workstation-style_lora_f16.ckpt"');
+    expect(htmlLoras).toContain("HTTP 404 Not Found");
+  });
+
+  it("renders loaded LLM names and 1-click Unload LM Studio action in Headroom block", () => {
+    const baseDt = makeEngines()[0];
+    const dtWithHeadroom: EngineEntry = {
+      ...baseDt,
+      last_probe: {
+        ...baseDt.last_probe,
+        status: "degraded",
+        headroom: {
+          eligible: false,
+          reasons: ["LM Studio has model loaded (qwen/qwen3.5-35b-a3b (20.6 GB); limit 4.0 GB — unload in Engines drawer)"],
+          reason: "LM Studio has model loaded",
+          online: true,
+          protocol: "grpc",
+          url: "grpc+tls://workstation.local:7859",
+          model: "qwen_image_2.1_turbo_q8p.ckpt",
+          wedged: false,
+          wedged_reason: "",
+          headroom_reachable: true,
+          headroom_url: "http://workstation.local:7866/status",
+          power_source: "ac",
+          battery_pct: 100,
+          lid_closed: false,
+          total_ram_gb: 64,
+          memory_free_pct: 10,
+          memory_available_gb: 3.6,
+          expected_footprint_gb: 10,
+          safety_margin_gb: 6,
+          remaining_after_render_gb: -6.4,
+          lmstudio_loaded_models: [{ id: "qwen/qwen3.5-35b-a3b", size_gb: 20.6 }],
+          approval: null,
+        },
+      },
+    };
+    const lmsEngine: EngineEntry = {
+      id: "mac-lmstudio",
+      name: "Workstation LM Studio",
+      role: "writer",
+      adapter: "lm_studio",
+      enabled: false,
+      endpoint: "http://workstation.local:1234",
+      secret_env: null,
+      api_key_env: null,
+      default_model: null,
+      npu_cap_pct: 88,
+      device_limits: null,
+      guard_policy: null,
+      extra: {},
+      last_probe: {
+        engine_id: "mac-lmstudio",
+        adapter: "lm_studio",
+        status: "offline",
+        online: false,
+        url: "http://workstation.local:1234",
+        protocol: "http",
+        active_model: null,
+        models: [],
+        vlm_models: [],
+        loaded_models: [],
+        inventory: {},
+        samplers: [],
+        headroom: null,
+        npu_used: null,
+        npu_cap: null,
+        npu_headroom: null,
+        shared_secret_missing: false,
+        wedged: false,
+        error: null,
+        details: {},
+        probed_at: "2026-12-01T00:00:00Z",
+      },
+      approval: null,
+    };
+
+    const html = renderToStaticMarkup(
+      <EnginesDrawer
+        open={true}
+        onClose={() => {}}
+        engines={[dtWithHeadroom, lmsEngine]}
+        onProbeEngine={async () => {}}
+        onToggleEnabled={async () => {}}
+        onDeleteEngine={async () => {}}
+        onCreateEngine={async () => {}}
+        onApproveEngine={async () => {}}
+        onRevokeApproval={async () => {}}
+      />
+    );
+
+    expect(html).toContain("qwen/qwen3.5-35b-a3b (20.6 GB)");
+    expect(html).toContain('data-testid="headroom-unload-lmstudio-dt-workstation"');
+    expect(html).toContain('data-testid="recheck-headroom-dt-workstation"');
+  });
 });

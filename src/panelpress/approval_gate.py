@@ -678,8 +678,18 @@ class ProtectedNodeGate:
                 reasons.append("Node lid is closed (clamshell sleep risk)")
             # 6. Resident Large LLM
             if large_lms:
-                names = ", ".join(str(m.get("id")) for m in large_lms[:2])
-                reasons.append(f"LM Studio has model loaded ({names})")
+                details_parts: list[str] = []
+                for m in large_lms[:2]:
+                    mid = str(m.get("id"))
+                    sz = m.get("size_gb")
+                    if isinstance(sz, (int, float)):
+                        details_parts.append(f"{mid} ({float(sz):.1f} GB)")
+                    else:
+                        details_parts.append(mid)
+                names = ", ".join(details_parts)
+                reasons.append(
+                    f"LM Studio has model loaded ({names}; limit {policy.reject_large_llm_gb:.1f} GB — unload in Engines drawer)"
+                )
             # 7. Free Memory + Safety Margin
             if avail_gb is None:
                 reasons.append("memory_available_gb unknown (fail-closed)")

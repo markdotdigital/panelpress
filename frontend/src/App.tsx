@@ -78,7 +78,7 @@ export function App() {
     setToasts((prev) => [...prev.slice(-3), { id, kind, message }]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4500);
+    }, kind === "error" ? 10000 : 4500);
   }, []);
 
   useEffect(() => {
@@ -414,6 +414,13 @@ export function App() {
       await loadProjectBySlug(project.slug);
     } catch (err) {
       handleApiError(err, "Slot render failed");
+      if (
+        err instanceof api.ApiError &&
+        err.status === 409 &&
+        /headroom|lm studio|guard/i.test(err.message)
+      ) {
+        setEnginesDrawerOpen(true);
+      }
     }
   };
 
@@ -1216,10 +1223,19 @@ export function App() {
           await refreshEnginesAndHealth();
           pushToast("success", `Loaded model ${model}`);
         }}
-        onUnloadModel={async (engineId) => {
-          await api.unloadEngineModel(engineId, { clear_default: false });
+        onUnloadModel={async (engineId, model) => {
+          const res = await api.unloadEngineModel(engineId, {
+            clear_default: false,
+            ...(model ? { model } : {}),
+          });
           await refreshEnginesAndHealth();
-          pushToast("info", `Unloaded active model on ${engineId}`);
+          const summary =
+            typeof res.note === "string" && res.note.trim()
+              ? res.note.trim()
+              : typeof res.unload_mode === "string"
+              ? `Unloaded ${model || engineId} (${res.unload_mode})`
+              : `Unloaded active model on ${engineId}`;
+          pushToast("info", summary);
         }}
         onDownloadModel={async (engineId, modelEntry) => {
           const res = await api.downloadEngineModel(engineId, {
@@ -1260,13 +1276,16 @@ export function App() {
       {toasts.length > 0 && (
         <div
           aria-live="polite"
-          className="fixed top-14 right-3 z-50 flex flex-col gap-1.5 max-w-[calc(100vw-24px)] sm:max-w-xs pointer-events-none"
+          className="fixed top-14 right-3 z-50 flex flex-col gap-1.5 max-w-[calc(100vw-24px)] sm:max-w-md pointer-events-none"
         >
           {toasts.map((t) => (
-            <div
+            <button
+              type="button"
               key={t.id}
               data-testid={`toast-${t.kind}`}
-              className={`px-3 py-2 rounded-xl border text-xs shadow-xl backdrop-blur-md ${
+              onClick={() => setToasts((prev) => prev.filter((item) => item.id !== t.id))}
+              title="Click to dismiss"
+              className={`pointer-events-auto cursor-pointer text-left px-3 py-2 rounded-xl border text-xs shadow-xl backdrop-blur-md break-words ${
                 t.kind === "error"
                   ? "bg-[#181B22]/95 border-[#E5484D] text-[#E6E8EC]"
                   : t.kind === "warning"
@@ -1277,7 +1296,7 @@ export function App() {
               }`}
             >
               {t.message}
-            </div>
+            </button>
           ))}
         </div>
       )}

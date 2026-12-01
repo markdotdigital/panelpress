@@ -560,3 +560,329 @@ def test_engine_model_manager_delegates_to_node_agent(
     assert r_ul.status_code == 200
     assert r_ul.json()["unload_mode"] == "node_agent_restarted_grpc"
     assert [c[1] for c in agent_calls] == ["/models/list", "/models/load", "/models/download", "/models/unload"]
+
+
+def test_browse_models_separates_checkpoints_loras_and_support_uses_libnnc_cdn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _make_client(tmp_path, monkeypatch)
+    reg = client.app.state.engine_registry
+    with reg._lock:
+        reg._probe_cache["dt-workstation"] = EngineProbeResult(
+            engine_id="dt-workstation",
+            adapter="draw_things_grpc",
+            status="online",
+            online=True,
+            protocol="grpc",
+            active_model="qwen_image_2.1_turbo_q8p.ckpt",
+            models=[
+                "qwen_image_2.1_turbo_q8p.ckpt",
+                "qwen_image_2.1_vae_f16.ckpt",
+                "style_lora_f16.ckpt",
+                "custom_v2.ckpt",
+            ],
+            inventory={
+                "models": [
+                    {
+                        "file": "qwen_image_2.1_turbo_q8p.ckpt",
+                        "name": "Qwen Image 2.1 Turbo",
+                        "version": "qwen_image",
+                        "autoencoder": "qwen_image_2.1_vae_f16.ckpt",
+                        "text_encoder": "qwen_3_vl_8b_instruct_i8x.ckpt",
+                    }
+                ],
+                "loras": [{"file": "style_lora_f16.ckpt", "name": "Style LoRA", "version": "qwen_image"}],
+                "control_nets": [{"file": "controlnet_depth_f16.ckpt", "name": "Depth CN", "version": "sdxl"}],
+                "upscalers": ["4x_ultrasharp_f16.ckpt"],
+                "files": [
+                    "qwen_image_2.1_turbo_q8p.ckpt",
+                    "qwen_image_2.1_vae_f16.ckpt",
+                    "flux_1_vae_f16.ckpt",
+                    "style_lora_f16.ckpt",
+                    "controlnet_depth_f16.ckpt",
+                    "4x_ultrasharp_f16.ckpt",
+                    "custom_v2.ckpt",
+                ],
+            },
+        )
+
+    res = client.get("/api/engines/dt-workstation/models")
+    assert res.status_code == 200
+    body = res.json()
+
+    installed_ckpts = {m["file"]: m for m in body["models"] if m["installed"]}
+    assert set(installed_ckpts.keys()) == {"qwen_image_2.1_turbo_q8p.ckpt", "custom_v2.ckpt"}
+    assert body["installed_count"] == 2
+    assert installed_ckpts["qwen_image_2.1_turbo_q8p.ckpt"]["missing_companions"] == [
+        "qwen_3_vl_8b_instruct_i8x.ckpt"
+    ]
+
+    loras = {m["file"]: m for m in body["loras"]}
+    assert "style_lora_f16.ckpt" in loras
+    assert loras["style_lora_f16.ckpt"]["installed"] is True
+    assert body["lora_installed_count"] == 1
+    assert any(not m["installed"] for m in body["loras"])
+
+    support = {m["file"]: m for m in body["support_assets"]}
+    assert support["qwen_image_2.1_vae_f16.ckpt"]["asset_kind"] == "support"
+    assert support["flux_1_vae_f16.ckpt"]["asset_kind"] == "support"
+    assert support["controlnet_depth_f16.ckpt"]["asset_kind"] == "controlnet"
+    assert support["4x_ultrasharp_f16.ckpt"]["asset_kind"] == "upscaler"
+    assert body["support_count"] == 4
+
+    for item in body["models"] + body["loras"]:
+        url = str(item.get("download_url") or "")
+        assert "static.drawthings.ai" not in url
+        if url:
+            assert url.startswith("https://static.libnnc.org/")
+
+
+def test_load_rejects_lora_and_support_and_downloads_lora_preserves_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _make_client(tmp_path, monkeypatch)
+    reg = client.app.state.engine_registry
+    with reg._lock:
+        reg._probe_cache["dt-workstation"] = EngineProbeResult(
+            engine_id="dt-workstation",
+            adapter="draw_things_grpc",
+            status="online",
+            online=True,
+            protocol="grpc",
+            inventory={
+                "models": [{"file": "nova_anime_xl_il_v6_q8p.ckpt", "name": "Nova"}],
+                "loras": [{"file": "style_lora_f16.ckpt", "name": "Style LoRA"}],
+                "files": ["nova_anime_xl_il_v6_q8p.ckpt", "style_lora_f16.ckpt", "flux_1_vae_f16.ckpt"],
+            },
+        )
+
+    assert (
+        client.post("/api/engines/dt-workstation/models/load", json={"model": "style_lora_f16.ckpt"}).status_code
+        == 422
+    )
+    assert (
+        client.post("/api/engines/dt-workstation/models/load", json={"model": "flux_1_vae_f16.ckpt"}).status_code
+        == 422
+    )
+
+    lora_bytes = b"MOCK_LORA_CKPT_" * 64
+    lora_sha = hashlib.sha256(lora_bytes).hexdigest()
+
+    class _LoraHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(lora_bytes)))
+            self.end_headers()
+            self.wfile.write(lora_bytes)
+
+        def log_message(self, *args: Any) -> None:
+            return None
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _LoraHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setattr(
+            model_manager,
+            "upload_file_to_drawthings_grpc",
+            lambda local_path, **kw: {"ok": True, "filename": kw.get("remote_filename"), "bytes": len(lora_bytes)},
+        )
+        r_dl = client.post(
+            "/api/engines/dt-workstation/models/download",
+            json={
+                "model": "qwen_image_2512_lightning_4_step_v1.0_lora_f16.ckpt",
+                "download_url": f"http://127.0.0.1:{port}/qwen_image_2512_lightning_4_step_v1.0_lora_f16.ckpt",
+                "sha256": lora_sha,
+                "set_as_default": True,
+            },
+        )
+        assert r_dl.status_code == 200
+        assert r_dl.json()["asset_kind"] == "lora"
+        assert r_dl.json()["set_as_default"] is False
+        assert client.app.state.config_manager.get_engine("dt-workstation").default_model == "nova_anime_xl_il_v6_q8p.ckpt"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_lmstudio_load_and_unload_endpoints_with_org_model_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json as _json
+
+    state: dict[str, Any] = {"loaded": []}
+    calls: list[tuple[str, dict[str, Any] | None]] = []
+
+    class _LmsHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/api/v1/models":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                payload = {
+                    "models": [
+                        {
+                            "key": "qwen/qwen3.5-35b-a3b",
+                            "type": "llm",
+                            "loaded_instances": [{"id": "inst_qwen_1"}] if "qwen/qwen3.5-35b-a3b" in state["loaded"] else [],
+                        }
+                    ]
+                }
+                self.wfile.write(_json.dumps(payload).encode("utf-8"))
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = _json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            calls.append((self.path, body))
+            if self.path == "/api/v1/models/load":
+                state["loaded"] = [body["model"]]
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok": true}')
+                return
+            if self.path == "/api/v1/models/unload":
+                state["loaded"] = []
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok": true}')
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, *args: Any) -> None:
+            return None
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _LmsHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        engines_yaml = [
+            {"id": "blueprint-local", "name": "Blueprint Local", "role": "image", "adapter": "blueprint", "enabled": True},
+            {
+                "id": "lmstudio-local",
+                "name": "Local LM Studio",
+                "role": "writer",
+                "adapter": "lm_studio",
+                "endpoint": f"http://127.0.0.1:{port}",
+                "enabled": False,
+            },
+        ]
+        client = _make_client(tmp_path, monkeypatch, engines_yaml=engines_yaml)
+        r_load = client.post(
+            "/api/engines/lmstudio-local/models/load",
+            json={"model": "qwen/qwen3.5-35b-a3b", "prewarm": True},
+        )
+        assert r_load.status_code == 200
+        assert r_load.json()["load_mode"] == "lm_studio_loaded"
+
+        r_list = client.get("/api/engines/lmstudio-local/models")
+        assert r_list.status_code == 200
+        entry = next(m for m in r_list.json()["models"] if m["file"] == "qwen/qwen3.5-35b-a3b")
+        assert entry["loaded"] is True
+
+        r_ul = client.post("/api/engines/lmstudio-local/models/unload", json={})
+        assert r_ul.status_code == 200
+        assert r_ul.json()["unload_mode"] == "lm_studio_unloaded"
+        assert r_ul.json()["unloaded"] == ["inst_qwen_1"]
+        assert ("/api/v1/models/unload", {"instance_id": "inst_qwen_1"}) in calls
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_tiiny_load_unload_and_protected_service_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engines_yaml = [
+        {"id": "blueprint-local", "name": "Blueprint Local", "role": "image", "adapter": "blueprint", "enabled": True},
+        {
+            "id": "tiiny-npu",
+            "name": "Tiiny NPU",
+            "role": "both",
+            "adapter": "tiiny_ai",
+            "endpoint": "https://tiiny.example.invalid",
+            "enabled": True,
+        },
+    ]
+    client = _make_client(tmp_path, monkeypatch, engines_yaml=engines_yaml)
+    reg = client.app.state.engine_registry
+    with reg._lock:
+        reg._probe_cache["tiiny-npu"] = EngineProbeResult(
+            engine_id="tiiny-npu",
+            adapter="tiiny_ai",
+            status="online",
+            online=True,
+            protocol="http",
+            active_model="huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo",
+            models=["huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo", "Tongyi-MAI/Z-Image-Turbo"],
+            loaded_models=[
+                "huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo",
+                "Qwen3-Embedding-0.6B",
+                "PP-OCRv6-Medium",
+            ],
+            details={
+                "model_npu_map": {
+                    "huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo": 48,
+                    "Qwen3-Embedding-0.6B": 1,
+                    "PP-OCRv6-Medium": 1,
+                }
+            },
+        )
+
+    r_list = client.get("/api/engines/tiiny-npu/models")
+    assert r_list.status_code == 200
+    by_file = {m["file"]: m for m in r_list.json()["models"]}
+    assert by_file["huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo"]["loaded"] is True
+    assert by_file["Qwen3-Embedding-0.6B"]["protected"] is True
+    assert by_file["PP-OCRv6-Medium"]["protected"] is True
+
+    monkeypatch.setattr(
+        model_manager,
+        "discover_tiiny",
+        lambda **kw: {
+            "up": True,
+            "url": "https://tiiny.example.invalid",
+            "running_models": [
+                "huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo",
+                "Qwen3-Embedding-0.6B",
+                "PP-OCRv6-Medium",
+            ],
+            "running_chat_models": ["huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo"],
+            "running_image_models": [],
+            "image_models": ["Tongyi-MAI/Z-Image-Turbo"],
+            "model_npu_map": {"huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo": 48},
+            "npu_used": 50,
+        },
+    )
+    monkeypatch.setattr(
+        model_manager,
+        "swap_tiiny_chat_model",
+        lambda *a, **kw: {"status": "swapped", "model_id": a[1], "npu_used": 48},
+    )
+    stopped: list[str] = []
+    monkeypatch.setattr(
+        model_manager,
+        "stop_tiiny_model",
+        lambda base_url, mid, **kw: stopped.append(mid) or {"status": "stopped", "model_id": mid, "npu_used": 2},
+    )
+
+    r_load = client.post(
+        "/api/engines/tiiny-npu/models/load",
+        json={"model": "huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo"},
+    )
+    assert r_load.status_code == 200
+    assert r_load.json()["load_mode"] == "tiiny_swapped"
+
+    r_prot = client.post(
+        "/api/engines/tiiny-npu/models/unload",
+        json={"model": "Qwen3-Embedding-0.6B"},
+    )
+    assert r_prot.status_code == 422
+
+    r_ul = client.post("/api/engines/tiiny-npu/models/unload", json={})
+    assert r_ul.status_code == 200
+    assert r_ul.json()["unload_mode"] == "tiiny_stopped"
+    assert stopped == ["huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo"]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -26,7 +27,23 @@ from panelpress.adapters.drawthings_grpc import (
     upload_file_to_drawthings_grpc,
 )
 from panelpress.adapters.registry import EngineRegistry
-from panelpress.approval_gate import ApprovalRequiredError, HeadroomIneligibleError
+from panelpress.adapters.tiiny import (
+    _is_protected_tiiny_model,
+    discover_tiiny,
+    ensure_tiiny_model_loaded,
+    stop_tiiny_model,
+    swap_tiiny_chat_model,
+)
+from panelpress.adapters.writer import (
+    discover_lmstudio,
+    ensure_lmstudio_model_loaded,
+    is_embedding_model_id,
+)
+from panelpress.approval_gate import (
+    ApprovalRequiredError,
+    HeadroomIneligibleError,
+    clear_headroom_cache,
+)
 from panelpress.config import ConfigManager
 from panelpress.json_utils import sanitize_for_json
 from panelpress.models import (
@@ -40,13 +57,55 @@ from panelpress.models import (
 from panelpress.project_store import ProjectStore
 from panelpress.sse import SSEBus
 
-DRAWTHINGS_CATALOG_URL = "https://static.drawthings.ai/models.json"
+DRAWTHINGS_CATALOG_URL = "https://models.drawthings.ai/models.json"
+DRAWTHINGS_LORA_CATALOG_URL = "https://models.drawthings.ai/loras.json"
+DRAWTHINGS_CDN_BASE = "https://static.libnnc.org"
 _CATALOG_TTL_SEC = 900.0
 _CATALOG_LOCK = threading.Lock()
-_CATALOG_CACHE: dict[str, Any] = {"ts": 0.0, "items": None}
+_CATALOG_CACHE: dict[str, Any] = {"ts": 0.0, "items": None, "source": "fallback"}
+_LORA_CATALOG_LOCK = threading.Lock()
+_LORA_CATALOG_CACHE: dict[str, Any] = {"ts": 0.0, "items": None, "source": "fallback"}
 
 _DOWNLOADS_LOCK = threading.Lock()
 _ACTIVE_DOWNLOADS: dict[str, dict[str, Any]] = {}
+
+_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]*$")
+_SUPPORT_ASSET_TOKENS: tuple[str, ...] = (
+    "_vae",
+    "vae_",
+    "clip_vit",
+    "open_clip",
+    "text_encoder",
+    "t5_xxl",
+    "t5_encoder",
+    "umt5",
+    "qwen_3_vl",
+    "qwen_2.5_vl",
+    "llama_3",
+    "vision_model",
+    "image_encoder",
+    "siglip",
+    "eva02",
+    "projector",
+    "taesd",
+    "refiner_clip",
+)
+_COMPANION_FIELDS: tuple[str, ...] = (
+    "autoencoder",
+    "text_encoder",
+    "clip_encoder",
+    "t5_encoder",
+    "image_encoder",
+    "stage_models",
+)
+_VIDEO_VERSION_PREFIXES: tuple[str, ...] = (
+    "ltx",
+    "wan",
+    "hunyuan",
+    "svd",
+    "mochi",
+    "cogvideo",
+)
 
 CURATED_DRAWTHINGS_CATALOG: list[dict[str, Any]] = [
     {
@@ -54,13 +113,15 @@ CURATED_DRAWTHINGS_CATALOG: list[dict[str, Any]] = [
         "name": "Nova Anime XL (Illustrious v6 Q8p)",
         "family": "sdxl",
         "version": "sdxl_base_v0.9",
+        "asset_kind": "checkpoint",
         "size_gb": 3.5,
         "ram_gb": 8.0,
         "media_type": "image",
-        "download_url": "https://static.drawthings.ai/nova_anime_xl_il_v6_q8p.ckpt",
+        "download_url": f"{DRAWTHINGS_CDN_BASE}/nova_anime_xl_il_v6_q8p.ckpt",
         "default_steps": 24,
         "default_cfg": 6.5,
         "default_sampler": "DPM++ 2M AYS",
+        "companion_files": [],
         "description": "Illustrious SDXL anime/comic checkpoint quantized for Apple Silicon.",
     },
     {
@@ -68,13 +129,15 @@ CURATED_DRAWTHINGS_CATALOG: list[dict[str, Any]] = [
         "name": "Juggernaut XL Ragnarok (FP16)",
         "family": "sdxl",
         "version": "sdxl_base_v0.9",
+        "asset_kind": "checkpoint",
         "size_gb": 6.5,
         "ram_gb": 12.0,
         "media_type": "image",
-        "download_url": "https://static.drawthings.ai/juggernaut_xl_ragnarok_f16.ckpt",
+        "download_url": f"{DRAWTHINGS_CDN_BASE}/juggernaut_xl_ragnarok_f16.ckpt",
         "default_steps": 28,
         "default_cfg": 6.0,
         "default_sampler": "DPM++ 2M Karras",
+        "companion_files": [],
         "description": "Versatile SDXL comic and cinematic illustration checkpoint.",
     },
     {
@@ -82,13 +145,15 @@ CURATED_DRAWTHINGS_CATALOG: list[dict[str, Any]] = [
         "name": "Pony Diffusion V6 XL (Q8p)",
         "family": "sdxl",
         "version": "sdxl_base_v0.9",
+        "asset_kind": "checkpoint",
         "size_gb": 3.5,
         "ram_gb": 8.0,
         "media_type": "image",
-        "download_url": "https://static.drawthings.ai/pony_diffusion_v6_xl_q8p.ckpt",
+        "download_url": f"{DRAWTHINGS_CDN_BASE}/pony_diffusion_v6_xl_q8p.ckpt",
         "default_steps": 26,
         "default_cfg": 7.0,
         "default_sampler": "Euler A",
+        "companion_files": [],
         "description": "Expressive anime & stylized character SDXL checkpoint.",
     },
     {
@@ -96,13 +161,15 @@ CURATED_DRAWTHINGS_CATALOG: list[dict[str, Any]] = [
         "name": "FLUX.1 [dev] (Q8p)",
         "family": "flux",
         "version": "flux1",
+        "asset_kind": "checkpoint",
         "size_gb": 11.9,
         "ram_gb": 18.0,
         "media_type": "image",
-        "download_url": "https://static.drawthings.ai/flux_1_dev_q8p.ckpt",
+        "download_url": f"{DRAWTHINGS_CDN_BASE}/flux_1_dev_q8p.ckpt",
         "default_steps": 24,
         "default_cfg": 3.5,
         "default_sampler": "Euler A Trailing",
+        "companion_files": ["flux_1_vae_f16.ckpt"],
         "description": "High-detail FLUX.1 dev diffusion transformer.",
     },
     {
@@ -110,13 +177,15 @@ CURATED_DRAWTHINGS_CATALOG: list[dict[str, Any]] = [
         "name": "FLUX.1 [schnell] (Q8p)",
         "family": "flux",
         "version": "flux1",
+        "asset_kind": "checkpoint",
         "size_gb": 11.9,
         "ram_gb": 18.0,
         "media_type": "image",
-        "download_url": "https://static.drawthings.ai/flux_1_schnell_q8p.ckpt",
+        "download_url": f"{DRAWTHINGS_CDN_BASE}/flux_1_schnell_q8p.ckpt",
         "default_steps": 4,
         "default_cfg": 1.0,
         "default_sampler": "Euler A Trailing",
+        "companion_files": ["flux_1_vae_f16.ckpt"],
         "description": "4-step fast FLUX.1 schnell checkpoint.",
     },
     {
@@ -124,13 +193,15 @@ CURATED_DRAWTHINGS_CATALOG: list[dict[str, Any]] = [
         "name": "FLUX.1 Kontext [dev] (Q8p)",
         "family": "kontext",
         "version": "flux1",
+        "asset_kind": "checkpoint",
         "size_gb": 11.9,
         "ram_gb": 20.0,
         "media_type": "image",
-        "download_url": "https://static.drawthings.ai/flux_1_kontext_dev_q8p.ckpt",
+        "download_url": f"{DRAWTHINGS_CDN_BASE}/flux_1_kontext_dev_q8p.ckpt",
         "default_steps": 24,
         "default_cfg": 2.5,
         "default_sampler": "Euler A Trailing",
+        "companion_files": ["flux_1_vae_f16.ckpt"],
         "description": "Reference-conditioned identity & scene editing checkpoint.",
     },
     {
@@ -138,13 +209,15 @@ CURATED_DRAWTHINGS_CATALOG: list[dict[str, Any]] = [
         "name": "Qwen Image 2.1 Turbo (Q8p)",
         "family": "qwen",
         "version": "qwen_image",
+        "asset_kind": "checkpoint",
         "size_gb": 10.5,
         "ram_gb": 18.0,
         "media_type": "image",
-        "download_url": "https://static.drawthings.ai/qwen_image_2.1_turbo_q8p.ckpt",
+        "download_url": f"{DRAWTHINGS_CDN_BASE}/qwen_image_2.1_turbo_q8p.ckpt",
         "default_steps": 8,
         "default_cfg": 1.5,
         "default_sampler": "Euler A Trailing",
+        "companion_files": ["qwen_image_2.1_vae_f16.ckpt"],
         "description": "Multi-reference cast identity consistency model.",
     },
     {
@@ -152,29 +225,83 @@ CURATED_DRAWTHINGS_CATALOG: list[dict[str, Any]] = [
         "name": "Z-Image Turbo 1.0 (Q8p)",
         "family": "z_image",
         "version": "z_image",
+        "asset_kind": "checkpoint",
         "size_gb": 6.4,
         "ram_gb": 12.0,
         "media_type": "image",
-        "download_url": "https://static.drawthings.ai/z_image_turbo_1.0_q8p.ckpt",
+        "download_url": f"{DRAWTHINGS_CDN_BASE}/z_image_turbo_1.0_q8p.ckpt",
         "default_steps": 8,
         "default_cfg": 1.0,
         "default_sampler": "Euler A Trailing",
+        "companion_files": [],
         "description": "Fast high-sharpness environment & scene renderer.",
     },
 ]
 
+CURATED_DRAWTHINGS_LORA_CATALOG: list[dict[str, Any]] = [
+    {
+        "file": "qwen_image_2512_lightning_4_step_v1.0_lora_f16.ckpt",
+        "name": "Qwen Image 2512 Lightning 4-Step v1.0",
+        "family": "qwen",
+        "version": "qwen_image",
+        "asset_kind": "lora",
+        "media_type": "image",
+        "download_url": f"{DRAWTHINGS_CDN_BASE}/qwen_image_2512_lightning_4_step_v1.0_lora_f16.ckpt",
+        "prefix": "",
+        "weight": 1.0,
+        "description": "4-step acceleration LoRA for Qwen Image.",
+    },
+    {
+        "file": "qwen_image_1.0_lightning_8_step_v2.0_lora_f16.ckpt",
+        "name": "Qwen Image 1.0 Lightning 8-Step v2.0",
+        "family": "qwen",
+        "version": "qwen_image",
+        "asset_kind": "lora",
+        "media_type": "image",
+        "download_url": f"{DRAWTHINGS_CDN_BASE}/qwen_image_1.0_lightning_8_step_v2.0_lora_f16.ckpt",
+        "prefix": "",
+        "weight": 1.0,
+        "description": "8-step acceleration LoRA for Qwen Image.",
+    },
+    {
+        "file": "flux_2_dev_turbo_lora_f16.ckpt",
+        "name": "FLUX.2 [dev] Turbo",
+        "family": "flux",
+        "version": "flux2",
+        "asset_kind": "lora",
+        "media_type": "image",
+        "download_url": f"{DRAWTHINGS_CDN_BASE}/flux_2_dev_turbo_lora_f16.ckpt",
+        "prefix": "",
+        "weight": 1.0,
+        "description": "Distilled turbo LoRA for FLUX.2 dev.",
+    },
+]
 
-def validate_model_filename(raw: str) -> str:
+
+def validate_model_filename(raw: str, *, allow_repo_slash: bool = False) -> str:
     """Validate a model identifier/filename, rejecting traversal or control chars."""
     if not isinstance(raw, str):
         raise ValueError("Model name must be a string")
     cleaned = raw.strip()
     if not cleaned or len(cleaned) > 240:
         raise ValueError("Model name must be 1..240 characters")
-    if "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+    if "\\" in cleaned or ".." in cleaned:
         raise ValueError(f"Unsafe model filename {raw!r}: path separators and '..' are forbidden")
     if any(ord(ch) < 32 for ch in cleaned):
         raise ValueError("Model name contains illegal control characters")
+    if not allow_repo_slash:
+        if "/" in cleaned:
+            raise ValueError(f"Unsafe model filename {raw!r}: path separators and '..' are forbidden")
+        return cleaned
+    if "/" in cleaned:
+        if cleaned.startswith("/") or cleaned.endswith("/") or "//" in cleaned:
+            raise ValueError(f"Unsafe model identifier {raw!r}: malformed slash placement")
+        parts = cleaned.split("/")
+        if len(parts) > 3:
+            raise ValueError(f"Unsafe model identifier {raw!r}: too many path segments")
+        for seg in parts:
+            if seg in {".", ".."} or any(ch.isspace() for ch in seg) or not _REPO_SEGMENT_RE.fullmatch(seg):
+                raise ValueError(f"Unsafe model identifier {raw!r}: invalid segment {seg!r}")
     return cleaned
 
 
@@ -195,9 +322,45 @@ def validate_download_url(url: str) -> str:
     )
 
 
+def _is_support_asset_filename(fname: str) -> bool:
+    low = str(fname or "").strip().lower()
+    return any(tok in low for tok in _SUPPORT_ASSET_TOKENS)
+
+
+def _is_video_catalog_entry(raw: dict[str, Any] | str) -> bool:
+    if is_video_model_spec(raw):
+        return True
+    if isinstance(raw, dict):
+        ver = str(raw.get("version") or "").strip().lower()
+        if any(ver.startswith(pref) for pref in _VIDEO_VERSION_PREFIXES):
+            return True
+    return False
+
+
+def _extract_companion_files(raw: dict[str, Any] | None) -> list[str]:
+    if not isinstance(raw, dict):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for field in _COMPANION_FIELDS:
+        val = raw.get(field)
+        candidates = val if isinstance(val, list) else [val]
+        for cand in candidates:
+            if not isinstance(cand, str):
+                continue
+            fname = cand.strip()
+            if not fname or fname in seen:
+                continue
+            low = fname.lower()
+            if low.endswith(".ckpt") or low.endswith(".ckpt-tensordata") or low.endswith(".safetensors"):
+                seen.add(fname)
+                out.append(fname)
+    return out
+
+
 def classify_model_family(filename: str, version: str = "") -> str:
     low = f"{filename} {version}".lower()
-    if is_video_model_spec({"file": filename, "version": version}):
+    if _is_video_catalog_entry({"file": filename, "version": version}):
         return "video"
     if "kontext" in low:
         return "kontext"
@@ -207,14 +370,18 @@ def classify_model_family(filename: str, version: str = "") -> str:
         return "z_image"
     if "flux" in low:
         return "flux"
-    if "xl" in low or "illustrious" in low or "pony" in low or "sdxl" in low:
+    if "xl" in low or "illustrious" in low or "pony" in low or "sdxl" in low or "noob" in low:
         return "sdxl"
     if "sd1" in low or "v1-" in low or "v1." in low:
         return "sd15"
     return "other"
 
 
-def _normalize_catalog_entry(raw: dict[str, Any]) -> dict[str, Any] | None:
+def _normalize_catalog_entry(
+    raw: dict[str, Any],
+    *,
+    asset_kind: str = "checkpoint",
+) -> dict[str, Any] | None:
     file_name = str(raw.get("file") or "").strip()
     if not file_name:
         return None
@@ -223,18 +390,25 @@ def _normalize_catalog_entry(raw: dict[str, Any]) -> dict[str, Any] | None:
     except ValueError:
         return None
     version = str(raw.get("version") or "").strip()
-    media_type = str(
-        raw.get("media_type") or ("video" if is_video_model_spec(raw) else "image")
-    ).lower()
+    is_vid = _is_video_catalog_entry(raw) or _is_video_catalog_entry(file_name)
+    media_type = str(raw.get("media_type") or ("video" if is_vid else "image")).lower()
     family = str(raw.get("family") or classify_model_family(file_name, version))
     dl_url = str(raw.get("download_url") or raw.get("url") or "").strip()
     if not dl_url:
-        dl_url = f"https://static.drawthings.ai/{urllib.parse.quote(file_name)}"
+        dl_url = f"{DRAWTHINGS_CDN_BASE}/{urllib.parse.quote(file_name)}"
+    raw_weight = raw.get("weight")
+    if isinstance(raw_weight, dict):
+        weight_val = raw_weight.get("value")
+    elif isinstance(raw_weight, (int, float)):
+        weight_val = raw_weight
+    else:
+        weight_val = None
     return {
         "file": file_name,
         "name": str(raw.get("name") or file_name),
         "family": family,
         "version": version,
+        "asset_kind": str(raw.get("asset_kind") or asset_kind),
         "size_gb": raw.get("size_gb"),
         "ram_gb": raw.get("ram_gb"),
         "media_type": media_type,
@@ -242,7 +416,10 @@ def _normalize_catalog_entry(raw: dict[str, Any]) -> dict[str, Any] | None:
         "default_steps": raw.get("default_steps"),
         "default_cfg": raw.get("default_cfg"),
         "default_sampler": raw.get("default_sampler"),
-        "description": str(raw.get("description") or ""),
+        "companion_files": _extract_companion_files(raw),
+        "prefix": str(raw.get("prefix") or "").strip(),
+        "weight": weight_val,
+        "description": str(raw.get("description") or raw.get("note") or "").strip(),
     }
 
 
@@ -260,6 +437,7 @@ def fetch_drawthings_catalog(
             return [dict(item) for item in cached_items]
 
     items: list[dict[str, Any]] | None = None
+    source = "fallback"
     if os.environ.get("PANELPRESS_DISABLE_REMOTE_CATALOG", "").strip() != "1":
         try:
             req = urllib.request.Request(
@@ -274,21 +452,74 @@ def fetch_drawthings_catalog(
                 for entry in raw_data:
                     if not isinstance(entry, dict):
                         continue
-                    norm = _normalize_catalog_entry(entry)
+                    norm = _normalize_catalog_entry(entry, asset_kind="checkpoint")
                     if norm and norm["file"] not in seen_files:
                         seen_files.add(norm["file"])
                         normalized.append(norm)
                 if normalized:
                     items = normalized
+                    source = "remote"
         except Exception:
             items = None
 
     if items is None:
         items = [dict(item) for item in CURATED_DRAWTHINGS_CATALOG]
+        source = "fallback"
 
     with _CATALOG_LOCK:
         _CATALOG_CACHE["ts"] = now
         _CATALOG_CACHE["items"] = items
+        _CATALOG_CACHE["source"] = source
+    return [dict(item) for item in items]
+
+
+def fetch_drawthings_lora_catalog(
+    *,
+    force_refresh: bool = False,
+    timeout: float = 8.0,
+) -> list[dict[str, Any]]:
+    """Fetch official Draw Things LoRA catalog with TTL cache and curated fallback."""
+    now = time.monotonic()
+    with _LORA_CATALOG_LOCK:
+        cached_items = _LORA_CATALOG_CACHE.get("items")
+        cached_ts = float(_LORA_CATALOG_CACHE.get("ts") or 0.0)
+        if not force_refresh and isinstance(cached_items, list) and (now - cached_ts) < _CATALOG_TTL_SEC:
+            return [dict(item) for item in cached_items]
+
+    items: list[dict[str, Any]] | None = None
+    source = "fallback"
+    if os.environ.get("PANELPRESS_DISABLE_REMOTE_CATALOG", "").strip() != "1":
+        try:
+            req = urllib.request.Request(
+                DRAWTHINGS_LORA_CATALOG_URL,
+                headers={"Accept": "application/json", "User-Agent": "PanelPress/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw_data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(raw_data, list):
+                normalized: list[dict[str, Any]] = []
+                seen_files: set[str] = set()
+                for entry in raw_data:
+                    if not isinstance(entry, dict):
+                        continue
+                    norm = _normalize_catalog_entry(entry, asset_kind="lora")
+                    if norm and norm["file"] not in seen_files:
+                        seen_files.add(norm["file"])
+                        normalized.append(norm)
+                if normalized:
+                    items = normalized
+                    source = "remote"
+        except Exception:
+            items = None
+
+    if items is None:
+        items = [dict(item) for item in CURATED_DRAWTHINGS_LORA_CATALOG]
+        source = "fallback"
+
+    with _LORA_CATALOG_LOCK:
+        _LORA_CATALOG_CACHE["ts"] = now
+        _LORA_CATALOG_CACHE["items"] = items
+        _LORA_CATALOG_CACHE["source"] = source
     return [dict(item) for item in items]
 
 
@@ -432,6 +663,68 @@ def _enforce_protected_node_for_model_op(
         )
 
 
+def _extract_model_meta_fields(item: Any) -> dict[str, Any]:
+    if not isinstance(item, dict):
+        return {}
+    return {
+        "name": str(item.get("name") or "").strip(),
+        "version": str(item.get("version") or "").strip(),
+        "size_gb": item.get("size_gb"),
+        "ram_gb": item.get("ram_gb"),
+        "default_steps": item.get("default_steps"),
+        "default_cfg": item.get("default_cfg"),
+        "default_sampler": item.get("default_sampler"),
+        "companion_files": _extract_companion_files(item),
+        "prefix": str(item.get("prefix") or "").strip(),
+        "description": str(item.get("description") or item.get("note") or "").strip(),
+    }
+
+
+def _resolve_lmstudio_discovery(engine: EngineConfig, *, timeout: float = 1.5) -> dict[str, Any]:
+    extra = engine.extra or {}
+    urls = [str(engine.endpoint or "").strip()]
+    raw_extra = extra.get("urls")
+    if isinstance(raw_extra, list):
+        urls.extend(str(u or "").strip() for u in raw_extra if str(u or "").strip())
+    match_tokens = tuple(str(t) for t in (extra.get("match_tokens") or ()) if t)
+    os_match = str(extra.get("os_match") or "").strip() or None
+    allow_ts = bool(extra.get("tailscale_discover", True))
+    return discover_lmstudio(
+        timeout=timeout,
+        urls=urls,
+        match_tokens=match_tokens,
+        os_match=os_match,
+        allow_tailscale=allow_ts,
+    )
+
+
+def _resolve_tiiny_connection(engine: EngineConfig) -> tuple[list[str], str | None, str | None]:
+    urls: list[str] = []
+    if engine.endpoint:
+        urls.append(str(engine.endpoint).strip().rstrip("/"))
+    extra = engine.extra or {}
+    raw_extra = extra.get("urls")
+    if isinstance(raw_extra, list):
+        for u in raw_extra:
+            cleaned = str(u or "").strip().rstrip("/")
+            if cleaned and cleaned not in urls:
+                urls.append(cleaned)
+    api_key = (
+        (os.environ.get(engine.api_key_env) or "").strip()
+        if engine.api_key_env
+        else ""
+    ) or None
+    raw_caller = extra.get("caller")
+    caller = str(raw_caller).strip() if raw_caller else None
+    return urls, api_key, caller
+
+
+def _catalog_source_mode() -> str:
+    with _CATALOG_LOCK:
+        src = str(_CATALOG_CACHE.get("source") or "fallback")
+    return "remote" if src == "remote" else "fallback"
+
+
 def list_engine_models(
     engine: EngineConfig,
     *,
@@ -440,7 +733,7 @@ def list_engine_models(
     include_video: bool = False,
     refresh_catalog: bool = False,
 ) -> dict[str, Any]:
-    """Browse installed models (from Echo/probe/node_agent) merged with Draw Things catalog."""
+    """Browse installed models (from Echo/probe/node_agent) merged with Draw Things catalogs."""
     probe_res = registry.cached_probe(engine)
     if probe_res.status == "unknown" and engine.enabled:
         try:
@@ -449,7 +742,17 @@ def list_engine_models(
             pass
 
     active_model = str(probe_res.active_model or engine.default_model or "").strip() or None
-    entries_by_file: dict[str, dict[str, Any]] = {}
+    loaded_set = {str(m).strip() for m in (probe_res.loaded_models or []) if str(m).strip()}
+    checkpoint_entries: dict[str, dict[str, Any]] = {}
+    lora_entries: dict[str, dict[str, Any]] = {}
+    support_entries: dict[str, dict[str, Any]] = {}
+    installed_all_files: set[str] = set()
+    known_companions: set[str] = set()
+
+    def _is_entry_loaded(fname: str) -> bool:
+        if loaded_set:
+            return fname in loaded_set
+        return fname == active_model
 
     # 1. From probe inventory (`draw_things_grpc` Echo override + files)
     inv = probe_res.inventory or {}
@@ -459,47 +762,186 @@ def list_engine_models(
         fname = str(m.get("file") or m.get("name") or "").strip()
         if not fname:
             continue
-        is_vid = is_video_model_spec(m) or is_video_model_spec(fname)
-        entries_by_file[fname] = {
+        installed_all_files.add(fname)
+        meta = _extract_model_meta_fields(m)
+        known_companions.update(meta["companion_files"])
+        is_vid = _is_video_catalog_entry(m) or _is_video_catalog_entry(fname)
+        checkpoint_entries[fname] = {
             "file": fname,
-            "name": str(m.get("name") or fname),
-            "family": classify_model_family(fname, str(m.get("version") or "")),
-            "version": str(m.get("version") or ""),
+            "name": meta["name"] or fname,
+            "family": classify_model_family(fname, meta["version"]),
+            "version": meta["version"],
+            "asset_kind": "checkpoint",
             "media_type": "video" if is_vid else "image",
             "installed": True,
             "loaded": fname == active_model,
             "source": "installed",
-            "size_gb": m.get("size_gb"),
-            "ram_gb": m.get("ram_gb"),
+            "size_gb": meta["size_gb"],
+            "ram_gb": meta["ram_gb"],
             "download_url": None,
-            "default_steps": m.get("default_steps"),
-            "default_cfg": m.get("default_cfg"),
-            "default_sampler": m.get("default_sampler"),
+            "default_steps": meta["default_steps"],
+            "default_cfg": meta["default_cfg"],
+            "default_sampler": meta["default_sampler"],
+            "companion_files": meta["companion_files"],
+            "missing_companions": [],
+            "description": meta["description"],
+        }
+
+    for l_item in inv.get("loras") or []:
+        if isinstance(l_item, dict):
+            fname = str(l_item.get("file") or l_item.get("name") or "").strip()
+            ver = str(l_item.get("version") or "").strip()
+            disp = str(l_item.get("name") or fname)
+            prefix = str(l_item.get("prefix") or "").strip()
+            size_gb = l_item.get("size_gb")
+        else:
+            fname = str(l_item or "").strip()
+            ver = ""
+            disp = fname
+            prefix = ""
+            size_gb = None
+        if not fname:
+            continue
+        installed_all_files.add(fname)
+        is_vid = _is_video_catalog_entry({"file": fname, "version": ver})
+        lora_entries[fname] = {
+            "file": fname,
+            "name": disp,
+            "family": classify_model_family(fname, ver),
+            "version": ver,
+            "asset_kind": "lora",
+            "media_type": "video" if is_vid else "image",
+            "installed": True,
+            "loaded": False,
+            "source": "installed",
+            "size_gb": size_gb,
+            "ram_gb": None,
+            "download_url": None,
+            "prefix": prefix,
             "description": "",
         }
 
-    for fname in list(inv.get("files") or []) + list(probe_res.models or []):
-        fs = str(fname or "").strip()
-        if not fs or fs in entries_by_file:
+    for cn_item in inv.get("control_nets") or []:
+        if isinstance(cn_item, dict):
+            fname = str(cn_item.get("file") or cn_item.get("name") or "").strip()
+            ver = str(cn_item.get("version") or "").strip()
+            disp = str(cn_item.get("name") or fname)
+            known_companions.update(_extract_companion_files(cn_item))
+        else:
+            fname = str(cn_item or "").strip()
+            ver = ""
+            disp = fname
+        if not fname:
             continue
-        if engine.adapter == "draw_things_grpc" and not (
-            fs.lower().endswith(".ckpt") or fs.lower().endswith(".ckpt-tensordata")
-        ):
-            continue
-        is_vid = is_video_model_spec(fs)
-        entries_by_file[fs] = {
-            "file": fs,
-            "name": fs,
-            "family": classify_model_family(fs),
-            "version": "",
-            "media_type": "video" if is_vid else "image",
+        installed_all_files.add(fname)
+        support_entries[fname] = {
+            "file": fname,
+            "name": disp,
+            "family": classify_model_family(fname, ver),
+            "version": ver,
+            "asset_kind": "controlnet",
+            "media_type": "image",
             "installed": True,
-            "loaded": fs == active_model,
+            "loaded": False,
             "source": "installed",
             "size_gb": None,
             "ram_gb": None,
             "download_url": None,
             "description": "",
+        }
+
+    for up_item in inv.get("upscalers") or []:
+        if isinstance(up_item, dict):
+            fname = str(up_item.get("file") or up_item.get("name") or "").strip()
+            disp = str(up_item.get("name") or fname)
+        else:
+            fname = str(up_item or "").strip()
+            disp = fname
+        if not fname:
+            continue
+        installed_all_files.add(fname)
+        support_entries[fname] = {
+            "file": fname,
+            "name": disp,
+            "family": "other",
+            "version": "",
+            "asset_kind": "upscaler",
+            "media_type": "image",
+            "installed": True,
+            "loaded": False,
+            "source": "installed",
+            "size_gb": None,
+            "ram_gb": None,
+            "download_url": None,
+            "description": "",
+        }
+
+    # Include files + probe.models (+ loaded_models for Tiiny resident visibility)
+    extra_probe_names: list[Any] = list(inv.get("files") or []) + list(probe_res.models or [])
+    if engine.adapter != "draw_things_grpc":
+        extra_probe_names.extend(list(probe_res.loaded_models or []))
+
+    tiiny_npu_map = (
+        dict((probe_res.details or {}).get("model_npu_map") or {})
+        if engine.adapter == "tiiny_ai"
+        else {}
+    )
+    vlm_set = {str(m).strip() for m in (probe_res.vlm_models or []) if str(m).strip()}
+
+    for fname in extra_probe_names:
+        fs = str(fname or "").strip()
+        if not fs:
+            continue
+        installed_all_files.add(fs)
+        if fs in checkpoint_entries or fs in lora_entries or fs in support_entries:
+            continue
+        if engine.adapter == "draw_things_grpc":
+            low = fs.lower()
+            if not (low.endswith(".ckpt") or low.endswith(".ckpt-tensordata")):
+                continue
+            if fs in known_companions or _is_support_asset_filename(fs):
+                support_entries[fs] = {
+                    "file": fs,
+                    "name": fs,
+                    "family": classify_model_family(fs),
+                    "version": "",
+                    "asset_kind": "support",
+                    "media_type": "image",
+                    "installed": True,
+                    "loaded": False,
+                    "source": "installed",
+                    "size_gb": None,
+                    "ram_gb": None,
+                    "download_url": None,
+                    "description": "VAE / encoder / companion weight",
+                }
+                continue
+        is_vid = _is_video_catalog_entry(fs)
+        is_protected = engine.adapter == "tiiny_ai" and _is_protected_tiiny_model(fs)
+        if engine.adapter == "lm_studio":
+            fam = "vlm" if fs in vlm_set else "llm"
+        elif engine.adapter == "tiiny_ai":
+            fam = "vlm" if fs in vlm_set else "tiiny"
+        else:
+            fam = classify_model_family(fs)
+        checkpoint_entries[fs] = {
+            "file": fs,
+            "name": fs,
+            "family": fam,
+            "version": "",
+            "asset_kind": "support" if is_protected else "checkpoint",
+            "media_type": "video" if is_vid else "image",
+            "installed": True,
+            "loaded": _is_entry_loaded(fs),
+            "source": "installed",
+            "size_gb": None,
+            "ram_gb": None,
+            "download_url": None,
+            "companion_files": [],
+            "missing_companions": [],
+            "protected": is_protected,
+            "npu_pct": tiiny_npu_map.get(fs),
+            "description": "Protected resident Tiiny NPU service" if is_protected else "",
         }
 
     # 2. Optional node_agent installed inventory
@@ -513,23 +955,40 @@ def list_engine_models(
                 fs = str(item.get("file") or "").strip()
                 if not fs:
                     continue
-                is_vid = is_video_model_spec(fs)
-                existing = entries_by_file.get(fs)
+                installed_all_files.add(fs)
+                is_vid = _is_video_catalog_entry(fs)
                 size_bytes = item.get("size_bytes")
-                size_gb = round(float(size_bytes) / (1024**3), 2) if isinstance(size_bytes, (int, float)) else None
+                size_gb = (
+                    round(float(size_bytes) / (1024**3), 2)
+                    if isinstance(size_bytes, (int, float))
+                    else None
+                )
+                existing = (
+                    checkpoint_entries.get(fs)
+                    or lora_entries.get(fs)
+                    or support_entries.get(fs)
+                )
                 if existing is None:
-                    entries_by_file[fs] = {
+                    is_sup = (
+                        engine.adapter == "draw_things_grpc"
+                        and (fs in known_companions or _is_support_asset_filename(fs))
+                    )
+                    target_bucket = support_entries if is_sup else checkpoint_entries
+                    target_bucket[fs] = {
                         "file": fs,
                         "name": fs,
                         "family": classify_model_family(fs),
                         "version": "",
+                        "asset_kind": "support" if is_sup else "checkpoint",
                         "media_type": "video" if is_vid else "image",
                         "installed": True,
-                        "loaded": fs == active_model,
+                        "loaded": False if is_sup else _is_entry_loaded(fs),
                         "source": "installed",
                         "size_gb": size_gb,
                         "ram_gb": None,
                         "download_url": None,
+                        "companion_files": [],
+                        "missing_companions": [],
                         "description": "",
                     }
                 elif existing.get("size_gb") is None and size_gb is not None:
@@ -537,8 +996,9 @@ def list_engine_models(
         except Exception:
             pass
 
-    # 3. Merge official/curated Draw Things catalog
+    # 3. Merge official/curated Draw Things checkpoint & LoRA catalogs
     catalog_count = 0
+    lora_catalog_count = 0
     if include_catalog and engine.adapter == "draw_things_grpc":
         catalog = fetch_drawthings_catalog(refresh=refresh_catalog)
         for cat in catalog:
@@ -546,32 +1006,99 @@ def list_engine_models(
             if not fs:
                 continue
             catalog_count += 1
-            if fs in entries_by_file:
-                ex = entries_by_file[fs]
+            if fs in checkpoint_entries:
+                ex = checkpoint_entries[fs]
                 ex["source"] = "both"
-                for k in ("name", "family", "version", "size_gb", "ram_gb", "download_url", "default_steps", "default_cfg", "default_sampler", "description"):
-                    if not ex.get(k) and cat.get(k) is not None:
+                for k in (
+                    "name",
+                    "family",
+                    "version",
+                    "size_gb",
+                    "ram_gb",
+                    "download_url",
+                    "default_steps",
+                    "default_cfg",
+                    "default_sampler",
+                    "companion_files",
+                    "description",
+                ):
+                    if not ex.get(k) and cat.get(k):
                         ex[k] = cat[k]
-            else:
-                entries_by_file[fs] = {
+            elif fs not in lora_entries and fs not in support_entries:
+                checkpoint_entries[fs] = {
                     **cat,
+                    "asset_kind": "checkpoint",
                     "installed": False,
                     "loaded": fs == active_model,
                     "source": "catalog",
+                    "missing_companions": [],
                 }
+
+        lora_catalog = fetch_drawthings_lora_catalog(force_refresh=refresh_catalog)
+        for lcat in lora_catalog:
+            fs = str(lcat.get("file") or "").strip()
+            if not fs:
+                continue
+            lora_catalog_count += 1
+            if fs in lora_entries:
+                ex = lora_entries[fs]
+                ex["source"] = "both"
+                for k in ("name", "family", "version", "download_url", "prefix", "weight", "description"):
+                    if not ex.get(k) and lcat.get(k):
+                        ex[k] = lcat[k]
+            elif fs not in checkpoint_entries and fs not in support_entries:
+                lora_entries[fs] = {
+                    **lcat,
+                    "asset_kind": "lora",
+                    "installed": False,
+                    "loaded": False,
+                    "source": "catalog",
+                }
+
+    # Populate missing_companions for checkpoints so UI can flag missing VAEs/encoders
+    for entry in checkpoint_entries.values():
+        companions = list(entry.get("companion_files") or [])
+        if entry.get("installed") and companions:
+            entry["missing_companions"] = [
+                cf for cf in companions if cf not in installed_all_files
+            ]
+        else:
+            entry["missing_companions"] = []
 
     models_list = [
         item
-        for item in entries_by_file.values()
+        for item in checkpoint_entries.values()
         if include_video or item.get("media_type") != "video"
     ]
     models_list.sort(
         key=lambda m: (
             0 if m.get("loaded") else (1 if m.get("installed") else 2),
+            1 if m.get("protected") else 0,
             str(m.get("name") or m.get("file") or "").lower(),
         )
     )
     installed_count = sum(1 for m in models_list if m.get("installed"))
+
+    loras_list = [
+        item
+        for item in lora_entries.values()
+        if include_video or item.get("media_type") != "video"
+    ]
+    loras_list.sort(
+        key=lambda m: (
+            0 if m.get("installed") else 1,
+            str(m.get("name") or m.get("file") or "").lower(),
+        )
+    )
+    lora_installed_count = sum(1 for m in loras_list if m.get("installed"))
+
+    support_list = sorted(
+        support_entries.values(),
+        key=lambda m: (
+            str(m.get("asset_kind") or ""),
+            str(m.get("name") or m.get("file") or "").lower(),
+        ),
+    )
 
     return sanitize_for_json(
         {
@@ -586,6 +1113,12 @@ def list_engine_models(
             "installed_count": installed_count,
             "catalog_count": catalog_count,
             "models": models_list,
+            "loras": loras_list,
+            "support_assets": support_list,
+            "lora_installed_count": lora_installed_count,
+            "lora_catalog_count": lora_catalog_count,
+            "support_count": len(support_list),
+            "catalog_source": _catalog_source_mode() if engine.adapter == "draw_things_grpc" else "probe",
             "active_downloads": get_active_downloads(engine.id),
         }
     )
@@ -600,10 +1133,41 @@ def load_engine_model(
     sse_bus: SSEBus,
     project_store: ProjectStore | None = None,
 ) -> dict[str, Any]:
-    """Select/load a model checkpoint on an engine and optionally sync project/slot overrides."""
-    model_name = validate_model_filename(req.model)
-    if engine.adapter == "draw_things_grpc" and is_video_model_spec(model_name):
-        raise ValueError(f"Video checkpoints are not permitted for still comic panels: {model_name!r}")
+    """Select/load a primary model on an engine and optionally sync project/slot overrides."""
+    model_name = validate_model_filename(
+        req.model,
+        allow_repo_slash=(engine.adapter != "draw_things_grpc"),
+    )
+    if engine.adapter == "draw_things_grpc":
+        if is_video_model_spec(model_name):
+            raise ValueError(
+                f"Video checkpoints are not permitted for still comic panels: {model_name!r}"
+            )
+        cached_inv = registry.cached_probe(engine).inventory or {}
+        inv_model_names = {
+            str(m.get("file") or m.get("name") or "").strip()
+            for m in (cached_inv.get("models") or [])
+            if isinstance(m, dict)
+        }
+        non_ckpt_names: set[str] = set()
+        for bucket_key in ("loras", "control_nets", "upscalers"):
+            for item in cached_inv.get(bucket_key) or []:
+                fname = (
+                    str(item.get("file") or item.get("name") or "").strip()
+                    if isinstance(item, dict)
+                    else str(item or "").strip()
+                )
+                if fname:
+                    non_ckpt_names.add(fname)
+        for m in cached_inv.get("models") or []:
+            non_ckpt_names.update(_extract_companion_files(m))
+        if model_name not in inv_model_names and (
+            model_name in non_ckpt_names or _is_support_asset_filename(model_name)
+        ):
+            raise ValueError(
+                f"{model_name!r} is a LoRA or support asset and cannot be loaded as a primary checkpoint. "
+                "Attach LoRAs per panel or character instead."
+            )
 
     _enforce_protected_node_for_model_op(
         engine,
@@ -621,6 +1185,9 @@ def load_engine_model(
 
     load_mode = "configured_default"
     note = ""
+    loaded_models_after: list[str] | None = None
+    tiiny_npu_used: int | None = None
+
     if req.prewarm and updated_eng.adapter == "draw_things_grpc":
         agent_url = _node_agent_url(updated_eng)
         if agent_url:
@@ -667,11 +1234,79 @@ def load_engine_model(
                         note = f"Model {model_name!r} was not reported in remote FilesExist yet."
                 except Exception:
                     load_mode = "grpc_configured_on_next_render"
+    elif req.prewarm and updated_eng.adapter == "lm_studio":
+        info = _resolve_lmstudio_discovery(updated_eng, timeout=2.0)
+        if not info.get("up") or not info.get("url"):
+            raise RuntimeError(f"LM Studio unreachable at {updated_eng.endpoint}")
+        ctx_len = (updated_eng.extra or {}).get("context_length")
+        ok_loaded = ensure_lmstudio_model_loaded(
+            str(info["url"]),
+            model_name,
+            loaded_models=list(info.get("loaded_models") or []),
+            context_length=int(ctx_len) if ctx_len is not None else None,
+        )
+        if not ok_loaded:
+            raise RuntimeError(f"LM Studio failed to load model {model_name!r}")
+        clear_headroom_cache()
+        post_info = _resolve_lmstudio_discovery(updated_eng, timeout=2.0)
+        loaded_models_after = list(post_info.get("loaded_models") or [model_name])
+        load_mode = "lm_studio_loaded"
+    elif req.prewarm and updated_eng.adapter == "tiiny_ai":
+        if _is_protected_tiiny_model(model_name):
+            load_mode = "tiiny_protected_resident"
+        else:
+            urls, api_key, caller = _resolve_tiiny_connection(updated_eng)
+            if not urls:
+                raise RuntimeError("Tiiny NPU endpoint is not configured.")
+            info = discover_tiiny(
+                urls=urls,
+                timeout=2.5,
+                include_catalog=True,
+                api_key=api_key,
+                npu_cap=updated_eng.npu_cap_pct,
+                caller=caller,
+            )
+            if not info.get("up") or not info.get("url"):
+                raise RuntimeError(
+                    f"Tiiny NPU unreachable at {updated_eng.endpoint}: {info.get('reason')}"
+                )
+            base_url = str(info["url"])
+            img_models = set(info.get("image_models") or [])
+            if model_name in img_models:
+                res = ensure_tiiny_model_loaded(
+                    base_url,
+                    model_name,
+                    npu_cap=updated_eng.npu_cap_pct,
+                    api_key=api_key,
+                    caller=caller,
+                    catalog_npu_map=info.get("model_npu_map") or {},
+                )
+            else:
+                res = swap_tiiny_chat_model(
+                    base_url,
+                    model_name,
+                    npu_cap=updated_eng.npu_cap_pct,
+                    api_key=api_key,
+                    caller=caller,
+                    catalog_npu_map=info.get("model_npu_map") or {},
+                )
+            tiiny_npu_used = int(res.get("npu_used") or 0)
+            load_mode = f"tiiny_{res.get('status') or 'launched'}"
+            try:
+                refreshed = registry.probe(updated_eng)
+                loaded_models_after = list(refreshed.loaded_models or [])
+            except Exception:
+                loaded_models_after = [model_name]
 
     cached = registry.cached_probe(updated_eng)
     cached.active_model = model_name
     if model_name not in cached.models:
         cached.models = [model_name, *cached.models]
+    if loaded_models_after is not None:
+        cached.loaded_models = loaded_models_after
+    if tiiny_npu_used is not None:
+        cached.npu_used = tiiny_npu_used
+        cached.npu_headroom = max(0, int(updated_eng.npu_cap_pct) - tiiny_npu_used)
     with registry._lock:  # update cached active_model consistently
         registry._probe_cache[updated_eng.id] = cached
 
@@ -698,16 +1333,17 @@ def load_engine_model(
             "summary": f"{updated_eng.name} model set to {model_name} ({load_mode})",
         },
     )
-    return sanitize_for_json(
-        {
-            "ok": True,
-            "engine_id": updated_eng.id,
-            "model": model_name,
-            "load_mode": load_mode,
-            "persisted_default": req.persist_default,
-            "note": note,
-        }
-    )
+    out: dict[str, Any] = {
+        "ok": True,
+        "engine_id": updated_eng.id,
+        "model": model_name,
+        "load_mode": load_mode,
+        "persisted_default": req.persist_default,
+        "note": note,
+    }
+    if tiiny_npu_used is not None:
+        out["npu_used"] = tiiny_npu_used
+    return sanitize_for_json(out)
 
 
 def unload_engine_model(
@@ -718,9 +1354,20 @@ def unload_engine_model(
     registry: EngineRegistry,
     sse_bus: SSEBus,
 ) -> dict[str, Any]:
-    """Attempt live memory unload via node_agent / HTTP API, and clear active model state."""
+    """Attempt live memory unload via node_agent / LM Studio / Tiiny / HTTP API, and clear active state."""
+    target_model = (
+        validate_model_filename(
+            req.model,
+            allow_repo_slash=(engine.adapter != "draw_things_grpc"),
+        )
+        if req.model
+        else None
+    )
     unload_mode = "cleared_selection_only"
     note = ""
+    unloaded_items: list[str] = []
+    remaining_loaded: list[str] | None = None
+    tiiny_npu_used: int | None = None
 
     if engine.adapter == "draw_things_grpc":
         agent_url = _node_agent_url(engine)
@@ -756,7 +1403,7 @@ def unload_engine_model(
                         "cleared active model selection. Configure node_agent_url to recycle headless gRPCServerCLI."
                     )
     elif engine.adapter == "ollama" and engine.endpoint:
-        cached_model = registry.cached_probe(engine).active_model or engine.default_model
+        cached_model = target_model or registry.cached_probe(engine).active_model or engine.default_model
         if cached_model:
             try:
                 http_req = urllib.request.Request(
@@ -769,12 +1416,116 @@ def unload_engine_model(
                     unload_mode = "ollama_unloaded"
             except Exception as exc:
                 note = f"Ollama keep_alive=0 request failed ({exc}); cleared selection locally."
+    elif engine.adapter == "lm_studio":
+        info = _resolve_lmstudio_discovery(engine, timeout=2.0)
+        if not info.get("up") or not info.get("url"):
+            note = f"LM Studio unreachable at {engine.endpoint}; cleared local selection."
+        else:
+            base_url = str(info["url"]).rstrip("/")
+            inst_map: dict[str, list[str]] = dict(info.get("loaded_instance_ids") or {})
+            evict_ids: list[str] = []
+            for loaded_mid, inst_list in inst_map.items():
+                if target_model and loaded_mid != target_model:
+                    continue
+                if is_embedding_model_id(loaded_mid):
+                    continue
+                for inst_id in inst_list:
+                    if inst_id and inst_id not in evict_ids:
+                        evict_ids.append(inst_id)
+            if not evict_ids:
+                unload_mode = "lm_studio_already_unloaded"
+                note = "No loaded LM Studio LLM instances matched."
+            else:
+                errors: list[str] = []
+                for inst_id in evict_ids:
+                    u_req = urllib.request.Request(
+                        f"{base_url}/api/v1/models/unload",
+                        data=json.dumps({"instance_id": inst_id}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(u_req, timeout=45.0) as resp:
+                            resp.read()
+                        unloaded_items.append(inst_id)
+                    except Exception as exc:
+                        errors.append(f"{inst_id}: {exc}")
+                clear_headroom_cache()
+                if errors and not unloaded_items:
+                    raise RuntimeError(f"LM Studio unload failed: {'; '.join(errors)}")
+                unload_mode = "lm_studio_unloaded"
+                post_info = _resolve_lmstudio_discovery(engine, timeout=2.0)
+                remaining_loaded = list(post_info.get("loaded_models") or [])
+                if errors:
+                    note = f"Unloaded {len(unloaded_items)}; partial errors: {'; '.join(errors)}"
+    elif engine.adapter == "tiiny_ai":
+        if target_model and _is_protected_tiiny_model(target_model):
+            raise ValueError(
+                f"Refusing to stop protected Tiiny resident service {target_model!r}."
+            )
+        urls, api_key, caller = _resolve_tiiny_connection(engine)
+        info = discover_tiiny(
+            urls=urls,
+            timeout=2.5,
+            include_catalog=False,
+            api_key=api_key,
+            npu_cap=engine.npu_cap_pct,
+            caller=caller,
+        )
+        if not info.get("up") or not info.get("url"):
+            note = f"Tiiny NPU unreachable at {engine.endpoint}; cleared local selection."
+        else:
+            base_url = str(info["url"])
+            running_set = set(info.get("running_models") or [])
+            if target_model:
+                to_stop = [target_model] if target_model in running_set else []
+            else:
+                seen_stop: set[str] = set()
+                to_stop = []
+                for bucket_key in ("running_chat_models", "running_image_models"):
+                    for mid in info.get(bucket_key) or []:
+                        if mid and mid not in seen_stop and not _is_protected_tiiny_model(mid):
+                            seen_stop.add(mid)
+                            to_stop.append(mid)
+            if not to_stop:
+                unload_mode = "tiiny_already_stopped"
+                note = "No non-protected Tiiny models were running."
+            else:
+                for mid in to_stop:
+                    stop_res = stop_tiiny_model(
+                        base_url,
+                        mid,
+                        api_key=api_key,
+                        caller=caller,
+                    )
+                    unloaded_items.append(mid)
+                    tiiny_npu_used = int(stop_res.get("npu_used") or 0)
+                unload_mode = "tiiny_stopped"
+                try:
+                    refreshed = registry.probe(engine)
+                    remaining_loaded = list(refreshed.loaded_models or [])
+                    tiiny_npu_used = refreshed.npu_used
+                except Exception:
+                    remaining_loaded = [m for m in running_set if m not in set(unloaded_items)]
 
     if req.clear_default:
         config_manager.patch_engine(engine.id, {"default_model": None})
 
     cached = registry.cached_probe(engine)
-    cached.active_model = None
+    if remaining_loaded is not None:
+        cached.loaded_models = remaining_loaded
+        cached.active_model = remaining_loaded[0] if remaining_loaded else None
+    elif target_model:
+        cached.loaded_models = [m for m in cached.loaded_models if m != target_model]
+        if cached.active_model == target_model:
+            cached.active_model = cached.loaded_models[0] if cached.loaded_models else None
+    else:
+        cached.active_model = None
+        if engine.adapter in {"lm_studio", "ollama"}:
+            cached.loaded_models = []
+    if tiiny_npu_used is not None:
+        cached.npu_used = tiiny_npu_used
+        cached.npu_headroom = max(0, int(engine.npu_cap_pct) - tiiny_npu_used)
     with registry._lock:
         registry._probe_cache[engine.id] = cached
 
@@ -783,19 +1534,21 @@ def unload_engine_model(
         {
             "engine_id": engine.id,
             "status": cached.status,
-            "active_model": None,
+            "active_model": cached.active_model,
             "summary": f"{engine.name} model unloaded ({unload_mode})",
         },
     )
-    return sanitize_for_json(
-        {
-            "ok": True,
-            "engine_id": engine.id,
-            "unload_mode": unload_mode,
-            "cleared_default": req.clear_default,
-            "note": note,
-        }
-    )
+    out: dict[str, Any] = {
+        "ok": True,
+        "engine_id": engine.id,
+        "unload_mode": unload_mode,
+        "cleared_default": req.clear_default,
+        "unloaded": unloaded_items,
+        "note": note,
+    }
+    if tiiny_npu_used is not None:
+        out["npu_used"] = tiiny_npu_used
+    return sanitize_for_json(out)
 
 
 def _stream_download_to_path(
@@ -892,6 +1645,13 @@ def _run_download_job(
                 message=f"Downloaded {filename} via node agent",
                 sse_bus=sse_bus,
             )
+            sse_bus.publish_all(
+                "engine.status",
+                {
+                    "engine_id": engine.id,
+                    "summary": f"Installed {filename} via node agent",
+                },
+            )
             return {
                 "ok": True,
                 "job_id": job_id,
@@ -959,6 +1719,13 @@ def _run_download_job(
             message=f"Installed {filename} via Draw Things UploadFile",
             sse_bus=sse_bus,
         )
+        sse_bus.publish_all(
+            "engine.status",
+            {
+                "engine_id": engine.id,
+                "summary": f"Installed {filename} on {engine.name}",
+            },
+        )
         return {
             "ok": True,
             "job_id": job_id,
@@ -982,6 +1749,29 @@ def _run_download_job(
         raise
 
 
+def _resolve_catalog_download(filename: str) -> tuple[str, str]:
+    """Return `(download_url, asset_kind)` across checkpoints, LoRAs, and known companions."""
+    catalog = fetch_drawthings_catalog()
+    for item in catalog:
+        if item.get("file") == filename or item.get("name") == filename:
+            dl = str(item.get("download_url") or "").strip()
+            if dl:
+                return dl, str(item.get("asset_kind") or "checkpoint")
+
+    lora_catalog = fetch_drawthings_lora_catalog()
+    for item in lora_catalog:
+        if item.get("file") == filename or item.get("name") == filename:
+            dl = str(item.get("download_url") or "").strip()
+            if dl:
+                return dl, "lora"
+
+    for item in catalog:
+        if filename in (item.get("companion_files") or []):
+            return f"{DRAWTHINGS_CDN_BASE}/{urllib.parse.quote(filename)}", "support"
+
+    return "", "checkpoint"
+
+
 def download_engine_model(
     engine: EngineConfig,
     req: EngineModelDownloadRequest,
@@ -990,7 +1780,7 @@ def download_engine_model(
     registry: EngineRegistry,
     sse_bus: SSEBus,
 ) -> dict[str, Any]:
-    """Download a model checkpoint to the engine (via node_agent or gRPC UploadFile)."""
+    """Download a model checkpoint, LoRA, or companion asset to the engine."""
     if engine.adapter != "draw_things_grpc":
         raise ValueError(
             f"Remote model download is only supported for 'draw_things_grpc' engines, got {engine.adapter!r}"
@@ -999,9 +1789,9 @@ def download_engine_model(
     filename = validate_model_filename(req.model)
     if not (filename.endswith(".ckpt") or filename.endswith(".ckpt-tensordata")):
         raise ValueError(
-            f"Draw Things checkpoints must end with .ckpt or .ckpt-tensordata, got {filename!r}"
+            f"Draw Things assets must end with .ckpt or .ckpt-tensordata, got {filename!r}"
         )
-    if is_video_model_spec(filename):
+    if _is_video_catalog_entry(filename):
         raise ValueError(f"Video checkpoints are not permitted for still comic panels: {filename!r}")
 
     job_id = f"dl_{uuid4().hex[:10]}"
@@ -1015,23 +1805,15 @@ def download_engine_model(
     )
 
     resolved_url = (req.download_url or "").strip()
+    catalog_url, matched_kind = _resolve_catalog_download(filename)
     if not resolved_url:
-        catalog = fetch_drawthings_catalog()
-        match = next(
-            (
-                item
-                for item in catalog
-                if item.get("file") == filename or item.get("name") == filename
-            ),
-            None,
-        )
-        if match and match.get("download_url"):
-            resolved_url = str(match["download_url"])
+        resolved_url = catalog_url
     if not resolved_url:
         raise ValueError(
             f"No download_url provided and {filename!r} was not found in the Draw Things catalog"
         )
     validated_url = validate_download_url(resolved_url)
+    effective_set_as_default = bool(req.set_as_default and matched_kind == "checkpoint")
 
     if req.async_download:
         _update_download_job(
@@ -1051,7 +1833,7 @@ def download_engine_model(
                     filename=filename,
                     download_url=validated_url,
                     sha256=req.sha256,
-                    set_as_default=req.set_as_default,
+                    set_as_default=effective_set_as_default,
                     config_manager=config_manager,
                     registry=registry,
                     sse_bus=sse_bus,
@@ -1067,6 +1849,7 @@ def download_engine_model(
                 "job_id": job_id,
                 "engine_id": engine.id,
                 "model": filename,
+                "asset_kind": matched_kind,
                 "status": "started",
             }
         )
@@ -1077,9 +1860,10 @@ def download_engine_model(
         filename=filename,
         download_url=validated_url,
         sha256=req.sha256,
-        set_as_default=req.set_as_default,
+        set_as_default=effective_set_as_default,
         config_manager=config_manager,
         registry=registry,
         sse_bus=sse_bus,
     )
+    res["asset_kind"] = matched_kind
     return sanitize_for_json(res)

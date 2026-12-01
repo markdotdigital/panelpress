@@ -638,6 +638,7 @@ export interface EngineModelEntry {
   name: string;
   family: string;
   version?: string;
+  asset_kind?: "checkpoint" | "lora" | "controlnet" | "upscaler" | "support" | string;
   media_type: "image" | "video" | string;
   installed: boolean;
   loaded: boolean;
@@ -648,6 +649,11 @@ export interface EngineModelEntry {
   default_steps?: number | null;
   default_cfg?: number | null;
   default_sampler?: string | null;
+  companion_files?: string[];
+  missing_companions?: string[];
+  prefix?: string;
+  protected?: boolean;
+  npu_pct?: number | null;
   description?: string;
 }
 
@@ -675,6 +681,12 @@ export interface EngineModelsResponse {
   installed_count: number;
   catalog_count: number;
   models: EngineModelEntry[];
+  loras?: EngineModelEntry[];
+  support_assets?: EngineModelEntry[];
+  lora_installed_count?: number;
+  lora_catalog_count?: number;
+  support_count?: number;
+  catalog_source?: "remote" | "fallback" | "probe" | string;
   active_downloads: EngineModelDownloadEvent[];
 }
 

@@ -622,7 +622,7 @@ export async function loadEngineModel(
 
 export async function unloadEngineModel(
   engineId: string,
-  payload?: { reason?: string; clear_default?: boolean }
+  payload?: { model?: string; reason?: string; clear_default?: boolean }
 ): Promise<Record<string, unknown>> {
   const { data } = await requestJson<Record<string, unknown>>(
     `/api/engines/${encodeURIComponent(engineId)}/models/unload`,

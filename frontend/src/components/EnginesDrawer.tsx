@@ -43,8 +43,36 @@ interface EnginesDrawerProps {
   onRevokeApproval: (engineId: string) => Promise<void>;
   onFetchModels?: (engineId: string, refreshCatalog?: boolean) => Promise<EngineModelsResponse>;
   onLoadModel?: (engineId: string, model: string) => Promise<void>;
-  onUnloadModel?: (engineId: string) => Promise<void>;
+  onUnloadModel?: (engineId: string, model?: string) => Promise<void>;
   onDownloadModel?: (engineId: string, model: EngineModelEntry) => Promise<void>;
+  defaultExpandedModelsId?: string | null;
+  defaultModelTab?: "installed" | "loras" | "catalog" | "support";
+  initialModelsByEngine?: Record<string, EngineModelsResponse>;
+}
+
+function formatLoadedLlmLabel(item: unknown): string {
+  if (typeof item === "string") return item;
+  if (!item || typeof item !== "object") return "unknown";
+  const rec = item as Record<string, unknown>;
+  const name = String(rec.id || rec.model || rec.key || "unknown");
+  const rawGb =
+    typeof rec.size_gb === "number"
+      ? rec.size_gb
+      : typeof rec.size_bytes === "number"
+      ? rec.size_bytes / 1024 ** 3
+      : null;
+  return rawGb != null && Number.isFinite(rawGb) ? `${name} (${rawGb.toFixed(1)} GB)` : name;
+}
+
+function supportKindLabel(kind?: string): string {
+  switch (kind) {
+    case "controlnet":
+      return "ControlNet";
+    case "upscaler":
+      return "Upscaler";
+    default:
+      return "VAE / Encoder";
+  }
 }
 
 const ADAPTER_META: Record<
@@ -119,15 +147,23 @@ export function EnginesDrawer({
   onLoadModel,
   onUnloadModel,
   onDownloadModel,
+  defaultExpandedModelsId = null,
+  defaultModelTab = "installed",
+  initialModelsByEngine,
 }: EnginesDrawerProps) {
   const [showAdd, setShowAdd] = useState(false);
   const [probingId, setProbingId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [expandedModelsId, setExpandedModelsId] = useState<string | null>(null);
-  const [modelsByEngine, setModelsByEngine] = useState<Record<string, EngineModelsResponse>>({});
+  const [expandedModelsId, setExpandedModelsId] = useState<string | null>(defaultExpandedModelsId);
+  const [modelsByEngine, setModelsByEngine] = useState<Record<string, EngineModelsResponse>>(
+    () => initialModelsByEngine ?? {}
+  );
   const [modelsLoadingId, setModelsLoadingId] = useState<string | null>(null);
-  const [modelTab, setModelTab] = useState<"installed" | "catalog">("installed");
+  const [modelTab, setModelTab] = useState<"installed" | "loras" | "catalog" | "support">(
+    defaultModelTab
+  );
+  const [catalogKind, setCatalogKind] = useState<"models" | "loras">("models");
   const [modelFilter, setModelFilter] = useState("");
   const [modelBusyKey, setModelBusyKey] = useState<string | null>(null);
 
@@ -637,6 +673,8 @@ export function EnginesDrawer({
                   probe.status === "approval_needed" ||
                   Boolean(approval?.approved);
                 const headroom = probe.headroom;
+                const lmStudioEngine =
+                  engines.find((candidate) => candidate.adapter === "lm_studio") ?? null;
 
                 return (
                   <div
@@ -678,6 +716,9 @@ export function EnginesDrawer({
                             setError(null);
                             try {
                               await onProbeEngine(eng.id);
+                              if (expandedModelsId === eng.id) {
+                                await loadModelsList(eng.id);
+                              }
                             } catch (err) {
                               setError(err instanceof Error ? err.message : "Probe failed");
                             } finally {
@@ -758,7 +799,11 @@ export function EnginesDrawer({
                           <span>Models</span>
                           {modelsByEngine[eng.id] && (
                             <span className="text-[10px] font-mono text-[#8C93A3]">
-                              ({modelsByEngine[eng.id].installed_count} installed)
+                              ({modelsByEngine[eng.id].installed_count} ckpts
+                              {(modelsByEngine[eng.id].lora_installed_count ?? 0) > 0
+                                ? ` · ${modelsByEngine[eng.id].lora_installed_count} LoRAs`
+                                : ""}
+                              )
                             </span>
                           )}
                         </button>
@@ -792,48 +837,168 @@ export function EnginesDrawer({
 
                       {expandedModelsId === eng.id && (() => {
                         const resp = modelsByEngine[eng.id];
-                        const allModels = resp?.models ?? [];
-                        const q = modelFilter.trim().toLowerCase();
-                        const filtered = allModels.filter((m) => {
-                          if (eng.adapter === "draw_things_grpc") {
-                            if (modelTab === "installed" && !m.installed) return false;
-                            if (modelTab === "catalog" && m.installed) return false;
+                        const isDrawThings = eng.adapter === "draw_things_grpc";
+                        const allCheckpoints = resp?.models ?? [];
+                        const allLoras = resp?.loras ?? [];
+                        const allSupport = resp?.support_assets ?? [];
+                        const catalogModelsCount = allCheckpoints.filter((m) => !m.installed).length;
+                        const catalogLorasCount = allLoras.filter((m) => !m.installed).length;
+                        const catalogTotal = catalogModelsCount + catalogLorasCount;
+
+                        const activeDownloads = (() => {
+                          const merged = new Map<string, EngineModelDownloadEvent>();
+                          for (const d of resp?.active_downloads ?? []) {
+                            if (d.status !== "completed") merged.set(`${d.engine_id}:${d.model}`, d);
                           }
+                          for (const d of Object.values(modelDownloads)) {
+                            if (d.engine_id !== eng.id) continue;
+                            if (d.status === "completed") {
+                              merged.delete(`${d.engine_id}:${d.model}`);
+                            } else {
+                              merged.set(`${d.engine_id}:${d.model}`, d);
+                            }
+                          }
+                          return Array.from(merged.values());
+                        })();
+
+                        let sourcePool: EngineModelEntry[] = allCheckpoints;
+                        if (isDrawThings) {
+                          if (modelTab === "installed") {
+                            sourcePool = allCheckpoints.filter((m) => m.installed);
+                          } else if (modelTab === "loras") {
+                            sourcePool = allLoras.filter((m) => m.installed);
+                          } else if (modelTab === "support") {
+                            sourcePool = allSupport;
+                          } else {
+                            sourcePool =
+                              catalogKind === "loras"
+                                ? allLoras.filter((m) => !m.installed)
+                                : allCheckpoints.filter((m) => !m.installed);
+                          }
+                        }
+
+                        const q = modelFilter.trim().toLowerCase();
+                        const filtered = sourcePool.filter((m) => {
                           if (!q) return true;
                           return (
                             m.file.toLowerCase().includes(q) ||
                             m.name.toLowerCase().includes(q) ||
-                            m.family.toLowerCase().includes(q)
+                            m.family.toLowerCase().includes(q) ||
+                            String(m.description || "").toLowerCase().includes(q)
                           );
                         });
+
+                        const triggerDownload = async (modelEntry: EngineModelEntry) => {
+                          const key = `${eng.id}:${modelEntry.file}`;
+                          setModelBusyKey(key);
+                          setError(null);
+                          try {
+                            if (onDownloadModel) {
+                              await onDownloadModel(eng.id, modelEntry);
+                            } else {
+                              await api.downloadEngineModel(eng.id, {
+                                model: modelEntry.file,
+                                download_url: modelEntry.download_url ?? undefined,
+                                async_download: true,
+                              });
+                            }
+                            await loadModelsList(eng.id);
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : "Download failed");
+                          } finally {
+                            setModelBusyKey(null);
+                          }
+                        };
+
                         return (
                           <div className="p-2.5 border-t border-white/[0.06] space-y-2">
+                            {activeDownloads.length > 0 && (
+                              <div
+                                data-testid={`downloads-banner-${eng.id}`}
+                                className="space-y-1.5"
+                              >
+                                {activeDownloads.map((dl) => (
+                                  <div
+                                    key={dl.job_id || dl.model}
+                                    data-testid={`download-progress-${eng.id}-${dl.model}`}
+                                    className={`p-2 rounded-lg border text-[10px] space-y-1 ${
+                                      dl.status === "failed"
+                                        ? "bg-[#E5484D]/15 border-[#E5484D]/50 text-[#E6E8EC]"
+                                        : "bg-[#181B22] border-white/[0.08] text-[#8C93A3]"
+                                    }`}
+                                  >
+                                    <div className="flex items-center justify-between gap-2 font-mono">
+                                      <span className="truncate font-semibold text-[#E6E8EC]">
+                                        {dl.model}
+                                      </span>
+                                      <span>{dl.status === "failed" ? "FAILED" : `${dl.pct}%`}</span>
+                                    </div>
+                                    <div className="break-words text-[10px] text-[#E6E8EC]/90">
+                                      {dl.message || dl.status}
+                                    </div>
+                                    <div className="w-full h-1.5 rounded-full bg-[#0B0C0F] overflow-hidden">
+                                      <div
+                                        className={`h-full transition-all ${
+                                          dl.status === "failed" ? "bg-[#E5484D]" : "bg-emerald-400"
+                                        }`}
+                                        style={{ width: `${dl.status === "failed" ? 100 : dl.pct}%` }}
+                                      />
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
                             <div className="flex items-center gap-1.5 flex-wrap">
-                              {eng.adapter === "draw_things_grpc" && (
+                              {isDrawThings && (
                                 <>
                                   <button
                                     type="button"
                                     data-testid={`models-tab-installed-${eng.id}`}
                                     onClick={() => setModelTab("installed")}
-                                    className={`min-h-[40px] px-2.5 rounded-lg text-[11px] font-medium border cursor-pointer ${
+                                    className={`min-h-[36px] px-2.5 rounded-lg text-[11px] font-medium border cursor-pointer ${
                                       modelTab === "installed"
                                         ? "bg-[#E5484D]/15 border-[#E5484D]/60 text-[#E5484D]"
                                         : "bg-[#181B22] border-white/[0.08] text-[#8C93A3]"
                                     }`}
                                   >
-                                    Installed ({resp?.installed_count ?? 0})
+                                    Checkpoints ({resp?.installed_count ?? 0})
+                                  </button>
+                                  <button
+                                    type="button"
+                                    data-testid={`models-tab-loras-${eng.id}`}
+                                    onClick={() => setModelTab("loras")}
+                                    className={`min-h-[36px] px-2.5 rounded-lg text-[11px] font-medium border cursor-pointer ${
+                                      modelTab === "loras"
+                                        ? "bg-[#E5484D]/15 border-[#E5484D]/60 text-[#E5484D]"
+                                        : "bg-[#181B22] border-white/[0.08] text-[#8C93A3]"
+                                    }`}
+                                  >
+                                    LoRAs ({resp?.lora_installed_count ?? 0})
                                   </button>
                                   <button
                                     type="button"
                                     data-testid={`models-tab-catalog-${eng.id}`}
                                     onClick={() => setModelTab("catalog")}
-                                    className={`min-h-[40px] px-2.5 rounded-lg text-[11px] font-medium border cursor-pointer ${
+                                    className={`min-h-[36px] px-2.5 rounded-lg text-[11px] font-medium border cursor-pointer ${
                                       modelTab === "catalog"
                                         ? "bg-[#E5484D]/15 border-[#E5484D]/60 text-[#E5484D]"
                                         : "bg-[#181B22] border-white/[0.08] text-[#8C93A3]"
                                     }`}
                                   >
-                                    Catalog ({Math.max(0, (resp?.models.length ?? 0) - (resp?.installed_count ?? 0))})
+                                    Catalog ({catalogTotal})
+                                  </button>
+                                  <button
+                                    type="button"
+                                    data-testid={`models-tab-support-${eng.id}`}
+                                    onClick={() => setModelTab("support")}
+                                    className={`min-h-[36px] px-2.5 rounded-lg text-[11px] font-medium border cursor-pointer ${
+                                      modelTab === "support"
+                                        ? "bg-[#E5484D]/15 border-[#E5484D]/60 text-[#E5484D]"
+                                        : "bg-[#181B22] border-white/[0.08] text-[#8C93A3]"
+                                    }`}
+                                  >
+                                    Support ({resp?.support_count ?? 0})
                                   </button>
                                 </>
                               )}
@@ -842,9 +1007,65 @@ export function EnginesDrawer({
                                 value={modelFilter}
                                 onChange={(e) => setModelFilter(e.target.value)}
                                 placeholder="Filter models..."
-                                className="flex-1 min-w-[110px] min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                                className="flex-1 min-w-[110px] min-h-[36px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC]"
                               />
                             </div>
+
+                            {isDrawThings && modelTab === "catalog" && (
+                              <div className="flex items-center justify-between gap-2 text-[10px]">
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    data-testid={`catalog-kind-models-${eng.id}`}
+                                    onClick={() => setCatalogKind("models")}
+                                    className={`px-2 py-1 rounded border cursor-pointer ${
+                                      catalogKind === "models"
+                                        ? "bg-[#E5484D]/15 border-[#E5484D]/50 text-[#E6E8EC]"
+                                        : "bg-[#181B22] border-white/[0.08] text-[#8C93A3]"
+                                    }`}
+                                  >
+                                    Models ({catalogModelsCount})
+                                  </button>
+                                  <button
+                                    type="button"
+                                    data-testid={`catalog-kind-loras-${eng.id}`}
+                                    onClick={() => setCatalogKind("loras")}
+                                    className={`px-2 py-1 rounded border cursor-pointer ${
+                                      catalogKind === "loras"
+                                        ? "bg-[#E5484D]/15 border-[#E5484D]/50 text-[#E6E8EC]"
+                                        : "bg-[#181B22] border-white/[0.08] text-[#8C93A3]"
+                                    }`}
+                                  >
+                                    LoRAs ({catalogLorasCount})
+                                  </button>
+                                </div>
+                                <div className="flex items-center gap-1.5 text-[#8C93A3]">
+                                  {resp?.catalog_source === "fallback" && (
+                                    <span className="text-amber-300">Offline fallback</span>
+                                  )}
+                                  <button
+                                    type="button"
+                                    data-testid={`refresh-catalog-${eng.id}`}
+                                    disabled={modelsLoadingId === eng.id}
+                                    onClick={() => void loadModelsList(eng.id, true)}
+                                    className="px-2 py-1 rounded bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[#E6E8EC] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                  >
+                                    <RefreshCw
+                                      className={`w-2.5 h-2.5 ${
+                                        modelsLoadingId === eng.id ? "animate-spin" : ""
+                                      }`}
+                                    />
+                                    <span>Refresh</span>
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+
+                            {isDrawThings && modelTab === "loras" && (
+                              <div className="text-[10px] text-[#8C93A3]">
+                                Attach installed LoRAs per panel or character in Slot Inspector / Cast.
+                              </div>
+                            )}
 
                             {modelsLoadingId === eng.id ? (
                               <div className="text-[11px] text-[#8C93A3] py-2">Loading models...</div>
@@ -856,8 +1077,11 @@ export function EnginesDrawer({
                               <div className="space-y-1.5 max-h-60 overflow-y-auto pr-0.5">
                                 {filtered.map((m) => {
                                   const dlKey = `${eng.id}:${m.file}`;
-                                  const dl = modelDownloads[dlKey];
                                   const isBusy = modelBusyKey === dlKey;
+                                  const kind = m.asset_kind || "checkpoint";
+                                  const isNonPrimaryDrawThings =
+                                    isDrawThings && kind !== "checkpoint";
+                                  const missingComps = m.missing_companions ?? [];
                                   return (
                                     <div
                                       key={m.file}
@@ -871,7 +1095,18 @@ export function EnginesDrawer({
                                           <div className="text-[10px] font-mono text-[#8C93A3] truncate">
                                             {m.file} · {m.family}
                                             {m.size_gb != null ? ` · ${m.size_gb} GB` : ""}
+                                            {m.npu_pct != null ? ` · ${m.npu_pct}% NPU` : ""}
                                           </div>
+                                          {m.prefix && (
+                                            <div className="text-[10px] text-[#8C93A3] truncate">
+                                              Trigger: <span className="font-mono text-[#E6E8EC]">{m.prefix}</span>
+                                            </div>
+                                          )}
+                                          {m.description && !m.installed && (
+                                            <div className="text-[10px] text-[#8C93A3] line-clamp-2 mt-0.5">
+                                              {m.description}
+                                            </div>
+                                          )}
                                         </div>
                                         <div className="flex items-center gap-1 shrink-0">
                                           {m.loaded && (
@@ -879,58 +1114,88 @@ export function EnginesDrawer({
                                               Loaded
                                             </span>
                                           )}
-                                          {m.installed ? (
-                                            <button
-                                              type="button"
-                                              disabled={isBusy}
-                                              data-testid={`load-model-${eng.id}-${m.file}`}
-                                              onClick={async () => {
-                                                setModelBusyKey(dlKey);
-                                                setError(null);
-                                                try {
-                                                  if (onLoadModel) {
-                                                    await onLoadModel(eng.id, m.file);
-                                                  } else {
-                                                    await api.loadEngineModel(eng.id, { model: m.file });
-                                                  }
-                                                  await loadModelsList(eng.id);
-                                                } catch (err) {
-                                                  setError(err instanceof Error ? err.message : "Load failed");
-                                                } finally {
-                                                  setModelBusyKey(null);
-                                                }
-                                              }}
-                                              className="min-h-[40px] px-2.5 rounded-lg bg-[#E5484D] hover:bg-[#d63b40] text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                                            >
-                                              <Play className="w-3 h-3" />
-                                              <span>{m.loaded ? "Reload" : "Load"}</span>
-                                            </button>
+                                          {m.protected ? (
+                                            <span className="px-1.5 py-0.5 rounded bg-white/[0.06] border border-white/[0.1] text-[10px] font-mono text-[#8C93A3]">
+                                              Resident (Protected)
+                                            </span>
+                                          ) : m.installed ? (
+                                            isNonPrimaryDrawThings ? (
+                                              <span className="px-2 py-1 rounded bg-[#12141A] border border-white/[0.08] text-[10px] font-mono text-[#8C93A3]">
+                                                {kind === "lora" ? "Installed LoRA" : supportKindLabel(kind)}
+                                              </span>
+                                            ) : (
+                                              <div className="flex items-center gap-1">
+                                                {!isDrawThings && m.loaded && (
+                                                  <button
+                                                    type="button"
+                                                    disabled={isBusy}
+                                                    data-testid={`unload-model-${eng.id}-${m.file}`}
+                                                    onClick={async () => {
+                                                      setModelBusyKey(dlKey);
+                                                      setError(null);
+                                                      try {
+                                                        if (onUnloadModel) {
+                                                          await onUnloadModel(eng.id, m.file);
+                                                        } else {
+                                                          await api.unloadEngineModel(eng.id, {
+                                                            model: m.file,
+                                                          });
+                                                        }
+                                                        await loadModelsList(eng.id);
+                                                      } catch (err) {
+                                                        setError(
+                                                          err instanceof Error
+                                                            ? err.message
+                                                            : "Unload failed"
+                                                        );
+                                                      } finally {
+                                                        setModelBusyKey(null);
+                                                      }
+                                                    }}
+                                                    className="min-h-[36px] px-2 rounded-lg bg-[#12141A] hover:bg-[#1F232C] border border-white/[0.12] text-[#E6E8EC] text-[11px] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                                  >
+                                                    <Square className="w-2.5 h-2.5" />
+                                                    <span>Unload</span>
+                                                  </button>
+                                                )}
+                                                <button
+                                                  type="button"
+                                                  disabled={isBusy}
+                                                  data-testid={`load-model-${eng.id}-${m.file}`}
+                                                  onClick={async () => {
+                                                    setModelBusyKey(dlKey);
+                                                    setError(null);
+                                                    try {
+                                                      if (onLoadModel) {
+                                                        await onLoadModel(eng.id, m.file);
+                                                      } else {
+                                                        await api.loadEngineModel(eng.id, {
+                                                          model: m.file,
+                                                        });
+                                                      }
+                                                      await loadModelsList(eng.id);
+                                                    } catch (err) {
+                                                      setError(
+                                                        err instanceof Error ? err.message : "Load failed"
+                                                      );
+                                                    } finally {
+                                                      setModelBusyKey(null);
+                                                    }
+                                                  }}
+                                                  className="min-h-[36px] px-2.5 rounded-lg bg-[#E5484D] hover:bg-[#d63b40] text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                                >
+                                                  <Play className="w-3 h-3" />
+                                                  <span>{m.loaded ? "Reload" : "Load"}</span>
+                                                </button>
+                                              </div>
+                                            )
                                           ) : (
                                             <button
                                               type="button"
                                               disabled={isBusy}
                                               data-testid={`download-model-${eng.id}-${m.file}`}
-                                              onClick={async () => {
-                                                setModelBusyKey(dlKey);
-                                                setError(null);
-                                                try {
-                                                  if (onDownloadModel) {
-                                                    await onDownloadModel(eng.id, m);
-                                                  } else {
-                                                    await api.downloadEngineModel(eng.id, {
-                                                      model: m.file,
-                                                      download_url: m.download_url ?? undefined,
-                                                      async_download: true,
-                                                    });
-                                                  }
-                                                  await loadModelsList(eng.id);
-                                                } catch (err) {
-                                                  setError(err instanceof Error ? err.message : "Download failed");
-                                                } finally {
-                                                  setModelBusyKey(null);
-                                                }
-                                              }}
-                                              className="min-h-[40px] px-2.5 rounded-lg bg-[#12141A] hover:bg-[#1F232C] border border-white/[0.12] text-[#E6E8EC] text-[11px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                              onClick={() => void triggerDownload(m)}
+                                              className="min-h-[36px] px-2.5 rounded-lg bg-[#12141A] hover:bg-[#1F232C] border border-white/[0.12] text-[#E6E8EC] text-[11px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
                                             >
                                               <Download className="w-3 h-3" />
                                               <span>Download</span>
@@ -939,23 +1204,35 @@ export function EnginesDrawer({
                                         </div>
                                       </div>
 
-                                      {dl && dl.status !== "completed" && (
-                                        <div
-                                          data-testid={`download-progress-${eng.id}-${m.file}`}
-                                          className="space-y-1"
-                                        >
-                                          <div className="flex items-center justify-between text-[10px] font-mono text-[#8C93A3]">
-                                            <span className="truncate">{dl.message || dl.status}</span>
-                                            <span>{dl.pct}%</span>
-                                          </div>
-                                          <div className="w-full h-1.5 rounded-full bg-[#0B0C0F] overflow-hidden">
-                                            <div
-                                              className={`h-full transition-all ${
-                                                dl.status === "failed" ? "bg-[#E5484D]" : "bg-emerald-400"
-                                              }`}
-                                              style={{ width: `${dl.pct}%` }}
-                                            />
-                                          </div>
+                                      {missingComps.length > 0 && (
+                                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                                          <span className="text-[10px] text-amber-300">
+                                            Missing companion:
+                                          </span>
+                                          {missingComps.map((cf) => (
+                                            <button
+                                              key={cf}
+                                              type="button"
+                                              disabled={modelBusyKey === `${eng.id}:${cf}`}
+                                              data-testid={`download-companion-${eng.id}-${cf}`}
+                                              onClick={() =>
+                                                void triggerDownload({
+                                                  file: cf,
+                                                  name: cf,
+                                                  family: m.family,
+                                                  asset_kind: "support",
+                                                  media_type: "image",
+                                                  installed: false,
+                                                  loaded: false,
+                                                  source: "catalog",
+                                                })
+                                              }
+                                              className="px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-[10px] font-mono text-amber-200 flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                            >
+                                              <Download className="w-2.5 h-2.5" />
+                                              <span>{cf}</span>
+                                            </button>
+                                          ))}
                                         </div>
                                       )}
                                     </div>
@@ -976,8 +1253,8 @@ export function EnginesDrawer({
 
                     {/* Headroom Telemetry */}
                     {headroom && (
-                      <div className="p-2 rounded-lg bg-[#12141A] border border-white/[0.06] text-[11px] text-[#8C93A3] space-y-1">
-                        <div className="flex items-center justify-between">
+                      <div className="p-2.5 rounded-lg bg-[#12141A] border border-white/[0.06] text-[11px] text-[#8C93A3] space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
                           <span>Headroom</span>
                           <span className="font-mono text-[#E6E8EC]">
                             {headroom.memory_available_gb != null
@@ -988,12 +1265,88 @@ export function EnginesDrawer({
                           </span>
                         </div>
                         {headroom.lmstudio_loaded_models.length > 0 && (
-                          <div>
-                            Loaded LLMs: {headroom.lmstudio_loaded_models.length}
+                          <div className="space-y-1">
+                            <div className="text-[10px] uppercase tracking-wider text-[#8C93A3]">
+                              Loaded LLMs on Host ({headroom.lmstudio_loaded_models.length})
+                            </div>
+                            <div className="flex flex-wrap gap-1">
+                              {headroom.lmstudio_loaded_models.map((item, idx) => (
+                                <span
+                                  key={`${idx}-${formatLoadedLlmLabel(item)}`}
+                                  className="px-1.5 py-0.5 rounded bg-[#181B22] border border-white/[0.08] font-mono text-[10px] text-amber-300"
+                                >
+                                  {formatLoadedLlmLabel(item)}
+                                </span>
+                              ))}
+                            </div>
                           </div>
                         )}
                         {headroom.reasons.length > 0 && (
-                          <div className="text-[#E5484D]">{headroom.reasons.join(" · ")}</div>
+                          <div className="text-[#E5484D] break-words">
+                            {headroom.reasons.join(" · ")}
+                          </div>
+                        )}
+                        {(!headroom.eligible || headroom.lmstudio_loaded_models.length > 0) && (
+                          <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
+                            {headroom.lmstudio_loaded_models.length > 0 && lmStudioEngine && (
+                              <button
+                                type="button"
+                                data-testid={`headroom-unload-lmstudio-${eng.id}`}
+                                disabled={modelBusyKey === `${lmStudioEngine.id}:__unload__`}
+                                onClick={async () => {
+                                  setModelBusyKey(`${lmStudioEngine.id}:__unload__`);
+                                  setError(null);
+                                  try {
+                                    if (onUnloadModel) {
+                                      await onUnloadModel(lmStudioEngine.id);
+                                    } else {
+                                      await api.unloadEngineModel(lmStudioEngine.id);
+                                    }
+                                    await onProbeEngine(eng.id);
+                                    if (expandedModelsId === eng.id) {
+                                      await loadModelsList(eng.id);
+                                    }
+                                  } catch (err) {
+                                    setError(
+                                      err instanceof Error
+                                        ? err.message
+                                        : "Failed to unload LM Studio"
+                                    );
+                                  } finally {
+                                    setModelBusyKey(null);
+                                  }
+                                }}
+                                className="min-h-[34px] px-2.5 rounded-lg bg-[#E5484D]/15 hover:bg-[#E5484D]/25 border border-[#E5484D]/50 text-[11px] font-semibold text-[#E5484D] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                              >
+                                <Square className="w-3 h-3" />
+                                <span>Unload LM Studio &amp; Re-Probe</span>
+                              </button>
+                            )}
+                            {!headroom.eligible && (
+                              <button
+                                type="button"
+                                data-testid={`recheck-headroom-${eng.id}`}
+                                disabled={probingId === eng.id}
+                                onClick={async () => {
+                                  setProbingId(eng.id);
+                                  setError(null);
+                                  try {
+                                    await onProbeEngine(eng.id);
+                                  } catch (err) {
+                                    setError(err instanceof Error ? err.message : "Re-check failed");
+                                  } finally {
+                                    setProbingId(null);
+                                  }
+                                }}
+                                className="min-h-[34px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] text-[#E6E8EC] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                              >
+                                <RefreshCw
+                                  className={`w-3 h-3 ${probingId === eng.id ? "animate-spin" : ""}`}
+                                />
+                                <span>Re-check Headroom</span>
+                              </button>
+                            )}
+                          </div>
                         )}
                       </div>
                     )}

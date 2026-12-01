@@ -1067,6 +1067,7 @@ class EngineModelLoadRequest(BaseModel):
 
 
 class EngineModelUnloadRequest(BaseModel):
+    model: str | None = None
     reason: str | None = None
     clear_default: bool = False
 
