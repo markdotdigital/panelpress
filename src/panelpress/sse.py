@@ -21,6 +21,7 @@ SSE_EVENT_TYPES: tuple[str, ...] = (
     "page.composited",
     "engine.approval_required",
     "engine.status",
+    "engine.model_download",
     "showrunner.thought",
     "showrunner.token",
     "showrunner.tool_call",

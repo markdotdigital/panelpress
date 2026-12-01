@@ -1638,6 +1638,15 @@ def discover_drawthings_grpc_endpoint(
     )
 
 
+def invalidate_drawthings_grpc_cache(engine_or_id: EngineConfig | str | None = None) -> None:
+    """Invalidate cached gRPC discovery/inventory for a specific engine or all engines."""
+    with _GRPC_CACHE_LOCK:
+        if engine_or_id is None:
+            _GRPC_ENDPOINT_CACHE.clear()
+        else:
+            _GRPC_ENDPOINT_CACHE.pop(normalize_engine_key(engine_or_id), None)
+
+
 def files_exist_on_drawthings_grpc(
     host: str,
     port: int = DEFAULT_GRPC_PORT,

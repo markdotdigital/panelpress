@@ -66,6 +66,7 @@ ActionKind = Literal[
     "reroll_render",
     "batch_multi_page",
     "vlm_auto_reroll",
+    "manage_engine_model",
 ]
 ActionPlanStatus = Literal["proposed", "approved", "applied", "rejected", "expired"]
 
@@ -992,3 +993,25 @@ class SlotQaRequest(BaseModel):
     @classmethod
     def _clamp_max_rerolls(cls, v: Any) -> int:
         return _clamp_int_input(v, default=2, lo=0, hi=3, field_name="max_rerolls")
+
+
+class EngineModelLoadRequest(BaseModel):
+    model: str = Field(min_length=1, max_length=256)
+    persist_default: bool = True
+    prewarm: bool = True
+    project_slug: str | None = None
+    page_number: int | None = Field(default=None, ge=1)
+    slot_id: str | None = None
+
+
+class EngineModelUnloadRequest(BaseModel):
+    reason: str | None = None
+    clear_default: bool = False
+
+
+class EngineModelDownloadRequest(BaseModel):
+    model: str = Field(min_length=1, max_length=256)
+    download_url: str | None = None
+    sha256: str | None = None
+    set_as_default: bool = False
+    async_download: bool = False

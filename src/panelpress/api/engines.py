@@ -5,19 +5,52 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request, status
+from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
-from panelpress.approval_gate import AgentBoundaryError
+from panelpress.approval_gate import (
+    AgentBoundaryError,
+    ApprovalRequiredError,
+    HeadroomIneligibleError,
+)
 from panelpress.config import ConfigWriteError, slugify_engine_id
 from panelpress.json_utils import validation_error_detail
+from panelpress.model_manager import (
+    download_engine_model,
+    get_active_downloads,
+    list_engine_models,
+    load_engine_model,
+    unload_engine_model,
+)
 from panelpress.models import (
     ApprovalRequest,
     EngineConfig,
     EngineCreateRequest,
+    EngineModelDownloadRequest,
+    EngineModelLoadRequest,
+    EngineModelUnloadRequest,
     EnginePatchRequest,
 )
 
 router = APIRouter(tags=["engines"])
+
+
+def _engine_approval_required_response(exc: ApprovalRequiredError) -> JSONResponse:
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content={
+            "ok": False,
+            "status": "approval_needed",
+            "approval_needed": True,
+            "engine_id": exc.engine_id,
+            "panel_id": exc.panel_id,
+            "job_id": exc.job_id,
+            "scope": exc.scope,
+            "error": exc.reason,
+            "headroom": exc.headroom.model_dump(mode="json") if exc.headroom else None,
+            "approval": exc.approval.model_dump(mode="json") if exc.approval else None,
+        },
+    )
 
 
 @router.get("/api/engines")
@@ -390,3 +423,143 @@ def revoke_engine_approval(
         "engine_id": eng.id,
         "approval": app_state.model_dump(mode="json"),
     }
+
+
+@router.get("/api/engines/{engine_id}/models")
+def get_engine_models(
+    request: Request,
+    engine_id: str,
+    include_catalog: bool = Query(default=True),
+    include_video: bool = Query(default=False),
+    refresh_catalog: bool = Query(default=False),
+) -> dict[str, Any]:
+    config_manager = request.app.state.config_manager
+    registry = request.app.state.engine_registry
+    eng = config_manager.get_engine(engine_id)
+    if eng is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Unknown engine: {engine_id}",
+        )
+    return list_engine_models(
+        eng,
+        registry=registry,
+        include_catalog=include_catalog,
+        include_video=include_video,
+        refresh_catalog=refresh_catalog,
+    )
+
+
+@router.get("/api/engines/{engine_id}/models/downloads")
+def get_engine_model_downloads(request: Request, engine_id: str) -> dict[str, Any]:
+    config_manager = request.app.state.config_manager
+    eng = config_manager.get_engine(engine_id)
+    if eng is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Unknown engine: {engine_id}",
+        )
+    return {"ok": True, "engine_id": eng.id, "downloads": get_active_downloads(eng.id)}
+
+
+@router.post("/api/engines/{engine_id}/models/load")
+def load_engine_model_endpoint(
+    request: Request,
+    engine_id: str,
+    body: EngineModelLoadRequest,
+) -> Any:
+    config_manager = request.app.state.config_manager
+    registry = request.app.state.engine_registry
+    sse_bus = request.app.state.sse_bus
+    project_store = getattr(request.app.state, "project_store", None)
+    eng = config_manager.get_engine(engine_id)
+    if eng is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Unknown engine: {engine_id}",
+        )
+    try:
+        return load_engine_model(
+            eng,
+            body,
+            config_manager=config_manager,
+            registry=registry,
+            sse_bus=sse_bus,
+            project_store=project_store,
+        )
+    except ApprovalRequiredError as exc:
+        return _engine_approval_required_response(exc)
+    except HeadroomIneligibleError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ConfigWriteError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+
+@router.post("/api/engines/{engine_id}/models/unload")
+def unload_engine_model_endpoint(
+    request: Request,
+    engine_id: str,
+    body: EngineModelUnloadRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    config_manager = request.app.state.config_manager
+    registry = request.app.state.engine_registry
+    sse_bus = request.app.state.sse_bus
+    eng = config_manager.get_engine(engine_id)
+    if eng is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Unknown engine: {engine_id}",
+        )
+    req = body or EngineModelUnloadRequest()
+    try:
+        return unload_engine_model(
+            eng,
+            req,
+            config_manager=config_manager,
+            registry=registry,
+            sse_bus=sse_bus,
+        )
+    except ConfigWriteError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+
+@router.post("/api/engines/{engine_id}/models/download")
+def download_engine_model_endpoint(
+    request: Request,
+    engine_id: str,
+    body: EngineModelDownloadRequest,
+) -> Any:
+    config_manager = request.app.state.config_manager
+    registry = request.app.state.engine_registry
+    sse_bus = request.app.state.sse_bus
+    eng = config_manager.get_engine(engine_id)
+    if eng is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Unknown engine: {engine_id}",
+        )
+    try:
+        return download_engine_model(
+            eng,
+            body,
+            config_manager=config_manager,
+            registry=registry,
+            sse_bus=sse_bus,
+        )
+    except ApprovalRequiredError as exc:
+        return _engine_approval_required_response(exc)
+    except HeadroomIneligibleError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    except ConfigWriteError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except (RuntimeError, OSError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Model download failed: {exc}",
+        ) from exc
