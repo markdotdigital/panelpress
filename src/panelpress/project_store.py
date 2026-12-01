@@ -16,6 +16,9 @@ from uuid import uuid4
 from panelpress.models import (
     ActionPlan,
     ActionPlanStatus,
+    AutonomyLevel,
+    ChatThread,
+    ChatTurn,
     CoverMeta,
     Page,
     PagePatchRequest,
@@ -54,6 +57,18 @@ class ActionPlanNotFoundError(KeyError):
 
 class ActionPlanStateError(RuntimeError):
     """Raised when an ActionPlan transition is invalid for its current status."""
+
+
+class ChatThreadNotFoundError(KeyError):
+    """Raised when a chat thread_id does not exist on the project."""
+
+
+class PendingPlansConflictError(RuntimeError):
+    """Raised when clearing/deleting chat turns would orphan pending ActionPlans."""
+
+    def __init__(self, message: str, *, pending_plan_ids: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.pending_plan_ids = list(pending_plan_ids or ())
 
 
 def validate_slug(raw_slug: str) -> str:
@@ -370,9 +385,18 @@ class ProjectStore:
                 "default_image_engine_id",
                 "default_writer_engine_id",
                 "cast",
+                "director_notes",
             ):
                 if field in patch_data:
                     data[field] = patch_data[field]
+            if "active_thread_id" in patch_data and patch_data["active_thread_id"] is not None:
+                target_tid = str(patch_data["active_thread_id"]).strip()
+                threads = data.get("chat_threads") or []
+                match_t = next((t for t in threads if t.get("thread_id") == target_tid), None)
+                if match_t is None:
+                    raise ChatThreadNotFoundError(f"Chat thread {target_tid!r} not found")
+                data["active_thread_id"] = target_tid
+                data["chat_history"] = list(match_t.get("messages") or [])[-60:]
             updated = ProjectState.model_validate(data)
             return self._save_unlocked(updated)
 
@@ -910,3 +934,226 @@ class ProjectStore:
                 validated,
             )
             return stored, saved
+
+    # ------------------------------------------------------------------
+    # Director Chat Thread & History Management Helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _find_pending_plan_ids_for_turns(
+        project: ProjectState,
+        turns: list[ChatTurn],
+        *,
+        include_unlinked_if_last_thread: bool = False,
+    ) -> list[str]:
+        turn_plan_ids = {t.plan_id for t in turns if t.plan_id}
+        pending_ids: list[str] = []
+        for plan in project.action_plans:
+            if plan.status not in {"proposed", "approved"}:
+                continue
+            if plan.plan_id in turn_plan_ids or (
+                include_unlinked_if_last_thread and len(project.chat_threads) <= 1
+            ):
+                pending_ids.append(plan.plan_id)
+        return pending_ids
+
+    def create_chat_thread(
+        self,
+        slug: str,
+        *,
+        title: str = "New Thread",
+        switch: bool = True,
+    ) -> tuple[ChatThread, ProjectState]:
+        clean_slug = validate_slug(slug)
+        new_thread = ChatThread(title=title)
+        with self.get_lock(clean_slug):
+            project = self._load_unlocked(clean_slug)
+            threads = list(project.chat_threads)
+            threads.append(new_thread)
+            if len(threads) > 30:
+                threads = threads[-30:]
+                if not any(t.thread_id == new_thread.thread_id for t in threads):
+                    threads[-1] = new_thread
+            project.chat_threads = threads
+            if switch:
+                project.active_thread_id = new_thread.thread_id
+                project.chat_history = []
+            saved = self._save_unlocked(project)
+            stored = next(
+                (t for t in saved.chat_threads if t.thread_id == new_thread.thread_id),
+                new_thread,
+            )
+            return stored, saved
+
+    def update_chat_thread(
+        self,
+        slug: str,
+        thread_id: str,
+        *,
+        title: str | None = None,
+        activate: bool | None = None,
+    ) -> tuple[ChatThread, ProjectState]:
+        clean_slug = validate_slug(slug)
+        with self.get_lock(clean_slug):
+            project = self._load_unlocked(clean_slug)
+            target = next((t for t in project.chat_threads if t.thread_id == thread_id), None)
+            if target is None:
+                raise ChatThreadNotFoundError(f"Chat thread {thread_id!r} not found")
+            if title is not None:
+                cleaned = title.strip()
+                if not cleaned:
+                    raise ValueError("Thread title cannot be empty")
+                target.title = cleaned[:120]
+                target.updated_at = utc_now_iso()
+            if activate:
+                project.active_thread_id = target.thread_id
+                project.chat_history = list(target.messages)[-60:]
+            saved = self._save_unlocked(project)
+            stored = next(
+                (t for t in saved.chat_threads if t.thread_id == thread_id),
+                target,
+            )
+            return stored, saved
+
+    def delete_chat_thread(
+        self,
+        slug: str,
+        thread_id: str,
+        *,
+        expire_pending_plans: bool = True,
+    ) -> ProjectState:
+        clean_slug = validate_slug(slug)
+        with self.get_lock(clean_slug):
+            project = self._load_unlocked(clean_slug)
+            idx = next(
+                (i for i, t in enumerate(project.chat_threads) if t.thread_id == thread_id),
+                None,
+            )
+            if idx is None:
+                raise ChatThreadNotFoundError(f"Chat thread {thread_id!r} not found")
+            target = project.chat_threads[idx]
+            pending_ids = self._find_pending_plan_ids_for_turns(
+                project,
+                target.messages,
+                include_unlinked_if_last_thread=(len(project.chat_threads) <= 1),
+            )
+            if pending_ids and not expire_pending_plans:
+                raise PendingPlansConflictError(
+                    f"Thread {thread_id!r} has {len(pending_ids)} pending ActionPlan(s)",
+                    pending_plan_ids=pending_ids,
+                )
+            for plan in project.action_plans:
+                if plan.plan_id in pending_ids:
+                    plan.status = "expired"
+            remaining = [t for t in project.chat_threads if t.thread_id != thread_id]
+            if not remaining:
+                fresh_main = ChatThread(thread_id="thr_main", title="Main", messages=[])
+                remaining = [fresh_main]
+            project.chat_threads = remaining
+            if project.active_thread_id == thread_id or not any(
+                t.thread_id == project.active_thread_id for t in remaining
+            ):
+                project.active_thread_id = remaining[0].thread_id
+            active = next(
+                (t for t in remaining if t.thread_id == project.active_thread_id),
+                remaining[0],
+            )
+            project.chat_history = list(active.messages)[-60:]
+            return self._save_unlocked(project)
+
+    def clear_chat_thread(
+        self,
+        slug: str,
+        *,
+        thread_id: str | None = None,
+        turn_id: str | None = None,
+        expire_pending_plans: bool = True,
+    ) -> tuple[dict[str, Any], ProjectState]:
+        clean_slug = validate_slug(slug)
+        with self.get_lock(clean_slug):
+            project = self._load_unlocked(clean_slug)
+            target_id = thread_id or project.active_thread_id
+            target = next(
+                (t for t in project.chat_threads if t.thread_id == target_id),
+                None,
+            )
+            if target is None:
+                raise ChatThreadNotFoundError(f"Chat thread {target_id!r} not found")
+
+            if turn_id is not None:
+                turn_idx = next(
+                    (i for i, m in enumerate(target.messages) if m.turn_id == turn_id),
+                    None,
+                )
+                if turn_idx is None:
+                    raise KeyError(f"Chat turn {turn_id!r} not found in thread {target.thread_id!r}")
+                removed_turns = list(target.messages[turn_idx:])
+                kept_turns = list(target.messages[:turn_idx])
+                pending_ids = self._find_pending_plan_ids_for_turns(
+                    project, removed_turns, include_unlinked_if_last_thread=False
+                )
+            else:
+                removed_turns = list(target.messages)
+                kept_turns = []
+                pending_ids = self._find_pending_plan_ids_for_turns(
+                    project,
+                    removed_turns,
+                    include_unlinked_if_last_thread=(target.thread_id == project.active_thread_id),
+                )
+
+            if pending_ids and not expire_pending_plans:
+                raise PendingPlansConflictError(
+                    f"Clearing thread {target.thread_id!r} would orphan {len(pending_ids)} pending ActionPlan(s)",
+                    pending_plan_ids=pending_ids,
+                )
+
+            for plan in project.action_plans:
+                if plan.plan_id in pending_ids:
+                    plan.status = "expired"
+
+            target.messages = kept_turns
+            target.updated_at = utc_now_iso()
+            if target.thread_id == project.active_thread_id:
+                project.chat_history = list(kept_turns)[-60:]
+            saved = self._save_unlocked(project)
+            return (
+                {
+                    "ok": True,
+                    "thread_id": target.thread_id,
+                    "cleared_turns": len(removed_turns),
+                    "expired_plan_ids": pending_ids,
+                    "remaining_turns": len(kept_turns),
+                },
+                saved,
+            )
+
+    def append_chat_turns(
+        self,
+        slug: str,
+        turns: list[ChatTurn],
+        *,
+        thread_id: str | None = None,
+        autonomy_level: AutonomyLevel | None = None,
+        action_plan: ActionPlan | None = None,
+    ) -> ProjectState:
+        clean_slug = validate_slug(slug)
+        with self.get_lock(clean_slug):
+            project = self._load_unlocked(clean_slug)
+            if autonomy_level is not None:
+                project.autonomy_level = autonomy_level
+            target_id = thread_id or project.active_thread_id
+            target = next(
+                (t for t in project.chat_threads if t.thread_id == target_id),
+                None,
+            )
+            if target is None:
+                if thread_id is not None:
+                    raise ChatThreadNotFoundError(f"Chat thread {thread_id!r} not found")
+                target = project.chat_threads[0]
+            target.messages = (list(target.messages) + list(turns))[-60:]
+            target.updated_at = utc_now_iso()
+            if target.thread_id == project.active_thread_id:
+                project.chat_history = list(target.messages)[-60:]
+            if action_plan is not None:
+                project.action_plans = (list(project.action_plans) + [action_plan])[-40:]
+            return self._save_unlocked(project)

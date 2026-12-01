@@ -27,6 +27,13 @@ from panelpress.compositor.export import (
 from panelpress.compositor.koma import render_koma_page
 from panelpress.config import ConfigManager
 from panelpress.json_utils import sanitize_for_json
+from panelpress.model_manager import (
+    download_engine_model,
+    list_engine_models,
+    load_engine_model,
+    unload_engine_model,
+    validate_model_filename,
+)
 from panelpress.models import (
     UNIVERSAL_NEGATIVE,
     ActionKind,
@@ -37,6 +44,9 @@ from panelpress.models import (
     CastMember,
     ChatTurn,
     CoverMeta,
+    EngineModelDownloadRequest,
+    EngineModelLoadRequest,
+    EngineModelUnloadRequest,
     InpaintRequest,
     Page,
     PlannedAction,
@@ -51,6 +61,7 @@ from panelpress.models import (
 )
 from panelpress.project_store import (
     ActionPlanStateError,
+    ChatThreadNotFoundError,
     ProjectStore,
     SlotNotFoundError,
     _build_default_page,
@@ -102,6 +113,7 @@ AUTO_KINDS_BY_LEVEL: dict[int, frozenset[ActionKind]] = {
             "render_empty_or_draft",
             "reroll_render",
             "batch_multi_page",
+            "manage_engine_model",
         }
     ),
     5: frozenset(
@@ -114,6 +126,7 @@ AUTO_KINDS_BY_LEVEL: dict[int, frozenset[ActionKind]] = {
             "reroll_render",
             "batch_multi_page",
             "vlm_auto_reroll",
+            "manage_engine_model",
         }
     ),
 }
@@ -488,15 +501,25 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "swap_models",
             "description": (
-                "List configured models, set/clear still-image render checkpoints on a "
-                "slot/page/project (video checkpoints rejected), or swap the default writer LLM."
+                "Browse installed + catalog models, load/unload checkpoints on an engine, "
+                "download a new checkpoint (always requires approval), set/clear project or "
+                "slot render checkpoints (video checkpoints rejected), or swap the writer LLM."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "set_render_model", "clear_render_model", "swap_llm"],
+                        "enum": [
+                            "list",
+                            "browse",
+                            "set_render_model",
+                            "clear_render_model",
+                            "swap_llm",
+                            "load_model",
+                            "unload_model",
+                            "download_model",
+                        ],
                         "default": "list",
                     },
                     "scope": {"type": "string", "enum": ["slot", "page", "project"]},
@@ -504,6 +527,11 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                     "slot_id": {"type": "string"},
                     "engine_id": {"type": "string"},
                     "model": {"type": "string"},
+                    "download_url": {"type": "string"},
+                    "sha256": {"type": "string"},
+                    "include_catalog": {"type": "boolean", "default": True},
+                    "persist_default": {"type": "boolean", "default": True},
+                    "set_as_default": {"type": "boolean", "default": False},
                     "steps": {"type": "integer"},
                     "cfg_scale": {"type": "number"},
                     "sampler": {"type": "string"},
@@ -561,6 +589,12 @@ TOOL_NAME_ALIASES: dict[str, str] = {
     "change_model": "swap_models",
     "switch_llm": "swap_models",
     "swap_llm": "swap_models",
+    "list_engine_models": "swap_models",
+    "browse_models": "swap_models",
+    "load_model": "swap_models",
+    "select_model": "swap_models",
+    "unload_model": "swap_models",
+    "download_model": "swap_models",
     "new_project": "reset_workspace",
     "clear_workspace": "reset_workspace",
     "blank_slate": "reset_workspace",
@@ -582,6 +616,12 @@ ALIAS_DEFAULT_ACTIONS: dict[str, str] = {
     "swap_render_model": "set_render_model",
     "set_render_model": "set_render_model",
     "change_model": "set_render_model",
+    "list_engine_models": "browse",
+    "browse_models": "browse",
+    "load_model": "load_model",
+    "select_model": "load_model",
+    "unload_model": "unload_model",
+    "download_model": "download_model",
 }
 
 _CANONICAL_TOOL_NAMES: frozenset[str] = frozenset(
@@ -2079,7 +2119,21 @@ def _execute_readonly_tool(
         }
 
     if tool_name == "swap_models":
+        action = str(args.get("action") or "list").strip().lower()
         cfg = config_manager.load()
+        eid = str(args.get("engine_id") or working_project.default_image_engine_id or "").strip()
+        if action == "browse" or (action == "list" and args.get("engine_id")):
+            target_eng = config_manager.get_engine(eid) if eid else next(
+                (e for e in cfg.engines if e.adapter == "draw_things_grpc" and e.enabled),
+                None,
+            )
+            if target_eng is None:
+                return {"ok": False, "error": f"Unknown engine: {eid!r}"}
+            return list_engine_models(
+                target_eng,
+                registry=engine_registry,
+                include_catalog=bool(args.get("include_catalog", True)),
+            )
         return {
             "ok": True,
             "summary": f"Listed {len(cfg.engines)} configured engines",
@@ -2670,6 +2724,55 @@ def _stage_action_from_tool(
             )
             return pa, {"ok": True, "staged": True, "action_id": action_id, "kind": "edit_metadata", "summary": summary}
 
+    if canon_name == "swap_models":
+        act = str(args.get("action") or "").strip().lower()
+        if act in {"load_model", "unload_model", "download_model"}:
+            eid = str(
+                args.get("engine_id") or working_project.default_image_engine_id or ""
+            ).strip()
+            eng = config_manager.get_engine(eid) if eid else None
+            if eng is None:
+                raise UnknownEngineError(f"Unknown engine: {eid!r}")
+            req_prot = bool(eng.guard_policy and eng.guard_policy.require_human_approval)
+            model_val = str(args.get("model") or "").strip()
+            if act in {"load_model", "download_model"}:
+                model_val = validate_model_filename(model_val)
+                if eng.adapter == "draw_things_grpc" and _is_video_model(model_val):
+                    raise ValueError(
+                        f"Video model {model_val!r} is rejected for still panel rendering"
+                    )
+                if act == "download_model" and not (
+                    model_val.endswith(".ckpt") or model_val.endswith(".ckpt-tensordata")
+                ):
+                    raise ValueError(
+                        f"Draw Things checkpoints must end with .ckpt or .ckpt-tensordata, got {model_val!r}"
+                    )
+            clean_args = sanitize_for_json({**args, "action": act, "engine_id": eng.id})
+            if model_val:
+                clean_args["model"] = model_val
+            summary_map = {
+                "load_model": f"Load model {model_val} on {eng.id}",
+                "unload_model": f"Unload active model on {eng.id}",
+                "download_model": f"Download model {model_val} to {eng.id}",
+            }
+            pa = PlannedAction(
+                action_id=action_id,
+                kind="manage_engine_model",
+                targets_locked_or_approved=False,
+                requires_protected_node=req_prot,
+                summary=summary_map[act],
+                diff_preview={"action": act, "engine_id": eng.id, "model": model_val or None},
+                tool_name=canon_name,
+                tool_args=clean_args,
+            )
+            return pa, {
+                "ok": True,
+                "staged": True,
+                "action_id": action_id,
+                "kind": "manage_engine_model",
+                "summary": summary_map[act],
+            }
+
     # 2. In-memory state mutation tools (apply to `working_project` only + stage PlannedAction)
     res = _apply_state_mutation_in_place(
         working_project,
@@ -2855,6 +2958,25 @@ def evaluate_plan(
                 elif action.requires_protected_node:
                     reasons.append(f"protected_node_gate:{eff_eid}")
 
+        # 2b. Engine model lifecycle gate (Protected Node + mandatory download approval)
+        if action.kind == "manage_engine_model":
+            req_eid = str(action.tool_args.get("engine_id") or project.default_image_engine_id or "").strip()
+            eng = config_manager.get_engine(req_eid) if (config_manager and req_eid) else None
+            if eng is not None and eng.guard_policy and eng.guard_policy.require_human_approval:
+                action.requires_protected_node = True
+                is_leased = bool(
+                    eff_registry is not None
+                    and eff_registry.approval_gate.is_approved(eng, panel_id=None)
+                )
+                if not is_leased:
+                    reasons.append(f"protected_node_gate:{eng.id}")
+            elif action.requires_protected_node:
+                reasons.append(f"protected_node_gate:{req_eid or 'unknown'}")
+
+            sub_act = str(action.tool_args.get("action") or "").strip().lower()
+            if sub_act == "download_model":
+                reasons.append("download_model_requires_human_approval")
+
         # 3. Hard lock invariant
         if action.targets_locked_or_approved:
             ref = (
@@ -2958,6 +3080,78 @@ def _execute_single_action(
 ) -> dict[str, Any]:
     tool = act.tool_name
     args = dict(act.tool_args)
+
+    if tool == "swap_models" and str(args.get("action") or "").strip().lower() in {
+        "load_model",
+        "unload_model",
+        "download_model",
+    }:
+        sub = str(args.get("action") or "").strip().lower()
+        eid = str(args.get("engine_id") or project_store.get_project(slug).default_image_engine_id or "").strip()
+        eng = config_manager.get_engine(eid) if eid else None
+        if eng is None:
+            raise UnknownEngineError(f"Unknown engine: {eid!r}")
+        if sub == "load_model":
+            op_res = load_engine_model(
+                eng,
+                EngineModelLoadRequest(
+                    model=str(args.get("model") or ""),
+                    persist_default=bool(args.get("persist_default", True)),
+                    prewarm=bool(args.get("prewarm", True)),
+                    project_slug=slug,
+                    page_number=args.get("page_number"),
+                    slot_id=args.get("slot_id"),
+                ),
+                config_manager=config_manager,
+                registry=engine_registry,
+                sse_bus=sse_bus,
+                project_store=project_store,
+            )
+            return {
+                "action_id": act.action_id,
+                "tool_name": tool,
+                "kind": act.kind,
+                **op_res,
+                "summary": act.summary,
+            }
+        if sub == "unload_model":
+            op_res = unload_engine_model(
+                eng,
+                EngineModelUnloadRequest(
+                    reason=str(args.get("reason") or "Showrunner unload_model"),
+                    clear_default=bool(args.get("clear_default", False)),
+                ),
+                config_manager=config_manager,
+                registry=engine_registry,
+                sse_bus=sse_bus,
+            )
+            return {
+                "action_id": act.action_id,
+                "tool_name": tool,
+                "kind": act.kind,
+                **op_res,
+                "summary": act.summary,
+            }
+        op_res = download_engine_model(
+            eng,
+            EngineModelDownloadRequest(
+                model=str(args.get("model") or ""),
+                download_url=args.get("download_url"),
+                sha256=args.get("sha256"),
+                set_as_default=bool(args.get("set_as_default", False)),
+                async_download=False,
+            ),
+            config_manager=config_manager,
+            registry=engine_registry,
+            sse_bus=sse_bus,
+        )
+        return {
+            "action_id": act.action_id,
+            "tool_name": tool,
+            "kind": act.kind,
+            **op_res,
+            "summary": act.summary,
+        }
 
     # State mutation tools
     if tool in {
@@ -3334,6 +3528,34 @@ def _prevalidate_actions_before_apply(
             raise ValueError(
                 f"Video model {args['model']!r} is rejected for still panel rendering"
             )
+
+        if tool == "swap_models" and str(args.get("action") or "").strip().lower() in {
+            "load_model",
+            "unload_model",
+            "download_model",
+        }:
+            sub = str(args.get("action") or "").strip().lower()
+            eid = str(args.get("engine_id") or sim_project.default_image_engine_id or "").strip()
+            eng = config_manager.get_engine(eid) if eid else None
+            if eng is None:
+                raise UnknownEngineError(f"Unknown engine: {eid!r}")
+            if sub in {"load_model", "download_model"}:
+                model_val = validate_model_filename(str(args.get("model") or ""))
+                if eng.adapter == "draw_things_grpc" and _is_video_model(model_val):
+                    raise ValueError(
+                        f"Video model {model_val!r} is rejected for still panel rendering"
+                    )
+                if eng.guard_policy and eng.guard_policy.require_human_approval:
+                    from panelpress.model_manager import _enforce_protected_node_for_model_op
+
+                    _enforce_protected_node_for_model_op(
+                        eng,
+                        registry=engine_registry,
+                        sse_bus=render_service.sse_bus,
+                        model_name=model_val,
+                        panel_id=f"model_{sub}:{model_val}",
+                    )
+            continue
 
         if tool in {
             "update_project_metadata",
@@ -4241,12 +4463,15 @@ def reject_plan(
 
 def _build_system_prompt(project: ProjectState, autonomy: int, active_page: int | None, active_slot: str | None) -> str:
     cast_names = ", ".join(f"{cid} ({m.name})" for cid, m in project.cast.items()) or "none"
+    notes = (project.director_notes or "").strip()
+    notes_block = f"\nDirector Notes (persistent creative rules):\n{notes}\n" if notes else ""
     return (
         "You are the PanelPress Comic Showrunner.\n"
         f"Project: {project.title!r} (slug={project.slug}, pages={len(project.pages)}, autonomy=L{autonomy}).\n"
-        f"Active focus: page={active_page or 1}, slot={active_slot or 'auto'}. Cast: {cast_names}.\n"
+        f"Active focus: page={active_page or 1}, slot={active_slot or 'auto'}. Cast: {cast_names}."
+        f"{notes_block}\n"
         "Use the provided studio tools to inspect state, edit 4-chunk prompts/metadata/cast/layout, "
-        "and stage renders or QA checks. Never repeat identical read-only calls consecutively. "
+        "browse/load/unload/download models, and stage renders or QA checks. Never repeat identical read-only calls consecutively. "
         "Environment panels must not use character LoRAs and must include 'no humans'. "
         "Reject video checkpoints for still comic panels."
     )
@@ -4279,7 +4504,7 @@ def _select_writer_engine(
 def _is_readonly_call(canon_name: str, args: dict[str, Any]) -> bool:
     if canon_name == "inspect_studio_state":
         return True
-    if canon_name == "swap_models" and str(args.get("action") or "list").lower() == "list":
+    if canon_name == "swap_models" and str(args.get("action") or "list").lower() in {"list", "browse"}:
         return True
     if canon_name == "configure_engines_and_inpaint" and str(args.get("action") or "").lower() == "inspect":
         return True
@@ -4303,6 +4528,16 @@ def run_showrunner_turn(
 ) -> dict[str, Any]:
     clean_slug = validate_slug(slug)
     persisted_project = project_store.get_project(clean_slug)
+    target_thread_id = req.thread_id or persisted_project.active_thread_id
+    target_thread = next(
+        (t for t in persisted_project.chat_threads if t.thread_id == target_thread_id),
+        None,
+    )
+    if target_thread is None:
+        if req.thread_id is not None:
+            raise ChatThreadNotFoundError(f"Chat thread {req.thread_id!r} not found")
+        target_thread = persisted_project.chat_threads[0]
+        target_thread_id = target_thread.thread_id
 
     user_text = (req.prompt or "").strip()
     if not user_text and req.messages:
@@ -4374,7 +4609,18 @@ def run_showrunner_turn(
                 ):
                     base_history.append({"role": "user", "content": prompt_text})
         else:
-            base_history.append({"role": "user", "content": user_text})
+            for prior_turn in target_thread.messages[-12:]:
+                if prior_turn.role not in {"user", "assistant"}:
+                    continue
+                clean_txt, _ = strip_llm_thinking(str(prior_turn.content or ""))
+                if clean_txt.strip():
+                    base_history.append({"role": prior_turn.role, "content": clean_txt})
+            last_m = base_history[-1] if base_history else {}
+            if not (
+                last_m.get("role") == "user"
+                and str(last_m.get("content") or "").strip() == user_text
+            ):
+                base_history.append({"role": "user", "content": user_text})
 
         step_turn_groups: list[list[dict[str, Any]]] = []
         completed_step_summaries: list[list[str]] = []
@@ -4734,13 +4980,13 @@ def run_showrunner_turn(
             plan_id=plan.plan_id,
         )
 
-        with project_store.get_lock(clean_slug):
-            fresh = project_store.get_project(clean_slug)
-            if req.autonomy_level is not None:
-                fresh.autonomy_level = req.autonomy_level
-            fresh.chat_history = (fresh.chat_history + [user_turn, assistant_turn])[-60:]
-            fresh.action_plans = (fresh.action_plans + [plan])[-40:]
-            saved_project = project_store.save_project(fresh)
+        saved_project = project_store.append_chat_turns(
+            clean_slug,
+            [user_turn, assistant_turn],
+            thread_id=target_thread_id,
+            autonomy_level=req.autonomy_level,
+            action_plan=plan,
+        )
 
     plan_payload = sanitize_for_json(plan.model_dump(mode="json"))
     sse_bus.publish(
@@ -4757,6 +5003,7 @@ def run_showrunner_turn(
     return sanitize_for_json(
         {
             "ok": True,
+            "thread_id": target_thread_id,
             "turn": assistant_turn.model_dump(mode="json"),
             "plan": plan_payload,
             "auto_applied": auto_applied,

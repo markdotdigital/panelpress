@@ -12,12 +12,17 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
 from panelpress.adapters.tiiny import TiinyBusyError
+from panelpress.adapters.writer import strip_llm_thinking
 from panelpress.approval_gate import ApprovalRequiredError, HeadroomIneligibleError
 from panelpress.json_utils import validation_error_detail
 from panelpress.models import (
     ActionPlan,
     ActionPlanApproveRequest,
     ActionPlanRejectRequest,
+    ChatClearRequest,
+    ChatDistillRequest,
+    ChatThreadCreateRequest,
+    ChatThreadPatchRequest,
     ChatTurn,
     DirectorChatRequest,
     PageCreateRequest,
@@ -31,6 +36,8 @@ from panelpress.project_store import (
     ActionPlanNotFoundError,
     ActionPlanStateError,
     AmbiguousSlotError,
+    ChatThreadNotFoundError,
+    PendingPlansConflictError,
     ProjectExistsError,
     ProjectNotFoundError,
     SlotNotFoundError,
@@ -126,7 +133,7 @@ def get_project(request: Request, slug: str) -> dict[str, Any]:
         project = store.get_project(slug)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except ProjectNotFoundError as exc:
+    except (ProjectNotFoundError, ChatThreadNotFoundError) as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     return {"ok": True, "project": project.model_dump(mode="json")}
 
@@ -147,7 +154,7 @@ def patch_project(
         ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except ProjectNotFoundError as exc:
+    except (ProjectNotFoundError, ChatThreadNotFoundError) as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     return {"ok": True, "project": project.model_dump(mode="json")}
 
@@ -470,12 +477,15 @@ def director_chat(
         plan_id=plan_preview.plan_id,
     )
 
-    with store.get_lock(project.slug):
-        fresh = store.get_project(project.slug)
-        if body.autonomy_level is not None:
-            fresh.autonomy_level = body.autonomy_level
-        fresh.chat_history = (fresh.chat_history + [user_turn, assistant_turn])[-60:]
-        saved = store.save_project(fresh)
+    try:
+        saved = store.append_chat_turns(
+            project.slug,
+            [user_turn, assistant_turn],
+            thread_id=body.thread_id,
+            autonomy_level=body.autonomy_level,
+        )
+    except ChatThreadNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
     return {
         "ok": True,
@@ -525,7 +535,7 @@ def showrunner_turn_endpoint(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
-    except ProjectNotFoundError as exc:
+    except (ProjectNotFoundError, ChatThreadNotFoundError) as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
@@ -547,7 +557,7 @@ def list_action_plans_endpoint(request: Request, slug: str) -> dict[str, Any]:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
-    except ProjectNotFoundError as exc:
+    except (ProjectNotFoundError, ChatThreadNotFoundError) as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
@@ -659,3 +669,227 @@ def reject_action_plan_endpoint(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
+
+
+@router.get("/api/projects/{slug}/chat/threads")
+def list_chat_threads_endpoint(request: Request, slug: str) -> dict[str, Any]:
+    store = request.app.state.project_store
+    try:
+        project = store.get_project(slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except ProjectNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return {
+        "ok": True,
+        "threads": [t.model_dump(mode="json") for t in project.chat_threads],
+        "active_thread_id": project.active_thread_id,
+        "director_notes": project.director_notes,
+    }
+
+
+@router.post("/api/projects/{slug}/chat/threads", status_code=status.HTTP_201_CREATED)
+def create_chat_thread_endpoint(
+    request: Request,
+    slug: str,
+    body: ChatThreadCreateRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    store = request.app.state.project_store
+    req = body or ChatThreadCreateRequest()
+    try:
+        thread, project = store.create_chat_thread(
+            slug, title=req.title, switch=req.switch
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except ProjectNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return {
+        "ok": True,
+        "thread": thread.model_dump(mode="json"),
+        "project": project.model_dump(mode="json"),
+    }
+
+
+@router.patch("/api/projects/{slug}/chat/threads/{thread_id}")
+def patch_chat_thread_endpoint(
+    request: Request,
+    slug: str,
+    thread_id: str,
+    body: ChatThreadPatchRequest,
+) -> dict[str, Any]:
+    store = request.app.state.project_store
+    try:
+        thread, project = store.update_chat_thread(
+            slug, thread_id, title=body.title, activate=body.activate
+        )
+    except (ProjectNotFoundError, ChatThreadNotFoundError) as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    return {
+        "ok": True,
+        "thread": thread.model_dump(mode="json"),
+        "project": project.model_dump(mode="json"),
+    }
+
+
+@router.delete("/api/projects/{slug}/chat/threads/{thread_id}")
+def delete_chat_thread_endpoint(
+    request: Request,
+    slug: str,
+    thread_id: str,
+    expire_pending_plans: bool = Query(default=True),
+) -> Any:
+    store = request.app.state.project_store
+    try:
+        project = store.delete_chat_thread(
+            slug, thread_id, expire_pending_plans=expire_pending_plans
+        )
+    except PendingPlansConflictError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={"detail": str(exc), "pending_plan_ids": exc.pending_plan_ids},
+        )
+    except (ProjectNotFoundError, ChatThreadNotFoundError) as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return {"ok": True, "deleted_thread_id": thread_id, "project": project.model_dump(mode="json")}
+
+
+@router.post("/api/projects/{slug}/chat/clear")
+def clear_chat_endpoint(
+    request: Request,
+    slug: str,
+    body: ChatClearRequest | None = Body(default=None),
+) -> Any:
+    store = request.app.state.project_store
+    req = body or ChatClearRequest()
+    try:
+        summary, project = store.clear_chat_thread(
+            slug,
+            thread_id=req.thread_id,
+            turn_id=req.turn_id,
+            expire_pending_plans=req.expire_pending_plans,
+        )
+    except PendingPlansConflictError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={"detail": str(exc), "pending_plan_ids": exc.pending_plan_ids},
+        )
+    except (ProjectNotFoundError, ChatThreadNotFoundError, KeyError) as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return {**summary, "project": project.model_dump(mode="json")}
+
+
+@router.post("/api/projects/{slug}/chat/threads/{thread_id}/distill")
+def distill_chat_thread_endpoint(
+    request: Request,
+    slug: str,
+    thread_id: str,
+    body: ChatDistillRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    store = request.app.state.project_store
+    config_manager = request.app.state.config_manager
+    registry = request.app.state.engine_registry
+    req = body or ChatDistillRequest()
+    try:
+        project = store.get_project(slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except ProjectNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    target_thread = next(
+        (t for t in project.chat_threads if t.thread_id == thread_id),
+        None,
+    )
+    if target_thread is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Chat thread {thread_id!r} not found",
+        )
+
+    cfg = config_manager.load()
+    target_eid = req.engine_id or project.default_writer_engine_id
+    selected_engine = next(
+        (
+            e
+            for e in cfg.engines
+            if e.id == target_eid and e.enabled and e.role in {"writer", "both"}
+        ),
+        None,
+    )
+    if selected_engine is None:
+        selected_engine = next(
+            (e for e in cfg.engines if e.enabled and e.role in {"writer", "both"}),
+            None,
+        )
+
+    distilled = ""
+    mode = "deterministic_fallback"
+    if selected_engine is not None and target_thread.messages:
+        writer_adapter = registry.get_writer_adapter(selected_engine.adapter)
+        if writer_adapter is not None:
+            transcript_lines = [
+                f"{m.role.upper()}: {m.content.strip()[:400]}"
+                for m in target_thread.messages[-20:]
+                if m.content.strip()
+            ]
+            messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        "Extract at most 5 concise, durable comic art-direction bullets from the "
+                        "following production chat thread (wardrobe rules, lighting, style, continuity). "
+                        "Output ONLY plain '- ...' bullet lines."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": "\n".join(transcript_lines),
+                },
+            ]
+            try:
+                reply = writer_adapter.chat(
+                    selected_engine,
+                    messages,
+                    model=req.model,
+                    temperature=0.2,
+                    max_tokens=512,
+                )
+                clean_txt, _ = strip_llm_thinking(str(reply.get("content") or ""))
+                clean_txt = clean_txt.strip()
+                if clean_txt:
+                    distilled = clean_txt
+                    mode = str(reply.get("mode") or selected_engine.adapter)
+            except Exception:
+                distilled = ""
+
+    if not distilled:
+        bullets: list[str] = []
+        for turn in target_thread.messages[-12:]:
+            if turn.role == "user" and turn.content.strip():
+                bullets.append(f"- {turn.content.strip()[:160]}")
+        for plan in project.action_plans[-6:]:
+            if plan.status == "applied" and plan.summary.strip():
+                bullets.append(f"- Applied: {plan.summary.strip()[:160]}")
+        distilled = "\n".join(bullets[:5]) if bullets else "- (No notes distilled)"
+
+    if req.append and project.director_notes.strip():
+        combined = f"{project.director_notes.strip()}\n{distilled}".strip()
+    else:
+        combined = distilled.strip()
+
+    saved = store.patch_project(slug, ProjectPatchRequest(director_notes=combined[:4000]))
+    return {
+        "ok": True,
+        "thread_id": thread_id,
+        "mode": mode,
+        "distilled": distilled,
+        "director_notes": saved.director_notes,
+        "project": saved.model_dump(mode="json"),
+    }

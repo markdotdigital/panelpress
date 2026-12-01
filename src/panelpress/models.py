@@ -549,6 +549,25 @@ class ChatTurn(BaseModel):
         return v[-20:]
 
 
+class ChatThread(BaseModel):
+    thread_id: str = Field(default_factory=lambda: f"thr_{uuid4().hex[:8]}")
+    title: str = Field(default="Main", min_length=1, max_length=120)
+    messages: list[ChatTurn] = Field(default_factory=list)
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def _clean_title(cls, v: Any) -> str:
+        s = str(v or "Thread").strip()
+        return (s or "Thread")[:120]
+
+    @field_validator("messages")
+    @classmethod
+    def _cap_messages(cls, v: list[ChatTurn]) -> list[ChatTurn]:
+        return v[-60:]
+
+
 class PlannedAction(BaseModel):
     action_id: str
     kind: ActionKind
@@ -585,7 +604,10 @@ class ProjectState(BaseModel):
     default_writer_engine_id: str | None = None
     cast: dict[str, CastMember] = Field(default_factory=dict)
     pages: list[Page] = Field(min_length=1)
+    director_notes: str = ""
     chat_history: list[ChatTurn] = Field(default_factory=list)
+    chat_threads: list[ChatThread] = Field(default_factory=list)
+    active_thread_id: str | None = None
     action_plans: list[ActionPlan] = Field(default_factory=list)
     pdf_path: str | None = None
     continuity_sheet_path: str | None = None
@@ -600,15 +622,51 @@ class ProjectState(BaseModel):
             raise ValueError(f"Invalid project slug {v!r}")
         return low
 
+    @field_validator("director_notes", mode="before")
+    @classmethod
+    def _cap_director_notes(cls, v: Any) -> str:
+        if v is None:
+            return ""
+        return str(v).strip()[:4000]
+
     @field_validator("chat_history")
     @classmethod
     def _cap_chat_history(cls, v: list[ChatTurn]) -> list[ChatTurn]:
         return v[-60:]
 
+    @field_validator("chat_threads")
+    @classmethod
+    def _cap_chat_threads(cls, v: list[ChatThread]) -> list[ChatThread]:
+        return v[-30:]
+
     @field_validator("action_plans")
     @classmethod
     def _cap_action_plans(cls, v: list[ActionPlan]) -> list[ActionPlan]:
         return v[-40:]
+
+    @model_validator(mode="after")
+    def _sync_chat_threads(self) -> ProjectState:
+        if not self.chat_threads:
+            self.chat_threads = [
+                ChatThread(
+                    thread_id="thr_main",
+                    title="Main",
+                    messages=list(self.chat_history)[-60:],
+                )
+            ]
+            self.active_thread_id = "thr_main"
+        active = next(
+            (t for t in self.chat_threads if t.thread_id == self.active_thread_id),
+            None,
+        )
+        if active is None:
+            active = self.chat_threads[0]
+            self.active_thread_id = active.thread_id
+        if len(self.chat_threads) == 1 and self.chat_history and not active.messages:
+            active.messages = list(self.chat_history)[-60:]
+        else:
+            self.chat_history = list(active.messages)[-60:]
+        return self
 
 
 # ---------------------------------------------------------------------------
@@ -842,6 +900,8 @@ class ProjectPatchRequest(BaseModel):
     default_image_engine_id: str | None = None
     default_writer_engine_id: str | None = None
     cast: dict[str, CastMember] | None = None
+    director_notes: str | None = None
+    active_thread_id: str | None = None
 
 
 class PageCreateRequest(BaseModel):
@@ -929,6 +989,7 @@ class DirectorChatRequest(BaseModel):
     prompt: str | None = None
     engine_id: str | None = None
     model: str | None = None
+    thread_id: str | None = None
     active_page_number: int | None = Field(default=None, ge=1)
     active_slot_id: str | None = None
     autonomy_level: AutonomyLevel | None = None
@@ -955,6 +1016,7 @@ class ShowrunnerTurnRequest(BaseModel):
     prompt: str | None = None
     engine_id: str | None = None
     model: str | None = None
+    thread_id: str | None = None
     autonomy_level: AutonomyLevel | None = None
     active_page_number: int | None = Field(default=None, ge=1)
     active_slot_id: str | None = None
@@ -1015,3 +1077,25 @@ class EngineModelDownloadRequest(BaseModel):
     sha256: str | None = None
     set_as_default: bool = False
     async_download: bool = False
+
+
+class ChatThreadCreateRequest(BaseModel):
+    title: str = Field(default="New Thread", min_length=1, max_length=120)
+    switch: bool = True
+
+
+class ChatThreadPatchRequest(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    activate: bool | None = None
+
+
+class ChatClearRequest(BaseModel):
+    thread_id: str | None = None
+    turn_id: str | None = None
+    expire_pending_plans: bool = True
+
+
+class ChatDistillRequest(BaseModel):
+    engine_id: str | None = None
+    model: str | None = None
+    append: bool = True
