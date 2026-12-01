@@ -4,34 +4,25 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
-import math
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, status
-from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import ValidationError
 
 from panelpress import __version__
 from panelpress.adapters.registry import EngineRegistry
 from panelpress.api import engines, health, projects
 from panelpress.config import ConfigManager
+from panelpress.json_utils import sanitize_for_json, validation_error_detail
 from panelpress.project_store import ProjectStore, resolve_safe_repo_path
 from panelpress.sse import SSEBus
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-
-
-def _sanitize_for_json(val: Any) -> Any:
-    if isinstance(val, float) and not math.isfinite(val):
-        return str(val)
-    if isinstance(val, dict):
-        return {k: _sanitize_for_json(v) for k, v in val.items()}
-    if isinstance(val, (list, tuple)):
-        return [_sanitize_for_json(v) for v in val]
-    return val
+_sanitize_for_json = sanitize_for_json
 
 
 def create_app(
@@ -61,17 +52,14 @@ def create_app(
     app.state.engine_registry = engine_registry
 
     @app.exception_handler(RequestValidationError)
+    @app.exception_handler(ValidationError)
     async def validation_exception_handler(
-        request: Request, exc: RequestValidationError
+        request: Request, exc: RequestValidationError | ValidationError
     ) -> JSONResponse:
         del request
-        encoded = jsonable_encoder(
-            exc.errors(),
-            custom_encoder={float: lambda v: v if math.isfinite(v) else str(v)},
-        )
         return JSONResponse(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            content={"detail": _sanitize_for_json(encoded)},
+            content={"detail": validation_error_detail(exc)},
         )
 
     app.include_router(health.router)

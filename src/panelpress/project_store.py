@@ -615,6 +615,7 @@ class ProjectStore:
             project = self._load_unlocked(clean_slug)
             self._apply_template_switch_unlocked(project, page_number, new_tpl)
             saved = self._save_unlocked(project)
+            self._cleanup_orphaned_page_composites(self.project_dir(clean_slug), saved)
             return saved.pages[page_number - 1], saved
 
     def patch_page(
@@ -688,6 +689,7 @@ class ProjectStore:
             target_idx = next(i for i, p in enumerate(working.pages) if p is target_page)
             validated = ProjectState.model_validate(working.model_dump(mode="python"))
             saved = self._save_unlocked(validated)
+            self._cleanup_orphaned_page_composites(self.project_dir(clean_slug), saved)
             return saved.pages[target_idx], saved
 
     def resolve_slot(

@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
-from fastapi.encoders import jsonable_encoder
 from PIL import UnidentifiedImageError
 from pydantic import BaseModel, ValidationError
 
@@ -20,6 +19,7 @@ from panelpress.compositor.export import (
     extract_512_audit_crop,
 )
 from panelpress.compositor.koma import render_koma_page
+from panelpress.json_utils import validation_error_detail
 from panelpress.models import (
     CoverMeta,
     CropRequest,
@@ -167,7 +167,7 @@ def composite_page(
         except ValidationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=jsonable_encoder(exc.errors()),
+                detail=validation_error_detail(exc),
             ) from exc
 
         if n < 1 or n > len(project.pages):
@@ -193,7 +193,7 @@ def composite_page(
         except ValidationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=jsonable_encoder(exc.errors()),
+                detail=validation_error_detail(exc),
             ) from exc
         except SlotNotFoundError as exc:
             raise HTTPException(
@@ -289,7 +289,7 @@ def recrop_slot_audit(
         except ValidationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=jsonable_encoder(exc.errors()),
+                detail=validation_error_detail(exc),
             ) from exc
 
         target_render = None
@@ -400,7 +400,7 @@ def export_pdf(
         except ValidationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=jsonable_encoder(exc.errors()),
+                detail=validation_error_detail(exc),
             ) from exc
 
         if body is not None and body.page_numbers is not None:
@@ -510,7 +510,7 @@ def export_continuity(
         except ValidationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=jsonable_encoder(exc.errors()),
+                detail=validation_error_detail(exc),
             ) from exc
 
         pdir = store.project_dir(clean_slug)

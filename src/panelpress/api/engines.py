@@ -5,11 +5,11 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request, status
-from fastapi.encoders import jsonable_encoder
 from pydantic import ValidationError
 
 from panelpress.approval_gate import AgentBoundaryError
 from panelpress.config import ConfigWriteError, slugify_engine_id
+from panelpress.json_utils import validation_error_detail
 from panelpress.models import (
     ApprovalRequest,
     EngineConfig,
@@ -57,7 +57,7 @@ def create_engine(request: Request, body: EngineCreateRequest) -> dict[str, Any]
     except ValidationError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=jsonable_encoder(exc.errors()),
+            detail=validation_error_detail(exc),
         ) from exc
     except ConfigWriteError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
@@ -82,7 +82,7 @@ def patch_engine(
     except ValidationError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=jsonable_encoder(exc.errors()),
+            detail=validation_error_detail(exc),
         ) from exc
     except ValueError as exc:
         raise HTTPException(

@@ -728,3 +728,118 @@ def test_t5_b5canvas_sse_mask_guard_and_repo_gitignore() -> None:
     assert "*.tsbuildinfo" in gitignore
     assert "config/" in gitignore
     assert not (REPO_ROOT / "frontend" / "tsconfig.tsbuildinfo").exists()
+
+
+# ---------------------------------------------------------------------------
+# 13. Nested NaN/Infinity in slots/cover_meta/engines -> HTTP 422 JSON (never 500)
+# ---------------------------------------------------------------------------
+
+
+def test_t5_nested_nan_and_infinity_in_slots_cover_meta_engines_return_422(
+    tmp_path: Path,
+) -> None:
+    client, _, _, _ = _make_client(tmp_path)
+    assert (
+        client.post("/api/projects", json={"slug": "nan-nested", "title": "NaN Nested"}).status_code
+        == 201
+    )
+
+    payloads = [
+        b'{"slots": {"s1": {"crop_center": [NaN, 0.5]}}}',
+        b'{"slots": {"s1": {"crop_center": [Infinity, 0.5]}}}',
+        b'{"slots": {"s1": {"balloons": [{"speaker": "A", "text": "hi", "coords": [-Infinity, 0.1, 0.5, 0.5]}]}}}',
+        b'{"cover_meta": {"accent_color": NaN}}',
+    ]
+    for raw_body in payloads:
+        comp_resp = client.post(
+            "/api/projects/nan-nested/pages/1/composite",
+            content=raw_body,
+            headers={"Content-Type": "application/json"},
+        )
+        assert comp_resp.status_code == 422
+        assert isinstance(comp_resp.json()["detail"], list)
+
+        patch_resp = client.patch(
+            "/api/projects/nan-nested/pages/1",
+            content=raw_body,
+            headers={"Content-Type": "application/json"},
+        )
+        assert patch_resp.status_code == 422
+        assert isinstance(patch_resp.json()["detail"], list)
+
+    # Also verify manual ValidationError handlers in engines.py sanitize non-finite floats
+    eng_create_bad = client.post(
+        "/api/engines",
+        content=b'{"id": "olnan", "name": "Bad Ollama", "role": "writer", "adapter": "ollama", "extra": {"x": NaN}}',
+        headers={"Content-Type": "application/json"},
+    )
+    assert eng_create_bad.status_code == 422
+    assert isinstance(eng_create_bad.json()["detail"], list)
+
+    eng_create_ok = client.post(
+        "/api/engines",
+        json={
+            "id": "olnan",
+            "name": "Ollama NaN",
+            "role": "writer",
+            "adapter": "ollama",
+            "endpoint": "http://127.0.0.1:11434",
+        },
+    )
+    assert eng_create_ok.status_code == 201
+
+    eng_patch_bad = client.patch(
+        "/api/engines/olnan",
+        content=b'{"adapter": "draw_things_grpc", "extra": {"x": Infinity}}',
+        headers={"Content-Type": "application/json"},
+    )
+    assert eng_patch_bad.status_code == 422
+    assert isinstance(eng_patch_bad.json()["detail"], list)
+
+
+# ---------------------------------------------------------------------------
+# 14. PATCH /pages/{n} reorder and template switch unlink orphaned page_*.png
+# ---------------------------------------------------------------------------
+
+
+def test_t5_patch_page_reorder_and_template_switch_unlink_orphaned_composites(
+    tmp_path: Path,
+) -> None:
+    client, _, _, proj_dir = _make_client(tmp_path)
+    assert (
+        client.post(
+            "/api/projects",
+            json={"slug": "patch-orphan", "title": "Patch Orphan", "page_count": 2},
+        ).status_code
+        == 201
+    )
+
+    pages_dir = proj_dir / "patch-orphan" / "pages"
+    assert client.post("/api/projects/patch-orphan/pages/1/composite", json={}).status_code == 200
+    assert client.post("/api/projects/patch-orphan/pages/2/composite", json={}).status_code == 200
+    assert (pages_dir / "page_001.png").is_file()
+    assert (pages_dir / "page_002.png").is_file()
+
+    # Reorder via PATCH /pages/1 -> both pages shift and orphaned PNGs must be unlinked
+    reord = client.patch("/api/projects/patch-orphan/pages/1", json={"new_order": [2, 1]})
+    assert reord.status_code == 200
+    assert [p["composite_path"] for p in reord.json()["project"]["pages"]] == [None, None]
+    assert not (pages_dir / "page_001.png").exists()
+    assert not (pages_dir / "page_002.png").exists()
+
+    # Re-composite both pages, then switch template on page 1 -> only page_001.png unlinked
+    assert client.post("/api/projects/patch-orphan/pages/1/composite", json={}).status_code == 200
+    assert client.post("/api/projects/patch-orphan/pages/2/composite", json={}).status_code == 200
+    assert (pages_dir / "page_001.png").is_file()
+    assert (pages_dir / "page_002.png").is_file()
+
+    switched = client.patch(
+        "/api/projects/patch-orphan/pages/1",
+        json={"template_id": "turning_point_4panel"},
+    )
+    assert switched.status_code == 200
+    pages_after = switched.json()["project"]["pages"]
+    assert pages_after[0]["composite_path"] is None
+    assert pages_after[1]["composite_path"] == "pages/page_002.png"
+    assert not (pages_dir / "page_001.png").exists()
+    assert (pages_dir / "page_002.png").is_file()

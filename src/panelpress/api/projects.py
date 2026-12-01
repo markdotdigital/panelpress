@@ -8,9 +8,10 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request, status
-from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import ValidationError
+
+from panelpress.json_utils import validation_error_detail
 
 from panelpress.models import (
     ActionPlan,
@@ -89,7 +90,7 @@ def patch_project(
     except ValidationError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=jsonable_encoder(exc.errors()),
+            detail=validation_error_detail(exc),
         ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -153,7 +154,7 @@ def patch_page(
     except ValidationError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=jsonable_encoder(exc.errors()),
+            detail=validation_error_detail(exc),
         ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
