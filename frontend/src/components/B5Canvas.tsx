@@ -25,6 +25,7 @@ import type {
   Slot,
 } from "../types/api";
 import { isQaPassed } from "../types/api";
+import { getSlotRenderProgress } from "../hooks/useProjectStream";
 import { projectFileUrl } from "../api/client";
 import {
   B5_HEIGHT,
@@ -1241,7 +1242,7 @@ export function B5Canvas({
               const slot = page.slots[meta.slot_id];
               const isSelected = meta.slot_id === resolvedSlotId;
               const isLocked = Boolean(slot?.locked || slot?.approval_state === "approved");
-              const prog = renderProgress[meta.slot_id];
+              const prog = getSlotRenderProgress(renderProgress, page.page_number, meta.slot_id);
               const [x0, y0, x1] = meta.bbox;
               const activeRender = slot
                 ? slot.renders.find((r) => r.render_id === slot.active_render_id) ??

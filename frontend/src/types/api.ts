@@ -602,6 +602,8 @@ export interface ShowrunnerStreamState {
 export interface RenderProgressState {
   job_id: string;
   slot_id: string;
+  panel_id?: string | null;
+  page_number?: number | null;
   step: number;
   total_steps: number;
   stage: string;

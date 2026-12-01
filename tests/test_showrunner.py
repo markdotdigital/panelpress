@@ -1878,5 +1878,224 @@ def test_showrunner_turn_echoes_turn_id_in_sse_events(tmp_path: Path) -> None:
         assert "turn_id" not in ev.data
 
 
+def test_showrunner_system_prompt_injects_story_context_and_rules(tmp_path: Path) -> None:
+    """Slice 1: _build_system_prompt includes synopsis, cast specs, page beats, and comic rules."""
+    from panelpress.models import Balloon, Caption, CastMember
+    from panelpress.showrunner import _build_system_prompt
+
+    client = _make_client(tmp_path)
+    _setup_writer_and_project(client, "story-ctx", [])
+    store = client.app.state.project_store
+    proj = store.get_project("story-ctx")
+    proj.synopsis = "Little Red journeys through the pines to outwit the Wolf."
+    proj.cast["little_red"] = CastMember(
+        id="little_red",
+        name="Little Red",
+        canonical_hair_lock="chestnut twin braids",
+        default_wardrobe="crimson hooded cloak",
+        accessories="wicker basket",
+    )
+    s1 = proj.pages[0].slots["s1"]
+    s1.chunks[0] = "Little Red stepping onto the pine path"
+    s1.balloons.append(Balloon(text="See you soon, Mom!"))
+    s1.captions.append(Caption(text="Late autumn afternoon."))
+    prompt = _build_system_prompt(proj, autonomy=3, active_page=1, active_slot="s1")
+
+    assert "Little Red journeys through the pines to outwit the Wolf." in prompt
+    assert "little_red (Little Red): hair=chestnut twin braids; wardrobe=crimson hooded cloak; acc=wicker basket" in prompt
+    assert f'P1 [{proj.pages[0].template_id}] "PAGE 1"' in prompt
+    assert '"See you soon, Mom!"' in prompt
+    assert "[Late autumn afternoon.]" in prompt
+    assert "1. Story-First:" in prompt
+    assert "2. Always letter comic pages:" in prompt
+    assert "NEVER put 'no humans' in a character panel's negative_prompt" in prompt
+
+
+def test_cast_apply_non_destructive_and_slot_patch_normalization(tmp_path: Path) -> None:
+    """Slice 1: cast apply merges cleanly on two-shots; shot_scale normalizes & strips stray 'no humans'."""
+    client = _make_client(tmp_path)
+    writer = _setup_writer_and_project(client, "cast-merge", [])
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "tc1",
+                    "type": "function",
+                    "function": {
+                        "name": "manage_character_profile",
+                        "arguments": json.dumps(
+                            {
+                                "action": "upsert",
+                                "profile_id": "little_red",
+                                "name": "Little Red",
+                                "canonical_hair_lock": "chestnut twin braids",
+                                "default_wardrobe": "crimson hooded cloak",
+                                "accessories": "wicker basket",
+                            }
+                        ),
+                    },
+                },
+                {
+                    "id": "tc2",
+                    "type": "function",
+                    "function": {
+                        "name": "manage_character_profile",
+                        "arguments": json.dumps(
+                            {
+                                "action": "upsert",
+                                "profile_id": "big_bad_wolf",
+                                "name": "Big Bad Wolf",
+                                "canonical_hair_lock": "silver-gray timber wolf fur",
+                                "default_wardrobe": "sleek fur coat",
+                                "accessories": "amber eyes, notched left ear",
+                            }
+                        ),
+                    },
+                },
+                {
+                    "id": "tc3",
+                    "type": "function",
+                    "function": {
+                        "name": "write_page_panels",
+                        "arguments": json.dumps(
+                            {
+                                "page_number": 1,
+                                "panels": {
+                                    "s1": {
+                                        "panel_type": "character",
+                                        "shot_scale": "medium shot",
+                                        "chunks": [
+                                            "facing off in the clearing",
+                                            "forest mud on hem",
+                                            "wolf blocking the trail",
+                                            "golden pine trees",
+                                        ],
+                                        "negative_prompt": "blurry, no humans, extra fingers",
+                                    },
+                                    "s2": {
+                                        "panel_type": "environment",
+                                        "shot_scale": "wide-shot",
+                                        "chunks": ["deep misty pine trail", "", "", ""],
+                                        "negative_prompt": "blurry",
+                                    },
+                                },
+                            }
+                        ),
+                    },
+                },
+                {
+                    "id": "tc4",
+                    "type": "function",
+                    "function": {
+                        "name": "manage_character_profile",
+                        "arguments": json.dumps(
+                            {
+                                "action": "apply",
+                                "profile_id": "little_red",
+                                "target_pages": [1],
+                                "target_slots": ["s1"],
+                            }
+                        ),
+                    },
+                },
+                {
+                    "id": "tc5",
+                    "type": "function",
+                    "function": {
+                        "name": "manage_character_profile",
+                        "arguments": json.dumps(
+                            {
+                                "action": "apply",
+                                "profile_id": "big_bad_wolf",
+                                "target_pages": [1],
+                                "target_slots": ["s1"],
+                            }
+                        ),
+                    },
+                },
+            ]
+        },
+        {"content": "Merged both cast members cleanly."},
+    ]
+    res = client.post("/api/projects/cast-merge/showrunner/turn", json={"prompt": "Stage two-shot", "autonomy_level": 5})
+    assert res.status_code == 200, res.text
+    p1 = res.json()["project"]["pages"][0]
+    s1 = p1["slots"]["s1"]
+    s2 = p1["slots"]["s2"]
+    assert s1["shot_scale"] == "medium_shot"
+    assert s1["character_profile_ids"] == ["little_red", "big_bad_wolf"]
+    assert "facing off in the clearing" in s1["chunks"][0]
+    assert "Little Red" in s1["chunks"][0]
+    assert "Big Bad Wolf" in s1["chunks"][0]
+    assert "wolf blocking the trail" in s1["chunks"][2]
+    assert "no human" not in s1["negative_prompt"].lower()
+    assert s2["shot_scale"] == "wide_shot"
+    assert "no humans" in s2["chunks"][0].lower()
+
+    # Opt-in replace_chunks=True replaces chunks 1-3 cleanly
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "tc6",
+                    "type": "function",
+                    "function": {
+                        "name": "manage_character_profile",
+                        "arguments": json.dumps(
+                            {
+                                "action": "apply",
+                                "profile_id": "little_red",
+                                "target_pages": [1],
+                                "target_slots": ["s1"],
+                                "replace_chunks": True,
+                            }
+                        ),
+                    },
+                }
+            ]
+        },
+        {"content": "Replaced s1 chunks."},
+    ]
+    res2 = client.post("/api/projects/cast-merge/showrunner/turn", json={"prompt": "Replace", "autonomy_level": 5})
+    assert res2.status_code == 200, res2.text
+    s1_after = res2.json()["project"]["pages"][0]["slots"]["s1"]
+    assert s1_after["character_profile_ids"] == ["little_red"]
+    assert "Big Bad Wolf" not in s1_after["chunks"][0]
+
+
+def test_showrunner_render_batch_auto_composites_completed_page(tmp_path: Path) -> None:
+    """Slice 1: When all slots of a page finish rendering via Showrunner, page_001.png auto-composites."""
+    client = _make_client(tmp_path)
+    writer = _setup_writer_and_project(client, "auto-comp", [])
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": f"tc_{idx}",
+                    "type": "function",
+                    "function": {
+                        "name": "render_and_composite",
+                        "arguments": json.dumps(
+                            {"action": "render_slot", "page_number": 1, "slot_id": f"s{idx}"}
+                        ),
+                    },
+                }
+                for idx in range(1, 5)
+            ]
+        },
+        {"content": "Rendered all 4 slots."},
+    ]
+    res = client.post(
+        "/api/projects/auto-comp/showrunner/turn",
+        json={"prompt": "Render page 1", "autonomy_level": 5},
+    )
+    assert res.status_code == 200, res.text
+    p1 = res.json()["project"]["pages"][0]
+    assert p1["composite_path"] == "pages/page_001.png"
+    comp_file = client.app.state.project_store.project_dir("auto-comp") / "pages" / "page_001.png"
+    assert comp_file.is_file()
+
+
+
 
 

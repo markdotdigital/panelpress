@@ -914,8 +914,7 @@ class RenderService:
             payload.setdefault("job_id", job_id)
             payload.setdefault("slot_id", slot.slot_id)
             payload.setdefault("panel_id", slot.panel_id)
-            if event_type == "render.signpost":
-                payload.setdefault("page_number", page.page_number)
+            payload.setdefault("page_number", page.page_number)
             self.sse_bus.publish(slug, event_type, payload)
 
         eng_lock = self._get_engine_lock(engine)
@@ -1187,8 +1186,7 @@ class RenderService:
             payload.setdefault("job_id", job_id)
             payload.setdefault("slot_id", slot.slot_id)
             payload.setdefault("panel_id", slot.panel_id)
-            if event_type == "render.signpost":
-                payload.setdefault("page_number", page.page_number)
+            payload.setdefault("page_number", page.page_number)
             self.sse_bus.publish(clean_slug, event_type, payload)
 
         eng_lock = self._get_engine_lock(engine)

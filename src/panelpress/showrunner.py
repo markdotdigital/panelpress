@@ -139,6 +139,7 @@ _CHAR_SUBJECT_RE = re.compile(
     r"\b(?:1girl|1boy|solo|2girls|2boys|multiple\s+girls|multiple\s+boys)\b",
     re.IGNORECASE,
 )
+_NO_HUMANS_NEG_RE = re.compile(r"\bno\s+humans?\b", re.IGNORECASE)
 
 _TOOL_CALL_TAG_RE = re.compile(
     r"<tool_call>\s*([\s\S]*?)\s*</tool_call>",
@@ -221,6 +222,14 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                     "lora_strength": {"type": "number"},
                     "target_pages": {"type": "array", "items": {"type": "integer"}},
                     "target_slots": {"type": "array", "items": {"type": "string"}},
+                    "replace_chunks": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "If false (default), merge canonical cast traits into existing "
+                            "panel chunks and preserve other characters/action; if true, overwrite chunks 1-3."
+                        ),
+                    },
                 },
                 "required": ["action"],
             },
@@ -305,7 +314,18 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                     "template_id": {"type": "string"},
                     "scene_header": {"type": "string"},
                     "cover_meta": {"type": "object"},
-                    "panels": {"type": "object"},
+                    "panels": {
+                        "type": "object",
+                        "description": (
+                            "Map of slot_id (e.g. s1..s4) to patch object with: panel_type "
+                            "('character'|'environment'), shot_scale ('wide_shot'|'medium_shot'|"
+                            "'medium_close_up'|'close_up'|'extreme_close_up'), chunks (4 strings: "
+                            "identity/subject, wardrobe, action/accessories, environment/lighting), "
+                            "character_profile_ids, negative_prompt (never 'no humans' on character "
+                            "panels), balloons ([{speaker, text, position}]), captions ([{text, position}]), "
+                            "sfx ([{text, position}])."
+                        ),
+                    },
                 },
                 "required": ["page_number", "panels"],
             },
@@ -961,6 +981,24 @@ def _sanitize_environment_slot(slot_data: dict[str, Any]) -> None:
     slot_data["chunks"] = chunks[:4]
 
 
+def _strip_no_humans_from_negative(negative_prompt: str) -> str:
+    """Remove stray 'no humans' tokens from character-panel negative prompts."""
+    cleaned = _NO_HUMANS_NEG_RE.sub("", str(negative_prompt or ""))
+    return _dedupe_prompt_phrases(cleaned)
+
+
+def _merge_cast_chunk(existing: str, canonical: str, *, replace: bool) -> str:
+    """Merge canonical cast traits into a panel chunk without clobbering scene action."""
+    canon_clean = _dedupe_prompt_phrases(canonical)
+    if replace or not str(existing or "").strip():
+        return canon_clean
+    if not canon_clean:
+        return _dedupe_prompt_phrases(existing)
+    if canon_clean.lower() in existing.lower():
+        return _dedupe_prompt_phrases(existing)
+    return _dedupe_prompt_phrases(f"{existing}, {canon_clean}")
+
+
 def _apply_slot_patch_to_slot(slot: Slot, patch: dict[str, Any]) -> tuple[Slot, dict[str, Any]]:
     if patch.get("model") is not None and _is_video_model(str(patch["model"])):
         raise ValueError(f"Video model {patch['model']!r} is rejected for still panel rendering")
@@ -973,8 +1011,14 @@ def _apply_slot_patch_to_slot(slot: Slot, patch: dict[str, Any]) -> tuple[Slot, 
         changed["panel_type"] = cur["panel_type"]
 
     if "shot_scale" in patch and patch["shot_scale"] is not None:
-        cur["shot_scale"] = patch["shot_scale"]
-        changed["shot_scale"] = patch["shot_scale"]
+        raw_scale = patch["shot_scale"]
+        norm_scale = (
+            raw_scale.strip().lower().replace("-", "_").replace(" ", "_")
+            if isinstance(raw_scale, str)
+            else raw_scale
+        )
+        cur["shot_scale"] = norm_scale
+        changed["shot_scale"] = norm_scale
 
     # Chunks: support full `chunks` / `positive_chunks` OR partial `chunk1..chunk4`
     chunks = list(cur.get("chunks") or ["", "", "", ""])
@@ -1085,6 +1129,10 @@ def _apply_slot_patch_to_slot(slot: Slot, patch: dict[str, Any]) -> tuple[Slot, 
 
     if cur.get("panel_type") == "environment":
         _sanitize_environment_slot(cur)
+    elif cur.get("negative_prompt"):
+        cur["negative_prompt"] = _strip_no_humans_from_negative(str(cur["negative_prompt"]))
+        if "negative_prompt" in changed:
+            changed["negative_prompt"] = cur["negative_prompt"]
 
     validated = Slot.model_validate(cur)
     return validated, changed
@@ -1399,6 +1447,7 @@ def _apply_state_mutation_in_place(
             if pid not in project.cast:
                 raise ValueError(f"Character profile {pid!r} not found")
             member = project.cast[pid]
+            replace_chunks = bool(args.get("replace_chunks", False))
             raw_target_pages = args.get("target_pages")
             if raw_target_pages is not None and not isinstance(raw_target_pages, (list, tuple, set)):
                 raise ValueError("target_pages must be a list of integers")
@@ -1424,15 +1473,36 @@ def _apply_state_mutation_in_place(
                         continue
                     if slot.panel_type == "environment":
                         continue
+                    existing_ids = list(slot.character_profile_ids or [])
+                    merged_ids = (
+                        [pid]
+                        if replace_chunks
+                        else existing_ids + ([pid] if pid not in existing_ids else [])
+                    )
                     patch_data: dict[str, Any] = {
-                        "character_profile_ids": [pid],
+                        "character_profile_ids": merged_ids,
                     }
+                    existing_chunks = list(slot.chunks or ["", "", "", ""])
+                    while len(existing_chunks) < 4:
+                        existing_chunks.append("")
                     if member.canonical_hair_lock:
-                        patch_data["chunk1_identity"] = f"{member.name}, {member.canonical_hair_lock}"
+                        patch_data["chunk1_identity"] = _merge_cast_chunk(
+                            existing_chunks[0],
+                            f"{member.name}, {member.canonical_hair_lock}",
+                            replace=replace_chunks,
+                        )
                     if member.default_wardrobe:
-                        patch_data["chunk2_wardrobe"] = member.default_wardrobe
+                        patch_data["chunk2_wardrobe"] = _merge_cast_chunk(
+                            existing_chunks[1],
+                            member.default_wardrobe,
+                            replace=replace_chunks,
+                        )
                     if member.accessories:
-                        patch_data["chunk3_accessories"] = member.accessories
+                        patch_data["chunk3_accessories"] = _merge_cast_chunk(
+                            existing_chunks[2],
+                            member.accessories,
+                            replace=replace_chunks,
+                        )
                     if member.lora_name:
                         patch_data["lora_name"] = member.lora_name
                         patch_data["lora_strength"] = member.lora_strength
@@ -4196,6 +4266,75 @@ def _rollback_scoped_changes(
         project_store.save_project(restored)
 
 
+def _maybe_auto_composite_rendered_pages(
+    slug: str,
+    actions: list[PlannedAction],
+    *,
+    project_store: ProjectStore,
+    sse_bus: SSEBus,
+) -> None:
+    """Auto-composite pages whose slots just finished rendering in this plan."""
+    rendered_pages: set[int] = set()
+    explicit_comp_pages: set[int] = set()
+    render_all_pages = False
+    export_all_pages = False
+
+    for act in actions:
+        if act.tool_name != "render_and_composite":
+            continue
+        args = act.tool_args or {}
+        sub = str(args.get("action") or "").strip().lower()
+        if sub == "render_slot":
+            if bool(args.get("all_pages")):
+                render_all_pages = True
+            else:
+                raw_pnum = args.get("page_number") if args.get("page_number") is not None else act.target_page
+                if raw_pnum is not None:
+                    rendered_pages.add(_coerce_page_number(raw_pnum))
+        elif sub == "composite_page":
+            raw_pnum = args.get("page_number") if args.get("page_number") is not None else act.target_page
+            if raw_pnum is not None:
+                explicit_comp_pages.add(_coerce_page_number(raw_pnum))
+        elif sub == "export_pdf":
+            export_all_pages = True
+
+    if export_all_pages or (not rendered_pages and not render_all_pages):
+        return
+
+    with project_store.get_lock(slug):
+        proj = project_store.get_project(slug)
+        pdir = project_store.project_dir(slug)
+        if render_all_pages:
+            rendered_pages.update(p.page_number for p in proj.pages)
+        candidate_pages: list[int] = []
+        for pnum in sorted(rendered_pages - explicit_comp_pages):
+            if pnum < 1 or pnum > len(proj.pages):
+                continue
+            page = proj.pages[pnum - 1]
+            if not page.slots:
+                continue
+            all_rendered_on_disk = True
+            for slot in page.slots.values():
+                if not slot.active_render_id:
+                    all_rendered_on_disk = False
+                    break
+                active_ren = next(
+                    (r for r in slot.renders if r.render_id == slot.active_render_id),
+                    None,
+                )
+                if active_ren is None or not active_ren.image_path:
+                    all_rendered_on_disk = False
+                    break
+                if not (pdir / active_ren.image_path).is_file():
+                    all_rendered_on_disk = False
+                    break
+            if all_rendered_on_disk:
+                candidate_pages.append(pnum)
+
+    for pnum in candidate_pages:
+        _composite_single_page(slug, pnum, project_store=project_store, sse_bus=sse_bus)
+
+
 def _apply_selected_actions_transactionally(
     slug: str,
     actions: list[PlannedAction],
@@ -4254,6 +4393,12 @@ def _apply_selected_actions_transactionally(
                 render_service=render_service,
             )
             results.append(res)
+        _maybe_auto_composite_rendered_pages(
+            slug,
+            actions,
+            project_store=project_store,
+            sse_bus=sse_bus,
+        )
         return results
     except Exception:
         _rollback_scoped_changes(
@@ -4461,16 +4606,77 @@ def reject_plan(
 # ---------------------------------------------------------------------------
 
 
+def _build_story_context_block(project: ProjectState) -> str:
+    """Format compact synopsis, cast bible, and page/slot summary for Showrunner turns."""
+    synopsis = (project.synopsis or "").strip()
+    if synopsis:
+        lines: list[str] = [f"Synopsis: {synopsis}"]
+    else:
+        lines = [
+            "Synopsis: (empty — establish an issue synopsis and multi-page beat sheet via "
+            "update_project_metadata + plan_issue_pages before rendering a new comic)"
+        ]
+
+    if project.cast:
+        lines.append("Cast Bible:")
+        for cid, m in project.cast.items():
+            lora_part = f"; lora={m.lora_name}" if m.lora_name else ""
+            lines.append(
+                f"- {cid} ({m.name}): hair={m.canonical_hair_lock or '-'}; "
+                f"wardrobe={m.default_wardrobe or '-'}; acc={m.accessories or '-'}{lora_part}"
+            )
+    else:
+        lines.append("Cast Bible: none")
+
+    if project.pages:
+        lines.append("Storyboard Summary:")
+        for p in project.pages[:12]:
+            rendered_count = sum(1 for s in p.slots.values() if s.active_render_id)
+            comp_flag = "yes" if p.composite_path else "no"
+            lines.append(
+                f'P{p.page_number} [{p.template_id}] "{p.scene_header}" '
+                f"({rendered_count}/{len(p.slots)} rendered, composited={comp_flag})"
+            )
+            for sid, slot in p.slots.items():
+                chunk_preview = next((str(c).strip() for c in slot.chunks if str(c).strip()), "-")
+                letter_parts = [f'"{b.text.strip()}"' for b in slot.balloons if b.text.strip()]
+                letter_parts.extend(
+                    f'[{c.text.strip()}]' for c in slot.captions if c.text.strip()
+                )
+                letter_str = "; ".join(letter_parts) if letter_parts else "none"
+                slot_body = f"{chunk_preview} | lettering: {letter_str}"
+                if len(slot_body) > 130:
+                    slot_body = slot_body[:127].rstrip() + "..."
+                lines.append(f"  {sid} ({slot.panel_type}, {slot.shot_scale}): {slot_body}")
+
+    return "\n".join(lines)
+
+
 def _build_system_prompt(project: ProjectState, autonomy: int, active_page: int | None, active_slot: str | None) -> str:
-    cast_names = ", ".join(f"{cid} ({m.name})" for cid, m in project.cast.items()) or "none"
     notes = (project.director_notes or "").strip()
     notes_block = f"\nDirector Notes (persistent creative rules):\n{notes}\n" if notes else ""
+    story_block = _build_story_context_block(project)
     return (
         "You are the PanelPress Comic Showrunner.\n"
         f"Project: {project.title!r} (slug={project.slug}, pages={len(project.pages)}, autonomy=L{autonomy}).\n"
-        f"Active focus: page={active_page or 1}, slot={active_slot or 'auto'}. Cast: {cast_names}."
+        f"Active focus: page={active_page or 1}, slot={active_slot or 'auto'}.\n"
+        f"{story_block}\n"
         f"{notes_block}\n"
-        "Use the provided studio tools to inspect state, edit 4-chunk prompts/metadata/cast/layout, "
+        "Directing & Workflow Rules:\n"
+        "1. Story-First: When starting a new story or blank project (empty synopsis and no rendered pages) "
+        "and the user has not explicitly demanded immediate rendering, first establish and save the multi-page "
+        "story arc via update_project_metadata(synopsis=...), plan_issue_pages, and manage_character_profile(action='upsert') "
+        "before running image renders.\n"
+        "2. Always letter comic pages: Whenever writing story panels with write_page_panels, include natural comic "
+        "lettering (balloons, captions, and/or sfx) unless the user explicitly asks for a silent/wordless sequence.\n"
+        "3. Coherent visual storytelling & two-shots: Advance beats smoothly across pages and panels "
+        "(establishing -> medium -> two-shot -> reaction close-up). When two characters share a panel, describe BOTH in "
+        "chunks and include both IDs in character_profile_ids.\n"
+        "4. Character vs Environment negatives: ONLY panel_type='environment' panels may include 'no humans'. "
+        "NEVER put 'no humans' in a character panel's negative_prompt.\n"
+        "5. Zero hallucinated QA or tool output: Never claim QA verdicts, tool calls, or render results unless you "
+        "actually invoked the tool in this turn and observed its output.\n"
+        "6. Studio invariants: Use the provided studio tools to inspect state, edit 4-chunk prompts/metadata/cast/layout, "
         "browse/load/unload/download models, and stage renders or QA checks. Never repeat identical read-only calls consecutively. "
         "Environment panels must not use character LoRAs and must include 'no humans'. "
         "Reject video checkpoints for still comic panels."

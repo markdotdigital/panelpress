@@ -8,6 +8,49 @@ import type {
   ShowrunnerToolCallEvent,
 } from "../types/api";
 
+function parseEventPageNumber(data: Record<string, unknown>): number | null {
+  const raw = data.page_number;
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return Math.trunc(raw);
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.trunc(parsed);
+    }
+  }
+  const panelId = typeof data.panel_id === "string" ? data.panel_id.trim() : "";
+  const match = /^p(\d+)_/i.exec(panelId);
+  if (match) {
+    const fromPanel = Number(match[1]);
+    if (Number.isFinite(fromPanel) && fromPanel > 0) {
+      return Math.trunc(fromPanel);
+    }
+  }
+  return null;
+}
+
+export function renderProgressKey(slotId: string, pageNumber?: number | null): string {
+  if (typeof pageNumber === "number" && Number.isFinite(pageNumber) && pageNumber > 0) {
+    return `p${Math.trunc(pageNumber)}:${slotId}`;
+  }
+  return slotId;
+}
+
+export function getSlotRenderProgress(
+  map: Record<string, RenderProgressState>,
+  pageNumber: number,
+  slotId: string
+): RenderProgressState | undefined {
+  const scoped = map[renderProgressKey(slotId, pageNumber)];
+  if (scoped) return scoped;
+  const legacy = map[slotId];
+  if (legacy && (legacy.page_number == null || legacy.page_number === pageNumber)) {
+    return legacy;
+  }
+  return undefined;
+}
+
 export function reduceModelDownloadEvent(
   prev: Record<string, EngineModelDownloadEvent>,
   data: Record<string, unknown>
@@ -279,15 +322,23 @@ export function useProjectStream(
         if (!data) return;
         const slotId = String(data.slot_id ?? "");
         if (!slotId) return;
+        const pageNum = parseEventPageNumber(data);
+        const key = renderProgressKey(slotId, pageNum);
+        const panelId =
+          typeof data.panel_id === "string" && data.panel_id.trim()
+            ? data.panel_id.trim()
+            : null;
         setRenderProgress((prev) => ({
           ...prev,
-          [slotId]: {
+          [key]: {
             job_id: String(data.job_id ?? ""),
             slot_id: slotId,
+            panel_id: panelId ?? prev[key]?.panel_id ?? null,
+            page_number: pageNum ?? prev[key]?.page_number ?? null,
             step: Number(data.step ?? 0),
             total_steps: Number(data.total_steps ?? 1),
             stage: String(data.stage ?? "rendering"),
-            preview_b64_jpeg: prev[slotId]?.preview_b64_jpeg,
+            preview_b64_jpeg: prev[key]?.preview_b64_jpeg,
           },
         }));
       });
@@ -298,14 +349,22 @@ export function useProjectStream(
         const slotId = String(data.slot_id ?? "");
         const b64 = typeof data.preview_b64_jpeg === "string" ? data.preview_b64_jpeg : undefined;
         if (!slotId || !b64) return;
+        const pageNum = parseEventPageNumber(data);
+        const key = renderProgressKey(slotId, pageNum);
+        const panelId =
+          typeof data.panel_id === "string" && data.panel_id.trim()
+            ? data.panel_id.trim()
+            : null;
         setRenderProgress((prev) => ({
           ...prev,
-          [slotId]: {
-            job_id: String(data.job_id ?? prev[slotId]?.job_id ?? ""),
+          [key]: {
+            job_id: String(data.job_id ?? prev[key]?.job_id ?? ""),
             slot_id: slotId,
-            step: prev[slotId]?.step ?? 0,
-            total_steps: prev[slotId]?.total_steps ?? 1,
-            stage: prev[slotId]?.stage ?? "preview",
+            panel_id: panelId ?? prev[key]?.panel_id ?? null,
+            page_number: pageNum ?? prev[key]?.page_number ?? null,
+            step: prev[key]?.step ?? 0,
+            total_steps: prev[key]?.total_steps ?? 1,
+            stage: prev[key]?.stage ?? "preview",
             preview_b64_jpeg: b64,
           },
         }));
@@ -315,9 +374,11 @@ export function useProjectStream(
         const data = parseAndAccept(ev as MessageEvent);
         if (!data) return;
         const slotId = String(data.slot_id ?? "");
+        const pageNum = parseEventPageNumber(data);
         if (slotId) {
           setRenderProgress((prev) => {
             const next = { ...prev };
+            delete next[renderProgressKey(slotId, pageNum)];
             delete next[slotId];
             return next;
           });
@@ -333,9 +394,11 @@ export function useProjectStream(
         const data = parseAndAccept(ev as MessageEvent);
         if (!data) return;
         const slotId = String(data.slot_id ?? "");
+        const pageNum = parseEventPageNumber(data);
         if (slotId) {
           setRenderProgress((prev) => {
             const next = { ...prev };
+            delete next[renderProgressKey(slotId, pageNum)];
             delete next[slotId];
             return next;
           });

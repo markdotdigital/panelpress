@@ -2167,4 +2167,128 @@ describe("Slice 3 stateful regression tests", () => {
     });
     expect(harness.container.querySelector('[data-testid="showrunner-live-stream"]')).toBeNull();
   });
+
+  it("scopes SSE render progress badges by page_number so Page 2 renders do not paint onto Page 1", async () => {
+    harness = await setupDom();
+    const baseProject = makeProject();
+    const page1: Page = {
+      ...baseProject.pages[0],
+      page_number: 1,
+      slots: {
+        s1: makeSlot({ slot_id: "s1", panel_id: "p1_s1" }),
+      },
+    };
+    const page2: Page = {
+      ...baseProject.pages[0],
+      page_number: 2,
+      scene_header: "Scene 2",
+      slots: {
+        s1: makeSlot({ slot_id: "s1", panel_id: "p2_s1" }),
+      },
+    };
+    const project: ProjectState = {
+      ...baseProject,
+      pages: [page1, page2],
+    };
+
+    const jsonOk = (body: unknown) =>
+      new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/health?probe=false") {
+        return jsonOk({
+          ok: true,
+          version: "0.1.0",
+          schema_version: 1,
+          dot_status: "online",
+          engines: [],
+          koma_templates: { turning_point_4panel: TEMPLATE_META },
+          template_aliases: {},
+        });
+      }
+      if (url === "/api/projects") {
+        return jsonOk({
+          ok: true,
+          projects: [
+            {
+              slug: project.slug,
+              title: project.title,
+              subtitle: project.subtitle,
+              issue_badge: project.issue_badge,
+              page_count: 2,
+              autonomy_level: 3,
+              updated_at: project.updated_at,
+              created_at: project.created_at,
+            },
+          ],
+        });
+      }
+      if (url === "/api/projects/demo-comic") {
+        return jsonOk({ ok: true, project });
+      }
+      if (url === "/api/engines") {
+        return jsonOk({ ok: true, engines: makeEngines() });
+      }
+      return jsonOk({ ok: true });
+    });
+    globalThis.fetch = mockFetch as unknown as typeof fetch;
+
+    await act(async () => {
+      harness!.root.render(<App />);
+    });
+
+    expect(harness.eventSources.length).toBeGreaterThanOrEqual(1);
+    const es = harness.eventSources[harness.eventSources.length - 1];
+
+    // Emit Page 2 slot s1 progress while Page 1 is active
+    await act(async () => {
+      es.emit(
+        "render.signpost",
+        {
+          project_slug: "demo-comic",
+          job_id: "job_p2",
+          slot_id: "s1",
+          panel_id: "p2_s1",
+          page_number: 2,
+          step: 3,
+          total_steps: 8,
+          stage: "sampling_step_3",
+        },
+        "301"
+      );
+    });
+
+    // Must NOT appear on Page 1
+    expect(harness.container.textContent).not.toContain("3/8 sampling_step_3");
+
+    // Switch to Page 2 -> Page 2 S1 progress badge MUST be visible
+    const p2Btn = Array.from(harness.container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("P2")
+    );
+    expect(p2Btn).toBeTruthy();
+    await act(async () => {
+      p2Btn!.dispatchEvent(new MiniEvent("click", { bubbles: true }));
+    });
+    expect(harness.container.textContent).toContain("3/8 sampling_step_3");
+
+    // Completed event on Page 2 clears Page 2 progress badge
+    await act(async () => {
+      es.emit(
+        "render.completed",
+        {
+          project_slug: "demo-comic",
+          job_id: "job_p2",
+          slot_id: "s1",
+          panel_id: "p2_s1",
+          page_number: 2,
+        },
+        "302"
+      );
+    });
+    expect(harness.container.textContent).not.toContain("3/8 sampling_step_3");
+  });
 });

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Plus, ShieldAlert, X } from "lucide-react";
 import * as api from "./api/client";
 import { ApiError, isApprovalRequiredResponse, projectFileUrl } from "./api/client";
-import { useProjectStream } from "./hooks/useProjectStream";
+import { getSlotRenderProgress, useProjectStream } from "./hooks/useProjectStream";
 import type {
   ActionPlan,
   ActionPlanApproveRequest,
@@ -988,7 +988,11 @@ export function App() {
               slotRole={activeSlotRole}
               engines={engines}
               defaultImageEngineId={project.default_image_engine_id}
-              progress={activeSlot ? renderProgress[activeSlot.slot_id] : undefined}
+              progress={
+                activeSlot
+                  ? getSlotRenderProgress(renderProgress, activePage.page_number, activeSlot.slot_id)
+                  : undefined
+              }
               cacheBust={cacheBust}
               isDesktop={true}
               qaBusy={
@@ -1131,7 +1135,11 @@ export function App() {
               slotRole={activeSlotRole}
               engines={engines}
               defaultImageEngineId={project.default_image_engine_id}
-              progress={activeSlot ? renderProgress[activeSlot.slot_id] : undefined}
+              progress={
+                activeSlot
+                  ? getSlotRenderProgress(renderProgress, activePage.page_number, activeSlot.slot_id)
+                  : undefined
+              }
               cacheBust={cacheBust}
               isDesktop={false}
               qaBusy={
