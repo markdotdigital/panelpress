@@ -7,8 +7,9 @@ import json
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
 SSE_EVENT_TYPES: tuple[str, ...] = (
     "render.signpost",

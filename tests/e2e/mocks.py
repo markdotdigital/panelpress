@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import io
+import json
+import os
 from concurrent import futures
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import io
-import json
-import os
 
 os.environ.setdefault("GRPC_ENABLE_FORK_SUPPORT", "0")
 

@@ -726,13 +726,13 @@ def render_koma_page(
             draw.text((folio_x, 19), folio_text, font=meta_font, fill="#00cec9")
 
         # Pass 1A: Base non-inset panels
-        for idx, (slot, p_data) in enumerate(zip(slots, panels)):
+        for idx, (slot, p_data) in enumerate(zip(slots, panels, strict=False)):
             if not slot.get("is_inset", False):
                 fitted_by_idx[idx] = render_koma_panel_onto_canvas(canvas, slot, p_data)
 
         # Pass 1B: Floating inset panels
         inset_matte_boxes: list[tuple[float, float, float, float]] = []
-        for idx, (slot, p_data) in enumerate(zip(slots, panels)):
+        for idx, (slot, p_data) in enumerate(zip(slots, panels, strict=False)):
             if slot.get("is_inset", False):
                 if hide_inset:
                     continue
@@ -761,7 +761,7 @@ def render_koma_page(
         # Pass 2: Lettering
         page_placed_canvas_boxes: list[tuple[float, float, float, float]] = list(cover_occluders)
         panel_lettering_out: list[dict[str, Any]] = []
-        for idx, (slot, p_data) in enumerate(zip(slots, panels)):
+        for idx, (slot, p_data) in enumerate(zip(slots, panels, strict=False)):
             if slot.get("is_inset", False) and hide_inset:
                 continue
             occluders = (

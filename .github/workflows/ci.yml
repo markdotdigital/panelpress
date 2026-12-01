@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --dev
+
+      - name: Lint with ruff
+        run: uv run ruff check src tests
+
+      - name: Run full strict pytest suite
+        env:
+          PANELPRESS_E2E_STRICT: "1"
+        run: uv run pytest -v
+
+      - name: Run python -O assert-stripped tests
+        run: |
+          uv run python -O -m pytest \
+            tests/test_core_store.py \
+            tests/test_koma_compositor.py \
+            tests/test_drawthings_grpc.py \
+            tests/test_tiiny_adapter.py \
+            tests/test_protected_node_gate.py \
+            tests/test_tier5_adversarial.py
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Build static bundle
+        run: npm run build
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build production image
+        run: docker build -t panelpress:ci .
+
+      - name: Verify zero Node.js in runtime image
+        run: docker run --rm --entrypoint sh panelpress:ci -c '! command -v node'

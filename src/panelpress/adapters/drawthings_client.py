@@ -11,7 +11,6 @@ import contextlib
 import http.client
 import json
 import os
-import re
 import socket
 import subprocess
 import tempfile
@@ -19,8 +18,9 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, ClassVar, Iterator
+from typing import Any, ClassVar
 
 from PIL import Image
 
@@ -34,7 +34,6 @@ from panelpress.adapters.base import (
     extract_mask_luma,
 )
 from panelpress.adapters.drawthings_grpc import (
-    DEFAULT_GRPC_PORT,
     SAMPLER_NAME_LIST,
     DrawThingsGrpcUnavailableError,
     cancel_active_grpc_streams_for_host,
@@ -647,8 +646,8 @@ def normalize_drawthings_knobs(
     is_qwen21 = bool("qwen_image_2.1" in m_low or "qwen-image-2.1" in m_low)
     is_zimage_turbo = bool("z_image" in m_low or "z-image" in m_low)
     has_lightning = any(
-        "lightning" in str((l.get("file") if isinstance(l, dict) else "") or "").lower()
-        for l in (loras or [])
+        "lightning" in str((lora.get("file") if isinstance(lora, dict) else "") or "").lower()
+        for lora in (loras or [])
     )
     is_vpred_sdxl = (
         not is_qwen21
@@ -1289,13 +1288,13 @@ def probe_drawthings(
             ),
             "loras": [
                 {
-                    "name": str(l.get("file") or ""),
-                    "file": str(l.get("file") or ""),
-                    "weight": l.get("weight", 0.6),
-                    "mode": l.get("mode", "all"),
+                    "name": str(lora.get("file") or ""),
+                    "file": str(lora.get("file") or ""),
+                    "weight": lora.get("weight", 0.6),
+                    "mode": lora.get("mode", "all"),
                 }
-                for l in raw_loras
-                if isinstance(l, dict) and l.get("file")
+                for lora in raw_loras
+                if isinstance(lora, dict) and lora.get("file")
             ],
             "control_nets": [],
             "textual_inversions": [],
@@ -1681,12 +1680,12 @@ class DrawThingsGrpcAdapter(ImageEngineAdapter):
 
         eff_loras = [
             {
-                "file": str(l.get("file") or ""),
-                "weight": float(l.get("weight", 0.6)),
-                "mode": str(l.get("mode") or "all"),
+                "file": str(lora.get("file") or ""),
+                "weight": float(lora.get("weight", 0.6)),
+                "mode": str(lora.get("mode") or "all"),
             }
-            for l in (req.loras or [])
-            if isinstance(l, dict) and l.get("file")
+            for lora in (req.loras or [])
+            if isinstance(lora, dict) and lora.get("file")
         ]
 
         knobs = normalize_drawthings_knobs(
@@ -1930,12 +1929,12 @@ class DrawThingsGrpcAdapter(ImageEngineAdapter):
 
         eff_loras = [
             {
-                "file": str(l.get("file") or ""),
-                "weight": float(l.get("weight", 0.6)),
-                "mode": str(l.get("mode") or "all"),
+                "file": str(lora.get("file") or ""),
+                "weight": float(lora.get("weight", 0.6)),
+                "mode": str(lora.get("mode") or "all"),
             }
-            for l in (req.loras or [])
-            if isinstance(l, dict) and l.get("file")
+            for lora in (req.loras or [])
+            if isinstance(lora, dict) and lora.get("file")
         ]
 
         knobs = normalize_drawthings_knobs(
@@ -1953,17 +1952,17 @@ class DrawThingsGrpcAdapter(ImageEngineAdapter):
         is_qwen21 = bool(knobs["is_qwen21"])
         if is_qwen21:
             eff_loras = [
-                l
-                for l in eff_loras
+                lora
+                for lora in eff_loras
                 if not any(
-                    tok in str(l.get("file") or "").lower()
+                    tok in str(lora.get("file") or "").lower()
                     for tok in ("fooocus_inpaint", "sdxl", "illustrious", "pony")
                 )
             ]
         elif req.is_masked and req.mask_path is not None:
             inv_files = {str(f).strip() for f in (inv.get("files") or []) if f}
             if "fooocus_inpaint_v2.6_lora_q8p.ckpt" in inv_files and not any(
-                "fooocus_inpaint" in str(l.get("file") or "").lower() for l in eff_loras
+                "fooocus_inpaint" in str(lora.get("file") or "").lower() for lora in eff_loras
             ):
                 eff_loras.append(
                     {

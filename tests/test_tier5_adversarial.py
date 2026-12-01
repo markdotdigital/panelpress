@@ -7,8 +7,6 @@ import io
 import json
 import struct
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import numpy as np
 import pytest

@@ -18,14 +18,12 @@ from panelpress.compositor import (
     KOMA_TEMPLATES,
     PAGE_H,
     PAGE_W,
-    build_continuity_progression_sheet,
     detect_face_and_eye_regions,
     export_project_pdf,
     extract_512_audit_crop,
     get_comic_font,
     get_sfx_font,
     get_title_font,
-    render_koma_page,
     resolve_balloon_placement,
 )
 from panelpress.compositor.lettering import _rect_intersection_area
@@ -747,7 +745,7 @@ def test_floating_insets_multichar_diverse_skin_and_containment(tmp_path: Path) 
         assert det_tone["method"] != "crop_center_prior"
         assert det_tone["face_bbox"][0] < 0.26
 
-    inset_face_path = _synthesize_character_face_panel(
+    _synthesize_character_face_panel(
         panels_dir / "panel_inset_cu.png",
         640,
         768,

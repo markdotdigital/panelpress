@@ -12,7 +12,6 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import ValidationError
 
 from panelpress.json_utils import validation_error_detail
-
 from panelpress.models import (
     ActionPlan,
     ChatTurn,
@@ -260,7 +259,7 @@ async def stream_project_events(
                 try:
                     ev = await asyncio.wait_for(queue.get(), timeout=15.0)
                     yield ev.format_sse()
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     yield ": keepalive\n\n"
         finally:
             unsubscribe()

@@ -23,8 +23,9 @@ import threading
 import time
 import urllib.parse
 import zlib
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import numpy as np
 from PIL import Image
@@ -1421,7 +1422,7 @@ def get_compatible_loras(
 ) -> list[dict[str, Any]]:
     """Filter installed Draw Things LoRAs matching the selected base model's `version`."""
     loras = [
-        l for l in ((inventory or {}).get("loras") or []) if isinstance(l, dict) and l.get("file")
+        lora for lora in ((inventory or {}).get("loras") or []) if isinstance(lora, dict) and lora.get("file")
     ]
     if not model_spec:
         return loras
@@ -1437,10 +1438,10 @@ def get_compatible_loras(
     if not target_ver:
         return loras
     return [
-        l
-        for l in loras
-        if not str(l.get("version") or "").strip()
-        or str(l.get("version") or "").strip().lower() == target_ver
+        lora
+        for lora in loras
+        if not str(lora.get("version") or "").strip()
+        or str(lora.get("version") or "").strip().lower() == target_ver
     ]
 
 
@@ -2379,7 +2380,7 @@ def generate_on_drawthings_grpc(
                             partial_chunk.clear()
         except Exception as exc:
             if stall_error:
-                raise RuntimeError(stall_error[0])
+                raise RuntimeError(stall_error[0]) from exc
             if "cancelled" in str(exc).lower():
                 raise RuntimeError(f"{host_label} render cancelled.") from exc
             raise

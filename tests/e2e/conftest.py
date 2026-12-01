@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import os
+from dataclasses import dataclass, field
 
 os.environ.setdefault("GRPC_ENABLE_FORK_SUPPORT", "0")
 
-from pathlib import Path
 import shutil
 import signal
 import subprocess
 import sys
 import time
-from typing import Any, Iterator
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -30,6 +31,7 @@ from tests.e2e.mocks import (
     MockWriterServer,
     get_free_tcp_port,
 )
+
 BASE_STUDIO_YAML = REPO_ROOT / "studio.yaml"
 
 

@@ -6,7 +6,6 @@ import base64
 import io
 import re
 import threading
-import time
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -26,14 +25,12 @@ from panelpress.adapters.drawthings_client import (
     is_drawthings_wedge_error,
 )
 from panelpress.adapters.registry import EngineRegistry
-from panelpress.adapters.tiiny import TiinyBusyError
 from panelpress.approval_gate import (
     ApprovalRequiredError,
     HeadroomIneligibleError,
 )
 from panelpress.config import ConfigManager
 from panelpress.models import (
-    UNIVERSAL_NEGATIVE,
     EngineConfig,
     InpaintRequest,
     Page,
@@ -45,7 +42,6 @@ from panelpress.models import (
 )
 from panelpress.project_store import (
     ProjectStore,
-    SlotNotFoundError,
     resolve_safe_repo_path,
     validate_slug,
 )

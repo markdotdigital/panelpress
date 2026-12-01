@@ -8,9 +8,7 @@ import struct
 import threading
 import time
 import types
-import urllib.request
 import zlib
-from pathlib import Path
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -999,8 +997,8 @@ def test_http_inpaint_fooocus_lora_swap(monkeypatch, tmp_path):
     assert res.image_path.is_file()
     assert len(captured_payloads) == 1
     assert any(
-        l["file"] == "fooocus_inpaint_v2.6_lora_q8p.ckpt"
-        for l in captured_payloads[0]["loras"]
+        lora["file"] == "fooocus_inpaint_v2.6_lora_q8p.ckpt"
+        for lora in captured_payloads[0]["loras"]
     )
     assert len(captured_payloads[0]["loras"]) == 2
 

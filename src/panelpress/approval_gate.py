@@ -8,7 +8,8 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from typing import Any, Iterator
+from collections.abc import Iterator
+from typing import Any
 
 from panelpress.adapters.base import EngineProbeResult
 from panelpress.models import ApprovalState, EngineConfig, HeadroomEvaluation

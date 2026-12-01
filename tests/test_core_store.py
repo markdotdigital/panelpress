@@ -80,9 +80,23 @@ def test_clean_room_hygiene_and_fonts() -> None:
         REPO_ROOT / "pyproject.toml",
         REPO_ROOT / "Dockerfile",
         REPO_ROOT / "docker-compose.yml",
+        REPO_ROOT / "README.md",
+        REPO_ROOT / "CONTRIBUTING.md",
+        REPO_ROOT / "SECURITY.md",
+        REPO_ROOT / "CLAUDE.md",
+        REPO_ROOT / "AGENTS.md",
     ]
     for p in (REPO_ROOT / "src").rglob("*"):
         if p.is_file() and p.suffix in {".py", ".html", ".css", ".js", ".ts", ".yaml", ".yml"}:
+            scan_targets.append(p)
+    for p in (REPO_ROOT / "frontend" / "src").rglob("*"):
+        if p.is_file() and p.suffix in {".ts", ".tsx", ".css"}:
+            scan_targets.append(p)
+    for p in (REPO_ROOT / "docs").rglob("*.md"):
+        if p.is_file():
+            scan_targets.append(p)
+    for p in (REPO_ROOT / ".github" / "workflows").glob("*.yml"):
+        if p.is_file():
             scan_targets.append(p)
 
     for target in scan_targets:
@@ -276,7 +290,7 @@ def test_config_engine_crud_writes_local_only(tmp_path: Path) -> None:
 
 def test_atomic_concurrent_project_writes(tmp_path: Path) -> None:
     store = ProjectStore(tmp_path / "projects")
-    project = store.create_project(slug="concurrent-test", title="Concurrent Test")
+    store.create_project(slug="concurrent-test", title="Concurrent Test")
     pjson = store.project_dir("concurrent-test") / "project.json"
 
     write_errors: list[Exception] = []
@@ -472,7 +486,7 @@ def test_page_crud_and_delete_guards(tmp_path: Path) -> None:
 
 def test_non_destructive_template_switch_and_panel_id_preservation(tmp_path: Path) -> None:
     store = ProjectStore(tmp_path / "projects")
-    proj = store.create_project(
+    store.create_project(
         slug="tpl-switch",
         title="Template Switch",
         initial_template="escalation_hero_insets",

@@ -6,10 +6,9 @@ import time
 from uuid import uuid4
 
 import httpx
-from PIL import Image
 import pytest
 import yaml
-
+from PIL import Image
 from tests.e2e.conftest import PanelPressServer
 from tests.e2e.helpers import (
     collect_sse_events,
