@@ -1,0 +1,472 @@
+import type {
+  AdapterType,
+  ApprovalScope,
+  ApprovalState,
+  AutonomyLevel,
+  CoverMeta,
+  DeviceLimits,
+  DirectorChatResponse,
+  EngineEntry,
+  EngineProbeResult,
+  EngineRole,
+  GuardPolicy,
+  HealthResponse,
+  KomaTemplateId,
+  NormPoint,
+  Page,
+  ProjectState,
+  ProjectSummary,
+  Slot,
+  SlotApprovalState,
+} from "../types/api";
+
+export class ApiError extends Error {
+  status: number;
+  detail: unknown;
+  isUnimplementedRoute: boolean;
+
+  constructor(status: number, message: string, detail?: unknown) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.detail = detail;
+    this.isUnimplementedRoute = status === 404 || status === 405 || status === 501;
+  }
+}
+
+function extractErrorMessage(status: number, data: unknown): string {
+  if (data && typeof data === "object") {
+    const rec = data as Record<string, unknown>;
+    if (typeof rec.detail === "string" && rec.detail.trim()) {
+      return rec.detail;
+    }
+    if (Array.isArray(rec.detail) && rec.detail.length > 0) {
+      const first = rec.detail[0] as Record<string, unknown>;
+      if (first && typeof first.msg === "string") {
+        return first.msg;
+      }
+    }
+    if (typeof rec.message === "string" && rec.message.trim()) {
+      return rec.message;
+    }
+    if (typeof rec.reason === "string" && rec.reason.trim()) {
+      return rec.reason;
+    }
+    if (typeof rec.error === "string" && rec.error.trim()) {
+      return rec.error;
+    }
+  }
+  return `Request failed (${status})`;
+}
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<{ status: number; data: T }> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+  });
+
+  let parsed: unknown = null;
+  const contentType = res.headers.get("content-type") || "";
+  if (contentType.includes("application/json")) {
+    try {
+      parsed = await res.json();
+    } catch {
+      parsed = null;
+    }
+  } else {
+    try {
+      const txt = await res.text();
+      parsed = txt ? { detail: txt } : null;
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (!res.ok) {
+    throw new ApiError(res.status, extractErrorMessage(res.status, parsed), parsed);
+  }
+
+  return { status: res.status, data: parsed as T };
+}
+
+export function projectFileUrl(
+  slug: string,
+  relPath: string | null | undefined,
+  cacheBust?: string | number
+): string {
+  if (!relPath) return "";
+  const cleanRel = relPath.replace(/^\/+/, "");
+  const encodedRel = cleanRel
+    .split("/")
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+  const base = `/api/projects/${encodeURIComponent(slug)}/files/${encodedRel}`;
+  return cacheBust !== undefined ? `${base}?v=${encodeURIComponent(String(cacheBust))}` : base;
+}
+
+export async function fetchHealth(probe = false): Promise<HealthResponse> {
+  const { data } = await requestJson<HealthResponse>(`/api/health?probe=${probe ? "true" : "false"}`);
+  return data;
+}
+
+export async function fetchEngines(): Promise<EngineEntry[]> {
+  const { data } = await requestJson<{ ok: boolean; engines: EngineEntry[] }>("/api/engines");
+  return data.engines;
+}
+
+export interface CreateEngineInput {
+  id?: string;
+  name: string;
+  role: EngineRole;
+  adapter: AdapterType;
+  enabled?: boolean;
+  endpoint?: string | null;
+  secret_env?: string | null;
+  api_key_env?: string | null;
+  default_model?: string | null;
+  npu_cap_pct?: number;
+  device_limits?: DeviceLimits | null;
+  guard_policy?: GuardPolicy | null;
+}
+
+export async function createEngine(payload: CreateEngineInput): Promise<EngineEntry> {
+  const { data } = await requestJson<{ ok: boolean; engine: EngineEntry }>("/api/engines", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  return data.engine;
+}
+
+export async function patchEngine(
+  engineId: string,
+  payload: Partial<CreateEngineInput>
+): Promise<EngineEntry> {
+  const { data } = await requestJson<{ ok: boolean; engine: EngineEntry }>(
+    `/api/engines/${encodeURIComponent(engineId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+  return data.engine;
+}
+
+export async function deleteEngine(engineId: string): Promise<void> {
+  await requestJson<{ ok: boolean }>(`/api/engines/${encodeURIComponent(engineId)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function probeEngine(engineId: string): Promise<EngineProbeResult> {
+  const { data } = await requestJson<{ ok: boolean; probe: EngineProbeResult }>(
+    `/api/engines/${encodeURIComponent(engineId)}/probe`,
+    { method: "POST" }
+  );
+  return data.probe;
+}
+
+export async function grantEngineApproval(
+  engineId: string,
+  opts: {
+    scope: Exclude<ApprovalScope, "none">;
+    duration_minutes?: number;
+    panel_id?: string | null;
+    job_id?: string | null;
+    extend?: boolean;
+    reason?: string;
+  }
+): Promise<{ approval?: ApprovalState; [k: string]: unknown }> {
+  const { data } = await requestJson<{ approval?: ApprovalState; [k: string]: unknown }>(
+    `/api/engines/${encodeURIComponent(engineId)}/approval`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        action: opts.extend ? "extend" : "grant",
+        scope: opts.scope,
+        duration_minutes: opts.duration_minutes,
+        panel_id: opts.panel_id ?? null,
+        job_id: opts.job_id ?? null,
+        extend: opts.extend ?? false,
+        reason: opts.reason ?? "Human operator UI approval",
+        source: "human_ui",
+        from_tool: false,
+        human_confirmed: true,
+        granted_by: "human_ui",
+      }),
+    }
+  );
+  return data;
+}
+
+export async function revokeEngineApproval(engineId: string): Promise<Record<string, unknown>> {
+  const { data } = await requestJson<Record<string, unknown>>(
+    `/api/engines/${encodeURIComponent(engineId)}/approval?source=human_ui&from_tool=false&human_confirmed=true`,
+    {
+      method: "DELETE",
+    }
+  );
+  return data;
+}
+
+export async function listProjects(): Promise<ProjectSummary[]> {
+  const { data } = await requestJson<{ ok: boolean; projects: ProjectSummary[] }>("/api/projects");
+  return data.projects;
+}
+
+export interface CreateProjectInput {
+  slug?: string;
+  title: string;
+  subtitle?: string;
+  issue_badge?: string;
+  synopsis?: string;
+  autonomy_level?: AutonomyLevel;
+  default_image_engine_id?: string | null;
+  default_writer_engine_id?: string | null;
+  initial_template?: KomaTemplateId;
+  page_count?: number;
+  include_covers?: boolean;
+}
+
+export async function createProject(payload: CreateProjectInput): Promise<ProjectState> {
+  const { data } = await requestJson<{ ok: boolean; project: ProjectState }>("/api/projects", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  return data.project;
+}
+
+export async function getProject(slug: string): Promise<ProjectState> {
+  const { data } = await requestJson<{ ok: boolean; project: ProjectState }>(
+    `/api/projects/${encodeURIComponent(slug)}`
+  );
+  return data.project;
+}
+
+export interface PatchProjectInput {
+  title?: string;
+  subtitle?: string;
+  issue_badge?: string;
+  synopsis?: string;
+  autonomy_level?: AutonomyLevel;
+  default_image_engine_id?: string | null;
+  default_writer_engine_id?: string | null;
+}
+
+export async function patchProject(
+  slug: string,
+  payload: PatchProjectInput
+): Promise<ProjectState> {
+  const { data } = await requestJson<{ ok: boolean; project: ProjectState }>(
+    `/api/projects/${encodeURIComponent(slug)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+  return data.project;
+}
+
+export async function addOrClonePage(
+  slug: string,
+  pageNumber: number,
+  body?: {
+    template_id?: KomaTemplateId;
+    scene_header?: string;
+    insert_at?: number;
+    clone_from_page?: number;
+    cover_meta?: CoverMeta;
+  }
+): Promise<{ page: Page; project: ProjectState }> {
+  const { data } = await requestJson<{ ok: boolean; page: Page; project: ProjectState }>(
+    `/api/projects/${encodeURIComponent(slug)}/pages/${pageNumber}`,
+    {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }
+  );
+  return { page: data.page, project: data.project };
+}
+
+export async function patchPage(
+  slug: string,
+  pageNumber: number,
+  payload: {
+    template_id?: KomaTemplateId;
+    scene_header?: string;
+    cover_meta?: Partial<CoverMeta>;
+    new_order?: number[];
+    move_to?: number;
+    slots?: Record<string, Partial<Slot>>;
+  }
+): Promise<{ page: Page; project: ProjectState }> {
+  const { data } = await requestJson<{ ok: boolean; page: Page; project: ProjectState }>(
+    `/api/projects/${encodeURIComponent(slug)}/pages/${pageNumber}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+  return { page: data.page, project: data.project };
+}
+
+export async function deletePage(slug: string, pageNumber: number): Promise<ProjectState> {
+  const { data } = await requestJson<{ ok: boolean; project: ProjectState }>(
+    `/api/projects/${encodeURIComponent(slug)}/pages/${pageNumber}`,
+    { method: "DELETE" }
+  );
+  return data.project;
+}
+
+export async function toggleSlotLock(
+  slug: string,
+  slotId: string,
+  pageNumber: number,
+  body?: { locked?: boolean; approval_state?: SlotApprovalState }
+): Promise<{ page_number: number; slot: Slot }> {
+  const { data } = await requestJson<{ ok: boolean; page_number: number; slot: Slot }>(
+    `/api/projects/${encodeURIComponent(slug)}/slots/${encodeURIComponent(slotId)}/lock?page_number=${pageNumber}`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        page_number: pageNumber,
+        ...(body ?? {}),
+      }),
+    }
+  );
+  return { page_number: data.page_number, slot: data.slot };
+}
+
+export async function compositePage(
+  slug: string,
+  pageNumber: number,
+  saveSnapshot = false
+): Promise<Record<string, unknown>> {
+  const { data } = await requestJson<Record<string, unknown>>(
+    `/api/projects/${encodeURIComponent(slug)}/pages/${pageNumber}/composite`,
+    {
+      method: "POST",
+      body: JSON.stringify({ save_snapshot: saveSnapshot }),
+    }
+  );
+  return data;
+}
+
+export async function recenterSlotCrop(
+  slug: string,
+  slotId: string,
+  pageNumber: number,
+  cropCenter: NormPoint,
+  renderId?: string | null
+): Promise<Record<string, unknown>> {
+  const { data } = await requestJson<Record<string, unknown>>(
+    `/api/projects/${encodeURIComponent(slug)}/slots/${encodeURIComponent(slotId)}/crop?page_number=${pageNumber}`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        page_number: pageNumber,
+        crop_center: cropCenter,
+        ...(renderId ? { render_id: renderId } : {}),
+      }),
+    }
+  );
+  return data;
+}
+
+export interface RenderSlotInput {
+  page_number: number;
+  engine_id?: string | null;
+  model?: string | null;
+  seed?: number | null;
+  steps?: number | null;
+  cfg_scale?: number | null;
+  sampler?: string | null;
+  clip_skip?: number | null;
+  shift?: number | null;
+  override_locked?: boolean;
+}
+
+export async function renderSlot(
+  slug: string,
+  slotId: string,
+  payload: RenderSlotInput
+): Promise<{ status: number; data: Record<string, unknown> }> {
+  return requestJson<Record<string, unknown>>(
+    `/api/projects/${encodeURIComponent(slug)}/slots/${encodeURIComponent(slotId)}/render?page_number=${payload.page_number}`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export interface InpaintSlotInput {
+  page_number: number;
+  engine_id?: string | null;
+  mask_b64: string;
+  prompt?: string | null;
+  negative_prompt?: string | null;
+  strength?: number;
+  seed?: number | null;
+  model?: string | null;
+  steps?: number | null;
+  cfg_scale?: number | null;
+  sampler?: string | null;
+  clip_skip?: number | null;
+  shift?: number | null;
+  auto_align?: boolean;
+  override_locked?: boolean;
+}
+
+export async function inpaintSlot(
+  slug: string,
+  slotId: string,
+  payload: InpaintSlotInput
+): Promise<{ status: number; data: Record<string, unknown> }> {
+  return requestJson<Record<string, unknown>>(
+    `/api/projects/${encodeURIComponent(slug)}/slots/${encodeURIComponent(slotId)}/inpaint?page_number=${payload.page_number}`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function exportProjectPdf(slug: string): Promise<Record<string, unknown>> {
+  const { data } = await requestJson<Record<string, unknown>>(
+    `/api/projects/${encodeURIComponent(slug)}/export/pdf`,
+    { method: "POST", body: JSON.stringify({}) }
+  );
+  return data;
+}
+
+export async function exportContinuitySheet(slug: string): Promise<Record<string, unknown>> {
+  const { data } = await requestJson<Record<string, unknown>>(
+    `/api/projects/${encodeURIComponent(slug)}/export/continuity`,
+    { method: "POST", body: JSON.stringify({}) }
+  );
+  return data;
+}
+
+export async function sendDirectorChat(
+  slug: string,
+  payload: {
+    prompt: string;
+    messages?: Array<{ role: string; content: string }>;
+    engine_id?: string | null;
+    active_page_number?: number | null;
+    active_slot_id?: string | null;
+    autonomy_level?: AutonomyLevel;
+  }
+): Promise<DirectorChatResponse> {
+  const { data } = await requestJson<DirectorChatResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/director/chat`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+  return data;
+}

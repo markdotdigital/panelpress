@@ -1,0 +1,131 @@
+import {
+  BookOpen,
+  FileDown,
+  Grid,
+  Layers,
+  Play,
+  Sparkles,
+} from "lucide-react";
+
+interface CanvasToolbarProps {
+  isCover: boolean;
+  busyAction: string | null;
+  pdfPath: string | null;
+  continuityPath: string | null;
+  pdfUrl: string;
+  continuityUrl: string;
+  onComposite: () => void;
+  onBlueprintPage: () => void;
+  onRenderPage: () => void;
+  onExportPdf: () => void;
+  onExportContinuity: () => void;
+  onOpenCoverMeta: () => void;
+}
+
+export function CanvasToolbar({
+  isCover,
+  busyAction,
+  pdfPath,
+  continuityPath,
+  pdfUrl,
+  continuityUrl,
+  onComposite,
+  onBlueprintPage,
+  onRenderPage,
+  onExportPdf,
+  onExportContinuity,
+  onOpenCoverMeta,
+}: CanvasToolbarProps) {
+  return (
+    <div className="w-full px-2 py-1 border-b border-white/[0.06] bg-[#0B0C0F]/95 flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0">
+      <button
+        type="button"
+        data-testid="toolbar-composite-btn"
+        disabled={Boolean(busyAction)}
+        onClick={onComposite}
+        className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+      >
+        <Layers className="w-3.5 h-3.5 text-[#8C93A3]" />
+        <span>{busyAction === "composite" ? "Compositing..." : "Composite"}</span>
+      </button>
+
+      <button
+        type="button"
+        data-testid="toolbar-blueprint-page-btn"
+        disabled={Boolean(busyAction)}
+        onClick={onBlueprintPage}
+        className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+      >
+        <Sparkles className="w-3.5 h-3.5 text-[#8C93A3]" />
+        <span>{busyAction === "blueprint" ? "Blueprinting..." : "Blueprint Page"}</span>
+      </button>
+
+      <button
+        type="button"
+        data-testid="toolbar-render-page-btn"
+        disabled={Boolean(busyAction)}
+        onClick={onRenderPage}
+        className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+      >
+        <Play className="w-3.5 h-3.5 text-[#E5484D]" />
+        <span>{busyAction === "render_page" ? "Rendering..." : "Render Page"}</span>
+      </button>
+
+      <button
+        type="button"
+        data-testid="toolbar-export-pdf-btn"
+        disabled={Boolean(busyAction)}
+        onClick={onExportPdf}
+        className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+      >
+        <FileDown className="w-3.5 h-3.5 text-[#8C93A3]" />
+        <span>{busyAction === "pdf" ? "Exporting..." : "300 DPI PDF"}</span>
+      </button>
+
+      {pdfPath && (
+        <a
+          href={pdfUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#E5484D]/15 border border-[#E5484D]/40 text-[11px] font-medium text-[#E5484D] flex items-center shrink-0"
+        >
+          Open PDF
+        </a>
+      )}
+
+      <button
+        type="button"
+        data-testid="toolbar-continuity-btn"
+        disabled={Boolean(busyAction)}
+        onClick={onExportContinuity}
+        className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+      >
+        <Grid className="w-3.5 h-3.5 text-[#8C93A3]" />
+        <span>{busyAction === "continuity" ? "Building..." : "Continuity"}</span>
+      </button>
+
+      {continuityPath && (
+        <a
+          href={continuityUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center shrink-0"
+        >
+          Sheet
+        </a>
+      )}
+
+      {isCover && (
+        <button
+          type="button"
+          data-testid="toolbar-cover-meta-btn"
+          onClick={onOpenCoverMeta}
+          className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-[#E5484D]/50 text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer"
+        >
+          <BookOpen className="w-3.5 h-3.5 text-[#E5484D]" />
+          <span>Cover Meta</span>
+        </button>
+      )}
+    </div>
+  );
+}

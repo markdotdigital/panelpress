@@ -1,0 +1,1064 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  Crosshair,
+  Dices,
+  Lock,
+  LockOpen,
+  Play,
+  Plus,
+  RefreshCw,
+  Save,
+  Sparkles,
+  Trash2,
+  X,
+} from "lucide-react";
+import type {
+  Balloon,
+  Caption,
+  EngineEntry,
+  NormPoint,
+  PanelType,
+  RenderProgressState,
+  SfxItem,
+  ShotScale,
+  Slot,
+} from "../types/api";
+import { projectFileUrl } from "../api/client";
+import { clamp } from "../utils/geometry";
+
+interface SlotSheetProps {
+  slug: string;
+  pageNumber: number;
+  slot: Slot | null;
+  slotRole: string;
+  engines: EngineEntry[];
+  defaultImageEngineId: string | null;
+  progress: RenderProgressState | undefined;
+  cacheBust: number;
+  isDesktop: boolean;
+  onClose: () => void;
+  onSaveSlot: (pageNumber: number, slotId: string, patch: Partial<Slot>) => Promise<void>;
+  onToggleLock: (pageNumber: number, slotId: string) => Promise<void>;
+  onRenderSlot: (
+    pageNumber: number,
+    slotId: string,
+    opts: { engineId?: string | null; seed?: number | null; overrideLocked?: boolean }
+  ) => Promise<void>;
+  onRecenterCrop: (
+    pageNumber: number,
+    slotId: string,
+    cropCenter: NormPoint,
+    renderId?: string | null
+  ) => Promise<void>;
+}
+
+const CHUNK_LABELS = ["Identity", "Wardrobe", "Acc / POV", "Environment"] as const;
+
+export function SlotSheet({
+  slug,
+  pageNumber,
+  slot,
+  slotRole,
+  engines,
+  defaultImageEngineId,
+  progress,
+  cacheBust,
+  isDesktop,
+  onClose,
+  onSaveSlot,
+  onToggleLock,
+  onRenderSlot,
+  onRecenterCrop,
+}: SlotSheetProps) {
+  const [snapExpanded, setSnapExpanded] = useState(false);
+  const [previewMode, setPreviewMode] = useState<"full" | "crop">("full");
+  const [recenterArmed, setRecenterArmed] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [lockConfirmAction, setLockConfirmAction] = useState<
+    null | "render" | "blueprint" | "reroll"
+  >(null);
+  const [saving, setSaving] = useState(false);
+
+  // Local editable draft guarded by dirty tracking so SSE updates never overwrite active edits
+  const [draft, setDraft] = useState<Slot | null>(null);
+  const [dirty, setDirty] = useState(false);
+  const sheetKeyRef = useRef<string>("");
+  const dragStartYRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!slot) {
+      setDraft(null);
+      setDirty(false);
+      sheetKeyRef.current = "";
+      return;
+    }
+    const key = `${pageNumber}:${slot.slot_id}`;
+    if (sheetKeyRef.current !== key || !dirty) {
+      setDraft(structuredClone(slot));
+      setDirty(false);
+      sheetKeyRef.current = key;
+      setLockConfirmAction(null);
+    }
+  }, [slot, pageNumber, dirty]);
+
+  if (!slot || !draft) return null;
+
+  const activeRender =
+    slot.renders.find((r) => r.render_id === slot.active_render_id) ??
+    slot.renders[slot.renders.length - 1] ??
+    null;
+
+  const imageEngines = engines.filter(
+    (e) => e.enabled && (e.role === "image" || e.role === "both")
+  );
+  const isLocked = slot.locked || slot.approval_state === "approved";
+
+  const fullImageUrl = activeRender
+    ? projectFileUrl(slug, activeRender.image_path, cacheBust)
+    : "";
+  const cropImageUrl = activeRender?.crop_512_path
+    ? projectFileUrl(slug, activeRender.crop_512_path, cacheBust)
+    : "";
+
+  const livePreviewSrc = progress?.preview_b64_jpeg
+    ? `data:image/jpeg;base64,${progress.preview_b64_jpeg}`
+    : "";
+
+  const updateDraft = (updater: (prev: Slot) => Slot) => {
+    setDirty(true);
+    setDraft((prev) => (prev ? updater(prev) : prev));
+  };
+
+  const commitDraft = async (): Promise<boolean> => {
+    if (!draft) return false;
+    setSaving(true);
+    try {
+      await onSaveSlot(pageNumber, draft.slot_id, {
+        panel_type: draft.panel_type,
+        shot_scale: draft.shot_scale,
+        chunks: draft.chunks,
+        negative_prompt: draft.negative_prompt,
+        lora_name: draft.panel_type === "environment" ? null : draft.lora_name,
+        lora_strength: draft.panel_type === "environment" ? 0.0 : draft.lora_strength,
+        balloons: draft.balloons,
+        captions: draft.captions,
+        sfx: draft.sfx,
+        seed: draft.seed,
+        engine_id: draft.engine_id,
+        model: draft.model,
+        sampler: draft.sampler,
+        steps: draft.steps,
+        cfg_scale: draft.cfg_scale,
+        clip_skip: draft.clip_skip,
+        shift: draft.shift,
+      });
+      setDirty(false);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const executeRenderAction = async (
+    kind: "render" | "blueprint" | "reroll",
+    overrideLocked = false
+  ) => {
+    if (isLocked && !overrideLocked) {
+      setLockConfirmAction(kind);
+      return;
+    }
+    setLockConfirmAction(null);
+    if (dirty) {
+      const savedOk = await commitDraft();
+      if (!savedOk) return;
+    }
+    const nextSeed =
+      kind === "reroll"
+        ? Math.floor(Math.random() * 2_000_000_000) + 1
+        : draft.seed;
+    const engineId =
+      kind === "blueprint"
+        ? "blueprint-local"
+        : draft.engine_id || defaultImageEngineId || "blueprint-local";
+
+    try {
+      await onRenderSlot(pageNumber, draft.slot_id, {
+        engineId,
+        seed: nextSeed,
+        overrideLocked,
+      });
+    } catch {
+      // onRenderSlot surfaces API errors via toast
+    }
+  };
+
+  const handlePreviewTap = async (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!recenterArmed || !activeRender) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const x = clamp((e.clientX - rect.left) / rect.width, 0.05, 0.95);
+    const y = clamp((e.clientY - rect.top) / rect.height, 0.05, 0.95);
+    setRecenterArmed(false);
+    await onRecenterCrop(
+      pageNumber,
+      slot.slot_id,
+      [Math.round(x * 1000) / 1000, Math.round(y * 1000) / 1000],
+      activeRender.render_id
+    );
+  };
+
+  const handleHandlePointerDown = (e: React.PointerEvent) => {
+    dragStartYRef.current = e.clientY;
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const handleHandlePointerUp = (e: React.PointerEvent) => {
+    if (dragStartYRef.current === null) return;
+    const dy = e.clientY - dragStartYRef.current;
+    dragStartYRef.current = null;
+    if (dy < -40) {
+      setSnapExpanded(true);
+    } else if (dy > 55) {
+      if (snapExpanded) {
+        setSnapExpanded(false);
+      } else {
+        onClose();
+      }
+    }
+  };
+
+  const content = (
+    <div className="flex flex-col h-full min-h-0 bg-[#12141A] text-[#E6E8EC]">
+      {/* Drag Handle on Mobile */}
+      {!isDesktop && (
+        <div
+          onPointerDown={handleHandlePointerDown}
+          onPointerUp={handleHandlePointerUp}
+          className="pt-2 pb-1 flex flex-col items-center cursor-ns-resize touch-none shrink-0"
+        >
+          <span className="w-10 h-1 rounded-full bg-white/25" />
+        </div>
+      )}
+
+      {/* Sheet Header */}
+      <div className="px-3 py-2 border-b border-white/[0.08] flex items-center justify-between gap-2 shrink-0">
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5">
+            <span className="px-2 py-0.5 rounded bg-[#181B22] border border-white/[0.08] text-[11px] font-mono font-semibold text-[#E6E8EC]">
+              P{pageNumber} · {slot.slot_id.toUpperCase()}
+            </span>
+            <span className="text-[11px] text-[#8C93A3] truncate">{slotRole}</span>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0">
+          {/* Hanko Lock Stamp Toggle */}
+          <button
+            type="button"
+            data-testid="slot-lock-btn"
+            onClick={() => void onToggleLock(pageNumber, slot.slot_id)}
+            aria-pressed={isLocked}
+            className={`min-h-[40px] min-w-[40px] px-2.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+              isLocked
+                ? "bg-[#E5484D]/20 border-[#E5484D] text-[#E5484D]"
+                : "bg-[#181B22] border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC]"
+            }`}
+          >
+            {isLocked ? <Lock className="w-3.5 h-3.5" /> : <LockOpen className="w-3.5 h-3.5" />}
+            <span>{isLocked ? "Locked" : "Draft"}</span>
+          </button>
+
+          {!isDesktop && (
+            <button
+              type="button"
+              data-testid="slot-sheet-snap-btn"
+              onClick={() => setSnapExpanded((v) => !v)}
+              aria-label={snapExpanded ? "Collapse sheet to 50%" : "Expand sheet to 92%"}
+              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg bg-[#181B22] border border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC] cursor-pointer"
+            >
+              {snapExpanded ? (
+                <ChevronDown className="w-4 h-4" />
+              ) : (
+                <ChevronUp className="w-4 h-4" />
+              )}
+            </button>
+          )}
+
+          <button
+            type="button"
+            data-testid="slot-sheet-close-btn"
+            onClick={onClose}
+            aria-label="Close slot sheet"
+            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg bg-[#181B22] border border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC] cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* Scrollable Inspector Body */}
+      <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3 pb-[max(16px,env(safe-area-inset-bottom))]">
+        {/* Preview & 512x512 Audit Crop Toggle */}
+        <div className="rounded-xl bg-[#0B0C0F] border border-white/[0.08] overflow-hidden">
+          <div className="p-2 border-b border-white/[0.06] flex items-center justify-between gap-1.5">
+            <div className="flex items-center bg-[#12141A] p-0.5 rounded-lg border border-white/[0.08]">
+              <button
+                type="button"
+                data-testid="preview-mode-full"
+                onClick={() => setPreviewMode("full")}
+                className={`min-h-[40px] min-w-[40px] px-3 rounded-md text-[11px] font-medium cursor-pointer ${
+                  previewMode === "full"
+                    ? "bg-[#181B22] text-[#E6E8EC]"
+                    : "text-[#8C93A3] hover:text-[#E6E8EC]"
+                }`}
+              >
+                Full
+              </button>
+              <button
+                type="button"
+                data-testid="preview-mode-crop"
+                onClick={() => {
+                  setRecenterArmed(false);
+                  setPreviewMode("crop");
+                }}
+                className={`min-h-[40px] min-w-[40px] px-2.5 rounded-md text-[11px] font-medium cursor-pointer ${
+                  previewMode === "crop"
+                    ? "bg-[#181B22] text-[#E6E8EC]"
+                    : "text-[#8C93A3] hover:text-[#E6E8EC]"
+                }`}
+              >
+                512×512 Crop (100%)
+              </button>
+            </div>
+
+            {activeRender && previewMode === "full" && (
+              <button
+                type="button"
+                data-testid="recenter-crop-btn"
+                onClick={() => setRecenterArmed((v) => !v)}
+                className={`min-h-[40px] min-w-[40px] px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1 cursor-pointer ${
+                  recenterArmed
+                    ? "bg-[#E5484D] border-[#E5484D] text-white"
+                    : "bg-[#181B22] border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC]"
+                }`}
+              >
+                <Crosshair className="w-3.5 h-3.5" />
+                <span>{recenterArmed ? "Tap Image" : "Recenter"}</span>
+              </button>
+            )}
+          </div>
+
+          {/* Preview Stage */}
+          <div
+            onClick={handlePreviewTap}
+            className={`relative w-full min-h-[160px] max-h-[280px] flex items-center justify-center bg-[#0B0C0F] ${
+              recenterArmed ? "cursor-crosshair" : ""
+            }`}
+          >
+            {livePreviewSrc ? (
+              <img
+                src={livePreviewSrc}
+                alt="Live render preview"
+                className="max-h-[260px] w-auto object-contain"
+              />
+            ) : previewMode === "crop" ? (
+              cropImageUrl ? (
+                <div className="w-full overflow-auto max-h-[280px] p-2">
+                  <img
+                    src={cropImageUrl}
+                    alt="512x512 native audit crop"
+                    data-testid="audit-crop-img"
+                    width={512}
+                    height={512}
+                    className="crisp-pixels block mx-auto max-w-none w-[512px] h-[512px] shrink-0 ring-1 ring-white/10"
+                  />
+                </div>
+              ) : (
+                <div className="py-10 text-xs text-[#8C93A3]">
+                  No 512×512 audit crop generated yet.
+                </div>
+              )
+            ) : fullImageUrl ? (
+              <div className="relative inline-block">
+                <img
+                  src={fullImageUrl}
+                  alt={`Slot ${slot.slot_id}`}
+                  className="max-h-[260px] w-auto object-contain"
+                />
+                {/* Crop center reticle */}
+                <span
+                  style={{
+                    left: `${slot.crop_center[0] * 100}%`,
+                    top: `${slot.crop_center[1] * 100}%`,
+                  }}
+                  className="absolute -translate-x-1/2 -translate-y-1/2 w-4 h-4 rounded-full border-2 border-[#E5484D] pointer-events-none shadow"
+                />
+              </div>
+            ) : (
+              <div className="py-10 text-xs text-[#8C93A3]">
+                Empty slot — use Render or Blueprint below.
+              </div>
+            )}
+          </div>
+
+          {/* SSE Render Progress Bar */}
+          {progress && (
+            <div className="px-3 py-2 border-t border-white/[0.06] bg-[#181B22] space-y-1">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-[#E6E8EC] font-medium">{progress.stage}</span>
+                <span className="font-mono text-[#8C93A3]">
+                  {progress.step}/{progress.total_steps}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-[#0B0C0F] overflow-hidden">
+                <div
+                  className="h-full bg-[#E5484D] transition-all"
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      Math.round((progress.step / Math.max(1, progress.total_steps)) * 100)
+                    )}%`,
+                  }}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Lock Guard Prompt */}
+        {lockConfirmAction && (
+          <div className="p-2.5 rounded-xl bg-[#E5484D]/15 border border-[#E5484D]/60 space-y-2">
+            <p className="text-xs text-[#E6E8EC]">
+              Panel is Locked/Approved. Override lock to run {lockConfirmAction}?
+            </p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void executeRenderAction(lockConfirmAction, true)}
+                className="min-h-[40px] px-3 rounded-lg bg-[#E5484D] text-white text-xs font-semibold cursor-pointer"
+              >
+                Confirm Override
+              </button>
+              <button
+                type="button"
+                onClick={() => setLockConfirmAction(null)}
+                className="min-h-[40px] px-3 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Render / Blueprint / Reroll / Save Row */}
+        <div className="grid grid-cols-4 gap-1.5">
+          <button
+            type="button"
+            data-testid="slot-render-btn"
+            onClick={() => void executeRenderAction("render")}
+            className="min-h-[42px] px-2 rounded-lg bg-[#E5484D] hover:bg-[#d63b40] text-white text-xs font-semibold flex items-center justify-center gap-1 cursor-pointer"
+          >
+            <Play className="w-3.5 h-3.5" />
+            <span>Render</span>
+          </button>
+          <button
+            type="button"
+            data-testid="slot-blueprint-btn"
+            onClick={() => void executeRenderAction("blueprint")}
+            className="min-h-[42px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-xs font-medium text-[#E6E8EC] flex items-center justify-center gap-1 cursor-pointer"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-[#8C93A3]" />
+            <span>Blueprint</span>
+          </button>
+          <button
+            type="button"
+            data-testid="slot-reroll-btn"
+            onClick={() => void executeRenderAction("reroll")}
+            className="min-h-[42px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-xs font-medium text-[#E6E8EC] flex items-center justify-center gap-1 cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5 text-[#8C93A3]" />
+            <span>Reroll</span>
+          </button>
+          <button
+            type="button"
+            data-testid="slot-save-btn"
+            disabled={saving || !dirty}
+            onClick={() => void commitDraft()}
+            className={`min-h-[42px] px-2 rounded-lg border text-xs font-semibold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-45 ${
+              dirty
+                ? "bg-[#181B22] border-[#E5484D] text-[#E6E8EC]"
+                : "bg-[#181B22] border-white/[0.08] text-[#8C93A3]"
+            }`}
+          >
+            <Save className="w-3.5 h-3.5" />
+            <span>{saving ? "..." : "Save"}</span>
+          </button>
+        </div>
+
+        {/* Panel Type & Shot Scale */}
+        <div className="grid grid-cols-2 gap-2">
+          <div>
+            <label className="block text-[11px] text-[#8C93A3] mb-1">Panel Type</label>
+            <select
+              data-testid="slot-panel-type"
+              value={draft.panel_type}
+              onChange={(e) => {
+                const nextType = e.target.value as PanelType;
+                updateDraft((prev) => ({
+                  ...prev,
+                  panel_type: nextType,
+                  lora_name: nextType === "environment" ? null : prev.lora_name,
+                  lora_strength: nextType === "environment" ? 0 : prev.lora_strength,
+                }));
+              }}
+              className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC]"
+            >
+              <option value="character">character</option>
+              <option value="environment">environment</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-[11px] text-[#8C93A3] mb-1">Shot Scale</label>
+            <select
+              data-testid="slot-shot-scale"
+              value={draft.shot_scale}
+              onChange={(e) =>
+                updateDraft((prev) => ({ ...prev, shot_scale: e.target.value as ShotScale }))
+              }
+              className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC]"
+            >
+              <option value="wide_shot">wide_shot</option>
+              <option value="medium_shot">medium_shot</option>
+              <option value="medium_close_up">medium_close_up</option>
+              <option value="close_up">close_up</option>
+              <option value="extreme_close_up">extreme_close_up</option>
+            </select>
+          </div>
+        </div>
+
+        {/* 4-Chunk CLIP Prompt Editor */}
+        <div className="space-y-2">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#8C93A3]">
+            4-Chunk CLIP Prompt
+          </div>
+          {CHUNK_LABELS.map((label, idx) => (
+            <div key={label}>
+              <label className="block text-[11px] text-[#8C93A3] mb-1">{label}</label>
+              <textarea
+                rows={2}
+                data-testid={`slot-chunk-${idx}`}
+                value={draft.chunks[idx] ?? ""}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  updateDraft((prev) => {
+                    const nextChunks: [string, string, string, string] = [
+                      prev.chunks[0] ?? "",
+                      prev.chunks[1] ?? "",
+                      prev.chunks[2] ?? "",
+                      prev.chunks[3] ?? "",
+                    ];
+                    nextChunks[idx] = val;
+                    return { ...prev, chunks: nextChunks };
+                  });
+                }}
+                placeholder={`${label} tags...`}
+                className="w-full p-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+              />
+            </div>
+          ))}
+        </div>
+
+        {/* Negative Prompt */}
+        <div>
+          <label className="block text-[11px] text-[#8C93A3] mb-1">Negative Prompt</label>
+          <textarea
+            rows={2}
+            value={draft.negative_prompt}
+            onChange={(e) =>
+              updateDraft((prev) => ({ ...prev, negative_prompt: e.target.value }))
+            }
+            className="w-full p-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+          />
+        </div>
+
+        {/* Balloons / Captions / SFX Editors */}
+        <div className="space-y-2.5 pt-1 border-t border-white/[0.08]">
+          {/* Balloons */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-[#E6E8EC]">
+                Balloons ({draft.balloons.length})
+              </span>
+              <button
+                type="button"
+                data-testid="add-balloon-btn"
+                onClick={() =>
+                  updateDraft((prev) => ({
+                    ...prev,
+                    balloons: [
+                      ...prev.balloons,
+                      {
+                        id: `bal_${Date.now().toString(36)}`,
+                        speaker: "Character",
+                        text: "Line of dialogue...",
+                        position: "auto",
+                        coords: null,
+                        lock_coords: false,
+                        tail_target: null,
+                      } satisfies Balloon,
+                    ],
+                  }))
+                }
+                className="min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] flex items-center gap-1 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Balloon</span>
+              </button>
+            </div>
+            {draft.balloons.map((b, idx) => (
+              <div
+                key={b.id}
+                className="p-2 rounded-lg bg-[#181B22] border border-white/[0.08] space-y-1.5"
+              >
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={b.speaker}
+                    onChange={(e) =>
+                      updateDraft((prev) => ({
+                        ...prev,
+                        balloons: prev.balloons.map((item, i) =>
+                          i === idx ? { ...item, speaker: e.target.value } : item
+                        ),
+                      }))
+                    }
+                    placeholder="Speaker"
+                    className="flex-1 min-h-[40px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateDraft((prev) => ({
+                        ...prev,
+                        balloons: prev.balloons.filter((_, i) => i !== idx),
+                      }))
+                    }
+                    aria-label="Remove balloon"
+                    className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded bg-[#12141A] border border-white/[0.08] text-[#8C93A3] hover:text-[#E5484D] cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  value={b.text}
+                  onChange={(e) =>
+                    updateDraft((prev) => ({
+                      ...prev,
+                      balloons: prev.balloons.map((item, i) =>
+                        i === idx ? { ...item, text: e.target.value || " " } : item
+                      ),
+                    }))
+                  }
+                  className="w-full min-h-[40px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                />
+              </div>
+            ))}
+          </div>
+
+          {/* Captions */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-[#E6E8EC]">
+                Captions ({draft.captions.length})
+              </span>
+              <button
+                type="button"
+                data-testid="add-caption-btn"
+                onClick={() =>
+                  updateDraft((prev) => ({
+                    ...prev,
+                    captions: [
+                      ...prev.captions,
+                      {
+                        id: `cap_${Date.now().toString(36)}`,
+                        text: "Editorial caption...",
+                        position: "auto",
+                        coords: null,
+                        lock_coords: false,
+                      } satisfies Caption,
+                    ],
+                  }))
+                }
+                className="min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] flex items-center gap-1 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Caption</span>
+              </button>
+            </div>
+            {draft.captions.map((c, idx) => (
+              <div key={c.id} className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={c.text}
+                  onChange={(e) =>
+                    updateDraft((prev) => ({
+                      ...prev,
+                      captions: prev.captions.map((item, i) =>
+                        i === idx ? { ...item, text: e.target.value || " " } : item
+                      ),
+                    }))
+                  }
+                  className="flex-1 min-h-[40px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateDraft((prev) => ({
+                      ...prev,
+                      captions: prev.captions.filter((_, i) => i !== idx),
+                    }))
+                  }
+                  aria-label="Remove caption"
+                  className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg bg-[#181B22] border border-white/[0.08] text-[#8C93A3] hover:text-[#E5484D] cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+
+          {/* SFX */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-[#E6E8EC]">
+                SFX ({draft.sfx.length})
+              </span>
+              <button
+                type="button"
+                data-testid="add-sfx-btn"
+                onClick={() =>
+                  updateDraft((prev) => ({
+                    ...prev,
+                    sfx: [
+                      ...prev.sfx,
+                      {
+                        id: `sfx_${Date.now().toString(36)}`,
+                        text: "KRAK!",
+                        position: "auto",
+                        coords: null,
+                        color: "#E5484D",
+                        outline_color: "#10131A",
+                      } satisfies SfxItem,
+                    ],
+                  }))
+                }
+                className="min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] flex items-center gap-1 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>SFX</span>
+              </button>
+            </div>
+            {draft.sfx.map((s, idx) => (
+              <div key={s.id} className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={s.text}
+                  onChange={(e) =>
+                    updateDraft((prev) => ({
+                      ...prev,
+                      sfx: prev.sfx.map((item, i) =>
+                        i === idx ? { ...item, text: e.target.value || "!" } : item
+                      ),
+                    }))
+                  }
+                  className="flex-1 min-h-[40px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs font-semibold text-[#E6E8EC]"
+                />
+                <input
+                  type="text"
+                  value={s.color}
+                  onChange={(e) =>
+                    updateDraft((prev) => ({
+                      ...prev,
+                      sfx: prev.sfx.map((item, i) =>
+                        i === idx ? { ...item, color: e.target.value } : item
+                      ),
+                    }))
+                  }
+                  className="w-20 min-h-[40px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs font-mono text-[#E6E8EC]"
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateDraft((prev) => ({
+                      ...prev,
+                      sfx: prev.sfx.filter((_, i) => i !== idx),
+                    }))
+                  }
+                  aria-label="Remove SFX"
+                  className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg bg-[#181B22] border border-white/[0.08] text-[#8C93A3] hover:text-[#E5484D] cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Collapsible Advanced Drawer */}
+        <div className="rounded-xl border border-white/[0.08] bg-[#181B22]/60 overflow-hidden">
+          <button
+            type="button"
+            data-testid="slot-advanced-toggle"
+            onClick={() => setAdvancedOpen((v) => !v)}
+            className="w-full min-h-[44px] px-3 flex items-center justify-between text-xs font-semibold text-[#E6E8EC] cursor-pointer"
+          >
+            <span>Advanced (LoRA, CLIP Skip, Seed, Engine)</span>
+            {advancedOpen ? (
+              <ChevronDown className="w-4 h-4 text-[#8C93A3]" />
+            ) : (
+              <ChevronRight className="w-4 h-4 text-[#8C93A3]" />
+            )}
+          </button>
+
+          {advancedOpen && (
+            <div
+              data-testid="slot-advanced-body"
+              className="p-3 pt-2 space-y-2.5 border-t border-white/[0.08]"
+            >
+              <div>
+                <label className="block text-[11px] text-[#8C93A3] mb-1">
+                  Engine Override
+                </label>
+                <select
+                  value={draft.engine_id ?? ""}
+                  onChange={(e) =>
+                    updateDraft((prev) => ({
+                      ...prev,
+                      engine_id: e.target.value || null,
+                    }))
+                  }
+                  className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                >
+                  <option value="">Project Default ({defaultImageEngineId || "blueprint-local"})</option>
+                  {imageEngines.map((eng) => (
+                    <option key={eng.id} value={eng.id}>
+                      {eng.name} ({eng.adapter})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[11px] text-[#8C93A3] mb-1">
+                    LoRA {draft.panel_type === "environment" ? "(disabled)" : ""}
+                  </label>
+                  <input
+                    type="text"
+                    data-testid="slot-lora-name"
+                    disabled={draft.panel_type === "environment"}
+                    value={draft.panel_type === "environment" ? "" : draft.lora_name ?? ""}
+                    onChange={(e) =>
+                      updateDraft((prev) => ({ ...prev, lora_name: e.target.value || null }))
+                    }
+                    placeholder="optional.safetensors"
+                    className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC] disabled:opacity-45"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-[#8C93A3] mb-1">
+                    LoRA Strength
+                  </label>
+                  <input
+                    type="number"
+                    step="0.05"
+                    min={0}
+                    max={2}
+                    disabled={draft.panel_type === "environment"}
+                    value={draft.panel_type === "environment" ? 0 : draft.lora_strength}
+                    onChange={(e) =>
+                      updateDraft((prev) => ({
+                        ...prev,
+                        lora_strength: clamp(Number(e.target.value) || 0, 0, 2),
+                      }))
+                    }
+                    className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs font-mono text-[#E6E8EC] disabled:opacity-45"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[11px] text-[#8C93A3] mb-1">Seed</label>
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="number"
+                      value={draft.seed ?? ""}
+                      onChange={(e) =>
+                        updateDraft((prev) => ({
+                          ...prev,
+                          seed: e.target.value ? Number(e.target.value) : null,
+                        }))
+                      }
+                      placeholder="random"
+                      className="flex-1 min-w-0 min-h-[40px] px-2.5 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs font-mono text-[#E6E8EC]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateDraft((prev) => ({
+                          ...prev,
+                          seed: Math.floor(Math.random() * 2_000_000_000) + 1,
+                        }))
+                      }
+                      aria-label="Randomize seed"
+                      className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg bg-[#12141A] border border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC] cursor-pointer"
+                    >
+                      <Dices className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-[11px] text-[#8C93A3] mb-1">CLIP Skip</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={12}
+                    value={draft.clip_skip ?? ""}
+                    onChange={(e) =>
+                      updateDraft((prev) => ({
+                        ...prev,
+                        clip_skip: e.target.value
+                          ? clamp(Math.round(Number(e.target.value)), 1, 12)
+                          : null,
+                      }))
+                    }
+                    placeholder="auto"
+                    className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs font-mono text-[#E6E8EC]"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[11px] text-[#8C93A3] mb-1">Model</label>
+                  <input
+                    type="text"
+                    value={draft.model ?? ""}
+                    onChange={(e) =>
+                      updateDraft((prev) => ({ ...prev, model: e.target.value || null }))
+                    }
+                    placeholder="engine default"
+                    className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs font-mono text-[#E6E8EC]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-[#8C93A3] mb-1">Sampler</label>
+                  <input
+                    type="text"
+                    value={draft.sampler ?? ""}
+                    onChange={(e) =>
+                      updateDraft((prev) => ({ ...prev, sampler: e.target.value || null }))
+                    }
+                    placeholder="DPM++ 2M AYS"
+                    className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs font-mono text-[#E6E8EC]"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="block text-[11px] text-[#8C93A3] mb-1">Steps</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={150}
+                    value={draft.steps ?? ""}
+                    onChange={(e) =>
+                      updateDraft((prev) => ({
+                        ...prev,
+                        steps: e.target.value
+                          ? clamp(Math.round(Number(e.target.value)), 1, 150)
+                          : null,
+                      }))
+                    }
+                    placeholder="24"
+                    className="w-full min-h-[40px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs font-mono text-[#E6E8EC]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-[#8C93A3] mb-1">CFG</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min={0}
+                    max={30}
+                    value={draft.cfg_scale ?? ""}
+                    onChange={(e) =>
+                      updateDraft((prev) => ({
+                        ...prev,
+                        cfg_scale: e.target.value
+                          ? clamp(Number(e.target.value), 0, 30)
+                          : null,
+                      }))
+                    }
+                    placeholder="5.5"
+                    className="w-full min-h-[40px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs font-mono text-[#E6E8EC]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-[#8C93A3] mb-1">Shift</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min={0.1}
+                    max={20}
+                    value={draft.shift ?? ""}
+                    onChange={(e) =>
+                      updateDraft((prev) => ({
+                        ...prev,
+                        shift: e.target.value
+                          ? clamp(Number(e.target.value), 0.1, 20)
+                          : null,
+                      }))
+                    }
+                    placeholder="1.0"
+                    className="w-full min-h-[40px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs font-mono text-[#E6E8EC]"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+
+  if (isDesktop) {
+    return (
+      <aside
+        data-testid="slot-sheet-desktop"
+        className="w-[400px] xl:w-[420px] shrink-0 h-full border-l border-white/[0.08] overflow-hidden"
+      >
+        {content}
+      </aside>
+    );
+  }
+
+  return (
+    <div
+      data-testid="slot-sheet-mobile"
+      className={`fixed inset-x-0 bottom-0 z-40 rounded-t-2xl border-t border-white/[0.12] shadow-2xl overflow-hidden transition-[height] duration-200 ${
+        snapExpanded ? "h-[92dvh]" : "h-[50dvh]"
+      }`}
+    >
+      {content}
+    </div>
+  );
+}

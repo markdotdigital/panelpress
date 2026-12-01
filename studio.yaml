@@ -1,0 +1,60 @@
+server:
+  host: "0.0.0.0"
+  port: 8090
+  projects_dir: "./projects"
+
+engines:
+  - id: blueprint-local
+    name: Blueprint Layout Engine
+    role: image
+    adapter: blueprint
+    enabled: true
+
+  # Example Draw Things (gRPC) engine
+  # - id: tablet-drawthings
+  #   name: Tablet Draw Things
+  #   role: image
+  #   adapter: draw_things_grpc
+  #   endpoint: "my-tablet.local:7859"
+  #   secret_env: DRAWTHINGS_SECRET
+  #   device_limits:
+  #     downscale_qwen: true
+  #     use_cooldown: true
+  #     max_kontext_pixels: 360000
+  #     allow_arp_fallback: true
+  #
+  # Example Protected Node Draw Things engine
+  # - id: workstation-drawthings
+  #   name: Workstation Draw Things
+  #   role: image
+  #   adapter: draw_things_grpc
+  #   endpoint: "workstation.local:7859"
+  #   device_limits:
+  #     downscale_qwen: false
+  #     use_cooldown: false
+  #     allow_arp_fallback: false
+  #   guard_policy:
+  #     headroom_url: "http://workstation.local:7865/status"
+  #     min_free_gb: 6.0
+  #     safety_margin_gb: 6.0
+  #     require_ac: true
+  #     require_lid_open: true
+  #     reject_large_llm_gb: 4.0
+  #     require_human_approval: true
+  #     max_lease_minutes: 1440
+  #
+  # Example Tiiny NPU engine
+  # - id: npu-box
+  #   name: Tiiny NPU Node
+  #   role: both
+  #   adapter: tiiny_ai
+  #   endpoint: "http://npu-box.local:8080"
+  #   api_key_env: TIINY_API_KEY
+  #   npu_cap_pct: 88
+  #
+  # Example Local LM Studio Writer Brain
+  # - id: local-lmstudio
+  #   name: LM Studio Writer
+  #   role: writer
+  #   adapter: lm_studio
+  #   endpoint: "http://127.0.0.1:1234"

@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+env/
+dist/
+build/
+*.egg-info/
+
+# Local config overrides & secrets
+studio.local.yaml
+config/
+.env*
+*.safetensors
+
+# Project runtime data
+projects/
+output/
+*.log
+
+# Frontend build deps (built assets live in src/panelpress/static/)
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# OS / Tooling
+.DS_Store
+._*
+.pytest_cache/
+.ruff_cache/
+.bridge/
+.agents/

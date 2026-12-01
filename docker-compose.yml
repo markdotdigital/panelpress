@@ -1,0 +1,18 @@
+services:
+  panelpress:
+    build: .
+    image: panelpress:latest
+    container_name: panelpress
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      # Exposed on port 8090 via host networking
+      PANELPRESS_HOST: "0.0.0.0"
+      PANELPRESS_PORT: "8090"
+      PANELPRESS_PROJECTS_DIR: "/app/projects"
+      PANELPRESS_CONFIG: "/app/studio.yaml"
+      PANELPRESS_LOCAL_CONFIG: "/app/config/studio.local.yaml"
+    volumes:
+      - ./projects:/app/projects
+      - ./config:/app/config:rw
+      - /var/run/tailscale:/run/tailscale:ro

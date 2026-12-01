@@ -1,0 +1,465 @@
+export type KomaTemplateId =
+  | "establishing_5panel"
+  | "turning_point_4panel"
+  | "escalation_hero_insets"
+  | "climax_resolution_spread"
+  | "chapter_cover_splash"
+  | "dialogue_duel_5panel"
+  | "domino_contagion_insets"
+  | "harem_ensemble_spread"
+  | "front_cover_hero"
+  | "back_cover_dossier";
+
+export type PanelType = "character" | "environment";
+export type ShotScale =
+  | "wide_shot"
+  | "medium_shot"
+  | "medium_close_up"
+  | "close_up"
+  | "extreme_close_up";
+
+export type SlotApprovalState = "draft" | "approved";
+export type ApprovalScope = "none" | "panel" | "batch" | "window";
+export type AutonomyLevel = 1 | 2 | 3 | 4 | 5;
+export type EngineRole = "image" | "writer" | "both";
+export type AdapterType =
+  | "blueprint"
+  | "draw_things_grpc"
+  | "tiiny_ai"
+  | "lm_studio"
+  | "ollama"
+  | "openai_compat";
+
+export type EngineStatus =
+  | "online"
+  | "degraded"
+  | "offline"
+  | "approval_needed"
+  | "wedged"
+  | "unknown";
+
+export type DotStatus = "online" | "degraded" | "offline" | "approval_needed";
+
+export type CanvasMode = "view" | "letter" | "mask";
+export type StudioView = "canvas" | "director";
+
+export type NormPoint = [number, number];
+export type NormRect = [number, number, number, number];
+
+export interface Balloon {
+  id: string;
+  speaker: string;
+  text: string;
+  position: string;
+  coords: NormRect | null;
+  lock_coords: boolean;
+  tail_target: NormPoint | null;
+}
+
+export interface Caption {
+  id: string;
+  text: string;
+  position: string;
+  coords: NormRect | null;
+  lock_coords: boolean;
+}
+
+export interface SfxItem {
+  id: string;
+  text: string;
+  position: string;
+  coords: NormPoint | null;
+  color: string;
+  outline_color: string;
+}
+
+export interface VlmQaReport {
+  passed?: boolean;
+  pass?: boolean;
+  score: number;
+  vlm_mode: string;
+  vlm_model: string | null;
+  vlm_warning: string | null;
+  finger_anatomy_ok: boolean;
+  facial_coherence_ok: boolean;
+  prompt_adherence_ok: boolean;
+  identity_match_ok: boolean;
+  width: number;
+  height: number;
+  latent_aligned_64px: boolean;
+  mean_luma: number;
+  std_luma: number;
+  edge_energy: number;
+  face_bbox: NormRect | null;
+  eye_band_bbox: NormRect | null;
+  all_face_bboxes: NormRect[];
+  all_eye_band_bboxes: NormRect[];
+  tail_target: NormPoint | null;
+  face_detection_method: string | null;
+  face_confidence: number | null;
+  recommended_crop_center: NormPoint;
+  defects: string[];
+  reroll_recommended: boolean;
+  notes: string;
+}
+
+export interface DossierField {
+  label: string;
+  value: string;
+}
+
+export interface CoverMeta {
+  cover_title: string;
+  cover_subtitle: string;
+  issue_badge: string;
+  tagline: string;
+  credits: string;
+  synopsis: string;
+  dossier_subject: string;
+  dossier_fields: DossierField[];
+  colophon: string;
+  barcode_code: string;
+  accent_color: string;
+  hide_inset: boolean;
+}
+
+export interface PanelRender {
+  render_id: string;
+  image_path: string;
+  crop_512_path: string | null;
+  width: number;
+  height: number;
+  seed: number;
+  engine_id: string;
+  model: string;
+  sampler: string;
+  steps: number;
+  cfg_scale: number;
+  is_inpaint: boolean;
+  qa_report: VlmQaReport | null;
+  created_at: string;
+}
+
+export interface Slot {
+  slot_id: string;
+  panel_id: string;
+  panel_type: PanelType;
+  shot_scale: ShotScale;
+  chunks: [string, string, string, string];
+  negative_prompt: string;
+  character_profile_ids: string[];
+  reference_images: string[];
+  lora_name: string | null;
+  lora_strength: number;
+  crop_center: NormPoint;
+  approval_state: SlotApprovalState;
+  locked: boolean;
+  active_render_id: string | null;
+  renders: PanelRender[];
+  balloons: Balloon[];
+  captions: Caption[];
+  sfx: SfxItem[];
+  seed: number | null;
+  engine_id: string | null;
+  model: string | null;
+  sampler: string | null;
+  steps: number | null;
+  cfg_scale: number | null;
+  clip_skip: number | null;
+  shift: number | null;
+}
+
+export interface PageSnapshot {
+  snapshot_id: string;
+  created_at: string;
+  reason: "template_switch" | "manual" | "slot_batch_edit" | "showrunner_apply";
+  template_id: KomaTemplateId;
+  scene_header: string;
+  cover_meta: CoverMeta | null;
+  slots: Record<string, Slot>;
+}
+
+export interface Page {
+  page_number: number;
+  template_id: KomaTemplateId;
+  scene_header: string;
+  cover_meta: CoverMeta | null;
+  composite_path: string | null;
+  slots: Record<string, Slot>;
+  snapshots: PageSnapshot[];
+}
+
+export interface CastMember {
+  id: string;
+  name: string;
+  canonical_hair_lock: string;
+  negative_hair_bans: string[];
+  default_wardrobe: string;
+  accessories: string;
+  lora_name: string | null;
+  lora_strength: number;
+  sheet_paths: string[];
+  variant_sheets: Record<string, string[]>;
+}
+
+export interface ToolTraceEntry {
+  name: string;
+  ok: boolean;
+  summary: string;
+}
+
+export interface ChatTurn {
+  turn_id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  model: string | null;
+  engine_id: string | null;
+  mode: string | null;
+  elapsed_sec: number | null;
+  reasoning: string | null;
+  tool_trace: ToolTraceEntry[];
+  plan_id: string | null;
+  created_at: string;
+}
+
+export interface PlannedAction {
+  action_id: string;
+  kind:
+    | "edit_metadata"
+    | "edit_cast"
+    | "edit_text_prompt"
+    | "edit_layout"
+    | "render_empty_or_draft"
+    | "reroll_render"
+    | "batch_multi_page"
+    | "vlm_auto_reroll";
+  target_page: number | null;
+  target_slot_id: string | null;
+  targets_locked_or_approved: boolean;
+  requires_protected_node: boolean;
+  summary: string;
+  diff_preview: Record<string, unknown>;
+  tool_name: string;
+  tool_args: Record<string, unknown>;
+}
+
+export interface ActionPlan {
+  plan_id: string;
+  summary: string;
+  autonomy_level: AutonomyLevel;
+  actions: PlannedAction[];
+  requires_approval: boolean;
+  approval_reasons: string[];
+  status: "proposed" | "approved" | "applied" | "rejected" | "expired";
+  created_at: string;
+}
+
+export interface ProjectState {
+  schema_version: 1;
+  slug: string;
+  title: string;
+  subtitle: string;
+  issue_badge: string;
+  synopsis: string;
+  autonomy_level: AutonomyLevel;
+  default_image_engine_id: string | null;
+  default_writer_engine_id: string | null;
+  cast: Record<string, CastMember>;
+  pages: Page[];
+  chat_history: ChatTurn[];
+  pdf_path: string | null;
+  continuity_sheet_path: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectSummary {
+  slug: string;
+  title: string;
+  subtitle: string;
+  issue_badge: string;
+  page_count: number;
+  autonomy_level: AutonomyLevel;
+  updated_at: string;
+  created_at: string;
+}
+
+export interface KomaSlotMeta {
+  slot_id: string;
+  role: string;
+  bbox: [number, number, number, number];
+  polygon: Array<[number, number]>;
+  is_inset: boolean;
+  native_size: [number, number];
+}
+
+export interface KomaTemplateMeta {
+  description: string;
+  is_cover: boolean;
+  cover_role: "front" | "back" | null;
+  slot_count: number;
+  inset_slots: string[];
+  slots: KomaSlotMeta[];
+}
+
+export interface DeviceLimits {
+  downscale_qwen: boolean;
+  use_cooldown: boolean;
+  max_kontext_pixels: number;
+  allow_arp_fallback: boolean;
+}
+
+export interface GuardPolicy {
+  headroom_url: string | null;
+  min_free_gb: number;
+  safety_margin_gb: number;
+  require_ac: boolean;
+  require_lid_open: boolean;
+  reject_large_llm_gb: number;
+  require_human_approval: boolean;
+  max_lease_minutes: number;
+}
+
+export interface ApprovalState {
+  approved: boolean;
+  scope: ApprovalScope;
+  panel_id: string | null;
+  job_id: string | null;
+  expires_at: number | null;
+  granted_at: number | null;
+  granted_by: string | null;
+  revoked_at: number | null;
+  revoked_reason: string;
+  seconds_remaining: number | null;
+  cancelled_streams: number | null;
+}
+
+export interface HeadroomEvaluation {
+  eligible: boolean;
+  reasons: string[];
+  reason: string;
+  online: boolean;
+  protocol: string | null;
+  url: string | null;
+  model: string | null;
+  wedged: boolean;
+  wedged_reason: string;
+  headroom_reachable: boolean;
+  headroom_url: string | null;
+  power_source: string;
+  battery_pct: number | null;
+  lid_closed: boolean;
+  total_ram_gb: number | null;
+  memory_free_pct: number | null;
+  memory_available_gb: number | null;
+  expected_footprint_gb: number;
+  safety_margin_gb: number;
+  remaining_after_render_gb: number | null;
+  lmstudio_loaded_models: Array<Record<string, unknown>>;
+  approval: ApprovalState | null;
+}
+
+export interface EngineProbeResult {
+  engine_id: string;
+  adapter: AdapterType;
+  status: EngineStatus;
+  online: boolean;
+  url: string | null;
+  protocol: string | null;
+  active_model: string | null;
+  models: string[];
+  vlm_models: string[];
+  loaded_models: string[];
+  inventory: Record<string, unknown>;
+  samplers: string[];
+  headroom: HeadroomEvaluation | null;
+  npu_used: number | null;
+  npu_cap: number | null;
+  npu_headroom: number | null;
+  shared_secret_missing: boolean;
+  wedged: boolean;
+  error: string | null;
+  details: Record<string, unknown>;
+  probed_at: string;
+}
+
+export interface EngineEntry {
+  id: string;
+  name: string;
+  role: EngineRole;
+  adapter: AdapterType;
+  enabled: boolean;
+  endpoint: string | null;
+  secret_env: string | null;
+  api_key_env: string | null;
+  default_model: string | null;
+  npu_cap_pct: number;
+  device_limits: DeviceLimits | null;
+  guard_policy: GuardPolicy | null;
+  extra: Record<string, unknown>;
+  last_probe: EngineProbeResult;
+  approval: ApprovalState | null;
+}
+
+export interface HealthEngineSummary {
+  id: string;
+  name: string;
+  role: EngineRole;
+  adapter: AdapterType;
+  enabled: boolean;
+  status: EngineStatus;
+  online: boolean;
+  active_model: string | null;
+  requires_human_approval: boolean;
+  approval: ApprovalState | null;
+}
+
+export interface HealthResponse {
+  ok: boolean;
+  version: string;
+  schema_version: 1;
+  dot_status: DotStatus;
+  engines: HealthEngineSummary[];
+  koma_templates: Record<KomaTemplateId, KomaTemplateMeta>;
+  template_aliases: Record<string, KomaTemplateId>;
+}
+
+export interface DirectorChatResponse {
+  ok: boolean;
+  turn: ChatTurn;
+  mode: string;
+  model: string;
+  content: string;
+  reasoning: string | null;
+  plan_preview: ActionPlan;
+  project: ProjectState;
+}
+
+export interface RenderProgressState {
+  job_id: string;
+  slot_id: string;
+  step: number;
+  total_steps: number;
+  stage: string;
+  preview_b64_jpeg?: string;
+}
+
+export interface ApprovalAlert {
+  engine_id: string;
+  scope: ApprovalScope;
+  job_id?: string | null;
+  panel_id?: string | null;
+  reason: string;
+  retrySlot?: {
+    pageNumber: number;
+    slotId: string;
+    action: "render" | "inpaint";
+    payload: Record<string, unknown>;
+  };
+}
+
+export interface ToastItem {
+  id: string;
+  kind: "info" | "success" | "warning" | "error";
+  message: string;
+}

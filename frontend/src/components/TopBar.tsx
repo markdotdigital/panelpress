@@ -1,0 +1,101 @@
+import { ChevronDown, LayoutGrid, MessageSquare } from "lucide-react";
+import type { DotStatus, ProjectState, StudioView } from "../types/api";
+
+interface TopBarProps {
+  project: ProjectState | null;
+  studioView: StudioView;
+  onChangeView: (view: StudioView) => void;
+  dotStatus: DotStatus;
+  onOpenProjects: () => void;
+  onOpenEngines: () => void;
+}
+
+const DOT_STYLES: Record<DotStatus, { dot: string; label: string }> = {
+  online: { dot: "bg-emerald-400", label: "Online" },
+  degraded: { dot: "bg-amber-400", label: "Degraded" },
+  offline: { dot: "bg-[#6B7280]", label: "Offline" },
+  approval_needed: { dot: "bg-[#E5484D] animate-pulse", label: "Approval" },
+};
+
+export function TopBar({
+  project,
+  studioView,
+  onChangeView,
+  dotStatus,
+  onOpenProjects,
+  onOpenEngines,
+}: TopBarProps) {
+  const statusStyle = DOT_STYLES[dotStatus] ?? DOT_STYLES.offline;
+
+  return (
+    <header
+      data-testid="top-bar"
+      className="h-[48px] shrink-0 w-full bg-[#12141A] border-b border-white/[0.08] px-2 sm:px-3 flex items-center justify-between gap-1.5 select-none z-30"
+    >
+      {/* Left: Brand Hanko + Project Selector */}
+      <button
+        type="button"
+        onClick={onOpenProjects}
+        data-testid="project-selector-btn"
+        aria-label="Select or create project"
+        className="min-h-[40px] min-w-[40px] max-w-[104px] sm:max-w-[220px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] flex items-center gap-1.5 text-left transition-colors cursor-pointer"
+      >
+        <span
+          className="w-2.5 h-2.5 rounded-full bg-[#E5484D] shrink-0 shadow-[0_0_8px_rgba(229,72,77,0.65)]"
+          aria-hidden="true"
+        />
+        <span className="text-[12px] font-semibold tracking-tight text-[#E6E8EC] truncate min-w-0">
+          {project ? project.title : "PANELPRESS"}
+        </span>
+        <ChevronDown className="w-3.5 h-3.5 text-[#8C93A3] shrink-0" />
+      </button>
+
+      {/* Center: Two-Mode Segmented Control */}
+      <nav
+        aria-label="Studio Mode"
+        className="flex items-center bg-[#0B0C0F] p-0.5 rounded-lg border border-white/[0.08] shrink-0"
+      >
+        <button
+          type="button"
+          onClick={() => onChangeView("canvas")}
+          data-testid="nav-page-canvas"
+          aria-pressed={studioView === "canvas"}
+          className={`min-h-[40px] min-w-[40px] px-2 sm:px-3 rounded-md text-[11px] sm:text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+            studioView === "canvas"
+              ? "bg-[#181B22] text-[#E6E8EC] border border-white/[0.08]"
+              : "text-[#8C93A3] hover:text-[#E6E8EC] border border-transparent"
+          }`}
+        >
+          <LayoutGrid className="w-3.5 h-3.5 shrink-0" />
+          <span>Page Canvas</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onChangeView("director")}
+          data-testid="nav-director-chat"
+          aria-pressed={studioView === "director"}
+          className={`min-h-[40px] min-w-[40px] px-2 sm:px-3 rounded-md text-[11px] sm:text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+            studioView === "director"
+              ? "bg-[#181B22] text-[#E6E8EC] border border-white/[0.08]"
+              : "text-[#8C93A3] hover:text-[#E6E8EC] border border-transparent"
+          }`}
+        >
+          <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+          <span>Director Chat</span>
+        </button>
+      </nav>
+
+      {/* Right: Single Engines Status Dot */}
+      <button
+        type="button"
+        onClick={onOpenEngines}
+        data-testid="engines-status-btn"
+        aria-label={`Engines status: ${statusStyle.label}`}
+        className="min-h-[40px] min-w-[40px] px-2 sm:px-3 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+      >
+        <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${statusStyle.dot}`} />
+        <span className="text-[11px] sm:text-xs font-medium text-[#E6E8EC]">Engines</span>
+      </button>
+    </header>
+  );
+}

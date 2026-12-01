@@ -1,0 +1,928 @@
+"""Pydantic v2 domain, config, and API request/response schemas (schema_version=1)."""
+
+from __future__ import annotations
+
+import math
+import re
+from datetime import datetime, timezone
+from typing import Any, Literal
+from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from panelpress.templates_meta import KOMA_TEMPLATES, resolve_template_id
+
+SCHEMA_VERSION: Literal[1] = 1
+
+UNIVERSAL_NEGATIVE = (
+    "worst quality, low quality, worst detail, sketch, simple background, "
+    "transparent background, bad anatomy, bad hands, deformed fingers, extra fingers, "
+    "missing fingers, fused fingers, mutated hands, blonde hair, pink hair, blue hair, "
+    "watermark, text, signature"
+)
+
+KomaTemplateId = Literal[
+    "establishing_5panel",
+    "turning_point_4panel",
+    "escalation_hero_insets",
+    "climax_resolution_spread",
+    "chapter_cover_splash",
+    "dialogue_duel_5panel",
+    "domino_contagion_insets",
+    "harem_ensemble_spread",
+    "front_cover_hero",
+    "back_cover_dossier",
+]
+
+PanelType = Literal["character", "environment"]
+ShotScale = Literal[
+    "wide_shot",
+    "medium_shot",
+    "medium_close_up",
+    "close_up",
+    "extreme_close_up",
+]
+SlotApprovalState = Literal["draft", "approved"]
+ApprovalScope = Literal["none", "panel", "batch", "window"]
+AutonomyLevel = Literal[1, 2, 3, 4, 5]
+
+EngineRole = Literal["image", "writer", "both"]
+AdapterType = Literal[
+    "blueprint",
+    "draw_things_grpc",
+    "tiiny_ai",
+    "lm_studio",
+    "ollama",
+    "openai_compat",
+]
+EngineStatus = Literal["online", "degraded", "offline", "approval_needed", "wedged", "unknown"]
+
+ActionKind = Literal[
+    "edit_metadata",
+    "edit_cast",
+    "edit_text_prompt",
+    "edit_layout",
+    "render_empty_or_draft",
+    "reroll_render",
+    "batch_multi_page",
+    "vlm_auto_reroll",
+]
+ActionPlanStatus = Literal["proposed", "approved", "applied", "rejected", "expired"]
+
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?$")
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,79}$")
+_ENGINE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+_RENDER_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_SLOT_ID_RE = re.compile(r"^s[1-5]$")
+
+_SHOT_SCALE_ALIASES = {
+    "wide": "wide_shot",
+    "medium": "medium_shot",
+    "mcu": "medium_close_up",
+    "closeup": "close_up",
+    "close": "close_up",
+    "ecu": "extreme_close_up",
+}
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _validate_norm_point(v: Any) -> tuple[float, float]:
+    if not isinstance(v, (tuple, list)) or len(v) != 2:
+        raise ValueError("Normalized point must be a 2-element [x, y] sequence")
+    x, y = float(v[0]), float(v[1])
+    if not (math.isfinite(x) and math.isfinite(y)):
+        raise ValueError("Normalized point coordinates must be finite")
+    if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+        raise ValueError("Normalized point coordinates must be in [0.0, 1.0]")
+    return (round(x, 4), round(y, 4))
+
+
+def _validate_norm_rect(v: Any) -> tuple[float, float, float, float]:
+    if not isinstance(v, (tuple, list)) or len(v) != 4:
+        raise ValueError("Normalized rect must be a 4-element [x0, y0, x1, y1] sequence")
+    x0, y0, x1, y1 = float(v[0]), float(v[1]), float(v[2]), float(v[3])
+    if not all(math.isfinite(val) for val in (x0, y0, x1, y1)):
+        raise ValueError("Normalized rect coordinates must be finite")
+    if not (0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0):
+        raise ValueError("Normalized rect must satisfy 0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0")
+    return (round(x0, 4), round(y0, 4), round(x1, 4), round(y1, 4))
+
+
+def _validate_hex_color(v: str) -> str:
+    if not isinstance(v, str) or not _HEX_COLOR_RE.fullmatch(v.strip()):
+        raise ValueError(f"Invalid hex color: {v!r}")
+    return v.strip()
+
+
+def _validate_64px_dim(v: int) -> int:
+    iv = int(v)
+    if iv < 64 or iv % 64 != 0:
+        raise ValueError(f"Dimension must be >= 64 and divisible by 64, got {iv}")
+    return iv
+
+
+# ---------------------------------------------------------------------------
+# Lettering Models
+# ---------------------------------------------------------------------------
+
+
+class Balloon(BaseModel):
+    id: str = Field(default_factory=lambda: f"bal_{uuid4().hex[:8]}", min_length=1)
+    speaker: str = "Character"
+    text: str = Field(min_length=1)
+    position: str = "auto"
+    coords: tuple[float, float, float, float] | None = None
+    lock_coords: bool = False
+    tail_target: tuple[float, float] | None = None
+
+    @field_validator("speaker", mode="before")
+    @classmethod
+    def _clean_speaker(cls, v: Any) -> str:
+        s = str(v or "Character").strip()
+        return s or "Character"
+
+    @field_validator("coords")
+    @classmethod
+    def _check_coords(cls, v: Any) -> tuple[float, float, float, float] | None:
+        if v is None:
+            return None
+        return _validate_norm_rect(v)
+
+    @field_validator("tail_target")
+    @classmethod
+    def _check_tail(cls, v: Any) -> tuple[float, float] | None:
+        if v is None:
+            return None
+        return _validate_norm_point(v)
+
+
+class Caption(BaseModel):
+    id: str = Field(default_factory=lambda: f"cap_{uuid4().hex[:8]}", min_length=1)
+    text: str = Field(min_length=1)
+    position: str = "auto"
+    coords: tuple[float, float, float, float] | None = None
+    lock_coords: bool = False
+
+    @field_validator("coords")
+    @classmethod
+    def _check_coords(cls, v: Any) -> tuple[float, float, float, float] | None:
+        if v is None:
+            return None
+        return _validate_norm_rect(v)
+
+
+class SfxItem(BaseModel):
+    id: str = Field(default_factory=lambda: f"sfx_{uuid4().hex[:8]}", min_length=1)
+    text: str = Field(min_length=1)
+    position: str = "auto"
+    coords: tuple[float, float] | None = None
+    color: str = "#fd79a8"
+    outline_color: str = "#10131a"
+
+    @field_validator("coords")
+    @classmethod
+    def _check_coords(cls, v: Any) -> tuple[float, float] | None:
+        if v is None:
+            return None
+        return _validate_norm_point(v)
+
+    @field_validator("color", "outline_color")
+    @classmethod
+    def _check_colors(cls, v: str) -> str:
+        return _validate_hex_color(v)
+
+
+# ---------------------------------------------------------------------------
+# QA, Render, Slot, Cover, Snapshot, Page, Cast, Chat & Project Models
+# ---------------------------------------------------------------------------
+
+
+class VlmQaReport(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    passed: bool = Field(default=True, alias="pass")
+    score: int = Field(default=92, ge=0, le=100)
+    vlm_mode: str = "deterministic_local"
+    vlm_model: str | None = None
+    vlm_warning: str | None = None
+    finger_anatomy_ok: bool = True
+    facial_coherence_ok: bool = True
+    prompt_adherence_ok: bool = True
+    identity_match_ok: bool = True
+    width: int = Field(default=512, ge=64)
+    height: int = Field(default=512, ge=64)
+    latent_aligned_64px: bool = True
+    mean_luma: float = 0.0
+    std_luma: float = 0.0
+    edge_energy: float = 0.0
+    face_bbox: tuple[float, float, float, float] | None = None
+    eye_band_bbox: tuple[float, float, float, float] | None = None
+    all_face_bboxes: list[tuple[float, float, float, float]] = Field(default_factory=list)
+    all_eye_band_bboxes: list[tuple[float, float, float, float]] = Field(default_factory=list)
+    tail_target: tuple[float, float] | None = None
+    face_detection_method: str | None = None
+    face_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    recommended_crop_center: tuple[float, float] = (0.5, 0.35)
+    defects: list[str] = Field(default_factory=list)
+    reroll_recommended: bool = False
+    notes: str = ""
+
+    @field_validator("face_bbox", "eye_band_bbox")
+    @classmethod
+    def _check_opt_rect(cls, v: Any) -> tuple[float, float, float, float] | None:
+        if v is None:
+            return None
+        return _validate_norm_rect(v)
+
+    @field_validator("all_face_bboxes", "all_eye_band_bboxes")
+    @classmethod
+    def _check_rect_list(cls, v: list[Any]) -> list[tuple[float, float, float, float]]:
+        return [_validate_norm_rect(item) for item in v]
+
+    @field_validator("tail_target")
+    @classmethod
+    def _check_opt_point(cls, v: Any) -> tuple[float, float] | None:
+        if v is None:
+            return None
+        return _validate_norm_point(v)
+
+    @field_validator("recommended_crop_center")
+    @classmethod
+    def _check_crop_center(cls, v: Any) -> tuple[float, float]:
+        return _validate_norm_point(v)
+
+    @model_validator(mode="after")
+    def enforce_qa_invariants(self) -> VlmQaReport:
+        if not self.finger_anatomy_ok:
+            self.passed = False
+            if "finger_anatomy_defect" not in self.defects:
+                self.defects.append("finger_anatomy_defect")
+        if not self.facial_coherence_ok:
+            self.passed = False
+            if "facial_coherence_defect" not in self.defects:
+                self.defects.append("facial_coherence_defect")
+        if not self.prompt_adherence_ok:
+            self.passed = False
+            self.score = min(self.score, 45)
+        if not self.identity_match_ok:
+            self.passed = False
+            self.score = min(self.score, 55)
+        if not self.latent_aligned_64px:
+            self.passed = False
+        return self
+
+
+class DossierField(BaseModel):
+    label: str
+    value: str
+
+    @field_validator("label", mode="before")
+    @classmethod
+    def _norm_label(cls, v: Any) -> str:
+        s = str(v or "").strip().upper()
+        return s or "FIELD"
+
+    @field_validator("value", mode="before")
+    @classmethod
+    def _norm_value(cls, v: Any) -> str:
+        s = str(v or "").strip()
+        return s or "--"
+
+
+def _default_dossier_fields() -> list[DossierField]:
+    return [
+        DossierField(label="EDITION", value="B5 TANKOBON PRINT MASTER"),
+        DossierField(label="CONTINUITY", value="LOCKED MULTI-SCENE ARC"),
+        DossierField(label="FORMAT", value="300 DPI FULL COLOR"),
+        DossierField(label="ARCHIVE ID", value="PP-STUDIO-001"),
+    ]
+
+
+class CoverMeta(BaseModel):
+    cover_title: str = ""
+    cover_subtitle: str = ""
+    issue_badge: str = "ISSUE #01"
+    tagline: str = ""
+    credits: str = "PANELPRESS STUDIO  •  B5 TANKOBON EDITION"
+    synopsis: str = (
+        "An atmospheric graphic-novel mystery unfolds across shifting allegiances, "
+        "high-stakes tension, and precision visual storytelling."
+    )
+    dossier_subject: str = "ARCHIVE DOSSIER // PRODUCTION FILE"
+    dossier_fields: list[DossierField] = Field(default_factory=_default_dossier_fields)
+    colophon: str = "PANELPRESS TANKOBON PRESS  •  300 DPI PRINT EDITION"
+    barcode_code: str = "978-4-08-882026-1"
+    accent_color: str = "#E5484D"
+    hide_inset: bool = False
+
+    @field_validator("dossier_fields", mode="before")
+    @classmethod
+    def _normalize_dossier_fields(cls, raw: Any) -> list[Any]:
+        if raw is None:
+            return _default_dossier_fields()
+        if isinstance(raw, dict):
+            return [DossierField(label=str(k), value=str(v)) for k, v in list(raw.items())[:6]]
+        if isinstance(raw, str):
+            items: list[DossierField] = []
+            for line in raw.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    items.append(DossierField(label=k, value=v))
+                else:
+                    items.append(DossierField(label="NOTE", value=line))
+            return items[:6] if items else _default_dossier_fields()
+        if isinstance(raw, list):
+            out: list[DossierField] = []
+            for entry in raw[:6]:
+                if isinstance(entry, DossierField):
+                    out.append(entry)
+                elif isinstance(entry, dict):
+                    out.append(DossierField(label=entry.get("label", "FIELD"), value=entry.get("value", "--")))
+                elif isinstance(entry, (tuple, list)) and len(entry) >= 2:
+                    out.append(DossierField(label=entry[0], value=entry[1]))
+                elif isinstance(entry, str):
+                    if ":" in entry:
+                        k, v = entry.split(":", 1)
+                        out.append(DossierField(label=k, value=v))
+                    else:
+                        out.append(DossierField(label="NOTE", value=entry))
+            return out
+        return _default_dossier_fields()
+
+    @field_validator("accent_color")
+    @classmethod
+    def _check_accent(cls, v: str) -> str:
+        return _validate_hex_color(v)
+
+
+class PanelRender(BaseModel):
+    render_id: str
+    image_path: str
+    crop_512_path: str | None = None
+    width: int
+    height: int
+    seed: int
+    engine_id: str
+    model: str = ""
+    sampler: str = "DPM++ 2M AYS"
+    steps: int = Field(default=24, ge=1)
+    cfg_scale: float = Field(default=5.5, ge=0.0)
+    is_inpaint: bool = False
+    qa_report: VlmQaReport | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+
+    @field_validator("render_id")
+    @classmethod
+    def _check_render_id(cls, v: str) -> str:
+        if not isinstance(v, str) or not _RENDER_ID_RE.fullmatch(v):
+            raise ValueError(f"Invalid render_id {v!r}; expected [A-Za-z0-9_-]+")
+        return v
+
+    @field_validator("width", "height")
+    @classmethod
+    def _check_dims(cls, v: int) -> int:
+        return _validate_64px_dim(v)
+
+
+class Slot(BaseModel):
+    slot_id: str
+    panel_id: str = ""
+    panel_type: PanelType = "character"
+    shot_scale: ShotScale = "medium_shot"
+    chunks: list[str] = Field(default_factory=lambda: ["", "", "", ""])
+    negative_prompt: str = UNIVERSAL_NEGATIVE
+    character_profile_ids: list[str] = Field(default_factory=list)
+    reference_images: list[str] = Field(default_factory=list)
+    lora_name: str | None = None
+    lora_strength: float = Field(default=0.75, ge=0.0, le=2.0)
+    crop_center: tuple[float, float] = (0.5, 0.35)
+    approval_state: SlotApprovalState = "draft"
+    locked: bool = False
+    active_render_id: str | None = None
+    renders: list[PanelRender] = Field(default_factory=list)
+    balloons: list[Balloon] = Field(default_factory=list)
+    captions: list[Caption] = Field(default_factory=list)
+    sfx: list[SfxItem] = Field(default_factory=list)
+
+    seed: int | None = None
+    engine_id: str | None = None
+    model: str | None = None
+    sampler: str | None = None
+    steps: int | None = Field(default=None, ge=1, le=150)
+    cfg_scale: float | None = Field(default=None, ge=0.0, le=30.0)
+    clip_skip: int | None = Field(default=None, ge=1, le=12)
+    shift: float | None = Field(default=None, ge=0.1, le=20.0)
+
+    @field_validator("slot_id")
+    @classmethod
+    def _check_slot_id(cls, v: str) -> str:
+        if not _SLOT_ID_RE.fullmatch(v):
+            raise ValueError(f"Invalid slot_id {v!r}; expected s1..s5")
+        return v
+
+    @field_validator("shot_scale", mode="before")
+    @classmethod
+    def _norm_shot_scale(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            low = v.strip().lower()
+            return _SHOT_SCALE_ALIASES.get(low, low)
+        return v
+
+    @field_validator("chunks", mode="before")
+    @classmethod
+    def _check_chunks(cls, v: Any) -> list[str]:
+        if isinstance(v, tuple):
+            v = list(v)
+        if not isinstance(v, list) or len(v) != 4:
+            raise ValueError("chunks must be a 4-element sequence [Identity, Wardrobe, Acc/POV, Environment]")
+        return [str(item) if item is not None else "" for item in v]
+
+    @field_validator("crop_center")
+    @classmethod
+    def _check_crop_center(cls, v: Any) -> tuple[float, float]:
+        return _validate_norm_point(v)
+
+    @model_validator(mode="after")
+    def _enforce_environment_lora_rule(self) -> Slot:
+        if self.panel_type == "environment":
+            self.lora_name = None
+            self.lora_strength = 0.0
+        return self
+
+
+class PageSnapshot(BaseModel):
+    snapshot_id: str = Field(default_factory=lambda: f"snap_{uuid4().hex[:10]}")
+    created_at: str = Field(default_factory=utc_now_iso)
+    reason: Literal["template_switch", "manual", "slot_batch_edit", "showrunner_apply"] = "template_switch"
+    template_id: KomaTemplateId
+    scene_header: str = ""
+    cover_meta: CoverMeta | None = None
+    slots: dict[str, Slot]
+
+
+class Page(BaseModel):
+    page_number: int = Field(ge=1)
+    template_id: KomaTemplateId = "escalation_hero_insets"
+    scene_header: str = ""
+    cover_meta: CoverMeta | None = None
+    composite_path: str | None = None
+    slots: dict[str, Slot] = Field(default_factory=dict)
+    snapshots: list[PageSnapshot] = Field(default_factory=list)
+
+    @field_validator("snapshots")
+    @classmethod
+    def _cap_snapshots(cls, v: list[PageSnapshot]) -> list[PageSnapshot]:
+        return v[-20:]
+
+    @model_validator(mode="after")
+    def _validate_slots_against_template(self) -> Page:
+        expected_ids = KOMA_TEMPLATES[self.template_id]["slot_ids"]
+        if not self.slots:
+            self.slots = {
+                sid: Slot(slot_id=sid, panel_id=f"p{self.page_number}_{sid}")
+                for sid in expected_ids
+            }
+            return self
+        if set(self.slots.keys()) != set(expected_ids):
+            raise ValueError(
+                f"Page {self.page_number} template {self.template_id!r} requires slots "
+                f"{expected_ids}, got {sorted(self.slots.keys())}"
+            )
+        return self
+
+
+class CastMember(BaseModel):
+    id: str
+    name: str = Field(min_length=1)
+    canonical_hair_lock: str = ""
+    negative_hair_bans: list[str] = Field(default_factory=list)
+    default_wardrobe: str = ""
+    accessories: str = ""
+    lora_name: str | None = None
+    lora_strength: float = Field(default=0.75, ge=0.0, le=2.0)
+    sheet_paths: list[str] = Field(default_factory=list)
+    variant_sheets: dict[str, list[str]] = Field(default_factory=dict)
+
+    @field_validator("id")
+    @classmethod
+    def _check_id(cls, v: str) -> str:
+        if not _ENGINE_ID_RE.fullmatch(v):
+            raise ValueError(f"Invalid cast id {v!r}")
+        return v
+
+
+class ToolTraceEntry(BaseModel):
+    name: str
+    ok: bool = True
+    summary: str = ""
+
+    @field_validator("summary", mode="before")
+    @classmethod
+    def _truncate_summary(cls, v: Any) -> str:
+        return str(v or "")[:240]
+
+
+class ChatTurn(BaseModel):
+    turn_id: str = Field(default_factory=lambda: f"turn_{uuid4().hex[:10]}")
+    role: Literal["user", "assistant", "system"]
+    content: str
+    model: str | None = None
+    engine_id: str | None = None
+    mode: str | None = None
+    elapsed_sec: float | None = None
+    reasoning: str | None = None
+    tool_trace: list[ToolTraceEntry] = Field(default_factory=list)
+    plan_id: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+
+    @field_validator("tool_trace")
+    @classmethod
+    def _cap_tool_trace(cls, v: list[ToolTraceEntry]) -> list[ToolTraceEntry]:
+        return v[-20:]
+
+
+class PlannedAction(BaseModel):
+    action_id: str
+    kind: ActionKind
+    target_page: int | None = None
+    target_slot_id: str | None = None
+    targets_locked_or_approved: bool = False
+    requires_protected_node: bool = False
+    summary: str
+    diff_preview: dict[str, Any] = Field(default_factory=dict)
+    tool_name: str
+    tool_args: dict[str, Any] = Field(default_factory=dict)
+
+
+class ActionPlan(BaseModel):
+    plan_id: str
+    summary: str
+    autonomy_level: AutonomyLevel
+    actions: list[PlannedAction] = Field(default_factory=list)
+    requires_approval: bool = True
+    approval_reasons: list[str] = Field(default_factory=list)
+    status: ActionPlanStatus = "proposed"
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class ProjectState(BaseModel):
+    schema_version: Literal[1] = 1
+    slug: str
+    title: str = "UNTITLED COMIC"
+    subtitle: str = ""
+    issue_badge: str = "ISSUE #01"
+    synopsis: str = ""
+    autonomy_level: AutonomyLevel = 2
+    default_image_engine_id: str | None = "blueprint-local"
+    default_writer_engine_id: str | None = None
+    cast: dict[str, CastMember] = Field(default_factory=dict)
+    pages: list[Page] = Field(min_length=1)
+    chat_history: list[ChatTurn] = Field(default_factory=list)
+    pdf_path: str | None = None
+    continuity_sheet_path: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+    @field_validator("slug")
+    @classmethod
+    def _check_slug(cls, v: str) -> str:
+        low = v.strip().lower()
+        if not _SLUG_RE.fullmatch(low):
+            raise ValueError(f"Invalid project slug {v!r}")
+        return low
+
+    @field_validator("chat_history")
+    @classmethod
+    def _cap_chat_history(cls, v: list[ChatTurn]) -> list[ChatTurn]:
+        return v[-60:]
+
+
+# ---------------------------------------------------------------------------
+# Config, Engine Registry & Protected Node Gate Models
+# ---------------------------------------------------------------------------
+
+
+class ServerConfig(BaseModel):
+    host: str = "0.0.0.0"
+    port: int = Field(default=8090, ge=1, le=65535)
+    projects_dir: str = "./projects"
+
+
+class DeviceLimits(BaseModel):
+    downscale_qwen: bool = False
+    use_cooldown: bool = False
+    max_kontext_pixels: int = Field(default=360_000, ge=65_536)
+    allow_arp_fallback: bool = False
+
+
+class GuardPolicy(BaseModel):
+    headroom_url: str | None = None
+    min_free_gb: float = Field(default=6.0, ge=0.0)
+    safety_margin_gb: float = Field(default=6.0, ge=0.0)
+    require_ac: bool = True
+    require_lid_open: bool = True
+    reject_large_llm_gb: float = Field(default=4.0, ge=0.0)
+    require_human_approval: bool = True
+    max_lease_minutes: int = Field(default=1440, ge=1, le=1440)
+
+    @field_validator("headroom_url")
+    @classmethod
+    def _check_headroom_url(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        s = v.strip()
+        if not s:
+            return None
+        if not (s.startswith("http://") or s.startswith("https://")):
+            raise ValueError("headroom_url must start with http:// or https://")
+        return s
+
+
+def _validate_non_empty_name(v: str) -> str:
+    if not isinstance(v, str):
+        raise ValueError("Engine name must be a string")
+    stripped = v.strip()
+    if not stripped:
+        raise ValueError("Engine name cannot be empty or whitespace-only")
+    return stripped
+
+
+class EngineConfig(BaseModel):
+    id: str
+    name: str = Field(min_length=1)
+    role: EngineRole
+    adapter: AdapterType
+    enabled: bool = True
+    endpoint: str | None = None
+    secret_env: str | None = None
+    api_key_env: str | None = None
+    default_model: str | None = None
+    npu_cap_pct: int = Field(default=88, ge=1, le=100)
+    device_limits: DeviceLimits | None = None
+    guard_policy: GuardPolicy | None = None
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("id")
+    @classmethod
+    def _check_engine_id(cls, v: str) -> str:
+        if not _ENGINE_ID_RE.fullmatch(v):
+            raise ValueError(f"Invalid engine id {v!r}")
+        return v
+
+    @field_validator("name")
+    @classmethod
+    def _check_name(cls, v: str) -> str:
+        return _validate_non_empty_name(v)
+
+    @model_validator(mode="after")
+    def _validate_adapter_constraints(self) -> EngineConfig:
+        if self.adapter in {"blueprint", "draw_things_grpc"} and self.role != "image":
+            raise ValueError(f"Adapter {self.adapter!r} requires role='image'")
+        if self.adapter in {"lm_studio", "ollama", "openai_compat"} and self.role != "writer":
+            raise ValueError(f"Adapter {self.adapter!r} requires role='writer'")
+        if self.adapter != "blueprint" and (not self.endpoint or not self.endpoint.strip()):
+            raise ValueError(f"Adapter {self.adapter!r} requires a non-empty endpoint")
+        return self
+
+
+class StudioConfig(BaseModel):
+    server: ServerConfig = Field(default_factory=ServerConfig)
+    engines: list[EngineConfig] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _enforce_unique_engine_ids(self) -> StudioConfig:
+        seen: set[str] = set()
+        for eng in self.engines:
+            if eng.id in seen:
+                raise ValueError(f"Duplicate engine id: {eng.id!r}")
+            seen.add(eng.id)
+        return self
+
+
+class ApprovalState(BaseModel):
+    approved: bool = False
+    scope: ApprovalScope = "none"
+    panel_id: str | None = None
+    job_id: str | None = None
+    expires_at: float | None = None
+    granted_at: float | None = None
+    granted_by: str | None = None
+    revoked_at: float | None = None
+    revoked_reason: str = ""
+    seconds_remaining: int | None = None
+    cancelled_streams: int | None = None
+
+
+class HeadroomEvaluation(BaseModel):
+    eligible: bool
+    reasons: list[str] = Field(default_factory=list)
+    reason: str = ""
+    online: bool = False
+    protocol: str | None = None
+    url: str | None = None
+    model: str | None = None
+    wedged: bool = False
+    wedged_reason: str = ""
+    headroom_reachable: bool = False
+    headroom_url: str | None = None
+    power_source: str = "unknown"
+    battery_pct: float | None = None
+    lid_closed: bool = False
+    total_ram_gb: float | None = None
+    memory_free_pct: float | None = None
+    memory_available_gb: float | None = None
+    expected_footprint_gb: float = 0.0
+    safety_margin_gb: float = 6.0
+    remaining_after_render_gb: float | None = None
+    lmstudio_loaded_models: list[dict[str, Any]] = Field(default_factory=list)
+    approval: ApprovalState | None = None
+
+
+# ---------------------------------------------------------------------------
+# REST Request Models
+# ---------------------------------------------------------------------------
+
+
+class EngineCreateRequest(BaseModel):
+    id: str | None = None
+    name: str = Field(min_length=1)
+    role: EngineRole
+    adapter: AdapterType
+    enabled: bool = True
+    endpoint: str | None = None
+    secret_env: str | None = None
+    api_key_env: str | None = None
+    default_model: str | None = None
+    npu_cap_pct: int = Field(default=88, ge=1, le=100)
+    device_limits: DeviceLimits | None = None
+    guard_policy: GuardPolicy | None = None
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("name")
+    @classmethod
+    def _check_name(cls, v: str) -> str:
+        return _validate_non_empty_name(v)
+
+
+class EnginePatchRequest(BaseModel):
+    name: str | None = None
+    role: EngineRole | None = None
+    adapter: AdapterType | None = None
+    enabled: bool | None = None
+    endpoint: str | None = None
+    secret_env: str | None = None
+    api_key_env: str | None = None
+    default_model: str | None = None
+    npu_cap_pct: int | None = Field(default=None, ge=1, le=100)
+    device_limits: DeviceLimits | None = None
+    guard_policy: GuardPolicy | None = None
+    extra: dict[str, Any] | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _check_name(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return _validate_non_empty_name(v)
+
+
+class ApprovalRequest(BaseModel):
+    action: Literal["grant", "revoke", "extend"] = "grant"
+    scope: Literal["panel", "batch", "window"] = "window"
+    duration_minutes: float | None = Field(default=None, ge=0.05, le=1440.0)
+    panel_id: str | None = None
+    job_id: str | None = None
+    extend: bool | None = None
+    reason: str | None = None
+    source: str | None = None
+    from_tool: bool = False
+    human_confirmed: bool = True
+    granted_by: str = "human_ui"
+
+
+class ProjectCreateRequest(BaseModel):
+    slug: str | None = None
+    title: str = Field(default="UNTITLED COMIC", min_length=1)
+    subtitle: str = ""
+    issue_badge: str = "ISSUE #01"
+    synopsis: str = ""
+    autonomy_level: AutonomyLevel = 2
+    default_image_engine_id: str | None = "blueprint-local"
+    default_writer_engine_id: str | None = None
+    initial_template: str = "escalation_hero_insets"
+    page_count: int = Field(default=1, ge=1, le=64)
+    include_covers: bool = False
+
+    @field_validator("initial_template")
+    @classmethod
+    def _check_initial_template(cls, v: str) -> str:
+        return resolve_template_id(v)
+
+
+class ProjectPatchRequest(BaseModel):
+    title: str | None = None
+    subtitle: str | None = None
+    issue_badge: str | None = None
+    synopsis: str | None = None
+    autonomy_level: AutonomyLevel | None = None
+    default_image_engine_id: str | None = None
+    default_writer_engine_id: str | None = None
+    cast: dict[str, CastMember] | None = None
+
+
+class PageCreateRequest(BaseModel):
+    template_id: str = "escalation_hero_insets"
+    scene_header: str = ""
+    insert_at: int | None = Field(default=None, ge=1)
+    clone_from_page: int | None = Field(default=None, ge=1)
+    cover_meta: CoverMeta | None = None
+
+
+class PagePatchRequest(BaseModel):
+    template_id: str | None = None
+    scene_header: str | None = None
+    cover_meta: CoverMeta | dict[str, Any] | None = None
+    new_order: list[int] | None = None
+    move_to: int | None = Field(default=None, ge=1)
+    slots: dict[str, dict[str, Any]] | None = None
+
+
+class RenderRequest(BaseModel):
+    page_number: int | None = Field(default=None, ge=1)
+    engine_id: str | None = None
+    model: str | None = None
+    seed: int | None = None
+    steps: int | None = Field(default=None, ge=1, le=150)
+    cfg_scale: float | None = Field(default=None, ge=0.0, le=30.0)
+    sampler: str | None = None
+    clip_skip: int | None = Field(default=None, ge=1, le=12)
+    shift: float | None = Field(default=None, ge=0.1, le=20.0)
+    hires_fix: bool = False
+    upscaler: str | None = None
+    loras: list[dict[str, Any]] | None = None
+    override_locked: bool = False
+    job_id: str | None = None
+    priority: Literal["interactive", "background"] = "interactive"
+    run_qa: bool = False
+    force_raw_knobs: bool = False
+
+
+class InpaintRequest(BaseModel):
+    page_number: int | None = Field(default=None, ge=1)
+    engine_id: str | None = None
+    mask_b64: str | None = None
+    mask_path: str | None = None
+    region: str | tuple[float, float, float, float] | None = None
+    prompt: str | None = None
+    negative_prompt: str | None = None
+    strength: float = Field(default=0.42, gt=0.0, le=1.0)
+    seed: int | None = None
+    model: str | None = None
+    steps: int | None = Field(default=None, ge=1, le=150)
+    cfg_scale: float | None = Field(default=None, ge=0.0, le=30.0)
+    sampler: str | None = None
+    clip_skip: int | None = Field(default=None, ge=1, le=12)
+    shift: float | None = Field(default=None, ge=0.1, le=20.0)
+    auto_align: bool = False
+    override_locked: bool = False
+    job_id: str | None = None
+    force_raw_knobs: bool = False
+
+
+class CompositeRequest(BaseModel):
+    save_snapshot: bool = False
+
+
+class SlotLockRequest(BaseModel):
+    page_number: int | None = Field(default=None, ge=1)
+    locked: bool | None = None
+    approval_state: SlotApprovalState | None = None
+
+
+class CropRequest(BaseModel):
+    page_number: int | None = Field(default=None, ge=1)
+    crop_center: tuple[float, float] = (0.5, 0.35)
+    render_id: str | None = None
+
+    @field_validator("crop_center")
+    @classmethod
+    def _check_crop_center(cls, v: Any) -> tuple[float, float]:
+        return _validate_norm_point(v)
+
+
+class DirectorChatRequest(BaseModel):
+    messages: list[dict[str, str]] = Field(default_factory=list)
+    prompt: str | None = None
+    engine_id: str | None = None
+    model: str | None = None
+    active_page_number: int | None = Field(default=None, ge=1)
+    active_slot_id: str | None = None
+    autonomy_level: AutonomyLevel | None = None
+    temperature: float = Field(default=0.4, ge=0.0, le=2.0)
+    max_tokens: int = Field(default=2048, ge=64, le=16384)

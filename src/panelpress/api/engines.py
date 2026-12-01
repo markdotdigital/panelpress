@@ -1,0 +1,390 @@
+"""Engine registry CRUD, probe, wedged reset, and human-only Protected Node approval endpoints."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Body, HTTPException, Query, Request, status
+from fastapi.encoders import jsonable_encoder
+from pydantic import ValidationError
+
+from panelpress.approval_gate import AgentBoundaryError
+from panelpress.config import ConfigWriteError, slugify_engine_id
+from panelpress.models import (
+    ApprovalRequest,
+    EngineConfig,
+    EngineCreateRequest,
+    EnginePatchRequest,
+)
+
+router = APIRouter(tags=["engines"])
+
+
+@router.get("/api/engines")
+def list_engines(request: Request) -> dict[str, Any]:
+    config_manager = request.app.state.config_manager
+    registry = request.app.state.engine_registry
+    cfg = config_manager.load()
+
+    items: list[dict[str, Any]] = []
+    for eng in cfg.engines:
+        pr = registry.cached_probe(eng)
+        approval = registry.get_approval_state(eng)
+        entry = eng.model_dump(mode="json")
+        entry["last_probe"] = pr.model_dump(mode="json")
+        entry["approval"] = approval.model_dump(mode="json") if approval else None
+        items.append(entry)
+    return {"ok": True, "engines": items}
+
+
+@router.post("/api/engines", status_code=status.HTTP_201_CREATED)
+def create_engine(request: Request, body: EngineCreateRequest) -> dict[str, Any]:
+    config_manager = request.app.state.config_manager
+    cfg = config_manager.load()
+
+    engine_id = body.id.strip() if body.id else slugify_engine_id(body.name)
+    if any(e.id == engine_id for e in cfg.engines):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Engine with id {engine_id!r} already exists",
+        )
+
+    payload = body.model_dump()
+    payload["id"] = engine_id
+    try:
+        engine = EngineConfig.model_validate(payload)
+        updated_cfg = config_manager.upsert_engine(engine)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=jsonable_encoder(exc.errors()),
+        ) from exc
+    except ConfigWriteError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+    saved = next(e for e in updated_cfg.engines if e.id == engine.id)
+    return {"ok": True, "engine": saved.model_dump(mode="json")}
+
+
+@router.patch("/api/engines/{engine_id}")
+def patch_engine(
+    request: Request,
+    engine_id: str,
+    body: EnginePatchRequest,
+) -> dict[str, Any]:
+    config_manager = request.app.state.config_manager
+    try:
+        updated_cfg = config_manager.patch_engine(
+            engine_id, body.model_dump(exclude_unset=True)
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=jsonable_encoder(exc.errors()),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
+    except ConfigWriteError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+    saved = next(e for e in updated_cfg.engines if e.id == engine_id)
+    return {"ok": True, "engine": saved.model_dump(mode="json")}
+
+
+@router.delete("/api/engines/{engine_id}")
+def delete_engine(request: Request, engine_id: str) -> dict[str, Any]:
+    if engine_id == "blueprint-local":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot delete built-in 'blueprint-local' fallback engine; disable it via PATCH instead",
+        )
+
+    config_manager = request.app.state.config_manager
+    registry = request.app.state.engine_registry
+    try:
+        config_manager.delete_engine(engine_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ConfigWriteError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+    registry.approval_gate.revoke_approval(
+        engine_id, reason="Engine deleted", registry=registry
+    )
+    registry.remove_cached_probe(engine_id)
+    return {"ok": True, "deleted_id": engine_id}
+
+
+@router.post("/api/engines/{engine_id}/probe")
+def probe_engine(request: Request, engine_id: str) -> dict[str, Any]:
+    config_manager = request.app.state.config_manager
+    registry = request.app.state.engine_registry
+    sse_bus = request.app.state.sse_bus
+
+    eng = config_manager.get_engine(engine_id)
+    if eng is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Unknown engine: {engine_id}",
+        )
+
+    probe_result = registry.probe(eng)
+    sse_bus.publish_all(
+        "engine.status",
+        {
+            "engine_id": eng.id,
+            "status": probe_result.status,
+            "summary": probe_result.error or f"{eng.name} ({probe_result.status})",
+        },
+    )
+    return {"ok": True, "probe": probe_result.model_dump(mode="json")}
+
+
+@router.post("/api/engines/{engine_id}/reset-wedged")
+def reset_engine_wedged(request: Request, engine_id: str) -> dict[str, Any]:
+    config_manager = request.app.state.config_manager
+    registry = request.app.state.engine_registry
+    sse_bus = request.app.state.sse_bus
+
+    eng = config_manager.get_engine(engine_id)
+    if eng is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Unknown engine: {engine_id}",
+        )
+
+    registry.clear_wedged(eng.id)
+    probe_result = registry.probe(eng)
+    sse_bus.publish_all(
+        "engine.status",
+        {
+            "engine_id": eng.id,
+            "status": probe_result.status,
+            "summary": f"{eng.name} wedged state cleared ({probe_result.status})",
+        },
+    )
+    return {
+        "ok": True,
+        "engine_id": eng.id,
+        "wedged": bool(probe_result.wedged),
+        "probe": probe_result.model_dump(mode="json"),
+    }
+
+
+@router.post("/api/engines/{engine_id}/approval")
+def manage_engine_approval(
+    request: Request,
+    engine_id: str,
+    source: str | None = Query(default=None),
+    from_tool: bool = Query(default=False),
+    human_confirmed: bool = Query(default=True),
+    body: ApprovalRequest = Body(default_factory=ApprovalRequest),
+) -> dict[str, Any]:
+    config_manager = request.app.state.config_manager
+    registry = request.app.state.engine_registry
+    sse_bus = request.app.state.sse_bus
+    gate = registry.approval_gate
+
+    eng = config_manager.get_engine(engine_id)
+    if eng is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Unknown engine: {engine_id}",
+        )
+
+    try:
+        gate.check_agent_boundary(
+            body_source=body.source,
+            query_source=source,
+            body_from_tool=body.from_tool,
+            query_from_tool=from_tool,
+            body_human_confirmed=body.human_confirmed,
+            query_human_confirmed=human_confirmed,
+            header_showrunner_tool=request.headers.get("x-showrunner-tool"),
+            header_agent_caller=request.headers.get("x-agent-caller"),
+        )
+    except AgentBoundaryError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+
+    if body.action == "revoke":
+        app_state = gate.revoke_approval(
+            eng.id,
+            reason=body.reason or "Revoked by user",
+            registry=registry,
+        )
+        cached = registry.cached_probe(eng)
+        new_status = (
+            "wedged"
+            if cached.wedged
+            else ("approval_needed" if cached.online else cached.status)
+        )
+        eval_res = (
+            gate.evaluate_node_eligibility(
+                eng,
+                probe_result=cached if cached.status != "unknown" else None,
+                wedged_state=registry.get_wedged_state(eng.id),
+                force_refresh=True,
+            )
+            if eng.guard_policy is not None
+            else None
+        )
+        if cached.status != "unknown":
+            cached.status = new_status  # type: ignore[assignment]
+            cached.headroom = eval_res
+    else:
+        extend_flag = (
+            True
+            if body.action == "extend"
+            else (bool(body.extend) if body.extend is not None else body.scope == "window")
+        )
+        try:
+            app_state = gate.grant_approval(
+                eng,
+                scope=body.scope,
+                duration_minutes=body.duration_minutes,
+                panel_id=body.panel_id,
+                job_id=body.job_id,
+                granted_by=body.granted_by,
+                extend=extend_flag,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+            ) from exc
+
+        cached = registry.cached_probe(eng)
+        if cached.status == "unknown":
+            probe_res = registry.probe(eng)
+            new_status = probe_res.status
+            eval_res = probe_res.headroom
+        else:
+            eval_res = (
+                gate.evaluate_node_eligibility(
+                    eng,
+                    probe_result=cached,
+                    wedged_state=registry.get_wedged_state(eng.id),
+                    force_refresh=True,
+                )
+                if eng.guard_policy is not None
+                else None
+            )
+            if eval_res is not None:
+                new_status = (
+                    "wedged"
+                    if eval_res.wedged
+                    else (
+                        "offline"
+                        if not cached.online
+                        else ("degraded" if not eval_res.eligible else "online")
+                    )
+                )
+                cached.status = new_status  # type: ignore[assignment]
+                cached.headroom = eval_res
+            else:
+                new_status = cached.status
+
+    sse_bus.publish_all(
+        "engine.status",
+        {
+            "engine_id": eng.id,
+            "status": new_status,
+            "summary": f"{eng.name} approval {body.action} ({new_status})",
+        },
+    )
+    return {
+        "ok": True,
+        "engine_id": eng.id,
+        "approval": app_state.model_dump(mode="json"),
+        "headroom": eval_res.model_dump(mode="json") if eval_res else None,
+    }
+
+
+@router.delete("/api/engines/{engine_id}/approval")
+def revoke_engine_approval(
+    request: Request,
+    engine_id: str,
+    reason: str = Query(default="Revoked by user"),
+    source: str | None = Query(default=None),
+    from_tool: bool = Query(default=False),
+    human_confirmed: bool = Query(default=True),
+) -> dict[str, Any]:
+    config_manager = request.app.state.config_manager
+    registry = request.app.state.engine_registry
+    sse_bus = request.app.state.sse_bus
+    gate = registry.approval_gate
+
+    eng = config_manager.get_engine(engine_id)
+    if eng is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Unknown engine: {engine_id}",
+        )
+
+    try:
+        gate.check_agent_boundary(
+            query_source=source,
+            query_from_tool=from_tool,
+            query_human_confirmed=human_confirmed,
+            header_showrunner_tool=request.headers.get("x-showrunner-tool"),
+            header_agent_caller=request.headers.get("x-agent-caller"),
+        )
+    except AgentBoundaryError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+
+    app_state = gate.revoke_approval(eng.id, reason=reason, registry=registry)
+    cached = registry.cached_probe(eng)
+    eval_res = (
+        gate.evaluate_node_eligibility(
+            eng,
+            probe_result=cached if cached.status != "unknown" else None,
+            wedged_state=registry.get_wedged_state(eng.id),
+            force_refresh=True,
+        )
+        if eng.guard_policy is not None
+        else None
+    )
+    if eval_res is not None:
+        new_status = (
+            "wedged"
+            if eval_res.wedged
+            else (
+                "offline"
+                if not cached.online
+                else (
+                    "degraded"
+                    if not eval_res.eligible
+                    else (
+                        "approval_needed"
+                        if eng.guard_policy and eng.guard_policy.require_human_approval
+                        else "online"
+                    )
+                )
+            )
+        )
+    else:
+        new_status = (
+            "wedged"
+            if cached.wedged
+            else ("approval_needed" if cached.online else cached.status)
+        )
+    if cached.status != "unknown":
+        cached.status = new_status  # type: ignore[assignment]
+        cached.headroom = eval_res
+
+    sse_bus.publish_all(
+        "engine.status",
+        {
+            "engine_id": eng.id,
+            "status": new_status,
+            "summary": f"{eng.name} approval revoked ({reason})",
+        },
+    )
+    return {
+        "ok": True,
+        "engine_id": eng.id,
+        "approval": app_state.model_dump(mode="json"),
+    }

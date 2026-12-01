@@ -1,0 +1,415 @@
+import { useEffect, useRef, useState } from "react";
+import { Check, FolderOpen, Plus, X } from "lucide-react";
+import type {
+  EngineEntry,
+  KomaTemplateId,
+  KomaTemplateMeta,
+  ProjectState,
+  ProjectSummary,
+} from "../types/api";
+import type { CreateProjectInput, PatchProjectInput } from "../api/client";
+
+interface ProjectModalProps {
+  open: boolean;
+  onClose: () => void;
+  projects: ProjectSummary[];
+  activeProject: ProjectState | null;
+  templates: Record<KomaTemplateId, KomaTemplateMeta>;
+  engines: EngineEntry[];
+  onSelectProject: (slug: string) => void;
+  onCreateProject: (input: CreateProjectInput) => Promise<void>;
+  onPatchProject: (slug: string, patch: PatchProjectInput) => Promise<void>;
+}
+
+export function ProjectModal({
+  open,
+  onClose,
+  projects,
+  activeProject,
+  templates,
+  engines,
+  onSelectProject,
+  onCreateProject,
+  onPatchProject,
+}: ProjectModalProps) {
+  const [tab, setTab] = useState<"switch" | "new" | "edit">(
+    activeProject || projects.length > 0 ? "switch" : "new"
+  );
+  const prevOpenRef = useRef(false);
+  const [title, setTitle] = useState("");
+  const [slug, setSlug] = useState("");
+  const [issueBadge, setIssueBadge] = useState("ISSUE #01");
+  const [initialTemplate, setInitialTemplate] = useState<KomaTemplateId>("escalation_hero_insets");
+  const [pageCount, setPageCount] = useState(1);
+  const [includeCovers, setIncludeCovers] = useState(false);
+
+  const [editTitle, setEditTitle] = useState(activeProject?.title ?? "");
+  const [editSubtitle, setEditSubtitle] = useState(activeProject?.subtitle ?? "");
+  const [editIssueBadge, setEditIssueBadge] = useState(activeProject?.issue_badge ?? "");
+  const [editImageEngine, setEditImageEngine] = useState(
+    activeProject?.default_image_engine_id ?? "blueprint-local"
+  );
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open && !prevOpenRef.current) {
+      setError(null);
+      setTab(activeProject || projects.length > 0 ? "switch" : "new");
+    }
+    prevOpenRef.current = open;
+  }, [open, activeProject, projects.length]);
+
+  if (!open) return null;
+
+  const imageEngines = engines.filter((e) => e.enabled && (e.role === "image" || e.role === "both"));
+
+  const handleOpenEdit = () => {
+    if (activeProject) {
+      setEditTitle(activeProject.title);
+      setEditSubtitle(activeProject.subtitle);
+      setEditIssueBadge(activeProject.issue_badge);
+      setEditImageEngine(activeProject.default_image_engine_id ?? "blueprint-local");
+    }
+    setError(null);
+    setTab("edit");
+  };
+
+  const handleCreate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!title.trim()) {
+      setError("Project title is required.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await onCreateProject({
+        title: title.trim(),
+        slug: slug.trim() || undefined,
+        issue_badge: issueBadge.trim() || "ISSUE #01",
+        initial_template: initialTemplate,
+        page_count: pageCount,
+        include_covers: includeCovers,
+      });
+      setTitle("");
+      setSlug("");
+      setTab("switch");
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create project");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeProject) return;
+    if (!editTitle.trim()) {
+      setError("Title cannot be empty.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await onPatchProject(activeProject.slug, {
+        title: editTitle.trim(),
+        subtitle: editSubtitle,
+        issue_badge: editIssueBadge.trim() || "ISSUE #01",
+        default_image_engine_id: editImageEngine || null,
+      });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update project");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Projects"
+    >
+      <div className="w-full sm:max-w-lg bg-[#12141A] border border-white/[0.08] rounded-t-2xl sm:rounded-2xl shadow-2xl max-h-[90dvh] flex flex-col overflow-hidden">
+        <div className="px-4 py-3 border-b border-white/[0.08] flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <span className="w-2.5 h-2.5 rounded-full bg-[#E5484D]" />
+            <h2 className="text-sm font-semibold text-[#E6E8EC]">Studio Projects</h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close projects modal"
+            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-[#8C93A3] hover:text-[#E6E8EC] hover:bg-[#181B22] cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="px-4 pt-3 flex items-center gap-1.5 border-b border-white/[0.08] pb-3">
+          <button
+            type="button"
+            onClick={() => {
+              setError(null);
+              setTab("switch");
+            }}
+            className={`min-h-[40px] px-3 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer ${
+              tab === "switch"
+                ? "bg-[#181B22] text-[#E6E8EC] border border-[#E5484D]"
+                : "text-[#8C93A3] hover:text-[#E6E8EC] border border-white/[0.08]"
+            }`}
+          >
+            <FolderOpen className="w-3.5 h-3.5" />
+            <span>Open ({projects.length})</span>
+          </button>
+          <button
+            type="button"
+            data-testid="tab-new-project"
+            onClick={() => {
+              setError(null);
+              setTab("new");
+            }}
+            className={`min-h-[40px] px-3 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer ${
+              tab === "new"
+                ? "bg-[#181B22] text-[#E6E8EC] border border-[#E5484D]"
+                : "text-[#8C93A3] hover:text-[#E6E8EC] border border-white/[0.08]"
+            }`}
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>New Project</span>
+          </button>
+          {activeProject && (
+            <button
+              type="button"
+              data-testid="tab-edit-project"
+              onClick={handleOpenEdit}
+              className={`min-h-[40px] px-3 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer ${
+                tab === "edit"
+                  ? "bg-[#181B22] text-[#E6E8EC] border border-[#E5484D]"
+                  : "text-[#8C93A3] hover:text-[#E6E8EC] border border-white/[0.08]"
+              }`}
+            >
+              <Check className="w-3.5 h-3.5" />
+              <span>Metadata</span>
+            </button>
+          )}
+        </div>
+
+        <div className="p-4 overflow-y-auto space-y-3">
+          {error && (
+            <div className="p-2.5 rounded-lg bg-[#E5484D]/15 border border-[#E5484D]/50 text-xs text-[#E6E8EC]">
+              {error}
+            </div>
+          )}
+
+          {tab === "switch" && (
+            <div className="space-y-2">
+              {projects.length === 0 ? (
+                <p className="text-xs text-[#8C93A3] py-6 text-center">
+                  No projects yet. Create a new project to begin.
+                </p>
+              ) : (
+                projects.map((p) => {
+                  const isActive = activeProject?.slug === p.slug;
+                  return (
+                    <button
+                      key={p.slug}
+                      type="button"
+                      onClick={() => {
+                        onSelectProject(p.slug);
+                        onClose();
+                      }}
+                      className={`w-full min-h-[48px] p-3 rounded-xl border text-left flex items-center justify-between gap-3 transition-colors cursor-pointer ${
+                        isActive
+                          ? "bg-[#181B22] border-[#E5484D]"
+                          : "bg-[#181B22]/60 border-white/[0.08] hover:bg-[#181B22]"
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold text-[#E6E8EC] truncate">
+                          {p.title}
+                        </div>
+                        <div className="text-[11px] text-[#8C93A3] truncate">
+                          {p.slug} · {p.issue_badge} · {p.page_count} page
+                          {p.page_count === 1 ? "" : "s"}
+                        </div>
+                      </div>
+                      {isActive && (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#E5484D]/20 text-[#E5484D] border border-[#E5484D]/40 shrink-0">
+                          ACTIVE
+                        </span>
+                      )}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          )}
+
+          {tab === "new" && (
+            <form onSubmit={handleCreate} className="space-y-3">
+              <div>
+                <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                  Title
+                </label>
+                <input
+                  type="text"
+                  data-testid="new-project-title"
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder="Neon Rain Chapter 01"
+                  className="w-full min-h-[40px] px-3 rounded-lg bg-[#181B22] border border-white/[0.08] text-sm text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                    Slug (optional)
+                  </label>
+                  <input
+                    type="text"
+                    data-testid="new-project-slug"
+                    value={slug}
+                    onChange={(e) => setSlug(e.target.value)}
+                    placeholder="auto-from-title"
+                    className="w-full min-h-[40px] px-3 rounded-lg bg-[#181B22] border border-white/[0.08] text-sm text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                    Issue Badge
+                  </label>
+                  <input
+                    type="text"
+                    value={issueBadge}
+                    onChange={(e) => setIssueBadge(e.target.value)}
+                    className="w-full min-h-[40px] px-3 rounded-lg bg-[#181B22] border border-white/[0.08] text-sm text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                    Initial Template
+                  </label>
+                  <select
+                    value={initialTemplate}
+                    onChange={(e) => setInitialTemplate(e.target.value as KomaTemplateId)}
+                    className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                  >
+                    {Object.entries(templates).map(([id, meta]) => (
+                      <option key={id} value={id}>
+                        {id} ({meta.slot_count})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                    Pages (1–64)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={64}
+                    value={pageCount}
+                    onChange={(e) => setPageCount(Math.max(1, Math.min(64, Number(e.target.value) || 1)))}
+                    className="w-full min-h-[40px] px-3 rounded-lg bg-[#181B22] border border-white/[0.08] text-sm text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                  />
+                </div>
+              </div>
+
+              <label className="min-h-[40px] flex items-center gap-2.5 px-3 rounded-lg bg-[#181B22] border border-white/[0.08] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={includeCovers}
+                  onChange={(e) => setIncludeCovers(e.target.checked)}
+                  className="accent-[#E5484D] w-4 h-4"
+                />
+                <span className="text-xs text-[#E6E8EC]">Include Front & Back Tankobon Covers</span>
+              </label>
+
+              <button
+                type="submit"
+                disabled={busy}
+                data-testid="create-project-submit"
+                className="w-full min-h-[44px] rounded-lg bg-[#E5484D] hover:bg-[#d63b40] disabled:opacity-50 text-white text-sm font-semibold cursor-pointer transition-colors"
+              >
+                {busy ? "Creating..." : "Create Project"}
+              </button>
+            </form>
+          )}
+
+          {tab === "edit" && activeProject && (
+            <form onSubmit={handleSaveEdit} className="space-y-3">
+              <div>
+                <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                  Title
+                </label>
+                <input
+                  type="text"
+                  value={editTitle}
+                  onChange={(e) => setEditTitle(e.target.value)}
+                  className="w-full min-h-[40px] px-3 rounded-lg bg-[#181B22] border border-white/[0.08] text-sm text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                    Subtitle
+                  </label>
+                  <input
+                    type="text"
+                    value={editSubtitle}
+                    onChange={(e) => setEditSubtitle(e.target.value)}
+                    className="w-full min-h-[40px] px-3 rounded-lg bg-[#181B22] border border-white/[0.08] text-sm text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                    Issue Badge
+                  </label>
+                  <input
+                    type="text"
+                    value={editIssueBadge}
+                    onChange={(e) => setEditIssueBadge(e.target.value)}
+                    className="w-full min-h-[40px] px-3 rounded-lg bg-[#181B22] border border-white/[0.08] text-sm text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                  Default Image Engine
+                </label>
+                <select
+                  value={editImageEngine}
+                  onChange={(e) => setEditImageEngine(e.target.value)}
+                  className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                >
+                  {imageEngines.map((eng) => (
+                    <option key={eng.id} value={eng.id}>
+                      {eng.name} ({eng.adapter})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <button
+                type="submit"
+                disabled={busy}
+                className="w-full min-h-[44px] rounded-lg bg-[#E5484D] hover:bg-[#d63b40] disabled:opacity-50 text-white text-sm font-semibold cursor-pointer transition-colors"
+              >
+                {busy ? "Saving..." : "Save Project Metadata"}
+              </button>
+            </form>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

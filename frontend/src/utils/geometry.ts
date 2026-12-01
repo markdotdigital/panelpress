@@ -1,0 +1,150 @@
+import type { NormPoint, NormRect, VlmQaReport } from "../types/api";
+
+export const B5_WIDTH = 1280;
+export const B5_HEIGHT = 1816;
+
+export function clamp(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, val));
+}
+
+export function round4(val: number): number {
+  return Math.round(val * 10000) / 10000;
+}
+
+export function align64(val: number): number {
+  const n = Math.max(64, Math.round(val / 64) * 64);
+  return n;
+}
+
+export function clampNormPoint(pt: NormPoint): NormPoint {
+  return [round4(clamp(pt[0], 0, 1)), round4(clamp(pt[1], 0, 1))];
+}
+
+/**
+ * Ensures 0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0 with a minimum span.
+ */
+export function clampNormRect(rect: NormRect, minSpan = 0.04): NormRect {
+  const w = clamp(rect[2] - rect[0], minSpan, 1);
+  const h = clamp(rect[3] - rect[1], minSpan, 1);
+  const x0 = clamp(rect[0], 0, 1 - w);
+  const y0 = clamp(rect[1], 0, 1 - h);
+  const x1 = clamp(x0 + w, minSpan, 1);
+  const y1 = clamp(y0 + h, minSpan, 1);
+  return [round4(x0), round4(y0), round4(x1), round4(y1)];
+}
+
+export function rectsIntersect(a: NormRect, b: NormRect): boolean {
+  return a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
+}
+
+export function getEyeBands(qa: VlmQaReport | null | undefined): NormRect[] {
+  if (!qa) return [];
+  const list: NormRect[] = [];
+  if (qa.eye_band_bbox) list.push(qa.eye_band_bbox);
+  if (Array.isArray(qa.all_eye_band_bboxes)) {
+    for (const r of qa.all_eye_band_bboxes) {
+      list.push(r);
+    }
+  }
+  return list;
+}
+
+export function defaultBalloonRect(index: number, position?: string): NormRect {
+  const pos = (position || "auto").toLowerCase();
+  if (pos.includes("bottom")) {
+    const x0 = index % 2 === 0 ? 0.06 : 0.56;
+    return [x0, 0.52, x0 + 0.38, 0.74];
+  }
+  if (pos.includes("right")) {
+    return [0.56, 0.08 + (index % 2) * 0.28, 0.94, 0.34 + (index % 2) * 0.28];
+  }
+  const col = index % 2;
+  const row = Math.floor(index / 2) % 2;
+  const x0 = col === 0 ? 0.06 : 0.54;
+  const y0 = row === 0 ? 0.08 : 0.38;
+  return [x0, y0, x0 + 0.38, y0 + 0.26];
+}
+
+export function defaultCaptionRect(index: number, position?: string): NormRect {
+  const pos = (position || "auto").toLowerCase();
+  if (pos.includes("top")) {
+    return [0.08, 0.04 + (index % 2) * 0.16, 0.92, 0.18 + (index % 2) * 0.16];
+  }
+  const y0 = 0.78 - (index % 2) * 0.18;
+  return [0.08, y0, 0.92, y0 + 0.16];
+}
+
+export function defaultSfxPoint(index: number): NormPoint {
+  return [
+    clamp(0.76 - (index % 2) * 0.24, 0.12, 0.88),
+    clamp(0.18 + Math.floor(index / 2) * 0.28, 0.12, 0.88),
+  ];
+}
+
+/**
+ * Counts active mask pixels where alpha > 127 (matching Directive 5 backend threshold).
+ */
+export function countActiveMaskPixels(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number
+): number {
+  const img = ctx.getImageData(0, 0, width, height);
+  const data = img.data;
+  let active = 0;
+  for (let i = 3; i < data.length; i += 4) {
+    if (data[i] > 127) {
+      active++;
+    }
+  }
+  return active;
+}
+
+/**
+ * Exports mask as PNG base64 where active pixels (>127) become opaque white
+ * rgba(255,255,255,255) and inactive pixels become transparent rgba(0,0,0,0).
+ */
+export function exportAlphaMaskPngBase64(
+  sourceCanvas: HTMLCanvasElement
+): { base64: string; activePixels: number; width: number; height: number } {
+  const width = sourceCanvas.width;
+  const height = sourceCanvas.height;
+  const srcCtx = sourceCanvas.getContext("2d", { willReadFrequently: true });
+  if (!srcCtx) {
+    return { base64: "", activePixels: 0, width, height };
+  }
+
+  const srcData = srcCtx.getImageData(0, 0, width, height);
+  const outCanvas = document.createElement("canvas");
+  outCanvas.width = width;
+  outCanvas.height = height;
+  const outCtx = outCanvas.getContext("2d");
+  if (!outCtx) {
+    return { base64: "", activePixels: 0, width, height };
+  }
+
+  const outData = outCtx.createImageData(width, height);
+  const s = srcData.data;
+  const d = outData.data;
+  let activePixels = 0;
+
+  for (let i = 0; i < s.length; i += 4) {
+    if (s[i + 3] > 127) {
+      d[i] = 255;
+      d[i + 1] = 255;
+      d[i + 2] = 255;
+      d[i + 3] = 255;
+      activePixels++;
+    } else {
+      d[i] = 0;
+      d[i + 1] = 0;
+      d[i + 2] = 0;
+      d[i + 3] = 0;
+    }
+  }
+
+  outCtx.putImageData(outData, 0, 0);
+  const dataUrl = outCanvas.toDataURL("image/png");
+  const base64 = dataUrl.replace(/^data:image\/png;base64,/, "");
+  return { base64, activePixels, width, height };
+}

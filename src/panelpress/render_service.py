@@ -1,0 +1,1106 @@
+"""Slot render & inpaint orchestration, Directive 5 pre-queue validation, and SSE telemetry."""
+
+from __future__ import annotations
+
+import base64
+import io
+import re
+import threading
+import time
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter, UnidentifiedImageError
+
+from panelpress.adapters.base import (
+    AdapterInpaintRequest,
+    AdapterRenderRequest,
+    AdapterRenderResult,
+    extract_mask_luma,
+)
+from panelpress.adapters.drawthings_client import (
+    acquire_drawthings_render_lock,
+    compile_drawthings_prompt,
+    is_drawthings_wedge_error,
+)
+from panelpress.adapters.registry import EngineRegistry
+from panelpress.adapters.tiiny import TiinyBusyError
+from panelpress.approval_gate import (
+    ApprovalRequiredError,
+    HeadroomIneligibleError,
+)
+from panelpress.config import ConfigManager
+from panelpress.models import (
+    UNIVERSAL_NEGATIVE,
+    EngineConfig,
+    InpaintRequest,
+    Page,
+    PanelRender,
+    ProjectState,
+    RenderRequest,
+    Slot,
+    VlmQaReport,
+)
+from panelpress.project_store import (
+    ProjectStore,
+    SlotNotFoundError,
+    resolve_safe_repo_path,
+    validate_slug,
+)
+from panelpress.sse import SSEBus
+from panelpress.templates_meta import KOMA_TEMPLATES
+
+
+class MaskValidationError(ValueError):
+    """Raised when an inpaint mask fails Directive 5 validation (maps to HTTP 422)."""
+
+
+class SlotLockedError(RuntimeError):
+    """Raised when attempting to overwrite a locked/approved slot without `override_locked=True`."""
+
+
+class UnknownEngineError(KeyError):
+    """Raised when a requested `engine_id` does not exist in config (maps to HTTP 404)."""
+
+
+class RenderCancelledError(RuntimeError):
+    """Raised when an active render or inpaint is cancelled or revoked mid-flight (maps to HTTP 409)."""
+
+
+class EngineUnavailableError(RuntimeError):
+    """Raised when a requested engine is disabled, wrong role, or lacks a registered adapter."""
+
+
+def detect_face_and_eye_regions(image_path: Path) -> dict[str, Any] | None:
+    """Delegate face/eye detection to M2 compositor when available, else return None."""
+    try:
+        from panelpress.compositor.lettering import detect_face_and_eye_regions as _m2_detect  # type: ignore
+
+        return _m2_detect(image_path)
+    except Exception:
+        return None
+
+
+def extract_512_audit_crop(
+    panel_path: Path,
+    crop_center: tuple[float, float] | list[float],
+    out_path: Path,
+) -> Path:
+    """Delegate 512x512 native-resolution audit crop to M2 compositor or Pillow fallback."""
+    try:
+        from panelpress.compositor.export import extract_512_audit_crop as _m2_crop  # type: ignore
+
+        return _m2_crop(panel_path, tuple(crop_center), out_path)
+    except ImportError:
+        pass
+
+    with Image.open(panel_path) as img:
+        rgb = img.convert("RGB")
+        w, h = rgb.size
+        assert w >= 512 and h >= 512, (
+            f"Panel {w}x{h} too small for 512x512 native audit crop"
+        )
+        cx = int(round(float(crop_center[0]) * w))
+        cy = int(round(float(crop_center[1]) * h))
+        x0 = max(0, min(w - 512, cx - 256))
+        y0 = max(0, min(h - 512, cy - 256))
+        crop = rgb.crop((x0, y0, x0 + 512, y0 + 512))
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        crop.save(out_path, "PNG")
+    return out_path
+
+
+def build_region_mask_image(width: int, height: int, region: Any) -> Image.Image:
+    """Create a feathered grayscale mask (`L`, 64px aligned) for a named region or [x0,y0,x1,y1] box."""
+    if isinstance(region, (list, tuple)) and len(region) == 4:
+        x0, y0, x1, y1 = [max(0.0, min(1.0, float(v))) for v in region]
+    else:
+        rname = str(region or "face").strip().lower()
+        boxes = {
+            "face": (0.20, 0.08, 0.80, 0.56),
+            "hands": (0.18, 0.42, 0.82, 0.90),
+            "upper_half": (0.04, 0.04, 0.96, 0.54),
+            "lower_half": (0.04, 0.46, 0.96, 0.96),
+        }
+        x0, y0, x1, y1 = boxes.get(rname, (0.20, 0.12, 0.80, 0.65))
+
+    if x1 <= x0:
+        x0, x1 = 0.2, 0.8
+    if y1 <= y0:
+        y0, y1 = 0.15, 0.65
+
+    mask = Image.new("L", (width, height), 0)
+    draw = ImageDraw.Draw(mask)
+    px0, py0 = int(round(x0 * width)), int(round(y0 * height))
+    px1, py1 = int(round(x1 * width)), int(round(y1 * height))
+    draw.rectangle([px0, py0, max(px0 + 16, px1), max(py0 + 16, py1)], fill=255)
+    return mask.filter(
+        ImageFilter.GaussianBlur(radius=max(4, min(width, height) // 64))
+    )
+
+
+def prepare_inpaint_mask_image(
+    *,
+    req: InpaintRequest,
+    pdir: Path,
+    init_image_path: Path,
+    target_width: int,
+    target_height: int,
+) -> tuple[bool, Path | None, Image.Image | None]:
+    """
+    Directive 5 fail-fast mask validation BEFORE Protected Node Gate or GPU queueing.
+    Returns `(is_masked, existing_mask_path, pending_mask_image_to_save)` without
+    creating files in `pdir/masks/` until the gate/queue checks pass.
+    """
+    mask_im: Image.Image | None = None
+    existing_mask_path: Path | None = None
+
+    if req.mask_b64 is not None:
+        raw_b64 = req.mask_b64.strip()
+        if not raw_b64:
+            raise MaskValidationError("mask_b64 cannot be empty")
+        if "," in raw_b64 and raw_b64.lower().startswith("data:"):
+            raw_b64 = raw_b64.split(",", 1)[1]
+        try:
+            raw_bytes = base64.b64decode(raw_b64, validate=True)
+        except Exception as exc:
+            raise MaskValidationError(f"Invalid base64 mask payload: {exc}") from exc
+        if not raw_bytes:
+            raise MaskValidationError("Decoded mask_b64 payload is empty")
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as opened:
+                mask_im = opened.copy()
+        except Exception as exc:
+            raise MaskValidationError(f"Corrupt mask image data: {exc}") from exc
+
+    elif req.mask_path is not None and req.mask_path.strip():
+        resolved_m = resolve_safe_repo_path(req.mask_path.strip(), pdir)
+        if resolved_m is None:
+            raise PermissionError("mask_path escapes project root")
+        if not resolved_m.is_file():
+            raise FileNotFoundError(f"Mask image not found: {req.mask_path}")
+        try:
+            with Image.open(resolved_m) as opened:
+                mask_im = opened.copy()
+        except Exception as exc:
+            raise MaskValidationError(f"Corrupt mask file: {exc}") from exc
+        existing_mask_path = resolved_m
+
+    elif req.region is not None:
+        if isinstance(req.region, str) and req.region.strip().lower() in (
+            "full_img2img",
+            "full",
+            "none",
+            "",
+        ):
+            return False, None, None
+
+        effective_region: Any = req.region
+        if isinstance(req.region, str) and req.region.strip().lower() == "face":
+            try:
+                det = detect_face_and_eye_regions(init_image_path)
+                fb = det.get("face_bbox") if isinstance(det, dict) else None
+                if isinstance(fb, (list, tuple)) and len(fb) == 4:
+                    fx0, fy0, fx1, fy1 = [float(v) for v in fb]
+                    mw = max(0.08, (fx1 - fx0) * 0.22)
+                    mh = max(0.08, (fy1 - fy0) * 0.25)
+                    effective_region = [
+                        max(0.02, fx0 - mw),
+                        max(0.02, fy0 - mh),
+                        min(0.98, fx1 + mw),
+                        min(0.98, fy1 + mh),
+                    ]
+            except Exception:
+                pass
+        mask_im = build_region_mask_image(target_width, target_height, effective_region)
+    else:
+        return False, None, None
+
+    assert mask_im is not None
+    w, h = mask_im.size
+    if w < 64 or h < 64:
+        raise MaskValidationError(
+            f"Directive 5 violation: mask dimensions {w}x{h} must be >= 64x64"
+        )
+
+    if mask_im.mode in ("P", "PA") or "transparency" in mask_im.info:
+        converted = mask_im.convert("RGBA")
+        mask_im.close()
+        mask_im = converted
+        existing_mask_path = None
+
+    if w % 64 != 0 or h % 64 != 0:
+        if req.auto_align:
+            resized = mask_im.resize(
+                (target_width, target_height), Image.Resampling.BILINEAR
+            )
+            mask_im.close()
+            mask_im = resized
+            w, h = mask_im.size
+            existing_mask_path = None
+        else:
+            raise MaskValidationError(
+                f"Directive 5 violation: mask dimensions {w}x{h} must be divisible by 64"
+            )
+
+    mask_l = extract_mask_luma(mask_im)
+    try:
+        mask_arr = np.asarray(mask_l, dtype=np.uint8)
+    finally:
+        mask_l.close()
+
+    active_pixels = int(np.count_nonzero(mask_arr > 127))
+    if active_pixels < 100:
+        raise MaskValidationError(
+            f"Fail-fast Directive 5: mask contains {active_pixels} active pixels (< 100 required)"
+        )
+
+    if existing_mask_path is not None:
+        return True, existing_mask_path, None
+
+    return True, None, mask_im
+
+
+def validate_and_prepare_inpaint_mask(
+    *,
+    req: InpaintRequest,
+    pdir: Path,
+    panel_id: str,
+    render_id: str,
+    init_image_path: Path,
+    target_width: int,
+    target_height: int,
+) -> tuple[bool, Path | None]:
+    """
+    Directive 5 fail-fast mask validation and persistence helper.
+    Returns `(is_masked, saved_or_resolved_mask_path)`.
+    """
+    is_masked, existing_mask_path, pending_mask_im = prepare_inpaint_mask_image(
+        req=req,
+        pdir=pdir,
+        init_image_path=init_image_path,
+        target_width=target_width,
+        target_height=target_height,
+    )
+    if not is_masked:
+        return False, None
+    if existing_mask_path is not None:
+        return True, existing_mask_path
+    assert pending_mask_im is not None
+    masks_dir = pdir / "masks"
+    masks_dir.mkdir(parents=True, exist_ok=True)
+    saved_mask_path = masks_dir / f"{panel_id}_mask_{render_id}.png"
+    pending_mask_im.save(saved_mask_path, format="PNG")
+    return True, saved_mask_path
+
+
+def resolve_slot_reference_images(
+    slot: Slot,
+    project: ProjectState,
+    pdir: Path,
+) -> tuple[list[Path], list[str]]:
+    """
+    Resolve safe reference image paths and character labels for a slot:
+    - Explicit `slot.reference_images` always honored (even for environment panels).
+    - Auto cast-sheet resolution is skipped for `panel_type == "environment"`.
+    - Gaze phrases (`looking at X`, etc.) do not pull X unless shared interaction tokens appear.
+    """
+    ordered: list[tuple[str, Path]] = []
+    seen_paths: set[Path] = set()
+
+    def _add_ref(label: str, raw_p: str) -> None:
+        resolved = resolve_safe_repo_path(raw_p, pdir)
+        if resolved is None or not resolved.is_file():
+            return
+        if resolved in seen_paths:
+            return
+        seen_paths.add(resolved)
+        ordered.append((label or resolved.stem, resolved))
+
+    # 1. Explicit slot reference images
+    for raw_ref in slot.reference_images:
+        if raw_ref:
+            _add_ref(Path(raw_ref).stem, raw_ref)
+
+    if slot.panel_type == "environment":
+        return [p for _, p in ordered[:10]], [lbl for lbl, _ in ordered[:10]]
+
+    cast_items = list(project.cast.values())
+
+    def _cast_sheet_path(member: Any) -> str | None:
+        for sp in member.sheet_paths or []:
+            if sp:
+                resolved = resolve_safe_repo_path(sp, pdir)
+                if resolved and resolved.is_file():
+                    return sp
+        for vlist in (member.variant_sheets or {}).values():
+            for sp in vlist:
+                if sp:
+                    resolved = resolve_safe_repo_path(sp, pdir)
+                    if resolved and resolved.is_file():
+                        return sp
+        return None
+
+    # 2. Pinned character_profile_ids
+    pinned_ids = {pid.strip().lower() for pid in slot.character_profile_ids if pid}
+    for pid in slot.character_profile_ids:
+        target = pid.strip().lower()
+        for member in cast_items:
+            if member.id.lower() == target or member.name.lower() == target:
+                sp = _cast_sheet_path(member)
+                if sp:
+                    _add_ref(member.name, sp)
+                break
+
+    # 3. Text & speaker mention scan with gaze-phrase filter
+    dlg_speakers = [
+        str(b.speaker or "")
+        for b in slot.balloons
+        if str(b.speaker or "").strip().lower() != "caption"
+    ]
+    scan_text = " ".join([*(c for c in slot.chunks if c), *dlg_speakers]).lower()
+    shared_scene_tokens = (
+        "together",
+        "both",
+        "standing in front of",
+        "reaching out",
+        "touching",
+        "kissing",
+        "hugging",
+        "holding",
+        "embracing",
+        "beside",
+        "next to",
+        "1girl, 1boy",
+        "2girls",
+        "2boys",
+        "couple",
+    )
+    has_shared_interaction = any(tok in scan_text for tok in shared_scene_tokens)
+    gaze_stripped_scan = re.sub(
+        r"\b(?:looking\s+at|staring\s+at|glancing\s+at|watching|thinking\s+(?:of|about)|hearing|listening\s+to|eyes\s+on|facing)\s+[a-z0-9_-]+\b",
+        " ",
+        scan_text,
+    )
+    eff_scan_text = scan_text if has_shared_interaction else gaze_stripped_scan
+
+    scan_matches: list[tuple[int, int, Any, str]] = []
+    for idx, member in enumerate(cast_items):
+        if member.id.lower() in pinned_ids:
+            continue
+        sp = _cast_sheet_path(member)
+        if not sp:
+            continue
+        pname = member.name.strip().lower()
+        pname_clean = re.sub(r"\([^)]*\)", " ", pname).strip()
+        match_pos: int | None = None
+        m_id = re.search(rf"\b{re.escape(member.id.lower())}\b", eff_scan_text)
+        if m_id:
+            match_pos = m_id.start()
+        if match_pos is None and pname_clean:
+            m_pn = re.search(rf"\b{re.escape(pname_clean)}\b", eff_scan_text)
+            if m_pn:
+                match_pos = m_pn.start()
+        if match_pos is None and pname_clean:
+            for tok in re.split(r"[^a-z0-9]+", pname_clean):
+                if len(tok) >= 3:
+                    m_tok = re.search(rf"\b{re.escape(tok)}\b", eff_scan_text)
+                    if m_tok:
+                        match_pos = m_tok.start()
+                        break
+        if match_pos is not None:
+            scan_matches.append((match_pos, idx, member, sp))
+    scan_matches.sort(key=lambda it: (it[0], it[1]))
+    for _, _, member, sp in scan_matches:
+        _add_ref(member.name, sp)
+
+    # 4. Single-cast fallback
+    if not ordered and len(cast_items) == 1:
+        sp = _cast_sheet_path(cast_items[0])
+        if sp:
+            _add_ref(cast_items[0].name, sp)
+
+    capped = ordered[:10]
+    return [p for _, p in capped], [lbl for lbl, _ in capped]
+
+
+class RenderService:
+    """Orchestrates single-slot renders and masked/unmasked inpaints across adapters."""
+
+    def __init__(
+        self,
+        *,
+        config_manager: ConfigManager,
+        project_store: ProjectStore,
+        sse_bus: SSEBus,
+        engine_registry: EngineRegistry,
+    ) -> None:
+        self.config_manager = config_manager
+        self.project_store = project_store
+        self.sse_bus = sse_bus
+        self.engine_registry = engine_registry
+        self._generic_locks_guard = threading.Lock()
+        self._generic_locks: dict[str, threading.RLock] = {}
+
+    def _get_engine_lock(self, engine: EngineConfig) -> threading.RLock:
+        if engine.adapter == "draw_things_grpc":
+            from panelpress.adapters.drawthings_client import get_drawthings_render_lock
+
+            return get_drawthings_render_lock(engine.id)
+        with self._generic_locks_guard:
+            lock = self._generic_locks.get(engine.id)
+            if lock is None:
+                lock = threading.RLock()
+                self._generic_locks[engine.id] = lock
+            return lock
+
+    def _resolve_engine(
+        self,
+        requested_engine_id: str | None,
+        slot: Slot,
+        project: ProjectState,
+    ) -> tuple[EngineConfig, Any]:
+        target_id = (
+            requested_engine_id
+            or slot.engine_id
+            or project.default_image_engine_id
+            or "blueprint-local"
+        )
+        eng = self.config_manager.get_engine(target_id)
+        if eng is None:
+            raise UnknownEngineError(f"Unknown image engine: {target_id!r}")
+        if not eng.enabled:
+            raise EngineUnavailableError(f"Engine {eng.id!r} is disabled")
+        if eng.role not in {"image", "both"}:
+            raise EngineUnavailableError(
+                f"Engine {eng.id!r} has role={eng.role!r} and cannot render images"
+            )
+        adapter = self.engine_registry.get_image_adapter(eng.adapter)
+        if adapter is None:
+            raise EngineUnavailableError(
+                f"No image adapter registered for {eng.adapter!r}"
+            )
+        return eng, adapter
+
+    def _slot_native_dims(self, page: Page, slot: Slot) -> tuple[int, int]:
+        tpl = KOMA_TEMPLATES.get(page.template_id)
+        if tpl:
+            for sdef in tpl["slots"]:
+                if sdef["slot_id"] == slot.slot_id:
+                    nw, nh = sdef["native_size"]
+                    return int(nw), int(nh)
+        return 768, 896
+
+    def _check_protected_node(
+        self,
+        *,
+        engine: EngineConfig,
+        adapter: Any,
+        model_name: str | None,
+        panel_id: str,
+        job_id: str | None,
+        slug: str,
+        slot_id: str,
+        page_number: int,
+    ) -> None:
+        if engine.guard_policy is None:
+            return
+        gate = self.engine_registry.approval_gate
+        probe_res = adapter.probe(engine)
+        wedged_st = self.engine_registry.get_wedged_state(engine.id)
+        eval_res = gate.evaluate_node_eligibility(
+            engine,
+            model_name=model_name or probe_res.active_model,
+            probe_result=probe_res,
+            wedged_state=wedged_st,
+            force_refresh=True,
+        )
+        if not eval_res.eligible:
+            self.sse_bus.publish(
+                slug,
+                "render.failed",
+                {
+                    "job_id": job_id or "",
+                    "slot_id": slot_id,
+                    "panel_id": panel_id,
+                    "page_number": page_number,
+                    "error": eval_res.reason,
+                    "wedged": eval_res.wedged,
+                },
+            )
+            self.sse_bus.publish_all(
+                "engine.status",
+                {
+                    "engine_id": engine.id,
+                    "status": "wedged" if eval_res.wedged else "degraded",
+                    "summary": eval_res.reason,
+                },
+            )
+            raise HeadroomIneligibleError(
+                eval_res.reason, engine_id=engine.id, headroom=eval_res
+            )
+
+        if engine.guard_policy.require_human_approval and not gate.is_approved(
+            engine, panel_id=panel_id, job_id=job_id
+        ):
+            app_state = gate.get_approval_state(engine)
+            reason = f"{engine.name} requires human approval before rendering {panel_id}."
+            self.sse_bus.publish(
+                slug,
+                "engine.approval_required",
+                {
+                    "engine_id": engine.id,
+                    "scope": "panel",
+                    "job_id": job_id,
+                    "panel_id": panel_id,
+                    "reason": reason,
+                },
+            )
+            raise ApprovalRequiredError(
+                reason,
+                engine_id=engine.id,
+                scope="panel",
+                job_id=job_id,
+                panel_id=panel_id,
+                reason=reason,
+                headroom=eval_res,
+                approval=app_state,
+            )
+
+    def _reverify_protected_node_in_lock(
+        self,
+        *,
+        engine: EngineConfig,
+        model_name: str | None,
+        panel_id: str,
+        job_id: str | None,
+        slug: str,
+    ) -> None:
+        if engine.guard_policy is None:
+            return
+        gate = self.engine_registry.approval_gate
+        wedged_st = self.engine_registry.get_wedged_state(engine.id)
+        eval_res = gate.evaluate_node_eligibility(
+            engine,
+            model_name=model_name,
+            wedged_state=wedged_st,
+            force_refresh=True,
+        )
+        if not eval_res.eligible:
+            raise HeadroomIneligibleError(
+                eval_res.reason, engine_id=engine.id, headroom=eval_res
+            )
+        if engine.guard_policy.require_human_approval and not gate.is_approved(
+            engine, panel_id=panel_id, job_id=job_id
+        ):
+            app_state = gate.get_approval_state(engine)
+            reason = f"{engine.name} approval expired or was revoked before render started."
+            self.sse_bus.publish(
+                slug,
+                "engine.approval_required",
+                {
+                    "engine_id": engine.id,
+                    "scope": "panel",
+                    "job_id": job_id,
+                    "panel_id": panel_id,
+                    "reason": reason,
+                },
+            )
+            raise ApprovalRequiredError(
+                reason,
+                engine_id=engine.id,
+                scope="panel",
+                job_id=job_id,
+                panel_id=panel_id,
+                reason=reason,
+                approval=app_state,
+            )
+
+    def _compile_prompts(
+        self,
+        *,
+        engine: EngineConfig,
+        slot: Slot,
+        project: ProjectState,
+        model_name: str | None,
+        ref_labels: list[str],
+        override_prompt: str | None = None,
+        override_neg: str | None = None,
+    ) -> tuple[str, str]:
+        raw_pos = (
+            override_prompt
+            if override_prompt is not None
+            else ", ".join(c.strip() for c in slot.chunks if c and c.strip())
+        )
+        raw_neg = override_neg if override_neg is not None else slot.negative_prompt
+
+        if engine.adapter == "draw_things_grpc":
+            speakers = [b.speaker for b in slot.balloons if b.speaker]
+            return compile_drawthings_prompt(
+                positive=raw_pos,
+                negative=raw_neg,
+                panel_type=slot.panel_type,
+                model_name=str(model_name or ""),
+                cast=project.cast,
+                character_profile_ids=slot.character_profile_ids,
+                dialogue_speakers=speakers,
+                has_references=bool(ref_labels),
+                reference_labels=ref_labels,
+            )
+        return raw_pos, raw_neg
+
+    def _finalize_and_persist(
+        self,
+        *,
+        slug: str,
+        pdir: Path,
+        page_number: int,
+        slot_id: str,
+        panel_id: str,
+        render_id: str,
+        job_id: str,
+        out_path: Path,
+        crop_center: tuple[float, float],
+        result: AdapterRenderResult,
+        engine: EngineConfig,
+    ) -> tuple[Slot, PanelRender]:
+        crop_path = pdir / "crops" / f"{panel_id}_crop_{render_id}.png"
+        resolved_cc = crop_center
+        if (round(crop_center[0], 2), round(crop_center[1], 2)) == (0.5, 0.35):
+            det = detect_face_and_eye_regions(out_path)
+            if isinstance(det, dict) and det.get("recommended_crop_center"):
+                rc = det["recommended_crop_center"]
+                resolved_cc = (float(rc[0]), float(rc[1]))
+
+        extract_512_audit_crop(out_path, resolved_cc, crop_path)
+
+        rel_img = str(out_path.resolve().relative_to(pdir.resolve()))
+        rel_crop = str(crop_path.resolve().relative_to(pdir.resolve()))
+        qa_rep = VlmQaReport(
+            width=result.width,
+            height=result.height,
+            recommended_crop_center=resolved_cc,
+        )
+        panel_render = PanelRender(
+            render_id=render_id,
+            image_path=rel_img,
+            crop_512_path=rel_crop,
+            width=result.width,
+            height=result.height,
+            seed=result.seed,
+            engine_id=result.engine_id,
+            model=result.model,
+            sampler=result.sampler,
+            steps=result.steps,
+            cfg_scale=result.cfg_scale,
+            is_inpaint=result.is_inpaint,
+            qa_report=qa_rep,
+        )
+
+        with self.project_store.get_lock(slug):
+            fresh = self.project_store.get_project(slug)
+            _, target_slot = self.project_store.resolve_slot(
+                fresh, slot_id, page_number=page_number
+            )
+            target_slot.crop_center = resolved_cc
+            target_slot.renders.append(panel_render)
+            target_slot.active_render_id = render_id
+            saved = self.project_store.save_project(fresh)
+            updated_page = next(p for p in saved.pages if p.page_number == page_number)
+            updated_slot = updated_page.slots[target_slot.slot_id]
+
+        if engine.guard_policy and engine.guard_policy.require_human_approval:
+            self.engine_registry.approval_gate.consume_panel_approval(engine.id, panel_id)
+
+        self.sse_bus.publish(
+            slug,
+            "render.completed",
+            {
+                "job_id": job_id,
+                "slot_id": updated_slot.slot_id,
+                "panel_id": panel_id,
+                "page_number": page_number,
+                "render": panel_render.model_dump(mode="json"),
+            },
+        )
+        return updated_slot, panel_render
+
+    def render_slot(
+        self,
+        slug: str,
+        slot_id_or_panel_id: str,
+        req: RenderRequest,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        clean_slug = validate_slug(slug)
+        project = self.project_store.get_project(clean_slug)
+        page, slot = self.project_store.resolve_slot(
+            project, slot_id_or_panel_id, page_number=req.page_number
+        )
+        if (slot.locked or slot.approval_state == "approved") and not req.override_locked:
+            raise SlotLockedError(
+                f"Slot {slot.panel_id} is locked/approved; pass override_locked=True to re-render."
+            )
+
+        engine, adapter = self._resolve_engine(req.engine_id, slot, project)
+        chosen_model = req.model or slot.model or engine.default_model
+        job_id = req.job_id or f"job_{uuid4().hex[:8]}"
+        render_id = f"ren_{uuid4().hex[:10]}"
+
+        self._check_protected_node(
+            engine=engine,
+            adapter=adapter,
+            model_name=chosen_model,
+            panel_id=slot.panel_id,
+            job_id=job_id,
+            slug=clean_slug,
+            slot_id=slot.slot_id,
+            page_number=page.page_number,
+        )
+
+        pdir = self.project_store.project_dir(clean_slug)
+        width, height = self._slot_native_dims(page, slot)
+        ref_paths, ref_labels = resolve_slot_reference_images(slot, project, pdir)
+        pos_prompt, neg_prompt = self._compile_prompts(
+            engine=engine,
+            slot=slot,
+            project=project,
+            model_name=chosen_model,
+            ref_labels=ref_labels,
+        )
+
+        loras: list[dict[str, Any]] = list(req.loras or [])
+        if not loras and slot.panel_type != "environment" and slot.lora_name:
+            loras = [{"file": slot.lora_name, "weight": slot.lora_strength, "mode": "all"}]
+
+        out_path = pdir / "panels" / f"{slot.panel_id}_{render_id}.png"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+
+        def _emit(event_type: str, data: dict[str, Any]) -> None:
+            payload = dict(data)
+            payload.setdefault("job_id", job_id)
+            payload.setdefault("slot_id", slot.slot_id)
+            payload.setdefault("panel_id", slot.panel_id)
+            if event_type == "render.signpost":
+                payload.setdefault("page_number", page.page_number)
+            self.sse_bus.publish(clean_slug, event_type, payload)
+
+        eng_lock = self._get_engine_lock(engine)
+        lock_ctx = (
+            acquire_drawthings_render_lock(
+                engine,
+                slot.panel_id,
+                cancel_event=cancel_event,
+                model=chosen_model,
+            )
+            if engine.adapter == "draw_things_grpc"
+            else eng_lock
+        )
+
+        with lock_ctx:
+            self._reverify_protected_node_in_lock(
+                engine=engine,
+                model_name=chosen_model,
+                panel_id=slot.panel_id,
+                job_id=job_id,
+                slug=clean_slug,
+            )
+            with self.engine_registry.approval_gate.render_cancel_scope(
+                engine.id, cancel_event
+            ) as eff_cancel:
+                adapter_req = AdapterRenderRequest(
+                    job_id=job_id,
+                    project_slug=clean_slug,
+                    page_number=page.page_number,
+                    slot_id=slot.slot_id,
+                    panel_id=slot.panel_id,
+                    render_id=render_id,
+                    out_path=out_path,
+                    width=width,
+                    height=height,
+                    chunks=(
+                        slot.chunks[0],
+                        slot.chunks[1],
+                        slot.chunks[2],
+                        slot.chunks[3],
+                    ),
+                    prompt=pos_prompt,
+                    negative_prompt=neg_prompt,
+                    panel_type=slot.panel_type,
+                    shot_scale=slot.shot_scale,
+                    seed=int(req.seed if req.seed is not None else (slot.seed if slot.seed is not None else 888201)),
+                    model=chosen_model,
+                    sampler=req.sampler or slot.sampler or "DPM++ 2M AYS",
+                    steps=int(req.steps if req.steps is not None else (slot.steps if slot.steps is not None else 24)),
+                    cfg_scale=float(req.cfg_scale if req.cfg_scale is not None else (slot.cfg_scale if slot.cfg_scale is not None else 5.5)),
+                    clip_skip=int(req.clip_skip if req.clip_skip is not None else (slot.clip_skip if slot.clip_skip is not None else 2)),
+                    shift=float(req.shift if req.shift is not None else (slot.shift if slot.shift is not None else 1.0)),
+                    hires_fix=req.hires_fix,
+                    upscaler=req.upscaler,
+                    loras=loras,
+                    reference_images=ref_paths,
+                    reference_labels=ref_labels,
+                    crop_center=slot.crop_center,
+                    priority=req.priority,
+                    force_raw_knobs=req.force_raw_knobs,
+                    cancel_event=eff_cancel,
+                )
+                try:
+                    result = adapter.render_panel(engine, adapter_req, emit_event=_emit)
+                    self.engine_registry.clear_wedged(engine.id)
+                except Exception as exc:
+                    wedged = is_drawthings_wedge_error(exc)
+                    is_cancelled = eff_cancel.is_set() or (
+                        "cancelled" in str(exc).lower() or "revoked" in str(exc).lower()
+                    )
+                    if wedged and not is_cancelled:
+                        self.engine_registry.mark_wedged(
+                            engine.id, str(exc), panel_id=slot.panel_id
+                        )
+                    self.sse_bus.publish(
+                        clean_slug,
+                        "render.failed",
+                        {
+                            "job_id": job_id,
+                            "slot_id": slot.slot_id,
+                            "panel_id": slot.panel_id,
+                            "page_number": page.page_number,
+                            "error": str(exc),
+                            "wedged": wedged and not is_cancelled,
+                            "cancelled": is_cancelled,
+                        },
+                    )
+                    if is_cancelled:
+                        raise RenderCancelledError(str(exc)) from exc
+                    raise
+
+        updated_slot, panel_render = self._finalize_and_persist(
+            slug=clean_slug,
+            pdir=pdir,
+            page_number=page.page_number,
+            slot_id=slot.slot_id,
+            panel_id=slot.panel_id,
+            render_id=render_id,
+            job_id=job_id,
+            out_path=result.image_path,
+            crop_center=slot.crop_center,
+            result=result,
+            engine=engine,
+        )
+        return {
+            "ok": True,
+            "page_number": page.page_number,
+            "slot": updated_slot.model_dump(mode="json"),
+            "render": panel_render.model_dump(mode="json"),
+        }
+
+    def inpaint_slot(
+        self,
+        slug: str,
+        slot_id_or_panel_id: str,
+        req: InpaintRequest,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        clean_slug = validate_slug(slug)
+        project = self.project_store.get_project(clean_slug)
+        page, slot = self.project_store.resolve_slot(
+            project, slot_id_or_panel_id, page_number=req.page_number
+        )
+        if (slot.locked or slot.approval_state == "approved") and not req.override_locked:
+            raise SlotLockedError(
+                f"Slot {slot.panel_id} is locked/approved; pass override_locked=True to inpaint."
+            )
+
+        pdir = self.project_store.project_dir(clean_slug)
+        active_ren = next(
+            (r for r in slot.renders if r.render_id == slot.active_render_id),
+            slot.renders[-1] if slot.renders else None,
+        )
+        if active_ren is None:
+            raise FileNotFoundError(
+                f"Slot {slot.panel_id} has no rendered image to inpaint."
+            )
+        init_path = resolve_safe_repo_path(active_ren.image_path, pdir)
+        if init_path is None:
+            raise PermissionError("Active render image path escapes project root")
+        if not init_path.is_file():
+            raise FileNotFoundError(
+                f"Active render image not found: {active_ren.image_path}"
+            )
+
+        try:
+            with Image.open(init_path) as init_im:
+                init_im.load()
+                width = max(64, (init_im.width // 64) * 64)
+                height = max(64, (init_im.height // 64) * 64)
+        except (UnidentifiedImageError, OSError) as exc:
+            raise MaskValidationError(
+                f"Corrupt or unreadable active render image {active_ren.image_path}: {exc}"
+            ) from exc
+
+        job_id = req.job_id or f"job_{uuid4().hex[:8]}"
+        render_id = f"ren_{uuid4().hex[:10]}"
+
+        # Directive 5 fail-fast validation BEFORE Protected Node Gate or GPU queue
+        # (deferring mask PNG write until gate/headroom checks succeed)
+        is_masked, mask_path, pending_mask_im = prepare_inpaint_mask_image(
+            req=req,
+            pdir=pdir,
+            init_image_path=init_path,
+            target_width=width,
+            target_height=height,
+        )
+
+        engine, adapter = self._resolve_engine(req.engine_id, slot, project)
+        chosen_model = req.model or slot.model or engine.default_model
+
+        self._check_protected_node(
+            engine=engine,
+            adapter=adapter,
+            model_name=chosen_model,
+            panel_id=slot.panel_id,
+            job_id=job_id,
+            slug=clean_slug,
+            slot_id=slot.slot_id,
+            page_number=page.page_number,
+        )
+
+        pos_prompt, neg_prompt = self._compile_prompts(
+            engine=engine,
+            slot=slot,
+            project=project,
+            model_name=chosen_model,
+            ref_labels=[],
+            override_prompt=req.prompt,
+            override_neg=req.negative_prompt,
+        )
+
+        out_path = pdir / "panels" / f"{slot.panel_id}_{render_id}.png"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+
+        def _emit(event_type: str, data: dict[str, Any]) -> None:
+            payload = dict(data)
+            payload.setdefault("job_id", job_id)
+            payload.setdefault("slot_id", slot.slot_id)
+            payload.setdefault("panel_id", slot.panel_id)
+            if event_type == "render.signpost":
+                payload.setdefault("page_number", page.page_number)
+            self.sse_bus.publish(clean_slug, event_type, payload)
+
+        eng_lock = self._get_engine_lock(engine)
+        lock_ctx = (
+            acquire_drawthings_render_lock(
+                engine,
+                slot.panel_id,
+                cancel_event=cancel_event,
+                model=chosen_model,
+            )
+            if engine.adapter == "draw_things_grpc"
+            else eng_lock
+        )
+
+        with lock_ctx:
+            self._reverify_protected_node_in_lock(
+                engine=engine,
+                model_name=chosen_model,
+                panel_id=slot.panel_id,
+                job_id=job_id,
+                slug=clean_slug,
+            )
+            if is_masked and mask_path is None and pending_mask_im is not None:
+                masks_dir = pdir / "masks"
+                masks_dir.mkdir(parents=True, exist_ok=True)
+                mask_path = masks_dir / f"{slot.panel_id}_mask_{render_id}.png"
+                pending_mask_im.save(mask_path, format="PNG")
+                pending_mask_im.close()
+                pending_mask_im = None
+            with self.engine_registry.approval_gate.render_cancel_scope(
+                engine.id, cancel_event
+            ) as eff_cancel:
+                adapter_req = AdapterInpaintRequest(
+                    job_id=job_id,
+                    project_slug=clean_slug,
+                    page_number=page.page_number,
+                    slot_id=slot.slot_id,
+                    panel_id=slot.panel_id,
+                    render_id=render_id,
+                    out_path=out_path,
+                    width=width,
+                    height=height,
+                    chunks=(
+                        slot.chunks[0],
+                        slot.chunks[1],
+                        slot.chunks[2],
+                        slot.chunks[3],
+                    ),
+                    prompt=pos_prompt,
+                    negative_prompt=neg_prompt,
+                    panel_type=slot.panel_type,
+                    shot_scale=slot.shot_scale,
+                    seed=int(req.seed if req.seed is not None else 94105),
+                    model=chosen_model,
+                    sampler=req.sampler or slot.sampler or "DPM++ 2M AYS",
+                    steps=int(req.steps if req.steps is not None else (slot.steps if slot.steps is not None else 24)),
+                    cfg_scale=float(req.cfg_scale if req.cfg_scale is not None else (slot.cfg_scale if slot.cfg_scale is not None else 5.5)),
+                    clip_skip=int(req.clip_skip if req.clip_skip is not None else (slot.clip_skip if slot.clip_skip is not None else 2)),
+                    shift=float(req.shift if req.shift is not None else (slot.shift if slot.shift is not None else 1.0)),
+                    crop_center=slot.crop_center,
+                    force_raw_knobs=req.force_raw_knobs,
+                    cancel_event=eff_cancel,
+                    init_image_path=init_path,
+                    mask_path=mask_path,
+                    strength=float(req.strength),
+                    is_masked=is_masked,
+                )
+                try:
+                    result = adapter.inpaint_panel(engine, adapter_req, emit_event=_emit)
+                    self.engine_registry.clear_wedged(engine.id)
+                except Exception as exc:
+                    wedged = is_drawthings_wedge_error(exc)
+                    is_cancelled = eff_cancel.is_set() or (
+                        "cancelled" in str(exc).lower() or "revoked" in str(exc).lower()
+                    )
+                    if wedged and not is_cancelled:
+                        self.engine_registry.mark_wedged(
+                            engine.id, str(exc), panel_id=slot.panel_id
+                        )
+                    self.sse_bus.publish(
+                        clean_slug,
+                        "render.failed",
+                        {
+                            "job_id": job_id,
+                            "slot_id": slot.slot_id,
+                            "panel_id": slot.panel_id,
+                            "page_number": page.page_number,
+                            "error": str(exc),
+                            "wedged": wedged and not is_cancelled,
+                            "cancelled": is_cancelled,
+                        },
+                    )
+                    if is_cancelled:
+                        raise RenderCancelledError(str(exc)) from exc
+                    raise
+
+        updated_slot, panel_render = self._finalize_and_persist(
+            slug=clean_slug,
+            pdir=pdir,
+            page_number=page.page_number,
+            slot_id=slot.slot_id,
+            panel_id=slot.panel_id,
+            render_id=render_id,
+            job_id=job_id,
+            out_path=result.image_path,
+            crop_center=slot.crop_center,
+            result=result,
+            engine=engine,
+        )
+        return {
+            "ok": True,
+            "page_number": page.page_number,
+            "slot": updated_slot.model_dump(mode="json"),
+            "render": panel_render.model_dump(mode="json"),
+        }
