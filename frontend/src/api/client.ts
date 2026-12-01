@@ -9,10 +9,13 @@ import type {
   ApprovalScope,
   ApprovalState,
   AutonomyLevel,
+  ChatThread,
   CoverMeta,
   DeviceLimits,
   DirectorChatResponse,
   EngineEntry,
+  EngineModelDownloadEvent,
+  EngineModelsResponse,
   EngineProbeResult,
   EngineRole,
   GuardPolicy,
@@ -160,6 +163,7 @@ export interface CreateEngineInput {
   npu_cap_pct?: number;
   device_limits?: DeviceLimits | null;
   guard_policy?: GuardPolicy | null;
+  extra?: Record<string, unknown>;
 }
 
 export async function createEngine(payload: CreateEngineInput): Promise<EngineEntry> {
@@ -283,6 +287,8 @@ export interface PatchProjectInput {
   autonomy_level?: AutonomyLevel;
   default_image_engine_id?: string | null;
   default_writer_engine_id?: string | null;
+  director_notes?: string;
+  active_thread_id?: string;
 }
 
 export async function patchProject(
@@ -570,4 +576,168 @@ export async function runSlotQa(
       body: JSON.stringify(payload ?? {}),
     }
   );
+}
+
+export async function fetchEngineModels(
+  engineId: string,
+  opts?: { includeCatalog?: boolean; includeVideo?: boolean; refreshCatalog?: boolean }
+): Promise<EngineModelsResponse> {
+  const params = new URLSearchParams();
+  if (opts?.includeCatalog !== undefined) params.set("include_catalog", String(opts.includeCatalog));
+  if (opts?.includeVideo !== undefined) params.set("include_video", String(opts.includeVideo));
+  if (opts?.refreshCatalog !== undefined) params.set("refresh_catalog", String(opts.refreshCatalog));
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  const { data } = await requestJson<EngineModelsResponse>(
+    `/api/engines/${encodeURIComponent(engineId)}/models${qs}`
+  );
+  return data;
+}
+
+export async function fetchEngineDownloads(engineId: string): Promise<EngineModelDownloadEvent[]> {
+  const { data } = await requestJson<{ ok: boolean; downloads: EngineModelDownloadEvent[] }>(
+    `/api/engines/${encodeURIComponent(engineId)}/models/downloads`
+  );
+  return data.downloads;
+}
+
+export async function loadEngineModel(
+  engineId: string,
+  payload: {
+    model: string;
+    persist_default?: boolean;
+    prewarm?: boolean;
+    project_slug?: string;
+    page_number?: number;
+    slot_id?: string;
+  }
+): Promise<{ status: number; data: Record<string, unknown> | ApprovalRequiredPayload }> {
+  return requestJson<Record<string, unknown> | ApprovalRequiredPayload>(
+    `/api/engines/${encodeURIComponent(engineId)}/models/load`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function unloadEngineModel(
+  engineId: string,
+  payload?: { reason?: string; clear_default?: boolean }
+): Promise<Record<string, unknown>> {
+  const { data } = await requestJson<Record<string, unknown>>(
+    `/api/engines/${encodeURIComponent(engineId)}/models/unload`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    }
+  );
+  return data;
+}
+
+export async function downloadEngineModel(
+  engineId: string,
+  payload: {
+    model: string;
+    download_url?: string;
+    sha256?: string;
+    set_as_default?: boolean;
+    async_download?: boolean;
+  }
+): Promise<{ status: number; data: Record<string, unknown> | ApprovalRequiredPayload }> {
+  return requestJson<Record<string, unknown> | ApprovalRequiredPayload>(
+    `/api/engines/${encodeURIComponent(engineId)}/models/download`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function listChatThreads(slug: string): Promise<{
+  threads: ChatThread[];
+  active_thread_id: string | null;
+  director_notes: string;
+}> {
+  const { data } = await requestJson<{
+    ok: boolean;
+    threads: ChatThread[];
+    active_thread_id: string | null;
+    director_notes: string;
+  }>(`/api/projects/${encodeURIComponent(slug)}/chat/threads`);
+  return data;
+}
+
+export async function createChatThread(
+  slug: string,
+  payload?: { title?: string; switch?: boolean }
+): Promise<{ thread: ChatThread; project: ProjectState }> {
+  const { data } = await requestJson<{ ok: boolean; thread: ChatThread; project: ProjectState }>(
+    `/api/projects/${encodeURIComponent(slug)}/chat/threads`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    }
+  );
+  return { thread: data.thread, project: data.project };
+}
+
+export async function updateChatThread(
+  slug: string,
+  threadId: string,
+  payload: { title?: string; activate?: boolean }
+): Promise<{ thread: ChatThread; project: ProjectState }> {
+  const { data } = await requestJson<{ ok: boolean; thread: ChatThread; project: ProjectState }>(
+    `/api/projects/${encodeURIComponent(slug)}/chat/threads/${encodeURIComponent(threadId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+  return { thread: data.thread, project: data.project };
+}
+
+export async function deleteChatThread(
+  slug: string,
+  threadId: string,
+  expirePendingPlans = true
+): Promise<ProjectState> {
+  const { data } = await requestJson<{ ok: boolean; project: ProjectState }>(
+    `/api/projects/${encodeURIComponent(slug)}/chat/threads/${encodeURIComponent(threadId)}?expire_pending_plans=${expirePendingPlans ? "true" : "false"}`,
+    { method: "DELETE" }
+  );
+  return data.project;
+}
+
+export async function clearChat(
+  slug: string,
+  payload?: { thread_id?: string; turn_id?: string; expire_pending_plans?: boolean }
+): Promise<{ cleared_turns: number; expired_plan_ids: string[]; project: ProjectState }> {
+  const { data } = await requestJson<{
+    ok: boolean;
+    cleared_turns: number;
+    expired_plan_ids: string[];
+    project: ProjectState;
+  }>(`/api/projects/${encodeURIComponent(slug)}/chat/clear`, {
+    method: "POST",
+    body: JSON.stringify(payload ?? {}),
+  });
+  return data;
+}
+
+export async function distillChatThread(
+  slug: string,
+  threadId: string,
+  payload?: { engine_id?: string | null; model?: string | null; append?: boolean }
+): Promise<{ distilled: string; director_notes: string; mode: string; project: ProjectState }> {
+  const { data } = await requestJson<{
+    ok: boolean;
+    distilled: string;
+    director_notes: string;
+    mode: string;
+    project: ProjectState;
+  }>(`/api/projects/${encodeURIComponent(slug)}/chat/threads/${encodeURIComponent(threadId)}/distill`, {
+    method: "POST",
+    body: JSON.stringify(payload ?? {}),
+  });
+  return data;
 }

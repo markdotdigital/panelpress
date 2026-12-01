@@ -227,6 +227,14 @@ export interface ChatTurn {
   created_at: string;
 }
 
+export interface ChatThread {
+  thread_id: string;
+  title: string;
+  messages: ChatTurn[];
+  created_at: string;
+  updated_at: string;
+}
+
 export type ActionKind =
   | "edit_metadata"
   | "edit_cast"
@@ -235,7 +243,8 @@ export type ActionKind =
   | "render_empty_or_draft"
   | "reroll_render"
   | "batch_multi_page"
-  | "vlm_auto_reroll";
+  | "vlm_auto_reroll"
+  | "manage_engine_model";
 
 export type ActionPlanStatus =
   | "proposed"
@@ -280,7 +289,10 @@ export interface ProjectState {
   default_writer_engine_id: string | null;
   cast: Record<string, CastMember>;
   pages: Page[];
+  director_notes?: string;
   chat_history: ChatTurn[];
+  chat_threads?: ChatThread[];
+  active_thread_id?: string | null;
   action_plans?: ActionPlan[];
   pdf_path: string | null;
   continuity_sheet_path: string | null;
@@ -455,6 +467,7 @@ export interface ShowrunnerTurnRequest {
   messages?: Array<{ role: string; content: string }>;
   model?: string | null;
   engine_id?: string | null;
+  thread_id?: string | null;
   autonomy_level?: AutonomyLevel;
   active_page_number?: number | null;
   active_slot_id?: string | null;
@@ -464,6 +477,7 @@ export interface ShowrunnerTurnRequest {
 
 export interface ShowrunnerTurnResponse {
   ok: boolean;
+  thread_id?: string;
   turn: ChatTurn;
   plan: ActionPlan;
   auto_applied: boolean;
@@ -615,6 +629,51 @@ export interface ApprovalAlert {
     slotId: string;
     payload: SlotQaRequest;
   };
+}
+
+export interface EngineModelEntry {
+  file: string;
+  name: string;
+  family: string;
+  version?: string;
+  media_type: "image" | "video" | string;
+  installed: boolean;
+  loaded: boolean;
+  source: "installed" | "catalog" | "both" | string;
+  size_gb?: number | null;
+  ram_gb?: number | null;
+  download_url?: string | null;
+  default_steps?: number | null;
+  default_cfg?: number | null;
+  default_sampler?: string | null;
+  description?: string;
+}
+
+export interface EngineModelDownloadEvent {
+  job_id: string;
+  engine_id: string;
+  model: string;
+  status: "started" | "downloading" | "uploading" | "completed" | "failed" | string;
+  bytes_done: number;
+  bytes_total: number;
+  pct: number;
+  message: string;
+  updated_at?: string;
+}
+
+export interface EngineModelsResponse {
+  ok: boolean;
+  engine_id: string;
+  adapter: AdapterType;
+  status: EngineStatus;
+  online: boolean;
+  active_model: string | null;
+  default_model: string | null;
+  node_agent_configured: boolean;
+  installed_count: number;
+  catalog_count: number;
+  models: EngineModelEntry[];
+  active_downloads: EngineModelDownloadEvent[];
 }
 
 export interface ToastItem {

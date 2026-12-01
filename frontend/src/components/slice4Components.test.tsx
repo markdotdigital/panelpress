@@ -1,0 +1,355 @@
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
+import { reduceModelDownloadEvent } from "../hooks/useProjectStream";
+import { DirectorChatPane } from "./DirectorChatPane";
+import { EnginesDrawer } from "./EnginesDrawer";
+import type {
+  ActionPlan,
+  EngineEntry,
+  EngineModelsResponse,
+  ProjectState,
+} from "../types/api";
+
+function makeProject(): ProjectState {
+  const pendingPlan: ActionPlan = {
+    plan_id: "plan_pending_1",
+    summary: "Stage panel edit",
+    autonomy_level: 1,
+    actions: [
+      {
+        action_id: "act_1",
+        kind: "edit_text_prompt",
+        target_page: 1,
+        target_slot_id: "s1",
+        targets_locked_or_approved: false,
+        requires_protected_node: false,
+        summary: "Update s1 prompt",
+        diff_preview: { chunk4_scene: "neon rain" },
+        tool_name: "update_panel_slot",
+        tool_args: { page_number: 1, slot_id: "s1" },
+      },
+    ],
+    requires_approval: true,
+    approval_reasons: ["autonomy_l1_requires_approval:edit_text_prompt"],
+    status: "proposed",
+    created_at: "2026-12-01T00:00:00Z",
+  };
+
+  return {
+    schema_version: 1,
+    slug: "slice4-demo",
+    title: "Slice 4 Demo",
+    subtitle: "",
+    issue_badge: "ISSUE #01",
+    synopsis: "",
+    autonomy_level: 2,
+    default_image_engine_id: "dt-workstation",
+    default_writer_engine_id: "writer-mock",
+    cast: {},
+    director_notes: "Always keep rain reflections cyan.",
+    pages: [
+      {
+        page_number: 1,
+        template_id: "front_cover_hero",
+        scene_header: "Act 1",
+        cover_meta: null,
+        composite_path: null,
+        snapshots: [],
+        slots: {
+          s1: {
+            slot_id: "s1",
+            panel_id: "p1_s1",
+            panel_type: "character",
+            shot_scale: "medium_shot",
+            chunks: ["heroine", "coat", "looking", "rain"],
+            negative_prompt: "",
+            character_profile_ids: [],
+            reference_images: [],
+            lora_name: null,
+            lora_strength: 0.75,
+            crop_center: [0.5, 0.4],
+            approval_state: "draft",
+            locked: false,
+            active_render_id: null,
+            renders: [],
+            balloons: [],
+            captions: [],
+            sfx: [],
+            seed: null,
+            engine_id: null,
+            model: null,
+            sampler: null,
+            steps: null,
+            cfg_scale: null,
+            clip_skip: null,
+            shift: null,
+          },
+          s2: {
+            slot_id: "s2",
+            panel_id: "p1_s2",
+            panel_type: "environment",
+            shot_scale: "wide_shot",
+            chunks: ["city", "neon", "no humans", "rain"],
+            negative_prompt: "",
+            character_profile_ids: [],
+            reference_images: [],
+            lora_name: null,
+            lora_strength: 0.75,
+            crop_center: [0.5, 0.5],
+            approval_state: "draft",
+            locked: false,
+            active_render_id: null,
+            renders: [],
+            balloons: [],
+            captions: [],
+            sfx: [],
+            seed: null,
+            engine_id: null,
+            model: null,
+            sampler: null,
+            steps: null,
+            cfg_scale: null,
+            clip_skip: null,
+            shift: null,
+          },
+        },
+      },
+    ],
+    chat_history: [
+      {
+        turn_id: "turn_u1",
+        role: "user",
+        content: "Make the rain cyan",
+        model: null,
+        engine_id: null,
+        mode: null,
+        elapsed_sec: null,
+        reasoning: null,
+        tool_trace: [],
+        plan_id: null,
+        created_at: "2026-12-01T00:00:00Z",
+      },
+      {
+        turn_id: "turn_a1",
+        role: "assistant",
+        content: "Staged prompt update.",
+        model: "qwen3",
+        engine_id: "writer-mock",
+        mode: "lm_studio",
+        elapsed_sec: 0.4,
+        reasoning: null,
+        tool_trace: [],
+        plan_id: "plan_pending_1",
+        created_at: "2026-12-01T00:00:01Z",
+      },
+    ],
+    chat_threads: [
+      {
+        thread_id: "thr_main",
+        title: "Main",
+        messages: [
+          {
+            turn_id: "turn_u1",
+            role: "user",
+            content: "Make the rain cyan",
+            model: null,
+            engine_id: null,
+            mode: null,
+            elapsed_sec: null,
+            reasoning: null,
+            tool_trace: [],
+            plan_id: null,
+            created_at: "2026-12-01T00:00:00Z",
+          },
+          {
+            turn_id: "turn_a1",
+            role: "assistant",
+            content: "Staged prompt update.",
+            model: "qwen3",
+            engine_id: "writer-mock",
+            mode: "lm_studio",
+            elapsed_sec: 0.4,
+            reasoning: null,
+            tool_trace: [],
+            plan_id: "plan_pending_1",
+            created_at: "2026-12-01T00:00:01Z",
+          },
+        ],
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-01T00:00:01Z",
+      },
+      {
+        thread_id: "thr_page2",
+        title: "Page 2 Action",
+        messages: [],
+        created_at: "2026-12-01T00:01:00Z",
+        updated_at: "2026-12-01T00:01:00Z",
+      },
+    ],
+    active_thread_id: "thr_main",
+    action_plans: [pendingPlan],
+    pdf_path: null,
+    continuity_sheet_path: null,
+    created_at: "2026-12-01T00:00:00Z",
+    updated_at: "2026-12-01T00:01:00Z",
+  };
+}
+
+function makeEngines(): EngineEntry[] {
+  return [
+    {
+      id: "dt-workstation",
+      name: "Workstation Draw Things",
+      role: "image",
+      adapter: "draw_things_grpc",
+      enabled: true,
+      endpoint: "workstation.local:7859",
+      secret_env: null,
+      api_key_env: null,
+      default_model: "nova_anime_xl_il_v6_q8p.ckpt",
+      npu_cap_pct: 88,
+      device_limits: null,
+      guard_policy: null,
+      extra: {},
+      last_probe: {
+        engine_id: "dt-workstation",
+        adapter: "draw_things_grpc",
+        status: "online",
+        online: true,
+        url: "grpc+tls://workstation.local:7859",
+        protocol: "grpc",
+        active_model: "nova_anime_xl_il_v6_q8p.ckpt",
+        models: ["nova_anime_xl_il_v6_q8p.ckpt"],
+        vlm_models: [],
+        loaded_models: [],
+        inventory: {},
+        samplers: [],
+        headroom: null,
+        npu_used: null,
+        npu_cap: null,
+        npu_headroom: null,
+        shared_secret_missing: false,
+        wedged: false,
+        error: null,
+        details: {},
+        probed_at: "2026-12-01T00:00:00Z",
+      },
+      approval: null,
+    },
+  ];
+}
+
+describe("Slice 4 UI & SSE components", () => {
+  it("reduces engine.model_download SSE events cleanly", () => {
+    let state = reduceModelDownloadEvent(
+      {},
+      {
+        job_id: "dl_1",
+        engine_id: "dt-workstation",
+        model: "flux_1_schnell_q8p.ckpt",
+        status: "downloading",
+        bytes_done: 500,
+        bytes_total: 1000,
+        pct: 50,
+        message: "Downloading flux_1_schnell_q8p.ckpt",
+      }
+    );
+    expect(state["dt-workstation:flux_1_schnell_q8p.ckpt"].pct).toBe(50);
+    expect(state["dt-workstation:flux_1_schnell_q8p.ckpt"].status).toBe("downloading");
+
+    state = reduceModelDownloadEvent(state, {
+      job_id: "dl_1",
+      engine_id: "dt-workstation",
+      model: "flux_1_schnell_q8p.ckpt",
+      status: "completed",
+      bytes_done: 1000,
+      bytes_total: 1000,
+      pct: 100,
+      message: "Installed",
+    });
+    expect(state["dt-workstation:flux_1_schnell_q8p.ckpt"].pct).toBe(100);
+    expect(state["dt-workstation:flux_1_schnell_q8p.ckpt"].status).toBe("completed");
+  });
+
+  it("renders DirectorChatPane Thread Bar, Rewind button, and Director Notes toggle", () => {
+    const project = makeProject();
+    const html = renderToStaticMarkup(
+      <DirectorChatPane
+        project={project}
+        engines={makeEngines()}
+        activePageNumber={1}
+        activeSlotId="s1"
+        lastPlanPreview={null}
+        onChangeAutonomy={async () => {}}
+        onChangeWriterEngine={async () => {}}
+        onSendChat={async () => {}}
+        onCreateThread={async () => {}}
+        onSwitchThread={async () => {}}
+        onRenameThread={async () => {}}
+        onDeleteThread={async () => {}}
+        onClearChat={async () => {}}
+        onDistillThread={async () => {}}
+        onSaveDirectorNotes={async () => {}}
+      />
+    );
+
+    expect(html).toContain('data-testid="chat-thread-select"');
+    expect(html).toContain("Main (2)");
+    expect(html).toContain("Page 2 Action (0)");
+    expect(html).toContain('data-testid="chat-thread-new"');
+    expect(html).toContain('data-testid="chat-clear-btn"');
+    expect(html).toContain('data-testid="chat-thread-delete"');
+    expect(html).toContain('data-testid="chat-thread-rename-btn"');
+    expect(html).toContain('data-testid="director-notes-toggle"');
+    expect(html).toContain("Active");
+    expect(html).toContain('data-testid="rewind-turn-turn_u1"');
+  });
+
+  it("renders EnginesDrawer Models toggle and Unload button", () => {
+    const mockFetch = vi.fn(
+      async (): Promise<EngineModelsResponse> => ({
+        ok: true,
+        engine_id: "dt-workstation",
+        adapter: "draw_things_grpc",
+        status: "online",
+        online: true,
+        active_model: "nova_anime_xl_il_v6_q8p.ckpt",
+        default_model: "nova_anime_xl_il_v6_q8p.ckpt",
+        node_agent_configured: false,
+        installed_count: 1,
+        catalog_count: 2,
+        models: [],
+        active_downloads: [],
+      })
+    );
+    const html = renderToStaticMarkup(
+      <EnginesDrawer
+        open={true}
+        onClose={() => {}}
+        engines={makeEngines()}
+        modelDownloads={{
+          "dt-workstation:flux_1_schnell_q8p.ckpt": {
+            job_id: "dl_1",
+            engine_id: "dt-workstation",
+            model: "flux_1_schnell_q8p.ckpt",
+            status: "downloading",
+            bytes_done: 250,
+            bytes_total: 1000,
+            pct: 25,
+            message: "Downloading",
+          },
+        }}
+        onProbeEngine={async () => {}}
+        onToggleEnabled={async () => {}}
+        onDeleteEngine={async () => {}}
+        onCreateEngine={async () => {}}
+        onApproveEngine={async () => {}}
+        onRevokeApproval={async () => {}}
+        onFetchModels={mockFetch}
+      />
+    );
+
+    expect(html).toContain('data-testid="toggle-models-dt-workstation"');
+    expect(html).toContain('data-testid="unload-models-dt-workstation"');
+  });
+});

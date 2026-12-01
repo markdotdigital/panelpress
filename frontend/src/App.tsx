@@ -161,6 +161,7 @@ export function App() {
     renderProgress,
     approvalAlert,
     setApprovalAlert,
+    modelDownloads,
     showrunnerStream,
     beginShowrunnerTurn,
     completeShowrunnerTurn,
@@ -1042,6 +1043,7 @@ export function App() {
                     const res = await api.runShowrunnerTurn(project.slug, {
                       prompt: text,
                       engine_id: project.default_writer_engine_id,
+                      thread_id: project.active_thread_id ?? undefined,
                       active_page_number: activePage.page_number,
                       active_slot_id: activeSlot?.slot_id ?? null,
                       autonomy_level: project.autonomy_level,
@@ -1061,6 +1063,61 @@ export function App() {
                 }}
                 onApprovePlan={handleApprovePlan}
                 onRejectPlan={handleRejectPlan}
+                onCreateThread={async (title) => {
+                  const { project: nextProj } = await api.createChatThread(project.slug, {
+                    title: title || "New Thread",
+                    switch: true,
+                  });
+                  setProject(nextProj);
+                  setLastPlanPreview(null);
+                  resetShowrunnerStream();
+                }}
+                onSwitchThread={async (threadId) => {
+                  const { project: nextProj } = await api.updateChatThread(project.slug, threadId, {
+                    activate: true,
+                  });
+                  setProject(nextProj);
+                  setLastPlanPreview(null);
+                  resetShowrunnerStream();
+                }}
+                onRenameThread={async (threadId, title) => {
+                  const { project: nextProj } = await api.updateChatThread(project.slug, threadId, {
+                    title,
+                  });
+                  setProject(nextProj);
+                }}
+                onDeleteThread={async (threadId) => {
+                  const nextProj = await api.deleteChatThread(project.slug, threadId, true);
+                  setProject(nextProj);
+                  setLastPlanPreview(null);
+                  resetShowrunnerStream();
+                  pushToast("info", "Deleted chat thread");
+                }}
+                onClearChat={async (expirePendingPlans, turnId) => {
+                  const res = await api.clearChat(project.slug, {
+                    thread_id: project.active_thread_id ?? undefined,
+                    turn_id: turnId,
+                    expire_pending_plans: expirePendingPlans,
+                  });
+                  setProject(res.project);
+                  setLastPlanPreview(null);
+                  resetShowrunnerStream();
+                  pushToast("info", turnId ? "Rewound chat thread" : "Cleared chat thread");
+                }}
+                onDistillThread={async (threadId) => {
+                  const res = await api.distillChatThread(project.slug, threadId, {
+                    append: true,
+                  });
+                  setProject(res.project);
+                  pushToast("success", "Distilled thread into Director Notes");
+                }}
+                onSaveDirectorNotes={async (notes) => {
+                  const nextProj = await api.patchProject(project.slug, {
+                    director_notes: notes,
+                  });
+                  setProject(nextProj);
+                  pushToast("success", "Saved Director Notes");
+                }}
               />
             </aside>
           )}
@@ -1111,6 +1168,7 @@ export function App() {
         open={enginesDrawerOpen}
         onClose={() => setEnginesDrawerOpen(false)}
         engines={engines}
+        modelDownloads={modelDownloads}
         onProbeEngine={async (id) => {
           await api.probeEngine(id);
           await refreshEnginesAndHealth();
@@ -1136,6 +1194,38 @@ export function App() {
         }}
         onApproveEngine={handleApproveEngine}
         onRevokeApproval={handleRevokeApproval}
+        onLoadModel={async (engineId, model) => {
+          const res = await api.loadEngineModel(engineId, {
+            model,
+            persist_default: true,
+            prewarm: true,
+          });
+          if (isApprovalRequiredResponse(res.status, res.data)) {
+            setApprovalAlert(buildApprovalAlertFrom202(res.data, engineId));
+            pushToast("warning", `Protected node approval required to load ${model}`);
+            return;
+          }
+          await refreshEnginesAndHealth();
+          pushToast("success", `Loaded model ${model}`);
+        }}
+        onUnloadModel={async (engineId) => {
+          await api.unloadEngineModel(engineId, { clear_default: false });
+          await refreshEnginesAndHealth();
+          pushToast("info", `Unloaded active model on ${engineId}`);
+        }}
+        onDownloadModel={async (engineId, modelEntry) => {
+          const res = await api.downloadEngineModel(engineId, {
+            model: modelEntry.file,
+            download_url: modelEntry.download_url ?? undefined,
+            async_download: true,
+          });
+          if (isApprovalRequiredResponse(res.status, res.data)) {
+            setApprovalAlert(buildApprovalAlertFrom202(res.data, engineId));
+            pushToast("warning", `Protected node approval required to download ${modelEntry.file}`);
+            return;
+          }
+          pushToast("info", `Queued download for ${modelEntry.file}`);
+        }}
       />
 
       {project && activePage && activeTemplateMeta?.is_cover && (

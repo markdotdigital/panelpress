@@ -1,15 +1,21 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  BookOpen,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Cpu,
+  Eraser,
   Lock,
+  Pencil,
+  Plus,
+  RotateCcw,
   Send,
   ShieldAlert,
   Sparkles,
+  Trash2,
   Wrench,
   XCircle,
 } from "lucide-react";
@@ -50,6 +56,13 @@ export interface DirectorChatPaneProps {
     opts?: ActionPlanApproveRequest
   ) => Promise<{ status: number; approvalNeeded?: boolean; error?: string }>;
   onRejectPlan?: (planId: string, reason?: string) => Promise<void>;
+  onCreateThread?: (title?: string) => Promise<void>;
+  onSwitchThread?: (threadId: string) => Promise<void>;
+  onRenameThread?: (threadId: string, title: string) => Promise<void>;
+  onDeleteThread?: (threadId: string) => Promise<void>;
+  onClearChat?: (expirePendingPlans: boolean, turnId?: string) => Promise<void>;
+  onDistillThread?: (threadId: string) => Promise<void>;
+  onSaveDirectorNotes?: (notes: string) => Promise<void>;
 }
 
 const AUTONOMY_HINTS: Record<AutonomyLevel, string> = {
@@ -70,6 +83,13 @@ interface ActionPlanCardProps {
     opts?: ActionPlanApproveRequest
   ) => Promise<{ status: number; approvalNeeded?: boolean; error?: string }>;
   onRejectPlan?: (planId: string, reason?: string) => Promise<void>;
+  onCreateThread?: (title?: string) => Promise<void>;
+  onSwitchThread?: (threadId: string) => Promise<void>;
+  onRenameThread?: (threadId: string, title: string) => Promise<void>;
+  onDeleteThread?: (threadId: string) => Promise<void>;
+  onClearChat?: (expirePendingPlans: boolean, turnId?: string) => Promise<void>;
+  onDistillThread?: (threadId: string) => Promise<void>;
+  onSaveDirectorNotes?: (notes: string) => Promise<void>;
 }
 
 function ActionPlanCard({
@@ -361,12 +381,67 @@ export function DirectorChatPane({
   onSendChat,
   onApprovePlan,
   onRejectPlan,
+  onCreateThread,
+  onSwitchThread,
+  onRenameThread,
+  onDeleteThread,
+  onClearChat,
+  onDistillThread,
+  onSaveDirectorNotes,
 }: DirectorChatPaneProps) {
   const [prompt, setPrompt] = useState("");
   const [sending, setSending] = useState(false);
   const [expandedReasoning, setExpandedReasoning] = useState<Record<string, boolean>>({});
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
+  const [confirmClearPending, setConfirmClearPending] = useState(false);
+  const [renamingThread, setRenamingThread] = useState(false);
+  const [threadTitleDraft, setThreadTitleDraft] = useState("");
+  const [notesOpen, setNotesOpen] = useState(false);
+  const [notesDraft, setNotesDraft] = useState(project.director_notes ?? "");
+  const [notesBusy, setNotesBusy] = useState(false);
+
+  useEffect(() => {
+    setNotesDraft(project.director_notes ?? "");
+  }, [project.slug, project.director_notes]);
+
+  const threads = useMemo(() => {
+    if (project.chat_threads && project.chat_threads.length > 0) {
+      return project.chat_threads;
+    }
+    return [
+      {
+        thread_id: project.active_thread_id || "thr_main",
+        title: "Main",
+        messages: project.chat_history,
+        created_at: project.created_at,
+        updated_at: project.updated_at,
+      },
+    ];
+  }, [
+    project.chat_threads,
+    project.active_thread_id,
+    project.chat_history,
+    project.created_at,
+    project.updated_at,
+  ]);
+
+  const activeThreadId = project.active_thread_id || threads[0]?.thread_id || "thr_main";
+  const activeThread = useMemo(
+    () => threads.find((t) => t.thread_id === activeThreadId) ?? threads[0],
+    [threads, activeThreadId]
+  );
+  const activeMessages = activeThread?.messages ?? project.chat_history;
+  const pendingPlansCount = useMemo(() => {
+    const turnPlanIds = new Set(
+      activeMessages.map((m) => m.plan_id).filter((id): id is string => Boolean(id))
+    );
+    return (project.action_plans ?? []).filter(
+      (p) =>
+        (p.status === "proposed" || p.status === "approved") &&
+        (turnPlanIds.has(p.plan_id) || threads.length <= 1)
+    ).length;
+  }, [activeMessages, project.action_plans, threads.length]);
 
   const stream = showrunnerStream ?? INITIAL_SHOWRUNNER_STREAM;
   const writerEngines = engines.filter(
@@ -388,13 +463,13 @@ export function DirectorChatPane({
 
   const linkedPlanIds = useMemo(() => {
     const set = new Set<string>();
-    for (const turn of project.chat_history) {
+    for (const turn of activeMessages) {
       if (turn.plan_id && plansById.has(turn.plan_id)) {
         set.add(turn.plan_id);
       }
     }
     return set;
-  }, [project.chat_history, plansById]);
+  }, [activeMessages, plansById]);
 
   const unlinkedPlans = useMemo(
     () => mergedPlans.filter((p) => !linkedPlanIds.has(p.plan_id)),
@@ -511,11 +586,231 @@ export function DirectorChatPane({
             ))}
           </select>
         </div>
+
+        {/* Per-Project Thread Bar + Clear / Rename / Delete */}
+        {(onCreateThread || onSwitchThread || onClearChat) && (
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-1.5 min-w-0">
+              {renamingThread ? (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    const clean = threadTitleDraft.trim();
+                    if (!clean || !onRenameThread) return;
+                    await onRenameThread(activeThreadId, clean);
+                    setRenamingThread(false);
+                  }}
+                  className="flex-1 flex items-center gap-1 min-w-0"
+                >
+                  <input
+                    type="text"
+                    data-testid="chat-thread-rename-input"
+                    value={threadTitleDraft}
+                    onChange={(e) => setThreadTitleDraft(e.target.value)}
+                    className="flex-1 min-w-0 min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-[#E5484D]/50 text-xs text-[#E6E8EC]"
+                  />
+                  <button
+                    type="submit"
+                    data-testid="chat-thread-rename-save"
+                    className="min-h-[40px] px-2.5 rounded-lg bg-[#E5484D] text-white text-xs font-semibold cursor-pointer"
+                  >
+                    Save
+                  </button>
+                </form>
+              ) : (
+                <select
+                  aria-label="Chat Thread"
+                  data-testid="chat-thread-select"
+                  value={activeThreadId}
+                  onChange={(e) => void onSwitchThread?.(e.target.value)}
+                  className="flex-1 min-w-0 min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                >
+                  {threads.map((thr) => (
+                    <option key={thr.thread_id} value={thr.thread_id}>
+                      {thr.title} ({thr.messages.length})
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              {onRenameThread && !renamingThread && (
+                <button
+                  type="button"
+                  data-testid="chat-thread-rename-btn"
+                  aria-label="Rename thread"
+                  onClick={() => {
+                    setThreadTitleDraft(activeThread?.title ?? "Main");
+                    setRenamingThread(true);
+                  }}
+                  className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg bg-[#181B22] border border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC] cursor-pointer shrink-0"
+                  title="Rename active thread"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                </button>
+              )}
+
+              {onCreateThread && (
+                <button
+                  type="button"
+                  data-testid="chat-thread-new"
+                  onClick={() => void onCreateThread(`Thread ${threads.length + 1}`)}
+                  className="min-h-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-xs text-[#E6E8EC] flex items-center gap-1 cursor-pointer shrink-0"
+                  title="Start a fresh thread"
+                >
+                  <Plus className="w-3.5 h-3.5 text-[#E5484D]" />
+                  <span>New</span>
+                </button>
+              )}
+
+              {onClearChat && (
+                <button
+                  type="button"
+                  data-testid="chat-clear-btn"
+                  disabled={activeMessages.length === 0}
+                  onClick={() => {
+                    if (pendingPlansCount > 0) {
+                      setConfirmClearPending(true);
+                    } else {
+                      void onClearChat(true);
+                    }
+                  }}
+                  className="min-h-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-xs text-[#8C93A3] hover:text-[#E6E8EC] flex items-center gap-1 cursor-pointer disabled:opacity-40 shrink-0"
+                  title="Clear current thread history"
+                >
+                  <Eraser className="w-3.5 h-3.5" />
+                  <span>Clear</span>
+                </button>
+              )}
+
+              {onDeleteThread && threads.length > 1 && (
+                <button
+                  type="button"
+                  data-testid="chat-thread-delete"
+                  aria-label="Delete thread"
+                  onClick={() => void onDeleteThread(activeThreadId)}
+                  className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg bg-[#181B22] border border-white/[0.08] text-[#8C93A3] hover:text-[#E5484D] cursor-pointer shrink-0"
+                  title="Delete active thread"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            {confirmClearPending && onClearChat && (
+              <div
+                data-testid="chat-clear-confirm-banner"
+                className="p-2 rounded-lg bg-amber-500/10 border border-amber-400/40 text-[11px] text-amber-200 flex items-center justify-between gap-2 flex-wrap"
+              >
+                <span>
+                  Expire {pendingPlansCount} pending ActionPlan(s) and clear thread?
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="chat-clear-confirm-yes"
+                    onClick={async () => {
+                      setConfirmClearPending(false);
+                      await onClearChat(true);
+                    }}
+                    className="min-h-[40px] px-2.5 rounded-lg bg-[#E5484D] text-white font-semibold cursor-pointer"
+                  >
+                    Expire & Clear
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="chat-clear-confirm-cancel"
+                    onClick={() => setConfirmClearPending(false)}
+                    className="min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-[#E6E8EC] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Collapsible Director Notes (persistent art direction across threads) */}
+        {(onSaveDirectorNotes || onDistillThread) && (
+          <div className="rounded-xl bg-[#181B22] border border-white/[0.08] overflow-hidden">
+            <button
+              type="button"
+              data-testid="director-notes-toggle"
+              onClick={() => setNotesOpen((v) => !v)}
+              className="w-full min-h-[40px] px-2.5 flex items-center justify-between text-xs text-[#E6E8EC] cursor-pointer"
+            >
+              <span className="flex items-center gap-1.5 font-medium">
+                <BookOpen className="w-3.5 h-3.5 text-[#E5484D]" />
+                <span>Director Notes</span>
+                {(project.director_notes ?? "").trim().length > 0 && (
+                  <span className="px-1.5 py-0.5 rounded bg-[#E5484D]/15 text-[#E5484D] text-[10px] font-mono">
+                    Active
+                  </span>
+                )}
+              </span>
+              {notesOpen ? (
+                <ChevronDown className="w-3.5 h-3.5 text-[#8C93A3]" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5 text-[#8C93A3]" />
+              )}
+            </button>
+            {notesOpen && (
+              <div className="p-2.5 pt-0 space-y-2 border-t border-white/[0.06]">
+                <textarea
+                  data-testid="director-notes-input"
+                  rows={3}
+                  value={notesDraft}
+                  onChange={(e) => setNotesDraft(e.target.value)}
+                  placeholder="Persistent style, lighting, or continuity rules injected into every new thread..."
+                  className="w-full p-2 rounded-lg bg-[#0B0C0F] border border-white/[0.08] text-xs text-[#E6E8EC] resize-y"
+                />
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {onSaveDirectorNotes && (
+                    <button
+                      type="button"
+                      disabled={notesBusy}
+                      data-testid="director-notes-save"
+                      onClick={async () => {
+                        setNotesBusy(true);
+                        try {
+                          await onSaveDirectorNotes(notesDraft);
+                        } finally {
+                          setNotesBusy(false);
+                        }
+                      }}
+                      className="min-h-[40px] px-3 rounded-lg bg-[#E5484D] hover:bg-[#d63b40] text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      Save Notes
+                    </button>
+                  )}
+                  {onDistillThread && (
+                    <button
+                      type="button"
+                      disabled={notesBusy || activeMessages.length === 0}
+                      data-testid="distill-notes-btn"
+                      onClick={async () => {
+                        setNotesBusy(true);
+                        try {
+                          await onDistillThread(activeThreadId);
+                        } finally {
+                          setNotesBusy(false);
+                        }
+                      }}
+                      className="min-h-[40px] px-3 rounded-lg bg-[#0B0C0F] hover:bg-[#1F232C] border border-white/[0.08] text-xs text-[#E6E8EC] cursor-pointer disabled:opacity-40"
+                    >
+                      Distill Thread → Notes
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Chat History, Live Showrunner Stream & Interactive ActionPlan Cards */}
       <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2.5">
-        {project.chat_history.length === 0 && !showLiveStreamCard ? (
+        {activeMessages.length === 0 && !showLiveStreamCard ? (
           <div className="p-4 rounded-xl bg-[#181B22]/70 border border-white/[0.08] text-xs text-[#8C93A3] space-y-1.5">
             <p className="font-medium text-[#E6E8EC]">Showrunner Plan-Then-Apply</p>
             <p>
@@ -529,7 +824,7 @@ export function DirectorChatPane({
             </p>
           </div>
         ) : (
-          project.chat_history.map((turn) => {
+          activeMessages.map((turn) => {
             const isUser = turn.role === "user";
             const showReasoning = Boolean(expandedReasoning[turn.turn_id]);
             const showTools = Boolean(expandedTools[turn.turn_id]);
@@ -549,9 +844,23 @@ export function DirectorChatPane({
                     <span className="uppercase font-semibold tracking-wider text-[#E6E8EC] shrink-0">
                       {isUser ? "Director Note" : turn.mode || "Showrunner"}
                     </span>
-                    {turn.model && (
-                      <span className="font-mono truncate">{turn.model}</span>
-                    )}
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      {turn.model && (
+                        <span className="font-mono truncate">{turn.model}</span>
+                      )}
+                      {isUser && onClearChat && (
+                        <button
+                          type="button"
+                          data-testid={`rewind-turn-${turn.turn_id}`}
+                          aria-label="Rewind from this turn"
+                          onClick={() => void onClearChat(true, turn.turn_id)}
+                          className="min-h-[40px] min-w-[40px] -my-2 flex items-center justify-center rounded-lg text-[#8C93A3] hover:text-[#E5484D] cursor-pointer shrink-0"
+                          title="Rewind chat from this turn"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   <p className="whitespace-pre-wrap break-words leading-relaxed text-[#E6E8EC]">

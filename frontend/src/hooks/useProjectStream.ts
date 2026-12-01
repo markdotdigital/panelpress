@@ -2,10 +2,33 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   ActionPlan,
   ApprovalAlert,
+  EngineModelDownloadEvent,
   RenderProgressState,
   ShowrunnerStreamState,
   ShowrunnerToolCallEvent,
 } from "../types/api";
+
+export function reduceModelDownloadEvent(
+  prev: Record<string, EngineModelDownloadEvent>,
+  data: Record<string, unknown>
+): Record<string, EngineModelDownloadEvent> {
+  const engine_id = String(data.engine_id ?? "").trim();
+  const model = String(data.model ?? "").trim();
+  if (!engine_id || !model) return prev;
+  const key = `${engine_id}:${model}`;
+  const ev: EngineModelDownloadEvent = {
+    job_id: String(data.job_id ?? ""),
+    engine_id,
+    model,
+    status: String(data.status ?? "downloading"),
+    bytes_done: Number(data.bytes_done ?? 0),
+    bytes_total: Number(data.bytes_total ?? 0),
+    pct: Math.max(0, Math.min(100, Number(data.pct ?? 0))),
+    message: String(data.message ?? ""),
+    updated_at: typeof data.updated_at === "string" ? data.updated_at : undefined,
+  };
+  return { ...prev, [key]: ev };
+}
 
 export const INITIAL_SHOWRUNNER_STREAM: ShowrunnerStreamState = {
   active: false,
@@ -121,6 +144,7 @@ export function useProjectStream(
   const [connected, setConnected] = useState(false);
   const [renderProgress, setRenderProgress] = useState<Record<string, RenderProgressState>>({});
   const [approvalAlert, setApprovalAlert] = useState<ApprovalAlert | null>(null);
+  const [modelDownloads, setModelDownloads] = useState<Record<string, EngineModelDownloadEvent>>({});
   const [showrunnerStream, setShowrunnerStream] = useState<ShowrunnerStreamState>(
     INITIAL_SHOWRUNNER_STREAM
   );
@@ -180,6 +204,7 @@ export function useProjectStream(
     completedTurnIdsRef.current.clear();
     setRenderProgress({});
     setApprovalAlert(null);
+    setModelDownloads({});
     setShowrunnerStream(INITIAL_SHOWRUNNER_STREAM);
 
     if (!slug) {
@@ -353,6 +378,23 @@ export function useProjectStream(
         handlersRef.current.onEnginesRefresh();
       });
 
+      es.addEventListener("engine.model_download", (ev) => {
+        const data = parseAndAccept(ev as MessageEvent);
+        if (!data) return;
+        setModelDownloads((prev) => reduceModelDownloadEvent(prev, data));
+        const st = String(data.status ?? "");
+        const modelName = String(data.model ?? "");
+        if (st === "completed") {
+          handlersRef.current.onEnginesRefresh();
+          handlersRef.current.onToast("success", `Installed model ${modelName}`);
+        } else if (st === "failed") {
+          handlersRef.current.onToast(
+            "error",
+            `Model download failed (${modelName}): ${String(data.message ?? "error")}`
+          );
+        }
+      });
+
       for (const srEvent of [
         "showrunner.thought",
         "showrunner.token",
@@ -449,6 +491,7 @@ export function useProjectStream(
       completedTurnIdsRef.current.clear();
       setRenderProgress({});
       setApprovalAlert(null);
+      setModelDownloads({});
       setShowrunnerStream(INITIAL_SHOWRUNNER_STREAM);
     };
   }, [slug]);
@@ -459,6 +502,7 @@ export function useProjectStream(
     setRenderProgress,
     approvalAlert,
     setApprovalAlert,
+    modelDownloads,
     showrunnerStream,
     beginShowrunnerTurn,
     completeShowrunnerTurn,

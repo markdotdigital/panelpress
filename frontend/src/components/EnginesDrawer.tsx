@@ -3,10 +3,14 @@ import {
   Activity,
   ChevronDown,
   ChevronRight,
+  Download,
+  Layers,
+  Play,
   Plus,
   RefreshCw,
   ShieldCheck,
   ShieldOff,
+  Square,
   Trash2,
   X,
 } from "lucide-react";
@@ -14,14 +18,19 @@ import type {
   AdapterType,
   ApprovalScope,
   EngineEntry,
+  EngineModelDownloadEvent,
+  EngineModelEntry,
+  EngineModelsResponse,
   EngineRole,
 } from "../types/api";
+import * as api from "../api/client";
 import type { CreateEngineInput } from "../api/client";
 
 interface EnginesDrawerProps {
   open: boolean;
   onClose: () => void;
   engines: EngineEntry[];
+  modelDownloads?: Record<string, EngineModelDownloadEvent>;
   onProbeEngine: (engineId: string) => Promise<void>;
   onToggleEnabled: (engineId: string, enabled: boolean) => Promise<void>;
   onDeleteEngine: (engineId: string) => Promise<void>;
@@ -32,6 +41,10 @@ interface EnginesDrawerProps {
     durationMinutes: number
   ) => Promise<void>;
   onRevokeApproval: (engineId: string) => Promise<void>;
+  onFetchModels?: (engineId: string, refreshCatalog?: boolean) => Promise<EngineModelsResponse>;
+  onLoadModel?: (engineId: string, model: string) => Promise<void>;
+  onUnloadModel?: (engineId: string) => Promise<void>;
+  onDownloadModel?: (engineId: string, model: EngineModelEntry) => Promise<void>;
 }
 
 const ADAPTER_META: Record<
@@ -95,17 +108,28 @@ export function EnginesDrawer({
   open,
   onClose,
   engines,
+  modelDownloads = {},
   onProbeEngine,
   onToggleEnabled,
   onDeleteEngine,
   onCreateEngine,
   onApproveEngine,
   onRevokeApproval,
+  onFetchModels,
+  onLoadModel,
+  onUnloadModel,
+  onDownloadModel,
 }: EnginesDrawerProps) {
   const [showAdd, setShowAdd] = useState(false);
   const [probingId, setProbingId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [expandedModelsId, setExpandedModelsId] = useState<string | null>(null);
+  const [modelsByEngine, setModelsByEngine] = useState<Record<string, EngineModelsResponse>>({});
+  const [modelsLoadingId, setModelsLoadingId] = useState<string | null>(null);
+  const [modelTab, setModelTab] = useState<"installed" | "catalog">("installed");
+  const [modelFilter, setModelFilter] = useState("");
+  const [modelBusyKey, setModelBusyKey] = useState<string | null>(null);
 
   // Add Engine Form state
   const [name, setName] = useState("");
@@ -114,6 +138,7 @@ export function EnginesDrawer({
   const [role, setRole] = useState<EngineRole>("image");
   const [endpoint, setEndpoint] = useState("");
   const [defaultModel, setDefaultModel] = useState("");
+  const [nodeAgentUrl, setNodeAgentUrl] = useState("");
   const [secretEnv, setSecretEnv] = useState("");
   const [apiKeyEnv, setApiKeyEnv] = useState("");
   const [npuCapPct, setNpuCapPct] = useState(88);
@@ -172,6 +197,7 @@ export function EnginesDrawer({
         secret_env: secretEnv.trim() || null,
         api_key_env: apiKeyEnv.trim() || null,
         npu_cap_pct: npuCapPct,
+        extra: nodeAgentUrl.trim() ? { node_agent_url: nodeAgentUrl.trim() } : undefined,
         device_limits: showDeviceLimits
           ? {
               downscale_qwen: downscaleQwen,
@@ -197,11 +223,27 @@ export function EnginesDrawer({
       setId("");
       setEndpoint("");
       setDefaultModel("");
+      setNodeAgentUrl("");
       setShowAdd(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to add engine");
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const loadModelsList = async (engineId: string, refreshCatalog = false) => {
+    setModelsLoadingId(engineId);
+    setError(null);
+    try {
+      const resp = onFetchModels
+        ? await onFetchModels(engineId, refreshCatalog)
+        : await api.fetchEngineModels(engineId, { refreshCatalog });
+      setModelsByEngine((prev) => ({ ...prev, [engineId]: resp }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load models");
+    } finally {
+      setModelsLoadingId(null);
     }
   };
 
@@ -369,6 +411,22 @@ export function EnginesDrawer({
                   />
                 </div>
               </div>
+
+              {adapter === "draw_things_grpc" && (
+                <div>
+                  <label className="block text-[11px] text-[#8C93A3] mb-1">
+                    Node Agent URL (optional, direct Mac/workstation downloads & unload)
+                  </label>
+                  <input
+                    type="text"
+                    data-testid="add-engine-node-agent-url"
+                    value={nodeAgentUrl}
+                    onChange={(e) => setNodeAgentUrl(e.target.value)}
+                    placeholder="http://gpu-node.local:7865"
+                    className="w-full min-h-[40px] px-3 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs font-mono text-[#E6E8EC]"
+                  />
+                </div>
+              )}
 
               {adapter === "tiiny_ai" && (
                 <div>
@@ -673,6 +731,241 @@ export function EnginesDrawer({
                         />
                         <span>Enabled</span>
                       </label>
+                    </div>
+
+                    {/* Collapsible Models Browser / Load / Unload / Download */}
+                    <div className="rounded-lg border border-white/[0.08] bg-[#12141A] overflow-hidden">
+                      <div className="flex items-center justify-between gap-2 px-2.5 py-1">
+                        <button
+                          type="button"
+                          data-testid={`toggle-models-${eng.id}`}
+                          onClick={() => {
+                            if (expandedModelsId === eng.id) {
+                              setExpandedModelsId(null);
+                            } else {
+                              setExpandedModelsId(eng.id);
+                              void loadModelsList(eng.id);
+                            }
+                          }}
+                          className="flex-1 min-h-[40px] flex items-center gap-1.5 text-xs font-medium text-[#E6E8EC] cursor-pointer text-left"
+                        >
+                          {expandedModelsId === eng.id ? (
+                            <ChevronDown className="w-3.5 h-3.5 text-[#8C93A3]" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5 text-[#8C93A3]" />
+                          )}
+                          <Layers className="w-3.5 h-3.5 text-[#E5484D]" />
+                          <span>Models</span>
+                          {modelsByEngine[eng.id] && (
+                            <span className="text-[10px] font-mono text-[#8C93A3]">
+                              ({modelsByEngine[eng.id].installed_count} installed)
+                            </span>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`unload-models-${eng.id}`}
+                          disabled={modelBusyKey === `${eng.id}:__unload__`}
+                          onClick={async () => {
+                            setModelBusyKey(`${eng.id}:__unload__`);
+                            setError(null);
+                            try {
+                              if (onUnloadModel) {
+                                await onUnloadModel(eng.id);
+                              } else {
+                                await api.unloadEngineModel(eng.id);
+                              }
+                              await loadModelsList(eng.id);
+                            } catch (err) {
+                              setError(err instanceof Error ? err.message : "Unload failed");
+                            } finally {
+                              setModelBusyKey(null);
+                            }
+                          }}
+                          className="min-h-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] text-[#E6E8EC] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          title="Unload active model from memory"
+                        >
+                          <Square className="w-3 h-3 text-[#8C93A3]" />
+                          <span>Unload</span>
+                        </button>
+                      </div>
+
+                      {expandedModelsId === eng.id && (() => {
+                        const resp = modelsByEngine[eng.id];
+                        const allModels = resp?.models ?? [];
+                        const q = modelFilter.trim().toLowerCase();
+                        const filtered = allModels.filter((m) => {
+                          if (eng.adapter === "draw_things_grpc") {
+                            if (modelTab === "installed" && !m.installed) return false;
+                            if (modelTab === "catalog" && m.installed) return false;
+                          }
+                          if (!q) return true;
+                          return (
+                            m.file.toLowerCase().includes(q) ||
+                            m.name.toLowerCase().includes(q) ||
+                            m.family.toLowerCase().includes(q)
+                          );
+                        });
+                        return (
+                          <div className="p-2.5 border-t border-white/[0.06] space-y-2">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {eng.adapter === "draw_things_grpc" && (
+                                <>
+                                  <button
+                                    type="button"
+                                    data-testid={`models-tab-installed-${eng.id}`}
+                                    onClick={() => setModelTab("installed")}
+                                    className={`min-h-[40px] px-2.5 rounded-lg text-[11px] font-medium border cursor-pointer ${
+                                      modelTab === "installed"
+                                        ? "bg-[#E5484D]/15 border-[#E5484D]/60 text-[#E5484D]"
+                                        : "bg-[#181B22] border-white/[0.08] text-[#8C93A3]"
+                                    }`}
+                                  >
+                                    Installed ({resp?.installed_count ?? 0})
+                                  </button>
+                                  <button
+                                    type="button"
+                                    data-testid={`models-tab-catalog-${eng.id}`}
+                                    onClick={() => setModelTab("catalog")}
+                                    className={`min-h-[40px] px-2.5 rounded-lg text-[11px] font-medium border cursor-pointer ${
+                                      modelTab === "catalog"
+                                        ? "bg-[#E5484D]/15 border-[#E5484D]/60 text-[#E5484D]"
+                                        : "bg-[#181B22] border-white/[0.08] text-[#8C93A3]"
+                                    }`}
+                                  >
+                                    Catalog ({Math.max(0, (resp?.models.length ?? 0) - (resp?.installed_count ?? 0))})
+                                  </button>
+                                </>
+                              )}
+                              <input
+                                type="text"
+                                value={modelFilter}
+                                onChange={(e) => setModelFilter(e.target.value)}
+                                placeholder="Filter models..."
+                                className="flex-1 min-w-[110px] min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                              />
+                            </div>
+
+                            {modelsLoadingId === eng.id ? (
+                              <div className="text-[11px] text-[#8C93A3] py-2">Loading models...</div>
+                            ) : filtered.length === 0 ? (
+                              <div className="text-[11px] text-[#8C93A3] py-2">
+                                No matching models.
+                              </div>
+                            ) : (
+                              <div className="space-y-1.5 max-h-60 overflow-y-auto pr-0.5">
+                                {filtered.map((m) => {
+                                  const dlKey = `${eng.id}:${m.file}`;
+                                  const dl = modelDownloads[dlKey];
+                                  const isBusy = modelBusyKey === dlKey;
+                                  return (
+                                    <div
+                                      key={m.file}
+                                      className="p-2 rounded-lg bg-[#181B22] border border-white/[0.06] space-y-1.5 min-w-0"
+                                    >
+                                      <div className="flex items-center justify-between gap-2 min-w-0">
+                                        <div className="min-w-0">
+                                          <div className="text-xs font-medium text-[#E6E8EC] truncate">
+                                            {m.name}
+                                          </div>
+                                          <div className="text-[10px] font-mono text-[#8C93A3] truncate">
+                                            {m.file} · {m.family}
+                                            {m.size_gb != null ? ` · ${m.size_gb} GB` : ""}
+                                          </div>
+                                        </div>
+                                        <div className="flex items-center gap-1 shrink-0">
+                                          {m.loaded && (
+                                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-mono text-emerald-300">
+                                              Loaded
+                                            </span>
+                                          )}
+                                          {m.installed ? (
+                                            <button
+                                              type="button"
+                                              disabled={isBusy}
+                                              data-testid={`load-model-${eng.id}-${m.file}`}
+                                              onClick={async () => {
+                                                setModelBusyKey(dlKey);
+                                                setError(null);
+                                                try {
+                                                  if (onLoadModel) {
+                                                    await onLoadModel(eng.id, m.file);
+                                                  } else {
+                                                    await api.loadEngineModel(eng.id, { model: m.file });
+                                                  }
+                                                  await loadModelsList(eng.id);
+                                                } catch (err) {
+                                                  setError(err instanceof Error ? err.message : "Load failed");
+                                                } finally {
+                                                  setModelBusyKey(null);
+                                                }
+                                              }}
+                                              className="min-h-[40px] px-2.5 rounded-lg bg-[#E5484D] hover:bg-[#d63b40] text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                            >
+                                              <Play className="w-3 h-3" />
+                                              <span>{m.loaded ? "Reload" : "Load"}</span>
+                                            </button>
+                                          ) : (
+                                            <button
+                                              type="button"
+                                              disabled={isBusy}
+                                              data-testid={`download-model-${eng.id}-${m.file}`}
+                                              onClick={async () => {
+                                                setModelBusyKey(dlKey);
+                                                setError(null);
+                                                try {
+                                                  if (onDownloadModel) {
+                                                    await onDownloadModel(eng.id, m);
+                                                  } else {
+                                                    await api.downloadEngineModel(eng.id, {
+                                                      model: m.file,
+                                                      download_url: m.download_url ?? undefined,
+                                                      async_download: true,
+                                                    });
+                                                  }
+                                                  await loadModelsList(eng.id);
+                                                } catch (err) {
+                                                  setError(err instanceof Error ? err.message : "Download failed");
+                                                } finally {
+                                                  setModelBusyKey(null);
+                                                }
+                                              }}
+                                              className="min-h-[40px] px-2.5 rounded-lg bg-[#12141A] hover:bg-[#1F232C] border border-white/[0.12] text-[#E6E8EC] text-[11px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                            >
+                                              <Download className="w-3 h-3" />
+                                              <span>Download</span>
+                                            </button>
+                                          )}
+                                        </div>
+                                      </div>
+
+                                      {dl && dl.status !== "completed" && (
+                                        <div
+                                          data-testid={`download-progress-${eng.id}-${m.file}`}
+                                          className="space-y-1"
+                                        >
+                                          <div className="flex items-center justify-between text-[10px] font-mono text-[#8C93A3]">
+                                            <span className="truncate">{dl.message || dl.status}</span>
+                                            <span>{dl.pct}%</span>
+                                          </div>
+                                          <div className="w-full h-1.5 rounded-full bg-[#0B0C0F] overflow-hidden">
+                                            <div
+                                              className={`h-full transition-all ${
+                                                dl.status === "failed" ? "bg-[#E5484D]" : "bg-emerald-400"
+                                              }`}
+                                              style={{ width: `${dl.pct}%` }}
+                                            />
+                                          </div>
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     {probe.error && (
