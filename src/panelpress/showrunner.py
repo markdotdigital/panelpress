@@ -81,7 +81,12 @@ from panelpress.render_service import (
     prepare_inpaint_mask_image,
 )
 from panelpress.sse import SSEBus
-from panelpress.templates_meta import KOMA_TEMPLATES, resolve_template_id
+from panelpress.templates_meta import (
+    KOMA_TEMPLATES,
+    format_template_catalog_for_prompt,
+    recommend_template_for_beat,
+    resolve_template_id,
+)
 
 # ---------------------------------------------------------------------------
 # Exceptions & Policy Constants
@@ -218,7 +223,14 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                     },
                     "default_wardrobe": {"type": "string"},
                     "accessories": {"type": "string"},
-                    "lora_name": {"type": "string"},
+                    "lora_name": {
+                        "type": "string",
+                        "description": (
+                            "Optional installed LoRA weight filename (e.g. .ckpt/.safetensors) "
+                            "present on the render engine; omit or pass null if no matching LoRA "
+                            "is installed. Never invent LoRA names."
+                        ),
+                    },
                     "lora_strength": {"type": "number"},
                     "target_pages": {"type": "array", "items": {"type": "integer"}},
                     "target_slots": {"type": "array", "items": {"type": "string"}},
@@ -252,7 +264,15 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                         "items": {
                             "type": "object",
                             "properties": {
-                                "template_id": {"type": "string"},
+                                "template_id": {
+                                    "type": "string",
+                                    "enum": [*list(KOMA_TEMPLATES.keys()), "auto"],
+                                    "description": (
+                                        "Choose the Koma-Wari layout matching this page's dramatic beat "
+                                        "(or pass 'auto' to auto-select from scene_header and arc position). "
+                                        "Vary layouts across pages rather than repeating one template."
+                                    ),
+                                },
                                 "scene_header": {"type": "string"},
                                 "cover_meta": {"type": "object"},
                                 "panels": {"type": "object"},
@@ -291,7 +311,14 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                     "clone_from_page": {"type": "integer", "minimum": 1},
                     "new_order": {"type": "array", "items": {"type": "integer"}},
                     "move_to": {"type": "integer", "minimum": 1},
-                    "template_id": {"type": "string"},
+                    "template_id": {
+                        "type": "string",
+                        "enum": [*list(KOMA_TEMPLATES.keys()), "auto"],
+                        "description": (
+                            "Koma-Wari layout matching this page's dramatic beat "
+                            "(or 'auto' to auto-select from scene_header)."
+                        ),
+                    },
                     "scene_header": {"type": "string"},
                     "cover_meta": {"type": "object"},
                 },
@@ -355,7 +382,13 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                     "chunk4_environment": {"type": "string"},
                     "negative_prompt": {"type": "string"},
                     "append_negative": {"type": "string"},
-                    "lora_name": {"type": "string"},
+                    "lora_name": {
+                        "type": "string",
+                        "description": (
+                            "Optional installed LoRA weight filename present on the render engine; "
+                            "omit or pass null if none installed."
+                        ),
+                    },
                     "lora_strength": {"type": "number"},
                     "character_profile_ids": {
                         "type": "array",
@@ -1329,12 +1362,76 @@ def _apply_template_switch_in_place(
 # ---------------------------------------------------------------------------
 
 
+_VALID_LORA_EXTS: tuple[str, ...] = (".ckpt", ".safetensors", ".pt", ".bin", ".gguf")
+
+
+def _get_installed_lora_names(
+    config_manager: ConfigManager | None,
+    engine_registry: EngineRegistry | None,
+    project: ProjectState | None = None,
+) -> list[str] | None:
+    """Return installed image LoRA filenames from cached engine inventory, or None if unavailable."""
+    if config_manager is None or engine_registry is None:
+        return None
+    try:
+        cfg = config_manager.load()
+    except Exception:
+        return None
+    ordered_engines: list[EngineConfig] = []
+    pref_eid = str(project.default_image_engine_id or "").strip() if project is not None else ""
+    if pref_eid:
+        pref = next((e for e in cfg.engines if e.id == pref_eid and e.enabled), None)
+        if pref is not None:
+            ordered_engines.append(pref)
+    for eng in cfg.engines:
+        if eng.enabled and eng.role in {"image", "both"} and eng not in ordered_engines:
+            ordered_engines.append(eng)
+
+    for eng in ordered_engines:
+        probe = engine_registry.cached_probe(eng)
+        inv = probe.inventory if isinstance(probe.inventory, dict) else None
+        if not inv or not isinstance(inv.get("loras"), list):
+            continue
+        names: list[str] = []
+        for item in inv["loras"]:
+            if isinstance(item, dict):
+                fname = str(item.get("file") or item.get("name") or "").strip()
+            else:
+                fname = str(item or "").strip()
+            if fname and fname not in names:
+                names.append(fname)
+        return names
+    return None
+
+
+def _resolve_beat_template(
+    raw_template: Any,
+    *,
+    scene_header: str = "",
+    page_index: int = 0,
+    total_pages: int = 1,
+    panel_count: int | None = None,
+    prev_template: str | None = None,
+) -> str:
+    cleaned = str(raw_template).strip() if raw_template is not None else ""
+    if not cleaned or cleaned.lower() == "auto":
+        return recommend_template_for_beat(
+            scene_header=scene_header,
+            page_index=page_index,
+            total_pages=total_pages,
+            panel_count=panel_count,
+            prev_template=prev_template,
+        )
+    return resolve_template_id(cleaned)
+
+
 def _apply_state_mutation_in_place(
     project: ProjectState,
     tool_name: str,
     args: dict[str, Any],
     *,
     config_manager: ConfigManager | None = None,
+    installed_loras: list[str] | None = None,
 ) -> dict[str, Any]:
     """Mutate `project` in place for non-GPU state-mutation tools. Returns result dict."""
     if tool_name == "update_project_metadata":
@@ -1424,23 +1521,43 @@ def _apply_state_mutation_in_place(
                 data["accessories"] = str(args["accessories"])
             elif args.get("chunk3_accessories") is not None:
                 data["accessories"] = str(args["chunk3_accessories"])
+            lora_ignored_reason: str | None = None
             if "lora_name" in args:
                 raw_lora = args["lora_name"]
                 clean_lora = str(raw_lora).strip() if raw_lora is not None else ""
+                if clean_lora:
+                    has_valid_ext = clean_lora.lower().endswith(_VALID_LORA_EXTS)
+                    if not has_valid_ext:
+                        lora_ignored_reason = (
+                            f"Ignored invalid lora_name {clean_lora!r} (expected weight file ending in {_VALID_LORA_EXTS})"
+                        )
+                        clean_lora = ""
+                    elif installed_loras is not None and clean_lora not in installed_loras:
+                        lora_ignored_reason = (
+                            f"Ignored uninstalled lora_name {clean_lora!r} (not present in engine LoRA inventory)"
+                        )
+                        clean_lora = ""
                 data["lora_name"] = clean_lora or None
-                if data["lora_name"] is None and "lora_strength" not in args:
+                if data["lora_name"] is None and ("lora_strength" not in args or lora_ignored_reason):
                     data["lora_strength"] = 0.0
-            if args.get("lora_strength") is not None:
+            if args.get("lora_strength") is not None and lora_ignored_reason is None:
                 data["lora_strength"] = _coerce_strict_float(
                     args["lora_strength"], field_name="lora_strength"
                 )
 
             member = CastMember.model_validate(data)
             project.cast[pid] = member
+            diff_prev: dict[str, Any] = {
+                "profile_id": pid,
+                "name": member.name,
+                "lora_name": member.lora_name,
+            }
+            if lora_ignored_reason:
+                diff_prev["lora_ignored"] = lora_ignored_reason
             return {
                 "ok": True,
                 "summary": f"Upserted cast profile {member.name} ({pid})",
-                "diff_preview": {"profile_id": pid, "name": member.name, "lora_name": member.lora_name},
+                "diff_preview": diff_prev,
             }
 
         if action == "apply":
@@ -1525,13 +1642,26 @@ def _apply_state_mutation_in_place(
         used_ids = set() if replace_existing else _collect_used_panel_ids(project)
         start_num = 1 if replace_existing else len(project.pages) + 1
         built_pages: list[Page] = []
+        total_planned = len(raw_pages)
+        prev_tpl: str | None = (
+            project.pages[-1].template_id if (not replace_existing and project.pages) else None
+        )
         for offset, p_spec in enumerate(raw_pages):
             if not isinstance(p_spec, dict):
                 raise ValueError("Each page entry in plan_issue_pages must be an object")
-            tpl_raw = p_spec.get("template_id") or p_spec.get("koma_template") or "escalation_hero_insets"
-            tpl_id = resolve_template_id(str(tpl_raw))
             pnum = start_num + offset
             scene_header = str(p_spec.get("scene_header") or f"PAGE {pnum}")
+            raw_tpl = p_spec.get("template_id") if p_spec.get("template_id") is not None else p_spec.get("koma_template")
+            raw_panels = p_spec.get("panels")
+            panel_count = len(raw_panels) if isinstance(raw_panels, dict) and raw_panels else None
+            tpl_id = _resolve_beat_template(
+                raw_tpl,
+                scene_header=scene_header,
+                page_index=offset,
+                total_pages=total_planned,
+                panel_count=panel_count,
+                prev_template=prev_tpl,
+            )
             cm_raw = p_spec.get("cover_meta")
             cm_obj = CoverMeta.model_validate(cm_raw) if isinstance(cm_raw, dict) else None
             page = _build_default_page(
@@ -1543,6 +1673,7 @@ def _apply_state_mutation_in_place(
                 issue_badge=project.issue_badge,
                 existing_panel_ids=used_ids,
             )
+            prev_tpl = tpl_id
             for s in page.slots.values():
                 used_ids.add(s.panel_id)
             if isinstance(p_spec.get("panels"), dict):
@@ -1568,21 +1699,29 @@ def _apply_state_mutation_in_place(
     if tool_name == "manage_page":
         action = str(args.get("action") or "").strip().lower()
         if action == "add":
-            tpl_raw = args.get("template_id") or args.get("koma_template") or "escalation_hero_insets"
-            tpl_id = resolve_template_id(str(tpl_raw))
             insert_at = args.get("insert_at")
             if insert_at is None:
                 idx = len(project.pages)
             else:
                 insert_int = _coerce_strict_int(insert_at, field_name="insert_at")
                 idx = max(0, min(insert_int - 1, len(project.pages)))
+            scene_hdr = str(args.get("scene_header") or "")
+            raw_tpl = args.get("template_id") if args.get("template_id") is not None else args.get("koma_template")
+            prev_tpl = project.pages[idx - 1].template_id if (idx > 0 and idx - 1 < len(project.pages)) else None
+            tpl_id = _resolve_beat_template(
+                raw_tpl,
+                scene_header=scene_hdr,
+                page_index=idx,
+                total_pages=len(project.pages) + 1,
+                prev_template=prev_tpl,
+            )
             used_ids = _collect_used_panel_ids(project)
             cm_raw = args.get("cover_meta")
             cm_obj = CoverMeta.model_validate(cm_raw) if isinstance(cm_raw, dict) else None
             new_page = _build_default_page(
                 page_number=idx + 1,
                 template_id=tpl_id,
-                scene_header=str(args.get("scene_header") or ""),
+                scene_header=scene_hdr,
                 cover_meta=cm_obj,
                 project_title=project.title,
                 issue_badge=project.issue_badge,
@@ -2585,6 +2724,7 @@ def _stage_action_from_tool(
     working_project: ProjectState,
     persisted_project: ProjectState,
     config_manager: ConfigManager,
+    engine_registry: EngineRegistry | None = None,
 ) -> tuple[PlannedAction, dict[str, Any]]:
     """Validate and stage a PlannedAction onto `working_project` (never persisting to disk)."""
     action_id = f"act_{uuid4().hex[:8]}"
@@ -2844,11 +2984,13 @@ def _stage_action_from_tool(
             }
 
     # 2. In-memory state mutation tools (apply to `working_project` only + stage PlannedAction)
+    installed_loras = _get_installed_lora_names(config_manager, engine_registry, working_project)
     res = _apply_state_mutation_in_place(
         working_project,
         canon_name,
         args,
         config_manager=config_manager,
+        installed_loras=installed_loras,
     )
 
     kind, target_page, target_slot_id, locked_flag = _classify_staged_mutation(
@@ -3241,7 +3383,14 @@ def _execute_single_action(
         with project_store.get_lock(slug):
             proj = project_store.get_project(slug)
             _check_actions_locks_on_project([act], proj, override_locked=override_locked)
-            res = _apply_state_mutation_in_place(proj, tool, args, config_manager=config_manager)
+            installed_loras = _get_installed_lora_names(config_manager, engine_registry, proj)
+            res = _apply_state_mutation_in_place(
+                proj,
+                tool,
+                args,
+                config_manager=config_manager,
+                installed_loras=installed_loras,
+            )
             saved = project_store.save_project(proj)
 
         # If recenter_crop and active render exists, re-extract 512x512 audit crop
@@ -4652,31 +4801,50 @@ def _build_story_context_block(project: ProjectState) -> str:
     return "\n".join(lines)
 
 
-def _build_system_prompt(project: ProjectState, autonomy: int, active_page: int | None, active_slot: str | None) -> str:
+def _build_system_prompt(
+    project: ProjectState,
+    autonomy: int,
+    active_page: int | None,
+    active_slot: str | None,
+    installed_loras: list[str] | None = None,
+) -> str:
     notes = (project.director_notes or "").strip()
     notes_block = f"\nDirector Notes (persistent creative rules):\n{notes}\n" if notes else ""
     story_block = _build_story_context_block(project)
+    layout_catalog = format_template_catalog_for_prompt()
+    if installed_loras is None:
+        lora_line = "Installed Image LoRAs: (unknown — leave lora_name null unless user provides an exact installed weight file)"
+    elif installed_loras:
+        lora_line = f"Installed Image LoRAs: {', '.join(installed_loras)}"
+    else:
+        lora_line = "Installed Image LoRAs: none — ALWAYS leave lora_name null; never invent LoRA names."
     return (
         "You are the PanelPress Comic Showrunner.\n"
         f"Project: {project.title!r} (slug={project.slug}, pages={len(project.pages)}, autonomy=L{autonomy}).\n"
         f"Active focus: page={active_page or 1}, slot={active_slot or 'auto'}.\n"
         f"{story_block}\n"
+        f"{lora_line}\n"
+        f"Koma-Wari Layout Guide:\n{layout_catalog}\n"
         f"{notes_block}\n"
         "Directing & Workflow Rules:\n"
         "1. Story-First: When starting a new story or blank project (empty synopsis and no rendered pages) "
         "and the user has not explicitly demanded immediate rendering, first establish and save the multi-page "
         "story arc via update_project_metadata(synopsis=...), plan_issue_pages, and manage_character_profile(action='upsert') "
         "before running image renders.\n"
-        "2. Always letter comic pages: Whenever writing story panels with write_page_panels, include natural comic "
+        "2. Beat-Driven Layouts: When planning or adding pages, ALWAYS match each page's template_id to its dramatic beat "
+        "(or pass 'auto'). Never stamp the same template across consecutive pages in a multi-page issue, and reserve "
+        "front_cover_hero/back_cover_dossier for actual covers.\n"
+        "3. Always letter comic pages: Whenever writing story panels with write_page_panels, include natural comic "
         "lettering (balloons, captions, and/or sfx) unless the user explicitly asks for a silent/wordless sequence.\n"
-        "3. Coherent visual storytelling & two-shots: Advance beats smoothly across pages and panels "
-        "(establishing -> medium -> two-shot -> reaction close-up). When two characters share a panel, describe BOTH in "
-        "chunks and include both IDs in character_profile_ids.\n"
-        "4. Character vs Environment negatives: ONLY panel_type='environment' panels may include 'no humans'. "
+        "4. Coherent visual storytelling & accurate cast scoping: Advance beats cleanly across pages "
+        "(establishing -> encounter -> deception -> climax). When calling manage_character_profile(action='apply'), "
+        "target ONLY the specific target_pages and target_slots where that character actually appears in frame; "
+        "for two-shots, include both characters cleanly. Never invent non-installed lora_name values.\n"
+        "5. Character vs Environment negatives: ONLY panel_type='environment' panels may include 'no humans'. "
         "NEVER put 'no humans' in a character panel's negative_prompt.\n"
-        "5. Zero hallucinated QA or tool output: Never claim QA verdicts, tool calls, or render results unless you "
+        "6. Zero hallucinated QA or tool output: Never claim QA verdicts, tool calls, or render results unless you "
         "actually invoked the tool in this turn and observed its output.\n"
-        "6. Studio invariants: Use the provided studio tools to inspect state, edit 4-chunk prompts/metadata/cast/layout, "
+        "7. Studio invariants: Use the provided studio tools to inspect state, edit 4-chunk prompts/metadata/cast/layout, "
         "browse/load/unload/download models, and stage renders or QA checks. Never repeat identical read-only calls consecutively. "
         "Environment panels must not use character LoRAs and must include 'no humans'. "
         "Reject video checkpoints for still comic panels."
@@ -4789,6 +4957,9 @@ def run_showrunner_turn(
     final_content = ""
 
     if selected_engine is not None and writer_adapter is not None:
+        installed_loras = _get_installed_lora_names(
+            config_manager, engine_registry, working_project
+        )
         system_msg = {
             "role": "system",
             "content": _build_system_prompt(
@@ -4796,6 +4967,7 @@ def run_showrunner_turn(
                 int(autonomy),
                 req.active_page_number,
                 req.active_slot_id,
+                installed_loras=installed_loras,
             ),
         }
         base_history: list[dict[str, Any]] = [system_msg]
@@ -5002,6 +5174,7 @@ def run_showrunner_turn(
                                 working_project=working_project,
                                 persisted_project=persisted_project,
                                 config_manager=config_manager,
+                                engine_registry=engine_registry,
                             )
                             staged_actions.append(planned_action)
                             staged_kind = planned_action.kind

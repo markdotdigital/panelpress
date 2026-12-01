@@ -501,6 +501,185 @@ def resolve_template_id(raw_name: str | None) -> str:
     raise ValueError(f"Unknown koma_wari template: {raw_name}")
 
 
+STORY_TEMPLATE_GUIDE: dict[str, str] = {
+    "establishing_5panel": "opening, world/setting intro, village/home departure, quiet atmospheric pacing (5 panels)",
+    "chapter_cover_splash": "bold chapter opener, hero entrance + 2 beats + wide confrontation strip (4 panels)",
+    "dialogue_duel_5panel": "conversation, woods/first encounter, persuasion, interrogation duel + reaction (5 panels)",
+    "turning_point_4panel": "plot twist, deception, trick/choice pivot + floating reaction inset (4 panels)",
+    "escalation_hero_insets": "rising dread, suspense, eerie cottage/uncanny clues, trap closing in (4 panels)",
+    "domino_contagion_insets": "chain reaction, simultaneous shock, twin reaction eye insets (5 panels)",
+    "harem_ensemble_spread": "ensemble lineup or multi-character convergence (5 panels)",
+    "climax_resolution_spread": "major showdown/climax top splash + 2-panel aftermath/resolution (4 panels)",
+    "front_cover_hero": "Tankobon front cover only (2 panels, cover)",
+    "back_cover_dossier": "Tankobon back cover & synopsis dossier only (2 panels, cover)",
+}
+
+_INTERIOR_ROTATION_4 = (
+    "turning_point_4panel",
+    "escalation_hero_insets",
+    "chapter_cover_splash",
+    "climax_resolution_spread",
+)
+_INTERIOR_ROTATION_5 = (
+    "establishing_5panel",
+    "dialogue_duel_5panel",
+    "domino_contagion_insets",
+    "harem_ensemble_spread",
+)
+
+
+def format_template_catalog_for_prompt() -> str:
+    """Format a compact Koma-Wari template catalog for the Showrunner system prompt."""
+    lines = []
+    for tpl_id, meta in KOMA_TEMPLATES.items():
+        guide = STORY_TEMPLATE_GUIDE.get(tpl_id) or meta["description"]
+        lines.append(f"- {tpl_id} ({int(meta['slot_count'])} slots): {guide}")
+    return "\n".join(lines)
+
+
+def recommend_template_for_beat(
+    *,
+    scene_header: str = "",
+    page_index: int = 0,
+    total_pages: int = 1,
+    panel_count: int | None = None,
+    prev_template: str | None = None,
+) -> str:
+    """Choose an appropriate Koma-Wari template from a page's scene beat and arc position."""
+    text = (scene_header or "").strip().lower()
+
+    if any(tok in text for tok in ("front cover", "front_cover", "cover hero")) and panel_count in (None, 2):
+        return "front_cover_hero"
+    if any(tok in text for tok in ("back cover", "back_cover", "dossier")) and panel_count in (None, 2):
+        return "back_cover_dossier"
+
+    candidates: list[str] = []
+
+    if any(
+        tok in text
+        for tok in (
+            "climax",
+            "showdown",
+            "finale",
+            "resolution",
+            "aftermath",
+            "battle",
+            "big teeth",
+            "eat you",
+            "rescue",
+        )
+    ):
+        candidates.extend(["climax_resolution_spread", "escalation_hero_insets", "domino_contagion_insets"])
+    if any(
+        tok in text
+        for tok in (
+            "duel",
+            "interrogat",
+            "conver",
+            "dialogue",
+            "meet",
+            "encounter",
+            "woods",
+            "forest path",
+            "talk",
+            "parley",
+            "question",
+        )
+    ):
+        candidates.extend(["dialogue_duel_5panel", "turning_point_4panel", "escalation_hero_insets"])
+    if any(tok in text for tok in ("ensemble", "group", "lineup", "squad", "all together")):
+        candidates.extend(["harem_ensemble_spread", "establishing_5panel"])
+    if any(tok in text for tok in ("domino", "cascade", "panic", "chaos", "shock", "contagion")):
+        candidates.extend(["domino_contagion_insets", "escalation_hero_insets"])
+    if any(
+        tok in text
+        for tok in (
+            "trick",
+            "decept",
+            "trap",
+            "betray",
+            "decision",
+            "turning point",
+            "detour",
+            "flower",
+            "fork",
+        )
+    ):
+        candidates.extend(["turning_point_4panel", "dialogue_duel_5panel", "escalation_hero_insets"])
+    if any(
+        tok in text
+        for tok in (
+            "escalat",
+            "suspense",
+            "dread",
+            "knock",
+            "arrive",
+            "cottage",
+            "grandma",
+            "ears",
+            "eyes",
+            "disguise",
+        )
+    ):
+        candidates.extend(["escalation_hero_insets", "turning_point_4panel", "domino_contagion_insets"])
+    if any(tok in text for tok in ("chapter", "splash", "prologue", "entrance", "reveal")):
+        candidates.extend(["chapter_cover_splash", "establishing_5panel"])
+    if any(
+        tok in text
+        for tok in (
+            "establish",
+            "depart",
+            "morning",
+            "village",
+            "home",
+            "send",
+            "opening",
+            "basket",
+            "begin",
+        )
+    ):
+        candidates.extend(["establishing_5panel", "chapter_cover_splash"])
+
+    # Arc-position defaults when scene header gives few explicit cues
+    if not candidates:
+        if page_index == 0 and total_pages >= 2:
+            candidates.extend(["establishing_5panel", "chapter_cover_splash"])
+        elif total_pages >= 3 and page_index == total_pages - 1:
+            candidates.extend(["climax_resolution_spread", "escalation_hero_insets"])
+        elif page_index == 1 and total_pages >= 3:
+            candidates.extend(["dialogue_duel_5panel", "turning_point_4panel"])
+        elif total_pages >= 4 and page_index == total_pages - 2:
+            candidates.extend(["escalation_hero_insets", "turning_point_4panel"])
+
+    if panel_count == 4:
+        candidates.extend(_INTERIOR_ROTATION_4)
+        filtered = [c for c in candidates if int(KOMA_TEMPLATES[c]["slot_count"]) == 4]
+        candidates = filtered or list(_INTERIOR_ROTATION_4)
+    elif panel_count == 5:
+        candidates.extend(_INTERIOR_ROTATION_5)
+        filtered = [c for c in candidates if int(KOMA_TEMPLATES[c]["slot_count"]) == 5]
+        candidates = filtered or list(_INTERIOR_ROTATION_5)
+    else:
+        candidates.extend(
+            [
+                "establishing_5panel",
+                "dialogue_duel_5panel",
+                "turning_point_4panel",
+                "escalation_hero_insets",
+                "climax_resolution_spread",
+                "chapter_cover_splash",
+                "domino_contagion_insets",
+                "harem_ensemble_spread",
+            ]
+        )
+
+    deduped = list(dict.fromkeys(candidates))
+    for cand in deduped:
+        if cand != prev_template:
+            return cand
+    return deduped[0]
+
+
 def serialize_koma_templates_metadata() -> dict[str, Any]:
     """Return JSON-serializable template metadata for `/api/health` and UI clients."""
     out: dict[str, Any] = {}

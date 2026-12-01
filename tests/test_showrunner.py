@@ -1899,15 +1899,24 @@ def test_showrunner_system_prompt_injects_story_context_and_rules(tmp_path: Path
     s1.chunks[0] = "Little Red stepping onto the pine path"
     s1.balloons.append(Balloon(text="See you soon, Mom!"))
     s1.captions.append(Caption(text="Late autumn afternoon."))
-    prompt = _build_system_prompt(proj, autonomy=3, active_page=1, active_slot="s1")
+    prompt = _build_system_prompt(
+        proj,
+        autonomy=3,
+        active_page=1,
+        active_slot="s1",
+        installed_loras=["fix_hands_slider_lora_f16.ckpt"],
+    )
 
     assert "Little Red journeys through the pines to outwit the Wolf." in prompt
     assert "little_red (Little Red): hair=chestnut twin braids; wardrobe=crimson hooded cloak; acc=wicker basket" in prompt
     assert f'P1 [{proj.pages[0].template_id}] "PAGE 1"' in prompt
     assert '"See you soon, Mom!"' in prompt
     assert "[Late autumn afternoon.]" in prompt
+    assert "Installed Image LoRAs: fix_hands_slider_lora_f16.ckpt" in prompt
+    assert "Koma-Wari Layout Guide:" in prompt
     assert "1. Story-First:" in prompt
-    assert "2. Always letter comic pages:" in prompt
+    assert "2. Beat-Driven Layouts:" in prompt
+    assert "3. Always letter comic pages:" in prompt
     assert "NEVER put 'no humans' in a character panel's negative_prompt" in prompt
 
 
@@ -2094,6 +2103,174 @@ def test_showrunner_render_batch_auto_composites_completed_page(tmp_path: Path) 
     assert p1["composite_path"] == "pages/page_001.png"
     comp_file = client.app.state.project_store.project_dir("auto-comp") / "pages" / "page_001.png"
     assert comp_file.is_file()
+
+
+def test_beat_template_recommender_and_plan_issue_auto_layout(tmp_path: Path) -> None:
+    """Slice 2: recommend_template_for_beat and plan_issue_pages choose varied beat-matched layouts."""
+    from panelpress.templates_meta import recommend_template_for_beat
+
+    t1 = recommend_template_for_beat(scene_header="PAGE 1 — The Departure", page_index=0, total_pages=4)
+    t2 = recommend_template_for_beat(
+        scene_header="PAGE 2 — The Wolf in the Woods",
+        page_index=1,
+        total_pages=4,
+        prev_template=t1,
+    )
+    t3 = recommend_template_for_beat(
+        scene_header="PAGE 3 — The Deception",
+        page_index=2,
+        total_pages=4,
+        prev_template=t2,
+    )
+    t4 = recommend_template_for_beat(
+        scene_header="PAGE 4 — The Big Teeth Climax",
+        page_index=3,
+        total_pages=4,
+        prev_template=t3,
+    )
+    assert [t1, t2, t3, t4] == [
+        "establishing_5panel",
+        "dialogue_duel_5panel",
+        "turning_point_4panel",
+        "climax_resolution_spread",
+    ]
+    # Generic headers still avoid consecutive duplicates and honor explicit panel_count
+    g1 = recommend_template_for_beat(scene_header="Scene A", page_index=0, total_pages=4, panel_count=4)
+    g2 = recommend_template_for_beat(
+        scene_header="Scene B",
+        page_index=1,
+        total_pages=4,
+        panel_count=4,
+        prev_template=g1,
+    )
+    assert g1 != g2
+
+    client = _make_client(tmp_path)
+    writer = _setup_writer_and_project(client, "auto-layout", [])
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "tc_plan",
+                    "type": "function",
+                    "function": {
+                        "name": "plan_issue_pages",
+                        "arguments": json.dumps(
+                            {
+                                "replace_existing": True,
+                                "pages": [
+                                    {"template_id": "auto", "scene_header": "PAGE 1 — The Departure"},
+                                    {"template_id": "auto", "scene_header": "PAGE 2 — Meeting in the Woods"},
+                                    {"scene_header": "PAGE 3 — Suspense at the Cottage"},
+                                    {"template_id": "climax_resolution_spread", "scene_header": "PAGE 4 — Climax"},
+                                ],
+                            }
+                        ),
+                    },
+                }
+            ]
+        },
+        {"content": "Planned varied templates."},
+    ]
+    res = client.post(
+        "/api/projects/auto-layout/showrunner/turn",
+        json={"prompt": "Plan 4 varied pages", "autonomy_level": 5},
+    )
+    assert res.status_code == 200, res.text
+    tpls = [p["template_id"] for p in res.json()["project"]["pages"]]
+    assert tpls == [
+        "establishing_5panel",
+        "dialogue_duel_5panel",
+        "escalation_hero_insets",
+        "climax_resolution_spread",
+    ]
+
+
+def test_cast_lora_guard_drops_hallucinated_or_uninstalled_loras(tmp_path: Path) -> None:
+    """Slice 2: manage_character_profile drops hallucinated LoRAs and keeps installed LoRAs."""
+    client = _make_client(tmp_path)
+    writer = _setup_writer_and_project(client, "lora-guard", [])
+    registry = client.app.state.engine_registry
+    cfg_mgr = client.app.state.config_manager
+    bp_eng = cfg_mgr.get_engine("blueprint-local")
+    assert bp_eng is not None
+    # Seed cached engine LoRA inventory
+    with registry._lock:
+        registry._probe_cache["blueprint-local"] = EngineProbeResult(
+            engine_id="blueprint-local",
+            adapter="blueprint",
+            status="online",
+            online=True,
+            inventory={"loras": [{"file": "installed_style_v1.ckpt", "name": "Installed Style"}]},
+        )
+
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "tc_fake_ext",
+                    "type": "function",
+                    "function": {
+                        "name": "manage_character_profile",
+                        "arguments": json.dumps(
+                            {
+                                "action": "upsert",
+                                "profile_id": "red",
+                                "name": "Red",
+                                "lora_name": "red_hood_style",
+                                "lora_strength": 0.7,
+                            }
+                        ),
+                    },
+                },
+                {
+                    "id": "tc_uninstalled",
+                    "type": "function",
+                    "function": {
+                        "name": "manage_character_profile",
+                        "arguments": json.dumps(
+                            {
+                                "action": "upsert",
+                                "profile_id": "wolf",
+                                "name": "Wolf",
+                                "lora_name": "nonexistent_wolf.safetensors",
+                                "lora_strength": 0.7,
+                            }
+                        ),
+                    },
+                },
+                {
+                    "id": "tc_valid",
+                    "type": "function",
+                    "function": {
+                        "name": "manage_character_profile",
+                        "arguments": json.dumps(
+                            {
+                                "action": "upsert",
+                                "profile_id": "mom",
+                                "name": "Mother",
+                                "lora_name": "installed_style_v1.ckpt",
+                                "lora_strength": 0.65,
+                            }
+                        ),
+                    },
+                },
+            ]
+        },
+        {"content": "Cast updated cleanly."},
+    ]
+    res = client.post(
+        "/api/projects/lora-guard/showrunner/turn",
+        json={"prompt": "Create cast", "autonomy_level": 5},
+    )
+    assert res.status_code == 200, res.text
+    cast = res.json()["project"]["cast"]
+    assert cast["red"]["lora_name"] is None
+    assert cast["red"]["lora_strength"] == 0.0
+    assert cast["wolf"]["lora_name"] is None
+    assert cast["wolf"]["lora_strength"] == 0.0
+    assert cast["mom"]["lora_name"] == "installed_style_v1.ckpt"
+    assert cast["mom"]["lora_strength"] == 0.65
 
 
 
