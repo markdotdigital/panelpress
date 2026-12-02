@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
+import { CastBibleModal } from "./CastBibleModal";
 import { DirectorChatPane } from "./DirectorChatPane";
 import { SlotSheet } from "./SlotSheet";
 import type {
@@ -2457,5 +2458,76 @@ describe("Slice 3 stateful regression tests", () => {
       chatForm.dispatchEvent(new MiniEvent("submit", { bubbles: true, cancelable: true }));
     });
     expect(sentPrompts).toEqual(["Fix the bears' uniforms and replace the lamb"]);
+  });
+
+  it("CastBibleModal supports adding a new cast profile and triggering cast sheet generation", async () => {
+    const harness = await setupDom();
+    const project = makeProject();
+    project.cast = {
+      papa_bear: {
+        id: "papa_bear",
+        name: "Papa Bear",
+        canonical_hair_lock: "brown fur",
+        negative_hair_bans: [],
+        default_wardrobe: "blue ranger jacket",
+        accessories: "",
+        lora_name: null,
+        lora_strength: 0.75,
+        sheet_paths: [],
+        variant_sheets: {},
+      },
+    };
+
+    const savedPayloads: Array<Record<string, unknown>> = [];
+    const generatedIds: string[] = [];
+
+    await act(async () => {
+      harness.root.render(
+        <CastBibleModal
+          open={true}
+          onClose={() => {}}
+          project={project}
+          cacheBust={1}
+          onSaveCast={async (nextCast) => {
+            savedPayloads.push(nextCast);
+          }}
+          onGenerateCastSheet={async (profileId) => {
+            generatedIds.push(profileId);
+          }}
+          onGenerateMissingSheets={async () => {}}
+          onRemoveCastSheet={async () => {}}
+        />
+      );
+    });
+
+    // 1. Add a new cast member
+    const addBtn = harness.container.querySelector('[data-testid="cast-modal-add-btn"]')!;
+    await act(async () => {
+      addBtn.dispatchEvent(new MiniEvent("click", { bubbles: true }));
+    });
+
+    const newNameInput = harness.container.querySelector('[data-testid="cast-new-name"]')!;
+    const newWardrobeInput = harness.container.querySelector('[data-testid="cast-new-wardrobe"]')!;
+    await act(async () => {
+      setInputValue(newNameInput, "Baby Bear");
+      setInputValue(newWardrobeInput, "matching miniature blue-striped ranger uniform");
+    });
+
+    const addForm = harness.container.querySelector("form")!;
+    expect(addForm).toBeTruthy();
+    await act(async () => {
+      addForm.dispatchEvent(new MiniEvent("submit", { bubbles: true, cancelable: true }));
+    });
+
+    expect(savedPayloads.length).toBe(1);
+    expect(Object.keys(savedPayloads[0])).toContain("papa_bear");
+    expect(Object.keys(savedPayloads[0])).toContain("baby_bear");
+
+    // 2. Trigger cast sheet generation on existing member
+    const genBtn = harness.container.querySelector('[data-testid="cast-modal-gen-papa_bear"]')!;
+    await act(async () => {
+      genBtn.dispatchEvent(new MiniEvent("click", { bubbles: true }));
+    });
+    expect(generatedIds).toEqual(["papa_bear"]);
   });
 });

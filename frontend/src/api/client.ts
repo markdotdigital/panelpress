@@ -290,6 +290,7 @@ export interface PatchProjectInput {
   default_writer_engine_id?: string | null;
   director_notes?: string;
   active_thread_id?: string;
+  cast?: Record<string, CastMember>;
 }
 
 export async function patchProject(

@@ -12,6 +12,7 @@ import type {
   Balloon,
   CanvasMode,
   Caption,
+  CastMember,
   CoverMeta,
   DotStatus,
   EngineEntry,
@@ -41,6 +42,7 @@ import { SlotSheet } from "./components/SlotSheet";
 import { EnginesDrawer } from "./components/EnginesDrawer";
 import { DirectorChatPane, type DirectorChatPaneProps, type PlanNotice } from "./components/DirectorChatPane";
 import { CoverMetaModal } from "./components/CoverMetaModal";
+import { CastBibleModal } from "./components/CastBibleModal";
 
 const ACTIVE_SLUG_KEY = "panelpress.activeSlug";
 
@@ -66,6 +68,7 @@ export function App() {
   const [projectsModalOpen, setProjectsModalOpen] = useState(false);
   const [enginesDrawerOpen, setEnginesDrawerOpen] = useState(false);
   const [coverModalOpen, setCoverModalOpen] = useState(false);
+  const [castModalOpen, setCastModalOpen] = useState(false);
 
   const [lastPlanPreview, setLastPlanPreview] = useState<ActionPlan | null>(null);
   const [planNotices, setPlanNotices] = useState<Record<string, PlanNotice>>({});
@@ -1099,8 +1102,8 @@ export function App() {
     }
   };
 
-  const handleGenerateCastSheet = async (profileId: string) => {
-    if (!project) return;
+  const generateCastSheetWithStatus = async (profileId: string): Promise<boolean> => {
+    if (!project) return false;
     const engineId = project.default_image_engine_id ?? null;
     try {
       const { status, data } = await api.pinOrGenerateCastSheet(project.slug, profileId, {
@@ -1115,13 +1118,50 @@ export function App() {
         });
         pushToast("warning", `Approval needed for ${alert.engine_id}`);
         void refreshEnginesAndHealth();
-        return;
+        return false;
       }
       setProject(data.project);
       setCacheBust(Date.now());
       pushToast("success", `Generated character sheet for ${profileId}`);
+      return true;
     } catch (err) {
       handleApiError(err, "Failed to generate character sheet");
+      return false;
+    }
+  };
+
+  const handleGenerateCastSheet = async (profileId: string): Promise<void> => {
+    await generateCastSheetWithStatus(profileId);
+  };
+
+  const handleSaveCast = async (nextCast: Record<string, CastMember>) => {
+    if (!project) return;
+    try {
+      await handlePatchProject(project.slug, { cast: nextCast });
+      pushToast("success", "Saved Cast Bible");
+    } catch (err) {
+      handleApiError(err, "Failed to save cast");
+      throw err;
+    }
+  };
+
+  const handleGenerateMissingCastSheets = async () => {
+    if (!project) return;
+    const missingIds = Object.entries(project.cast)
+      .filter(([, member]) => (member.sheet_paths ?? []).length === 0)
+      .map(([profileId]) => profileId);
+    if (missingIds.length === 0) {
+      pushToast("info", "All cast members already have reference sheets");
+      return;
+    }
+    let completed = 0;
+    for (const profileId of missingIds) {
+      const ok = await generateCastSheetWithStatus(profileId);
+      if (!ok) break;
+      completed += 1;
+    }
+    if (completed > 0) {
+      pushToast("success", `Generated ${completed}/${missingIds.length} missing character sheets`);
     }
   };
 
@@ -1416,6 +1456,26 @@ export function App() {
                 continuityPath={project.continuity_sheet_path}
                 pdfUrl={pdfUrl}
                 continuityUrl={continuityUrl}
+                castCount={Object.keys(project.cast).length}
+                imageEngines={engines.filter(
+                  (e) => e.enabled && (e.role === "image" || e.role === "both")
+                )}
+                activeImageEngineId={project.default_image_engine_id}
+                onOpenCastBible={() => setCastModalOpen(true)}
+                onChangeImageEngine={(engineId) => {
+                  void handlePatchProject(project.slug, {
+                    default_image_engine_id: engineId,
+                  })
+                    .then(() => {
+                      pushToast(
+                        "info",
+                        engineId
+                          ? `Default image engine set to ${engineId}`
+                          : "Default image engine reset to Auto"
+                      );
+                    })
+                    .catch((err) => handleApiError(err, "Failed to update default image engine"));
+                }}
                 onComposite={() => void handleCompositePage()}
                 onBlueprintPage={() => void handleRenderAllSlotsOnPage("blueprint-local")}
                 onRenderPage={() => void handleRenderAllSlotsOnPage()}
@@ -1586,6 +1646,20 @@ export function App() {
       )}
 
       {/* Modals & Drawers */}
+      {castModalOpen && project && (
+        <CastBibleModal
+          open={castModalOpen}
+          onClose={() => setCastModalOpen(false)}
+          project={project}
+          cacheBust={cacheBust}
+          onSaveCast={handleSaveCast}
+          onGenerateCastSheet={async (profileId) => {
+            await handleGenerateCastSheet(profileId);
+          }}
+          onGenerateMissingSheets={handleGenerateMissingCastSheets}
+          onRemoveCastSheet={handleRemoveCastSheet}
+        />
+      )}
       {projectsModalOpen && (
         <ProjectModal
           open={projectsModalOpen}

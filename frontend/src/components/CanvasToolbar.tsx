@@ -8,13 +8,18 @@ import {
   Play,
   ShieldCheck,
   Sparkles,
+  Users,
 } from "lucide-react";
+import type { EngineEntry } from "../types/api";
 
 interface CanvasToolbarProps {
   isCover: boolean;
   busyAction: string | null;
   missingSlotCount?: number;
   showBadges?: boolean;
+  castCount?: number;
+  imageEngines?: EngineEntry[];
+  activeImageEngineId?: string | null;
   pdfPath: string | null;
   continuityPath: string | null;
   pdfUrl: string;
@@ -24,6 +29,8 @@ interface CanvasToolbarProps {
   onRenderPage: () => void;
   onRenderMissing?: () => void;
   onAuditPage?: () => void;
+  onOpenCastBible?: () => void;
+  onChangeImageEngine?: (engineId: string) => void;
   onExportPdf: () => void;
   onExportContinuity: () => void;
   onOpenCoverMeta: () => void;
@@ -35,6 +42,9 @@ export function CanvasToolbar({
   busyAction,
   missingSlotCount = 0,
   showBadges = false,
+  castCount,
+  imageEngines,
+  activeImageEngineId,
   pdfPath,
   continuityPath,
   pdfUrl,
@@ -44,6 +54,8 @@ export function CanvasToolbar({
   onRenderPage,
   onRenderMissing,
   onAuditPage,
+  onOpenCastBible,
+  onChangeImageEngine,
   onExportPdf,
   onExportContinuity,
   onOpenCoverMeta,
@@ -94,6 +106,35 @@ export function CanvasToolbar({
         >
           <Play className="w-3.5 h-3.5 text-amber-300" />
           <span>Render Missing ({missingSlotCount})</span>
+        </button>
+      )}
+
+      {onChangeImageEngine && imageEngines && imageEngines.length > 0 && (
+        <select
+          data-testid="toolbar-image-engine-select"
+          aria-label="Render Image Engine"
+          disabled={Boolean(busyAction)}
+          value={activeImageEngineId || "blueprint-local"}
+          onChange={(e) => onChangeImageEngine(e.target.value)}
+          className="min-h-[40px] max-w-[155px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] shrink-0 cursor-pointer disabled:opacity-50"
+        >
+          {imageEngines.map((eng) => (
+            <option key={eng.id} value={eng.id}>
+              {eng.name}
+            </option>
+          ))}
+        </select>
+      )}
+
+      {onOpenCastBible && (
+        <button
+          type="button"
+          data-testid="toolbar-cast-bible-btn"
+          onClick={onOpenCastBible}
+          className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer"
+        >
+          <Users className="w-3.5 h-3.5 text-[#E5484D]" />
+          <span>Cast ({castCount ?? 0})</span>
         </button>
       )}
 

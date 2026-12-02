@@ -2,11 +2,13 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { B5Canvas } from "./B5Canvas";
 import { CanvasToolbar } from "./CanvasToolbar";
+import { CastBibleModal } from "./CastBibleModal";
 import { DirectorChatPane } from "./DirectorChatPane";
 import { pickDefaultImageEngineId, ProjectModal } from "./ProjectModal";
 import { SlotSheet } from "./SlotSheet";
 import type {
   ActionPlan,
+  CastMember,
   EngineEntry,
   KomaTemplateMeta,
   Page,
@@ -931,5 +933,127 @@ describe("Slice 3 components SSR rendering", () => {
     expect(html).toContain('data-testid="slot-cast-pill-papa_bear"');
     expect(html).toContain('data-testid="pin-panel-to-papa_bear"');
     expect(html).toContain('data-testid="slot-add-ref-panel-select"');
+  });
+
+  it("renders CanvasToolbar Cast button, 1-tap engine selector, and CastBibleModal cards/actions", () => {
+    const papaBear: CastMember = {
+      id: "papa_bear",
+      name: "Papa Bear",
+      canonical_hair_lock: "warm brown fur, tidy ears",
+      negative_hair_bans: ["blue fur"],
+      default_wardrobe: "crisp blue-striped ranger uniform with brass buttons",
+      accessories: "wooden clipboard",
+      lora_name: null,
+      lora_strength: 0.75,
+      sheet_paths: [],
+      variant_sheets: {},
+    };
+    const mamaBear: CastMember = {
+      id: "mama_bear",
+      name: "Mama Bear",
+      canonical_hair_lock: "chestnut fur, warm expression",
+      negative_hair_bans: [],
+      default_wardrobe: "emerald apron over cream blouse",
+      accessories: "",
+      lora_name: null,
+      lora_strength: 0.75,
+      sheet_paths: ["assets/cast/mama_bear_sheet.png"],
+      variant_sheets: {},
+    };
+    const project = makeProject({
+      default_image_engine_id: "mac-drawthings",
+      cast: {
+        papa_bear: papaBear,
+        mama_bear: mamaBear,
+      },
+    });
+    const engines: EngineEntry[] = [
+      {
+        id: "mac-drawthings",
+        name: "Mac DrawThings",
+        role: "image",
+        adapter: "draw_things_grpc",
+        enabled: true,
+        endpoint: "127.0.0.1:7859",
+        secret_env: null,
+        api_key_env: null,
+        default_model: "flux1-schnell",
+        npu_cap_pct: 100,
+        device_limits: null,
+        guard_policy: null,
+        extra: {},
+        approval: null,
+        active_render: null,
+        last_probe: {
+          engine_id: "mac-drawthings",
+          adapter: "draw_things_grpc",
+          status: "online",
+          online: true,
+          url: "127.0.0.1:7859",
+          protocol: "grpc",
+          active_model: "flux1-schnell",
+          models: ["flux1-schnell"],
+          vlm_models: [],
+          loaded_models: ["flux1-schnell"],
+          inventory: {},
+          samplers: ["DPM++ 2M"],
+          headroom: null,
+          npu_used: null,
+          npu_cap: null,
+          npu_headroom: null,
+          shared_secret_missing: false,
+          wedged: false,
+          error: null,
+          details: {},
+          probed_at: "2026-12-01T00:00:00Z",
+        },
+      },
+    ];
+
+    const toolbarHtml = renderToStaticMarkup(
+      <CanvasToolbar
+        isCover={false}
+        busyAction={null}
+        showBadges={false}
+        pdfPath={null}
+        continuityPath={null}
+        pdfUrl="/pdf"
+        continuityUrl="/cont"
+        castCount={2}
+        imageEngines={engines}
+        activeImageEngineId="mac-drawthings"
+        onOpenCastBible={() => {}}
+        onChangeImageEngine={() => {}}
+        onComposite={() => {}}
+        onBlueprintPage={() => {}}
+        onRenderPage={() => {}}
+        onExportPdf={() => {}}
+        onExportContinuity={() => {}}
+        onOpenCoverMeta={() => {}}
+        onToggleBadges={() => {}}
+      />
+    );
+    expect(toolbarHtml).toContain('data-testid="toolbar-cast-bible-btn"');
+    expect(toolbarHtml).toContain("Cast (2)");
+    expect(toolbarHtml).toContain('data-testid="toolbar-image-engine-select"');
+
+    const modalHtml = renderToStaticMarkup(
+      <CastBibleModal
+        open={true}
+        onClose={() => {}}
+        project={project}
+        cacheBust={1}
+        onSaveCast={async () => {}}
+        onGenerateCastSheet={async () => {}}
+        onGenerateMissingSheets={async () => {}}
+        onRemoveCastSheet={async () => {}}
+      />
+    );
+    expect(modalHtml).toContain('data-testid="cast-bible-modal"');
+    expect(modalHtml).toContain('data-testid="cast-modal-gen-missing"');
+    expect(modalHtml).toContain('data-testid="cast-card-papa_bear"');
+    expect(modalHtml).toContain('data-testid="cast-card-mama_bear"');
+    expect(modalHtml).toContain('data-testid="cast-modal-gen-papa_bear"');
+    expect(modalHtml).toContain('data-testid="cast-modal-gen-mama_bear"');
   });
 });
