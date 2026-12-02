@@ -1056,3 +1056,58 @@ def test_engine_registry_active_render_tracking_and_api_exposure(monkeypatch, tm
     after_fail = client.get("/api/engines").json()
     fail_item = next(e for e in after_fail["engines"] if e["id"] == eng.id)
     assert fail_item["active_render"] is None
+
+
+def test_headroom_cache_and_drawthings_process_detection(monkeypatch) -> None:
+    """Track F: _HeadroomCache serves cached snapshots, fails closed when stale, and detects DrawThings."""
+    calls = {"n": 0}
+
+    def fake_collector() -> dict[str, object]:
+        calls["n"] += 1
+        return {"ok": True, "seq": calls["n"]}
+
+    cache = node_headroom_service._HeadroomCache(
+        refresh_interval_sec=10.0, max_stale_sec=0.25, collector=fake_collector
+    )
+    assert cache.get_snapshot() is None
+
+    cache.refresh_once()
+    s1 = cache.get_snapshot()
+    s2 = cache.get_snapshot()
+    assert s1 is not None and s2 is not None
+    assert s1["seq"] == 1 and s2["seq"] == 1
+    assert calls["n"] == 1  # No extra collector calls on cached reads
+
+    # Simulate stale cache (> max_stale_sec) -> fail closed (None)
+    with cache._lock:
+        cache._last_ok_mono = time.monotonic() - 1.0
+    assert cache.get_snapshot() is None
+
+    # Verify DrawThings (no space) process detection via pgrep
+    monkeypatch.setattr(
+        node_headroom_service,
+        "_run_cmd",
+        lambda args, timeout=2.0: (
+            "98765\n"
+            if args[:3] == ["pgrep", "-x", "DrawThings"]
+            else (
+                "The system has 68719476736.\nSystem-wide memory free percentage: 70%"
+                if args[0] == "memory_pressure"
+                else (
+                    "Now drawing from 'AC Power'\n -InternalBattery-0 100%"
+                    if args[0] == "pmset"
+                    else ('    "AppleClamshellState" = No' if args[0] == "ioreg" else "68719476736")
+                )
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        node_headroom_service, "_probe_tcp_open", lambda host, port, timeout=0.4: False
+    )
+    monkeypatch.setattr(
+        node_headroom_service, "probe_lmstudio_loaded_models", lambda timeout=0.6: []
+    )
+    snap = node_headroom_service.collect_node_headroom_status()
+    assert snap["drawthings_port_open"] is False
+    assert snap["drawthings_running"] is True
+
