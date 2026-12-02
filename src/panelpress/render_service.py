@@ -70,6 +70,10 @@ class EngineUnavailableError(RuntimeError):
     """Raised when a requested engine is disabled, wrong role, or lacks a registered adapter."""
 
 
+class EmptySlotPromptError(ValueError):
+    """Raised when rendering a slot whose prompt chunks are all empty on a real inference engine."""
+
+
 _EXTRA_VIDEO_TOKENS: tuple[str, ...] = (
     "wan_",
     "wan2",
@@ -875,11 +879,22 @@ class RenderService:
         loras: list[dict[str, Any]] | None = None,
         priority: Literal["interactive", "background"] = "interactive",
         force_raw_knobs: bool = False,
+        require_prompt: bool = False,
         cancel_event: threading.Event | None = None,
     ) -> AdapterRenderResult:
         if is_video_model_name(chosen_model):
             raise ValueError(
                 f"Video model {chosen_model!r} is rejected for still panel rendering"
+            )
+
+        if (
+            engine.adapter != "blueprint"
+            and require_prompt
+            and not any(str(c or "").strip() for c in slot.chunks)
+        ):
+            raise EmptySlotPromptError(
+                f"Slot {slot.slot_id!r} on page {page.page_number} has empty prompt chunks; "
+                "write panel prompt chunks before rendering."
             )
 
         self._check_protected_node(
@@ -1064,6 +1079,7 @@ class RenderService:
             loras=req.loras,
             priority=req.priority,
             force_raw_knobs=req.force_raw_knobs,
+            require_prompt=req.require_prompt,
             cancel_event=cancel_event,
         )
 

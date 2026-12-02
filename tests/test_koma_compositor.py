@@ -1178,3 +1178,42 @@ def test_multipage_slot_crop_addressing(tmp_path: Path) -> None:
     assert ok_pid.json()["page_number"] == 2
     assert ok_pid.json()["panel_id"] == "p2_s1"
     assert ok_pid.json()["crop_center"] == [0.62, 0.48]
+
+
+def test_lettering_structural_sfx_collision_tail_and_position_normalization() -> None:
+    """Track 1: normalize position aliases, suppress tails on environment panels, and avoid SFX collisions."""
+    from panelpress.compositor.lettering import _normalize_pos_token, render_panel_lettering
+    from panelpress.models import SfxItem, Slot
+
+    assert _normalize_pos_token("bottom-left") == "bottom_left"
+    assert _normalize_pos_token("top-right") == "top_right"
+    assert _normalize_pos_token("bottom") == "bottom_center"
+    assert _normalize_pos_token("left") == "mid_left"
+
+    panel = Image.new("RGB", (600, 500), (220, 220, 225))
+    slot_obj = Slot(
+        slot_id="s1",
+        panel_id="p1_s1",
+        panel_type="environment",
+        balloons=[
+            Balloon(
+                speaker="Wolf",
+                text="Not by the hair on my chinny chin chin!",
+                position="top-left",
+            )
+        ],
+        captions=[Caption(text="muffled, from inside", position="bottom-left")],
+        sfx=[SfxItem(text="KNOCK KNOCK", position="top-left")],
+    )
+    summary = render_panel_lettering(
+        panel,
+        {"bbox": [0, 0, 600, 500], "polygon": [[0, 0], [600, 0], [600, 500], [0, 500]]},
+        slot_obj,
+    )
+    assert panel.size == (600, 500)
+    assert summary["resolved_balloons"], "balloon should be placed"
+    assert summary["resolved_sfx"], "SFX placement summary should be returned"
+    assert summary["resolved_balloons"][0]["draw_tail"] is False
+    bal_bbox = tuple(summary["resolved_balloons"][0]["canvas_bbox"])
+    sfx_bbox = tuple(summary["resolved_sfx"][0]["canvas_bbox"])
+    assert _rect_intersection_area(bal_bbox, sfx_bbox) == 0

@@ -16,6 +16,7 @@ from panelpress.project_store import (
 )
 from panelpress.qa_service import QaImageValidationError, run_slot_qa
 from panelpress.render_service import (
+    EmptySlotPromptError,
     EngineUnavailableError,
     MaskValidationError,
     RenderCancelledError,
@@ -76,7 +77,7 @@ def render_slot_endpoint(
         return svc.render_slot(slug, slot_id, resolved_req)
     except ApprovalRequiredError as exc:
         return _approval_required_response(exc)
-    except MaskValidationError as exc:
+    except (MaskValidationError, EmptySlotPromptError) as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(exc),
@@ -131,7 +132,7 @@ def inpaint_slot_endpoint(
         return svc.inpaint_slot(slug, slot_id, resolved_req)
     except ApprovalRequiredError as exc:
         return _approval_required_response(exc)
-    except MaskValidationError as exc:
+    except (MaskValidationError, EmptySlotPromptError) as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(exc),

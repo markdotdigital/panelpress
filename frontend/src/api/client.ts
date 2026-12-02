@@ -423,6 +423,7 @@ export interface RenderSlotInput {
   shift?: number | null;
   override_locked?: boolean;
   run_qa?: boolean;
+  require_prompt?: boolean;
 }
 
 export async function renderSlot(

@@ -1032,6 +1032,58 @@ def _merge_cast_chunk(existing: str, canonical: str, *, replace: bool) -> str:
     return _dedupe_prompt_phrases(f"{existing}, {canon_clean}")
 
 
+_STAGE_DIRECTION_BALLOON_RE = re.compile(
+    r"^\s*(?:\(([^()]{1,120})\)|\[([^\[\]]{1,120})\])\s*$"
+)
+
+_GAZE_TARGET_RE = re.compile(
+    r"\b(?:looking\s+at|staring\s+at|glancing\s+at|watching|thinking\s+(?:of|about)|hearing|listening\s+to|eyes\s+on|facing)\s+[a-z0-9_-]+\b"
+)
+
+
+def _infer_cast_ids_for_slot(slot: Slot, project: Any) -> list[str]:
+    """Infer matching CastMember IDs from chunks[:3] and spoken dialogue when cast binding was omitted."""
+    if slot.panel_type == "environment":
+        return []
+    cast_map = getattr(project, "cast", None) or {}
+    if not cast_map:
+        return []
+    speakers = [
+        str(b.speaker or "").strip().lower()
+        for b in slot.balloons
+        if str(b.speaker or "").strip() and str(b.speaker or "").strip().lower() != "caption"
+    ]
+    chunk_text = " ".join(str(c or "") for c in slot.chunks[:3]).lower()
+    cleaned_chunks = _GAZE_TARGET_RE.sub(" ", chunk_text)
+    inferred: list[str] = []
+    for member in cast_map.values():
+        mid = str(getattr(member, "id", "") or "").strip()
+        mname = str(getattr(member, "name", "") or "").strip()
+        if not mid:
+            continue
+        candidates = {mid.lower(), mid.lower().replace("_", " "), mid.lower().replace("-", " ")}
+        if mname:
+            name_low = mname.lower()
+            candidates.add(name_low)
+            paren_clean = re.sub(r"\([^)]*\)", " ", name_low).strip()
+            if paren_clean:
+                candidates.add(paren_clean)
+        matched = False
+        for cand in candidates:
+            cand = cand.strip()
+            if len(cand) < 2:
+                continue
+            if any(cand == sp or cand in sp for sp in speakers):
+                matched = True
+                break
+            if re.search(rf"\b{re.escape(cand)}\b", cleaned_chunks):
+                matched = True
+                break
+        if matched and mid not in inferred:
+            inferred.append(mid)
+    return inferred
+
+
 def _apply_slot_patch_to_slot(slot: Slot, patch: dict[str, Any]) -> tuple[Slot, dict[str, Any]]:
     if patch.get("model") is not None and _is_video_model(str(patch["model"])):
         raise ValueError(f"Video model {patch['model']!r} is rejected for still panel rendering")
@@ -1138,6 +1190,7 @@ def _apply_slot_patch_to_slot(slot: Slot, patch: dict[str, Any]) -> tuple[Slot, 
         cur["crop_center"] = patch["crop_center"]
         changed["crop_center"] = patch["crop_center"]
 
+    stage_captions: list[dict[str, Any]] = []
     if patch.get("clear_dialogue"):
         cur["balloons"] = []
         changed["balloons"] = []
@@ -1151,10 +1204,37 @@ def _apply_slot_patch_to_slot(slot: Slot, patch: dict[str, Any]) -> tuple[Slot, 
                 b.model_dump(mode="python") for b in _coerce_balloons(patch["append_dialogue"])
             ]
             changed["balloons"] = len(cur["balloons"])
+        if raw_bal is not None or patch.get("append_dialogue"):
+            kept_balloons: list[dict[str, Any]] = []
+            for bdict in cur.get("balloons") or []:
+                btext = str(bdict.get("text") or "").strip()
+                match = _STAGE_DIRECTION_BALLOON_RE.match(btext)
+                if match:
+                    inner = (match.group(1) or match.group(2) or "").strip()
+                    if inner:
+                        pos = str(bdict.get("position") or "top-left")
+                        stage_captions.append(
+                            Caption(text=inner, style="narration", position=pos).model_dump(mode="python")
+                        )
+                    continue
+                kept_balloons.append(bdict)
+            if len(kept_balloons) != len(cur.get("balloons") or []):
+                cur["balloons"] = kept_balloons
+                changed["balloons"] = len(kept_balloons)
 
     if "captions" in patch and patch["captions"] is not None:
         cur["captions"] = [c.model_dump(mode="python") for c in _coerce_captions(patch["captions"])]
         changed["captions"] = len(cur["captions"])
+    if stage_captions:
+        existing_caps = list(cur.get("captions") or [])
+        seen_cap_texts = {str(c.get("text") or "").strip().lower() for c in existing_caps}
+        for sc in stage_captions:
+            sc_key = str(sc.get("text") or "").strip().lower()
+            if sc_key and sc_key not in seen_cap_texts:
+                existing_caps.append(sc)
+                seen_cap_texts.add(sc_key)
+        cur["captions"] = existing_caps
+        changed["captions"] = len(existing_caps)
 
     if "sfx" in patch and patch["sfx"] is not None:
         cur["sfx"] = [s.model_dump(mode="python") for s in _coerce_sfx(patch["sfx"])]
@@ -1899,11 +1979,31 @@ def _apply_state_mutation_in_place(
             if sid not in page.slots:
                 raise SlotNotFoundError(f"Slot {sid!r} not found on page {pnum}")
             new_slot, _ = _apply_slot_patch_to_slot(page.slots[sid], patch)
+            if (
+                "character_profile_ids" not in patch
+                and "character_profile_id" not in patch
+                and not new_slot.character_profile_ids
+            ):
+                inferred = _infer_cast_ids_for_slot(new_slot, project)
+                if inferred:
+                    new_slot.character_profile_ids = inferred
             page.slots[sid] = new_slot
             updated_sids.append(sid)
+        empty_slots = [
+            s.slot_id
+            for s in page.slots.values()
+            if not any(str(c or "").strip() for c in s.chunks)
+        ]
+        summary = f"Wrote {len(updated_sids)} panel(s) on page {pnum}"
+        if empty_slots:
+            summary += (
+                f" WARNING: empty prompt chunks remain in {empty_slots}; "
+                "fill every slot of the active template or switch template before rendering."
+            )
         return {
             "ok": True,
-            "summary": f"Wrote {len(updated_sids)} panel(s) on page {pnum}",
+            "summary": summary,
+            "empty_slots": empty_slots,
             "diff_preview": {"page_number": pnum, "slots": updated_sids},
         }
 
@@ -1921,6 +2021,15 @@ def _apply_state_mutation_in_place(
                 raise SlotNotFoundError(f"Slot {sid!r} not found on page {pnum}")
             sid = slot_match.slot_id
         new_slot, changed = _apply_slot_patch_to_slot(page.slots[sid], args)
+        if (
+            "character_profile_ids" not in args
+            and "character_profile_id" not in args
+            and not new_slot.character_profile_ids
+        ):
+            inferred = _infer_cast_ids_for_slot(new_slot, project)
+            if inferred:
+                new_slot.character_profile_ids = inferred
+                changed["character_profile_ids"] = list(inferred)
         page.slots[sid] = new_slot
         return {
             "ok": True,
@@ -4847,7 +4956,10 @@ def _build_system_prompt(
         "7. Studio invariants: Use the provided studio tools to inspect state, edit 4-chunk prompts/metadata/cast/layout, "
         "browse/load/unload/download models, and stage renders or QA checks. Never repeat identical read-only calls consecutively. "
         "Environment panels must not use character LoRAs and must include 'no humans'. "
-        "Reject video checkpoints for still comic panels."
+        "Reject video checkpoints for still comic panels. "
+        "Fill EVERY slot of the chosen template in `write_page_panels` (never leave blank `chunks`), or switch template first with `manage_page`. "
+        "Put stage directions or muffled/offscreen descriptors like `(muffled, from inside)` in `captions`, NEVER in speech `balloons`. "
+        "Ensure `balloons[].speaker`, `character_profile_ids`, and ending resolution stay consistent with the project synopsis."
     )
 
 

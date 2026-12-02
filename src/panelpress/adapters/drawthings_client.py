@@ -11,6 +11,7 @@ import contextlib
 import http.client
 import json
 import os
+import re
 import socket
 import subprocess
 import tempfile
@@ -939,7 +940,7 @@ def compile_drawthings_prompt(
 
     for pr in matched_presets[:2]:
         c1 = str(pr.get("chunk1_identity") or "").strip()
-        if c1 and not is_qwen21 and c1.lower()[:28] not in pos_low:
+        if c1 and (not is_qwen21 or not has_references) and c1.lower()[:28] not in pos_low:
             extra_dna.append(c1)
         if not panel_specifies_attire and not is_qwen21:
             for ck in ("chunk2_wardrobe", "chunk3_accessories"):
@@ -1053,6 +1054,8 @@ def compile_drawthings_prompt(
                 )
         if pos_text:
             parts.append(pos_text)
+        if extra_dna and not has_references:
+            parts.append(", ".join(extra_dna))
         setting_tokens = (
             "bedroom",
             "room",
@@ -1088,20 +1091,46 @@ def compile_drawthings_prompt(
     else:
         if is_illustrious and "masterpiece" not in pos_low:
             parts.append(quality_prefix)
+        non_human_re = re.compile(
+            r"\b(?:wolf|creature|monster|animal|dog|cat|fox|bear|dragon|beast|robot|mech|bird|owl|crow|horse|deer|stag|werewolf)\b"
+        )
+        female_re = re.compile(
+            r"\b(?:1girl|girl|woman|female|grandmother|grandma|mother|lady|daughter|sister|wife|queen|princess|maiden)\b"
+        )
+        male_re = re.compile(
+            r"\b(?:1boy|boy|man|male|gentleman|woodsman|woodcutter|huntsman|hunter|father|son|brother|husband|king|prince|grandfather)\b"
+        )
+        crowd_re = re.compile(
+            r"\b(?:crowd|group|army|pack|audience|classmates|horde|villagers|soldiers|mob|many people|several people)\b"
+        )
         if not is_multi_char:
-            is_male_only = (
-                len(matched_presets) == 1
-                and any(
-                    tok in str(matched_presets[0].get("chunk1_identity") or "").lower()
-                    for tok in ("1boy", "young man", "middle-aged man", "male", "man,")
-                )
-                and "girl" not in str(matched_presets[0].get("chunk1_identity") or "").lower()
+            subj_source = (
+                " ".join(str(pr.get("chunk1_identity") or "") for pr in matched_presets).strip().lower()
+                or pos_low
             )
-            solo_tag = "1boy, solo" if is_male_only else "1girl, solo"
+            is_non_human = "no humans" in pos_low or bool(
+                non_human_re.search(subj_source) and not female_re.search(subj_source)
+            )
+            is_male_only = (
+                not is_non_human
+                and bool(male_re.search(subj_source))
+                and not female_re.search(subj_source)
+            )
+            if is_non_human:
+                solo_tag = "solo"
+            elif is_male_only:
+                solo_tag = "1boy, solo"
+            else:
+                solo_tag = "1girl, solo"
             if solo_tag.split(",")[0] not in pos_low and "solo" not in pos_low:
                 parts.append(solo_tag)
             extra_negs.append(
                 "multiple girls, multiple boys, 2girls, 3girls, clone, duplicate, split screen, "
+                "comic strip, multiple views, character sheet, turnaround, reference sheet, collage"
+            )
+        elif not crowd_re.search(pos_low):
+            extra_negs.append(
+                "crowd, clones, duplicate faces, extra people, split screen, "
                 "comic strip, multiple views, character sheet, turnaround, reference sheet, collage"
             )
         if pos_text:

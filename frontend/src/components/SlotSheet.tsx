@@ -29,7 +29,7 @@ import type {
   ShotScale,
   Slot,
 } from "../types/api";
-import { isQaPassed } from "../types/api";
+import { isQaPassed, isVlmAudited } from "../types/api";
 import { projectFileUrl } from "../api/client";
 import { clamp } from "../utils/geometry";
 import { qaBadgeClasses } from "../utils/slice3";
@@ -702,7 +702,9 @@ export function SlotSheet({
                   )}
                 </div>
                 <span className="px-2 py-0.5 rounded bg-[#181B22] border border-white/[0.08] text-[10px] font-mono text-[#8C93A3]">
-                  {qaReport.vlm_mode}
+                  {isVlmAudited(qaReport)
+                    ? qaReport.vlm_mode
+                    : `${qaReport.vlm_mode} · Tech Only (VLM not run)`}
                 </span>
               </div>
 

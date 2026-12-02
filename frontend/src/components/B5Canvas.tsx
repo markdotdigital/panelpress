@@ -24,7 +24,7 @@ import type {
   SfxItem,
   Slot,
 } from "../types/api";
-import { isQaPassed } from "../types/api";
+import { isQaPassed, isVlmAudited } from "../types/api";
 import { getSlotRenderProgress } from "../hooks/useProjectStream";
 import { projectFileUrl } from "../api/client";
 import {
@@ -1260,7 +1260,13 @@ export function B5Canvas({
                 : null;
               const qa = activeRender?.qa_report ?? null;
               const qaPassed = isQaPassed(qa);
-              const qaBadgeWidth = 92;
+              const qaVlmAudited = isVlmAudited(qa);
+              const qaLabel = qaVlmAudited
+                ? `QA ${qa?.score ?? 0}`
+                : qaPassed
+                ? "TECH OK"
+                : "TECH !";
+              const qaBadgeWidth = qaVlmAudited ? 92 : 104;
               const canPlaceQaTopRight = x1 - x0 >= (isLocked ? 304 : 180);
               const qaX = canPlaceQaTopRight ? x1 - qaBadgeWidth - 12 : x0 + 12;
               const qaY = canPlaceQaTopRight ? y0 + 12 : y0 + 54;
@@ -1406,19 +1412,35 @@ export function B5Canvas({
                         height={36}
                         rx={8}
                         fill="rgba(11,12,15,0.84)"
-                        stroke={qaPassed ? "#10B981" : "#E5484D"}
+                        stroke={
+                          qaVlmAudited
+                            ? qaPassed
+                              ? "#10B981"
+                              : "#E5484D"
+                            : qaPassed
+                            ? "#64748B"
+                            : "#F59E0B"
+                        }
                         strokeWidth={2}
                       />
                       <text
                         x={qaX + qaBadgeWidth / 2}
                         y={qaY + 24}
                         textAnchor="middle"
-                        fill={qaPassed ? "#6EE7B7" : "#E5484D"}
-                        fontSize={18}
+                        fill={
+                          qaVlmAudited
+                            ? qaPassed
+                              ? "#6EE7B7"
+                              : "#E5484D"
+                            : qaPassed
+                            ? "#CBD5E1"
+                            : "#FCD34D"
+                        }
+                        fontSize={17}
                         fontWeight="700"
                         fontFamily="monospace"
                       >
-                        QA {qa.score}
+                        {qaLabel}
                       </text>
                     </g>
                   )}
@@ -1492,6 +1514,14 @@ export function B5Canvas({
                   null
                 : null;
               const qa = activeRender?.qa_report ?? null;
+              const qaVlmAudited = isVlmAudited(qa);
+              const qaLabel = qa
+                ? qaVlmAudited
+                  ? `QA ${qa.score}`
+                  : isQaPassed(qa)
+                  ? "TECH OK"
+                  : "TECH !"
+                : "";
               return (
                 <div
                   key={`hit-${meta.slot_id}`}
@@ -1521,7 +1551,7 @@ export function B5Canvas({
                       data-testid={`qa-badge-${meta.slot_id}`}
                       className="sr-only"
                     >
-                      QA {qa.score}
+                      {qaLabel}
                     </span>
                   )}
                 </div>

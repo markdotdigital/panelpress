@@ -954,3 +954,48 @@ def test_resolve_template_id_rejects_short_substrings_and_hardening_checks(
     assert chat_res.status_code == 200
     assert captured_messages[-1][-1] == {"role": "user", "content": "New user turn"}
 
+
+def test_empty_slot_render_rejected_422_on_non_blueprint_engine(tmp_path: Path) -> None:
+    """Track 3a: non-blueprint engines fail fast with 422 before hitting gate/GPU on empty slots."""
+    client, _, _, _ = _make_client(tmp_path)
+    client.post(
+        "/api/engines",
+        json={
+            "id": "dt-guard",
+            "name": "DT Guard",
+            "role": "image",
+            "adapter": "draw_things_grpc",
+            "endpoint": "127.0.0.1:7859",
+            "guard_policy": {"require_human_approval": True},
+        },
+    )
+    client.post("/api/projects", json={"slug": "empty-guard", "title": "Empty Guard"})
+
+    # 1. Explicit require_prompt=True rejects blank s1 with 422
+    res = client.post(
+        "/api/projects/empty-guard/slots/s1/render?page_number=1",
+        json={"engine_id": "dt-guard", "require_prompt": True},
+    )
+    assert res.status_code == 422
+    assert "empty prompt chunks" in res.json()["detail"].lower()
+
+    # Blueprint still permits blank chunks for rapid wireframe mockups
+    bp_res = client.post(
+        "/api/projects/empty-guard/slots/s1/render?page_number=1",
+        json={"engine_id": "blueprint-local"},
+    )
+    assert bp_res.status_code == 200
+
+    # 2. Populated slot with require_prompt=True passes the empty-slot check and reaches ProtectedNodeGate (409 headroom fail-closed)
+    patch_res = client.patch(
+        "/api/projects/empty-guard/pages/1",
+        json={"slots": {"s1": {"chunks": ["1girl", "red cloak", "", ""]}}},
+    )
+    assert patch_res.status_code == 200
+    populated_res = client.post(
+        "/api/projects/empty-guard/slots/s1/render?page_number=1",
+        json={"engine_id": "dt-guard", "require_prompt": True},
+    )
+    assert populated_res.status_code == 409
+    assert "empty prompt chunks" not in populated_res.json()["detail"].lower()
+

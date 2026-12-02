@@ -1290,3 +1290,66 @@ def test_drawthings_adapter_does_not_wedge_when_cancelled(monkeypatch, tmp_path)
         )
     assert drawthings_client.get_drawthings_wedged_state(eng.id)["wedged"] is True
     drawthings_client.clear_drawthings_wedged(eng.id)
+
+
+def test_compile_drawthings_prompt_structural_identity_and_anticlone() -> None:
+    """Track 4: avoid 1girl on creatures, guard 2-char panels against clones/crowds, keep Qwen non-ref DNA."""
+    cast = {
+        "wolf": {
+            "id": "wolf",
+            "name": "Wolf",
+            "chunk1_identity": "large grey wolf, yellow eyes, furry beast",
+        },
+        "red": {
+            "id": "red",
+            "name": "Red",
+            "chunk1_identity": "young girl, blonde hair, red hooded cloak",
+        },
+    }
+
+    # 1. Non-human creature solo gets 'solo' and never '1girl'
+    wolf_pos, _ = drawthings_client.compile_drawthings_prompt(
+        positive="no humans, Wolf sprinting along cobblestone forest path",
+        negative="",
+        panel_type="character",
+        model_name="hassaku_xl_illustrious_v3.ckpt",
+        cast=cast,
+        character_profile_ids=["wolf"],
+    )
+    assert "solo" in wolf_pos.lower()
+    assert "1girl" not in wolf_pos.lower()
+
+    # 2. Multi-char panel (Red + Wolf) adds anti-crowd / anti-clone negatives unless crowd requested
+    _, two_neg = drawthings_client.compile_drawthings_prompt(
+        positive="Red and Wolf facing each other in cottage",
+        negative="",
+        panel_type="character",
+        model_name="hassaku_xl_illustrious_v3.ckpt",
+        cast=cast,
+        character_profile_ids=["red", "wolf"],
+    )
+    assert "crowd" in two_neg.lower()
+    assert "clones" in two_neg.lower()
+    assert "split screen" in two_neg.lower()
+
+    _, crowd_neg = drawthings_client.compile_drawthings_prompt(
+        positive="Red facing a crowd of villagers in town square",
+        negative="",
+        panel_type="character",
+        model_name="hassaku_xl_illustrious_v3.ckpt",
+        cast=cast,
+        character_profile_ids=["red", "wolf"],
+    )
+    assert "crowd," not in crowd_neg.lower()
+
+    # 3. Qwen Image 2.1 keeps chunk1_identity DNA when has_references=False
+    qwen_pos_noref, _ = drawthings_client.compile_drawthings_prompt(
+        positive="Red walking along wooded trail",
+        negative="",
+        panel_type="character",
+        model_name="qwen_image_2.1_bf16.ckpt",
+        cast=cast,
+        character_profile_ids=["red"],
+        has_references=False,
+    )
+    assert "red hooded cloak" in qwen_pos_noref.lower()

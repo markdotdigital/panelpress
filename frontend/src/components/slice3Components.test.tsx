@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { B5Canvas } from "./B5Canvas";
+import { CanvasToolbar } from "./CanvasToolbar";
 import { DirectorChatPane } from "./DirectorChatPane";
 import { SlotSheet } from "./SlotSheet";
 import type {
@@ -568,5 +569,80 @@ describe("Slice 3 components SSR rendering", () => {
     expect(html).toContain("Showrunner Trace · Step 2");
     expect(html).not.toContain("Showrunner Live");
     expect(html).not.toContain("animate-pulse");
+  });
+
+  it("renders honest TECH OK / TECH ! badges for deterministic QA and renders Audit Page toolbar button", () => {
+    const project = makeProject();
+    const techPassReport = makeQaReport({
+      passed: true,
+      score: 91,
+      vlm_mode: "deterministic_local",
+      vlm_model: null,
+    });
+    const slotS1 = project.pages[0].slots.s1;
+    slotS1.renders[0].qa_report = techPassReport;
+
+    const canvasHtml = renderToStaticMarkup(
+      <B5Canvas
+        slug={project.slug}
+        page={project.pages[0]}
+        templateMeta={TEMPLATE_META}
+        mode="view"
+        activeSlotId="s1"
+        renderProgress={{}}
+        engines={[]}
+        defaultImageEngineId="blueprint-local"
+        cacheBust={1}
+        onSelectSlot={() => {}}
+        onSwipePage={() => {}}
+        onToggleSlotLock={async () => {}}
+        onCommitLettering={async () => {}}
+        onExitLetterMode={() => {}}
+        onSubmitInpaint={async () => {}}
+      />
+    );
+    expect(canvasHtml).toContain("TECH OK");
+    expect(canvasHtml).not.toContain("QA 91");
+
+    const sheetHtml = renderToStaticMarkup(
+      <SlotSheet
+        slug={project.slug}
+        pageNumber={1}
+        slot={slotS1}
+        slotRole="Establishing Hero"
+        engines={[]}
+        defaultImageEngineId="blueprint-local"
+        progress={undefined}
+        cacheBust={1}
+        isDesktop={false}
+        onClose={() => {}}
+        onSaveSlot={async () => {}}
+        onToggleLock={async () => {}}
+        onRenderSlot={async () => {}}
+        onRecenterCrop={async () => {}}
+        onRunSlotQa={async () => {}}
+      />
+    );
+    expect(sheetHtml).toContain("Tech Only (VLM not run)");
+
+    const toolbarHtml = renderToStaticMarkup(
+      <CanvasToolbar
+        isCover={false}
+        busyAction={null}
+        pdfPath={null}
+        continuityPath={null}
+        pdfUrl="/pdf"
+        continuityUrl="/cont"
+        onComposite={() => {}}
+        onBlueprintPage={() => {}}
+        onRenderPage={() => {}}
+        onAuditPage={() => {}}
+        onExportPdf={() => {}}
+        onExportContinuity={() => {}}
+        onOpenCoverMeta={() => {}}
+      />
+    );
+    expect(toolbarHtml).toContain('data-testid="toolbar-audit-page-btn"');
+    expect(toolbarHtml).toContain("Audit Page");
   });
 });

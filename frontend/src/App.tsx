@@ -419,6 +419,8 @@ export function App() {
       seed: opts.seed ?? null,
       override_locked: opts.overrideLocked ?? false,
       run_qa: opts.runQa ?? false,
+      require_prompt:
+        resolvedEngineId !== "blueprint-local" && engineMeta?.adapter !== "blueprint",
     };
     setOptimisticRenderProgress(pageNumber, slotId, {
       status: "starting",
@@ -746,12 +748,32 @@ export function App() {
     const defaultModel =
       engineMeta?.last_probe?.active_model || engineMeta?.default_model || null;
 
-    const queuedSlots = Object.values(activePage.slots).filter(
+    const isBlueprint =
+      engineMeta?.adapter === "blueprint" || targetEngine === "blueprint-local";
+    const unlockedSlots = Object.values(activePage.slots).filter(
       (s) => !s.locked && s.approval_state !== "approved"
     );
+    const hasPrompt = (s: Slot) => s.chunks.some((c) => Boolean(c && c.trim()));
+    const emptySlots = isBlueprint ? [] : unlockedSlots.filter((s) => !hasPrompt(s));
+    const queuedSlots = isBlueprint ? unlockedSlots : unlockedSlots.filter(hasPrompt);
     if (queuedSlots.length === 0) {
-      pushToast("info", `All slots on Page ${targetPageNum} are locked.`);
+      pushToast(
+        emptySlots.length > 0 ? "warning" : "info",
+        emptySlots.length > 0
+          ? `No prompt-ready slots on Page ${targetPageNum} (skipped empty: ${emptySlots
+              .map((s) => s.slot_id.toUpperCase())
+              .join(", ")})`
+          : `All slots on Page ${targetPageNum} are locked.`
+      );
       return;
+    }
+    if (emptySlots.length > 0) {
+      pushToast(
+        "info",
+        `Skipping empty-prompt slot(s): ${emptySlots
+          .map((s) => s.slot_id.toUpperCase())
+          .join(", ")}`
+      );
     }
 
     stopBatchRef.current = false;
@@ -845,6 +867,72 @@ export function App() {
         clearSlotRenderProgress(targetPageNum, slot.slot_id);
       }
       setPageBatch(null);
+      setBusyAction(null);
+    }
+  };
+
+  const handleAuditAllSlotsOnPage = async () => {
+    if (!project || !activePage) return;
+    const targetPageNum = activePage.page_number;
+    const auditSlots = Object.values(activePage.slots).filter((s) => {
+      const ren =
+        s.renders.find((r) => r.render_id === s.active_render_id) ??
+        s.renders[s.renders.length - 1] ??
+        null;
+      return Boolean(ren);
+    });
+    if (auditSlots.length === 0) {
+      pushToast("info", `No rendered panels on Page ${targetPageNum} to audit.`);
+      return;
+    }
+    stopBatchRef.current = false;
+    setBusyAction("audit_page");
+    let auditedCount = 0;
+    let passedCount = 0;
+    let failedCount = 0;
+    try {
+      for (const slot of auditSlots) {
+        if (stopBatchRef.current) break;
+        try {
+          const payload: SlotQaRequest = {
+            page_number: targetPageNum,
+            use_vlm: true,
+            engine_id: slot.engine_id ?? project.default_image_engine_id ?? null,
+            auto_reroll: false,
+          };
+          const { status, data } = await api.runSlotQa(project.slug, slot.slot_id, payload);
+          if (isApprovalRequiredResponse(status, data)) {
+            const alert = buildApprovalAlertFrom202(
+              data,
+              payload.engine_id ?? "protected-node"
+            );
+            setApprovalAlert({
+              ...alert,
+              retryQa: { pageNumber: targetPageNum, slotId: slot.slot_id, payload },
+            });
+            pushToast("warning", `Approval needed for ${alert.engine_id}`);
+            void refreshEnginesAndHealth();
+            break;
+          }
+          const qaRep = (data as SlotQaResponse).qa_report;
+          auditedCount += 1;
+          if (qaRep && isQaPassed(qaRep)) {
+            passedCount += 1;
+          } else {
+            failedCount += 1;
+          }
+          setCacheBust(Date.now());
+          await loadProjectBySlug(project.slug);
+        } catch (err) {
+          handleApiError(err, `QA audit failed on ${slot.slot_id.toUpperCase()}`);
+          failedCount += 1;
+        }
+      }
+      pushToast(
+        failedCount > 0 ? "warning" : "success",
+        `Audited ${auditedCount}/${auditSlots.length} panel(s) on Page ${targetPageNum} (${passedCount} passed, ${failedCount} flagged)`
+      );
+    } finally {
       setBusyAction(null);
     }
   };
@@ -1073,6 +1161,7 @@ export function App() {
                 onComposite={() => void handleCompositePage()}
                 onBlueprintPage={() => void handleRenderAllSlotsOnPage("blueprint-local")}
                 onRenderPage={() => void handleRenderAllSlotsOnPage()}
+                onAuditPage={() => void handleAuditAllSlotsOnPage()}
                 onExportPdf={() => void handleExportPdf()}
                 onExportContinuity={() => void handleExportContinuity()}
                 onOpenCoverMeta={() => setCoverModalOpen(true)}

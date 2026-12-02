@@ -126,6 +126,23 @@ def _point_in_polygon(
     return inside
 
 
+_POS_ALIASES: dict[str, str] = {
+    "bottom": "bottom_center",
+    "top": "top_center",
+    "left": "mid_left",
+    "right": "mid_right",
+    "middle": "center",
+    "center_center": "center",
+}
+
+
+def _normalize_pos_token(raw: str | None) -> str:
+    cleaned = str(raw or "auto").strip().lower().replace("-", "_").replace(" ", "_")
+    if not cleaned:
+        return "auto"
+    return _POS_ALIASES.get(cleaned, cleaned)
+
+
 def draw_manga_balloon(
     draw: ImageDraw.ImageDraw,
     text: str,
@@ -135,9 +152,10 @@ def draw_manga_balloon(
     eye_guard_bbox: tuple[float, float, float, float] | None = None,
     extra_eye_guard_bboxes: list[tuple[float, float, float, float]] | None = None,
     accent_color: str = "#E5484D",
+    draw_tail: bool = True,
 ) -> None:
     """
-    Draw a vertical-oval manga speech balloon with a crisp ink border and short
+    Draw a rounded-oval manga speech balloon with a crisp ink border and short
     stepped pointer tail that never crosses into protected eye bands.
     """
     if speaker.lower() in ("narrator", "caption", "system"):
@@ -178,8 +196,8 @@ def draw_manga_balloon(
     by = cy + ry * math.sin(angle)
 
     # Clamp tail protrusion to max 26px outside balloon and avoid all eye guards
-    max_protrusion = 26.0
-    if guard_list:
+    max_protrusion = 26.0 if draw_tail else 0.0
+    if draw_tail and guard_list:
         for cand_len in (26.0, 18.0, 12.0, 6.0, 0.0):
             cand_tip = (bx + (dx / dist) * cand_len, by + (dy / dist) * cand_len)
             cand_mid = (bx + (dx / dist) * (cand_len * 0.5), by + (dy / dist) * (cand_len * 0.5))
@@ -196,8 +214,8 @@ def draw_manga_balloon(
     tip_x = bx + (dx / dist) * max_protrusion
     tip_y = by + (dy / dist) * max_protrusion
 
-    # 1. Draw vertical capsule / oval body
-    radius = int(min(bw, bh) * 0.45)
+    # 1. Draw rounded oval body (softer 0.34 radius prevents top/bottom edge clipping)
+    radius = int(min(bw, bh) * 0.34)
     draw.rounded_rectangle(
         [x0, y0, x1, y1],
         radius=radius,
@@ -207,7 +225,7 @@ def draw_manga_balloon(
     )
 
     # 2. Draw white tail triangle overlapping border if protrusion >= 4px
-    if max_protrusion >= 4.0:
+    if draw_tail and max_protrusion >= 4.0:
         px = -dy / dist
         py = dx / dist
         half_base = 10.0
@@ -226,29 +244,50 @@ def draw_manga_balloon(
         draw.line([edge_p1, tip], fill=INK_BORDER_COLOR, width=3)
         draw.line([edge_p2, tip], fill=INK_BORDER_COLOR, width=3)
 
-    # Render centered vertical-stack dialogue text strictly inside [x0, y0, x1, y1]
-    font_size = 15
+    # Render centered dialogue text strictly inside [x0, y0, x1, y1] with oval margin
+    font = get_comic_font(15, bold=True)
     line_h = 19
-    font = get_comic_font(font_size, bold=True)
-    max_text_w = max(48, int(bw - 28))
+    max_text_w = max(48, int(bw - 36))
     lines = wrap_vertical_manga_text(text, font, max_text_w)
-    if len(lines) * line_h > (bh - 14) and bw > 96:
-        font_size = 13
-        line_h = 16
-        font = get_comic_font(font_size, bold=True)
-        lines = wrap_vertical_manga_text(text, font, max(48, int(bw - 22)))
+    for cand_size, cand_lh in ((15, 19), (13, 16), (11, 14)):
+        cand_font = get_comic_font(cand_size, bold=True)
+        cand_w = max(44, int(bw - (36 if cand_size >= 15 else 30)))
+        cand_lines = wrap_vertical_manga_text(text, cand_font, cand_w)
+        font = cand_font
+        line_h = cand_lh
+        lines = cand_lines
+        if len(lines) * line_h <= (bh - 18) and all(
+            measure_text_width(font, ln) <= cand_w + 2 for ln in lines
+        ):
+            break
 
-    max_lines = max(1, int((bh - 12) // line_h))
+    max_lines = max(1, int((bh - 14) // line_h))
     if len(lines) > max_lines:
         lines = lines[:max_lines]
 
     total_h = len(lines) * line_h
-    start_y = max(y0 + 6.0, y0 + ((y1 - y0) - total_h) / 2.0)
+    start_y = max(y0 + 7.0, y0 + ((y1 - y0) - total_h) / 2.0)
 
     for idx, line in enumerate(lines):
         lw = measure_text_width(font, line)
-        lx = max(x0 + 6.0, x0 + (bw - lw) / 2.0)
+        lx = max(x0 + 10.0, min(x1 - lw - 10.0, x0 + (bw - lw) / 2.0))
         draw.text((lx, start_y + idx * line_h), line, font=font, fill=INK_BORDER_COLOR)
+
+
+def _fit_sfx_font_and_size(
+    clean_text: str, max_width: float | None = None
+) -> tuple[ImageFont.ImageFont | ImageFont.FreeTypeFont, int, float]:
+    chosen_size = 42
+    chosen_font = get_sfx_font(chosen_size)
+    chosen_w = measure_text_width(chosen_font, clean_text)
+    if max_width is not None and max_width > 40.0 and chosen_w > max_width:
+        for cand_size in (34, 28, 22, 18):
+            cand_font = get_sfx_font(cand_size)
+            cand_w = measure_text_width(cand_font, clean_text)
+            chosen_size, chosen_font, chosen_w = cand_size, cand_font, cand_w
+            if cand_w <= max_width:
+                break
+    return chosen_font, chosen_size, chosen_w
 
 
 def draw_sfx(
@@ -258,17 +297,16 @@ def draw_sfx(
     color: str = "#fd79a8",
     border_color: str = INK_BORDER_COLOR,
     outline_color: str | None = None,
-) -> None:
+    max_width: float | None = None,
+) -> tuple[float, float, float, float] | None:
     """Draw bold dynamic comic SFX using LuckiestGuy/Bangers typography with ink stroke."""
     cx, cy = center
-    font = get_sfx_font(42)
     clean_text = sanitize_comic_text(text).strip("*").strip().upper()
     if not clean_text:
-        return
+        return None
 
+    font, h, w = _fit_sfx_font_and_size(clean_text, max_width=max_width)
     effective_border = outline_color or border_color or INK_BORDER_COLOR
-    w = measure_text_width(font, clean_text)
-    h = 42
 
     tx = cx - w / 2.0
     ty = cy - h / 2.0
@@ -293,6 +331,7 @@ def draw_sfx(
 
     # Core vibrant fill
     draw.text((tx, ty), clean_text, font=font, fill=color or "#fd79a8")
+    return (tx - 4.0, ty - 4.0, tx + w + 6.0, ty + h + 6.0)
 
 
 def _score_corner_collision(
@@ -973,8 +1012,8 @@ def resolve_balloon_placement(
             c_lines = wrap_vertical_manga_text(text, c_font, max(60, int(cand_w - 28)))
             return float(max(46, len(c_lines) * 18 + 20))
         b_font = get_comic_font(15, bold=True)
-        b_lines = wrap_vertical_manga_text(text, b_font, max(56, int(cand_w - 30)))
-        return float(max(88, len(b_lines) * 19 + 30))
+        b_lines = wrap_vertical_manga_text(text, b_font, max(48, int(cand_w - 36)))
+        return float(max(88, len(b_lines) * 19 + 36))
 
     candidates: dict[str, tuple[float, float, float, float]] = {
         "bottom_left": (pad, ph - bh - pad, pad + bw, ph - pad),
@@ -1028,7 +1067,7 @@ def resolve_balloon_placement(
         if pw - (ox1 + 12.0) >= bw + pad:
             candidates[f"right_of_inset_{occ_idx}"] = (ox1 + 12.0, ph - bh - pad, ox1 + 12.0 + bw, ph - pad)
 
-    req_norm = (requested_pos or "auto").strip().lower()
+    req_norm = _normalize_pos_token(requested_pos)
 
     def _candidate_cost(name: str, box: tuple[float, float, float, float]) -> float:
         b_area = _rect_area(box)
@@ -1172,7 +1211,15 @@ def render_panel_lettering(
 
         used_corners: set[str] = set()
         placed_local_boxes: list[tuple[float, float, float, float]] = []
+        placed_canvas_boxes: list[tuple[float, float, float, float]] = list(
+            occluding_canvas_boxes or []
+        )
         resolved_balloons: list[dict[str, Any]] = []
+        resolved_sfx: list[dict[str, Any]] = []
+        is_env_panel = (
+            pdata.get("panel_type") == "environment"
+            or face_info.get("method") == "environment_no_humans"
+        )
         is_closeup = (
             pdata.get("shot_scale") in ("close_up", "extreme_close_up")
             or slot.get("is_inset", False)
@@ -1195,13 +1242,13 @@ def render_panel_lettering(
                 lines = wrap_vertical_manga_text(text, cap_font, max(60, int(bw) - 28))
                 bh = _positive_dim_or(bubble.get("height"), max(46, len(lines) * 18 + 20))
             else:
-                bw = _positive_dim_or(bubble.get("width"), min(198, max(144, int(pw * 0.34))))
-                est_lines = wrap_vertical_manga_text(text, font, max(60, int(bw) - 28))
-                est_bh = _positive_dim_or(bubble.get("height"), max(108, len(est_lines) * 19 + 34))
-                if bw > est_bh * 1.05 and len(est_lines) >= 2:
-                    bw = max(136, int(bw * 0.80))
-                lines = wrap_vertical_manga_text(text, font, max(56, int(bw) - 30))
-                bh = _positive_dim_or(bubble.get("height"), max(108, len(lines) * 19 + 36))
+                bw = _positive_dim_or(bubble.get("width"), min(210, max(152, int(pw * 0.36))))
+                est_lines = wrap_vertical_manga_text(text, font, max(48, int(bw) - 36))
+                est_bh = _positive_dim_or(bubble.get("height"), max(104, len(est_lines) * 19 + 38))
+                if bw > est_bh * 1.15 and len(est_lines) >= 2:
+                    bw = max(144, int(bw * 0.84))
+                lines = wrap_vertical_manga_text(text, font, max(48, int(bw) - 36))
+                bh = _positive_dim_or(bubble.get("height"), max(104, len(lines) * 19 + 40))
 
             coords = bubble.get("coords")
             if coords is not None and bubble.get("lock_coords", True) and len(coords) >= 2:
@@ -1256,6 +1303,7 @@ def render_panel_lettering(
                 x0 + local_box[2],
                 y0 + local_box[3],
             )
+            placed_canvas_boxes.append(canvas_box)
             if page_placed_canvas_boxes is not None:
                 page_placed_canvas_boxes.append(canvas_box)
 
@@ -1274,6 +1322,7 @@ def render_panel_lettering(
             tx = x0 + float(tail_rel[0]) * pw
             ty = y0 + float(tail_rel[1]) * ph
 
+            draw_tail = not is_env_panel or explicit_tail is not None
             draw_manga_balloon(
                 draw,
                 text,
@@ -1282,12 +1331,14 @@ def render_panel_lettering(
                 (tx, ty),
                 eye_guard_bbox=eye_guard_canvas,
                 extra_eye_guard_bboxes=all_eye_guards_canvas[1:],
+                draw_tail=draw_tail,
             )
             resolved_balloons.append(
                 {
                     "speaker": speaker,
                     "requested_position": pos,
                     "resolved_position": resolved_pos,
+                    "draw_tail": draw_tail,
                     "local_bbox": [round(v, 1) for v in local_box],
                     "canvas_bbox": [round(v, 1) for v in canvas_box],
                 }
@@ -1295,47 +1346,89 @@ def render_panel_lettering(
 
         sfx_items = _coerce_sfx_list(pdata.get("sfx"), pdata, used_corners)
         pos_map = {
-            "top_left": (x0 + pw * 0.24, y0 + ph * 0.18),
-            "top_center": (x0 + pw * 0.50, y0 + ph * 0.18),
-            "top_right": (x0 + pw * 0.76, y0 + ph * 0.18),
-            "center": (x0 + pw * 0.50, y0 + ph * 0.50),
-            "middle": (x0 + pw * 0.50, y0 + ph * 0.50),
-            "bottom_left": (x0 + pw * 0.25, y0 + ph * 0.84),
-            "bottom_center": (x0 + pw * 0.50, y0 + ph * 0.85),
-            "bottom_right": (x0 + pw * 0.74, y0 + ph * 0.84),
+            "top_left": (x0 + pw * 0.24, y0 + ph * 0.16),
+            "top_center": (x0 + pw * 0.50, y0 + ph * 0.16),
+            "top_right": (x0 + pw * 0.76, y0 + ph * 0.16),
+            "mid_left": (x0 + pw * 0.24, y0 + ph * 0.48),
+            "center": (x0 + pw * 0.50, y0 + ph * 0.48),
+            "mid_right": (x0 + pw * 0.76, y0 + ph * 0.48),
+            "bottom_left": (x0 + pw * 0.24, y0 + ph * 0.84),
+            "bottom_center": (x0 + pw * 0.50, y0 + ph * 0.84),
+            "bottom_right": (x0 + pw * 0.76, y0 + ph * 0.84),
         }
+        sfx_max_w = max(80.0, pw - 24.0)
+
+        def _sfx_box_for_center(cx_val: float, cy_val: float, sw_px: float, sh_px: float) -> tuple[float, float, float, float]:
+            half_w = sw_px * 0.5 + 4.0
+            half_h = sh_px * 0.5 + 4.0
+            clamped_cx = max(x0 + 10.0 + half_w, min(x1 - 10.0 - half_w, cx_val))
+            clamped_cy = max(y0 + 10.0 + half_h, min(y1 - 10.0 - half_h, cy_val))
+            return (clamped_cx - half_w, clamped_cy - half_h, clamped_cx + half_w, clamped_cy + half_h)
+
         for sfx_item in sfx_items:
             sfx_text = str(sfx_item.get("text") or "").strip()
             if not sfx_text:
                 continue
+            clean_sfx = sanitize_comic_text(sfx_text).strip("*").strip().upper()
+            if not clean_sfx:
+                continue
+            _, sfx_h, sfx_w = _fit_sfx_font_and_size(clean_sfx, max_width=sfx_max_w)
+
             sfx_coords = sfx_item.get("coords")
+            s_pos = _normalize_pos_token(sfx_item.get("position"))
             if sfx_coords is not None and len(sfx_coords) >= 2:
-                sc = (x0 + float(sfx_coords[0]) * pw, y0 + float(sfx_coords[1]) * ph)
+                raw_cx = x0 + float(sfx_coords[0]) * pw
+                raw_cy = y0 + float(sfx_coords[1]) * ph
+                chosen_box = _sfx_box_for_center(raw_cx, raw_cy, sfx_w, float(sfx_h))
+                chosen_pos = "coords"
             else:
-                s_pos = str(sfx_item.get("position", "auto") or "auto").strip().lower()
-                if s_pos in ("", "auto"):
-                    sfx_order = ["bottom_right", "bottom_left", "bottom_center", "top_right", "top_left"]
-                    chosen_sfx = "bottom_right"
-                    for cand_sfx in sfx_order:
-                        pt = pos_map[cand_sfx]
-                        if cand_sfx in used_corners:
-                            continue
-                        if any(_point_in_rect(pt, eg, pad=28.0) for eg in all_eye_guards_canvas):
-                            continue
-                        if occluding_canvas_boxes and any(
-                            _point_in_rect(pt, ob, pad=24.0) for ob in occluding_canvas_boxes
-                        ):
-                            continue
-                        chosen_sfx = cand_sfx
-                        break
-                    sc = pos_map[chosen_sfx]
-                else:
-                    sc = pos_map.get(s_pos, (x0 + pw * 0.72, y0 + ph * 0.82))
-                    if any(_point_in_rect(sc, eg, pad=20.0) for eg in all_eye_guards_canvas) or (
-                        occluding_canvas_boxes
-                        and any(_point_in_rect(sc, ob, pad=18.0) for ob in occluding_canvas_boxes)
-                    ):
-                        sc = pos_map["bottom_center"]
+                def _sfx_cost(
+                    cname: str,
+                    cbox: tuple[float, float, float, float],
+                    target_pos: str = s_pos,
+                ) -> float:
+                    c_area = _rect_area(cbox)
+                    score = 0.0
+                    has_hit = False
+                    for pbox in placed_canvas_boxes:
+                        inter = _rect_intersection_area(cbox, pbox)
+                        if inter > 0.0:
+                            has_hit = True
+                            score += 12000.0 * (inter / max(1.0, min(c_area, _rect_area(pbox)))) + 600.0
+                    for eg in all_eye_guards_canvas:
+                        inter = _rect_intersection_area(cbox, eg)
+                        if inter > 0.0:
+                            has_hit = True
+                            score += 9000.0 * (inter / max(1.0, min(c_area, _rect_area(eg)))) + 450.0
+                    if slot_poly_local and len(slot_poly_local) >= 3:
+                        pts = [
+                            (cbox[0] - x0 + 6.0, cbox[1] - y0 + 6.0),
+                            (cbox[2] - x0 - 6.0, cbox[1] - y0 + 6.0),
+                            (cbox[0] - x0 + 6.0, cbox[3] - y0 - 6.0),
+                            (cbox[2] - x0 - 6.0, cbox[3] - y0 - 6.0),
+                        ]
+                        out_cnt = sum(1 for pt in pts if not _point_in_polygon(pt, slot_poly_local))
+                        if out_cnt > 0:
+                            score += out_cnt * 120.0
+                    if target_pos not in ("", "auto"):
+                        if cname == target_pos and not has_hit:
+                            score -= 4.0
+                        elif cname != target_pos:
+                            score += 0.5
+                    elif cname in ("top_right", "top_left", "bottom_right", "bottom_left"):
+                        score -= 0.2
+                    return score
+
+                cand_items = [
+                    (cname, _sfx_box_for_center(pt[0], pt[1], sfx_w, float(sfx_h)))
+                    for cname, pt in pos_map.items()
+                ]
+                chosen_pos, chosen_box = min(cand_items, key=lambda kv: _sfx_cost(kv[0], kv[1]))
+
+            sc = ((chosen_box[0] + chosen_box[2]) * 0.5, (chosen_box[1] + chosen_box[3]) * 0.5)
+            placed_canvas_boxes.append(chosen_box)
+            if page_placed_canvas_boxes is not None:
+                page_placed_canvas_boxes.append(chosen_box)
             draw_sfx(
                 draw,
                 sfx_text,
@@ -1346,6 +1439,15 @@ def render_panel_lettering(
                     or sfx_item.get("border_color")
                     or INK_BORDER_COLOR
                 ),
+                max_width=sfx_max_w,
+            )
+            resolved_sfx.append(
+                {
+                    "text": clean_sfx,
+                    "requested_position": s_pos,
+                    "resolved_position": chosen_pos,
+                    "canvas_bbox": [round(v, 1) for v in chosen_box],
+                }
             )
 
         summary = {
@@ -1357,6 +1459,7 @@ def render_panel_lettering(
             "detected_all_eye_band_bboxes": face_info.get("all_eye_band_bboxes", []),
             "face_detection_method": face_info["method"],
             "resolved_balloons": resolved_balloons,
+            "resolved_sfx": resolved_sfx,
         }
         if isinstance(panel_data, dict):
             panel_data.update(summary)

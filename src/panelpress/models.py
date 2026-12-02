@@ -939,6 +939,7 @@ class RenderRequest(BaseModel):
     priority: Literal["interactive", "background"] = "interactive"
     run_qa: bool = False
     force_raw_knobs: bool = False
+    require_prompt: bool = False
 
 
 class InpaintRequest(BaseModel):

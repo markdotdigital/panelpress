@@ -31,6 +31,8 @@ function formatBusyLabel(busyAction: string | null): string | null {
       return "Generating Blueprint page layout…";
     case "render_page":
       return "Rendering page panels…";
+    case "audit_page":
+      return "Running VLM QA audit across page…";
     default:
       return null;
   }

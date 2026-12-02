@@ -108,6 +108,13 @@ export function isQaPassed(qa: VlmQaReport | null | undefined): boolean {
   return Boolean(qa && (qa.passed ?? qa.pass ?? false));
 }
 
+export function isVlmAudited(qa: VlmQaReport | null | undefined): boolean {
+  if (!qa) return false;
+  if (qa.vlm_mode === "deterministic_local") return false;
+  if (qa.vlm_mode === "vision_critic") return true;
+  return Boolean(qa.vlm_model && qa.vlm_model.trim().length > 0);
+}
+
 export interface DossierField {
   label: string;
   value: string;

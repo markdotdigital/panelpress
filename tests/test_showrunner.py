@@ -2273,6 +2273,81 @@ def test_cast_lora_guard_drops_hallucinated_or_uninstalled_loras(tmp_path: Path)
     assert cast["mom"]["lora_strength"] == 0.65
 
 
+def test_showrunner_stage_direction_caption_cast_autobind_and_empty_warning(tmp_path: Path) -> None:
+    """Track 3b: convert parenthetical balloons to captions, auto-bind cast IDs, and warn on empty slots."""
+    client = _make_client(tmp_path)
+    writer = _setup_writer_and_project(client, "hygiene-test", [])
+
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "tc_cast",
+                    "type": "function",
+                    "function": {
+                        "name": "manage_character_profile",
+                        "arguments": json.dumps(
+                            {
+                                "action": "upsert",
+                                "profile_id": "wolf",
+                                "name": "Wolf",
+                                "default_wardrobe": "nightcap",
+                            }
+                        ),
+                    },
+                },
+                {
+                    "id": "tc_write",
+                    "type": "function",
+                    "function": {
+                        "name": "write_page_panels",
+                        "arguments": json.dumps(
+                            {
+                                "page_number": 1,
+                                "panels": {
+                                    "s1": {
+                                        "panel_type": "character",
+                                        "chunks": [
+                                            "Wolf hiding behind door",
+                                            "lacy nightcap",
+                                            "peering out",
+                                            "wooden cottage interior",
+                                        ],
+                                        "balloons": [
+                                            {
+                                                "speaker": "Wolf",
+                                                "text": "(muffled, from inside)",
+                                                "position": "top-left",
+                                            },
+                                            {
+                                                "speaker": "Wolf",
+                                                "text": "Pull the bobbin and the latch will go up.",
+                                                "position": "top-right",
+                                            },
+                                        ],
+                                    }
+                                },
+                            }
+                        ),
+                    },
+                },
+            ]
+        },
+        {"content": "Done."},
+    ]
+    res = client.post(
+        "/api/projects/hygiene-test/showrunner/turn",
+        json={"prompt": "Write panel 1", "autonomy_level": 5},
+    )
+    assert res.status_code == 200, res.text
+    slot_s1 = res.json()["project"]["pages"][0]["slots"]["s1"]
+    assert slot_s1["character_profile_ids"] == ["wolf"]
+    assert [b["text"] for b in slot_s1["balloons"]] == ["Pull the bobbin and the latch will go up."]
+    assert any("muffled, from inside" in c["text"] for c in slot_s1["captions"])
+    write_trace = [t for t in res.json()["tool_trace"] if t["name"] == "write_page_panels"][0]
+    assert "WARNING: empty prompt chunks remain" in write_trace["summary"]
+
+
 
 
 

@@ -4,6 +4,7 @@ import {
   Grid,
   Layers,
   Play,
+  ShieldCheck,
   Sparkles,
 } from "lucide-react";
 
@@ -17,6 +18,7 @@ interface CanvasToolbarProps {
   onComposite: () => void;
   onBlueprintPage: () => void;
   onRenderPage: () => void;
+  onAuditPage?: () => void;
   onExportPdf: () => void;
   onExportContinuity: () => void;
   onOpenCoverMeta: () => void;
@@ -32,6 +34,7 @@ export function CanvasToolbar({
   onComposite,
   onBlueprintPage,
   onRenderPage,
+  onAuditPage,
   onExportPdf,
   onExportContinuity,
   onOpenCoverMeta,
@@ -70,6 +73,20 @@ export function CanvasToolbar({
         <Play className="w-3.5 h-3.5 text-[#E5484D]" />
         <span>{busyAction === "render_page" ? "Rendering..." : "Render Page"}</span>
       </button>
+
+      {onAuditPage && (
+        <button
+          type="button"
+          data-testid="toolbar-audit-page-btn"
+          disabled={Boolean(busyAction)}
+          onClick={onAuditPage}
+          title="Run VLM Vision Critic QA audit across all rendered slots on this page"
+          className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-emerald-500/35 text-[11px] font-medium text-emerald-300 flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+        >
+          <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+          <span>{busyAction === "audit_page" ? "Auditing..." : "Audit Page"}</span>
+        </button>
+      )}
 
       <button
         type="button"
