@@ -1217,3 +1217,63 @@ def test_lettering_structural_sfx_collision_tail_and_position_normalization() ->
     bal_bbox = tuple(summary["resolved_balloons"][0]["canvas_bbox"])
     sfx_bbox = tuple(summary["resolved_sfx"][0]["canvas_bbox"])
     assert _rect_intersection_area(bal_bbox, sfx_bbox) == 0
+
+
+def test_lettering_sfx_normalization_caption_clearance_and_small_panel_non_overlap() -> None:
+    """Fix 2: normalize SFX parentheticals, keep >=10px clearance from bottom captions, and prevent small-slot overlap."""
+    import math
+
+    from panelpress.compositor.lettering import normalize_sfx_text, render_panel_lettering
+    from panelpress.models import Slot
+
+    assert normalize_sfx_text("whoosh (wind)") == "WHOOSH"
+    assert normalize_sfx_text("crackle (fire)") == "CRACKLE"
+    assert normalize_sfx_text("*hiss (steam)*") == "HISS"
+
+    # Case 1: 600x500 panel with bottom caption + bottom-right SFX keeps >= 10px clearance
+    panel_lg = Image.new("RGB", (600, 500), (225, 225, 230))
+    slot_lg = Slot(
+        slot_id="s3",
+        panel_id="p4_s3",
+        panel_type="environment",
+        captions=[Caption(text="Just outside the cottage as dusk falls.", position="bottom-center")],
+        sfx=[SfxItem(text="whoosh (wind)", position="bottom-right")],
+    )
+    sum_lg = render_panel_lettering(
+        panel_lg,
+        {"bbox": [0, 0, 600, 500], "polygon": [[0, 0], [600, 0], [600, 500], [0, 500]]},
+        slot_lg,
+    )
+    assert sum_lg["resolved_sfx"][0]["text"] == "WHOOSH"
+    cap_box = tuple(sum_lg["resolved_balloons"][0]["canvas_bbox"])
+    sfx_box = tuple(sum_lg["resolved_sfx"][0]["canvas_bbox"])
+    assert _rect_intersection_area(cap_box, sfx_box) == 0.0
+    dx = max(0.0, max(cap_box[0] - sfx_box[2], sfx_box[0] - cap_box[2]))
+    dy = max(0.0, max(cap_box[1] - sfx_box[3], sfx_box[1] - cap_box[3]))
+    assert math.hypot(dx, dy) >= 10.0
+
+    # Case 2: Small 468x388 panel with both a bottom caption and a bottom-left speech balloon has zero overlap
+    panel_sm = Image.new("RGB", (468, 388), (225, 225, 230))
+    slot_sm = Slot(
+        slot_id="s2",
+        panel_id="p1_s2",
+        panel_type="character",
+        captions=[Caption(text="Three steaming bowls on the oak table.", position="bottom-center")],
+        balloons=[
+            Balloon(
+                speaker="Goldilocks",
+                text="Ooh, something smells delicious inside!",
+                position="bottom-left",
+            )
+        ],
+    )
+    sum_sm = render_panel_lettering(
+        panel_sm,
+        {"bbox": [0, 0, 468, 388], "polygon": [[0, 0], [468, 0], [468, 388], [0, 388]]},
+        slot_sm,
+    )
+    assert len(sum_sm["resolved_balloons"]) == 2
+    box_a = tuple(sum_sm["resolved_balloons"][0]["canvas_bbox"])
+    box_b = tuple(sum_sm["resolved_balloons"][1]["canvas_bbox"])
+    assert _rect_intersection_area(box_a, box_b) == 0.0
+

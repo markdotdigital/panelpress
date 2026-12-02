@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
@@ -15,6 +16,8 @@ from panelpress.compositor.fonts import (
 )
 from panelpress.models import Balloon, Caption, SfxItem, Slot
 from panelpress.templates_meta import INK_BORDER_COLOR
+
+_SFX_PAREN_QUALIFIER_RE = re.compile(r"\s*\([^)]{1,40}\)")
 
 
 def sanitize_comic_text(text: str) -> str:
@@ -29,6 +32,13 @@ def sanitize_comic_text(text: str) -> str:
         .replace("”", '"')
         .replace("’", "'")
     )
+
+
+def normalize_sfx_text(text: str) -> str:
+    """Strip parenthetical descriptors like '(wind)' and stars, returning clean uppercase SFX."""
+    cleaned = _SFX_PAREN_QUALIFIER_RE.sub("", sanitize_comic_text(text))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip("*").strip().upper()
+    return cleaned
 
 
 def wrap_vertical_manga_text(
@@ -301,7 +311,7 @@ def draw_sfx(
 ) -> tuple[float, float, float, float] | None:
     """Draw bold dynamic comic SFX using LuckiestGuy/Bangers typography with ink stroke."""
     cx, cy = center
-    clean_text = sanitize_comic_text(text).strip("*").strip().upper()
+    clean_text = normalize_sfx_text(text)
     if not clean_text:
         return None
 
@@ -1067,6 +1077,17 @@ def resolve_balloon_placement(
         if pw - (ox1 + 12.0) >= bw + pad:
             candidates[f"right_of_inset_{occ_idx}"] = (ox1 + 12.0, ph - bh - pad, ox1 + 12.0 + bw, ph - pad)
 
+    for p_idx, prev in enumerate(placed_boxes[:4]):
+        py0 = prev[1]
+        if py0 - bh - 10.0 >= pad:
+            candidates[f"above_placed_left_{p_idx}"] = (pad, py0 - bh - 10.0, pad + bw, py0 - 10.0)
+            candidates[f"above_placed_right_{p_idx}"] = (
+                pw - bw - pad,
+                py0 - bh - 10.0,
+                pw - pad,
+                py0 - 10.0,
+            )
+
     req_norm = _normalize_pos_token(requested_pos)
 
     def _candidate_cost(name: str, box: tuple[float, float, float, float]) -> float:
@@ -1089,10 +1110,19 @@ def resolve_balloon_placement(
                 max_occ_ov = max(max_occ_ov, o_ov)
                 cost += 8500.0 * o_ov + 380.0
 
+        max_placed_ov = 0.0
         for prev in placed_boxes:
-            p_inter = _rect_intersection_area(box, prev)
-            if p_inter > 0.0:
-                cost += 5000.0 * (p_inter / max(1.0, min(b_area, _rect_area(prev)))) + 150.0
+            padded_prev = (prev[0] - 8.0, prev[1] - 8.0, prev[2] + 8.0, prev[3] + 8.0)
+            raw_inter = _rect_intersection_area(box, prev)
+            pad_inter = _rect_intersection_area(box, padded_prev)
+            if raw_inter > 0.0:
+                p_ov = raw_inter / max(1.0, min(b_area, _rect_area(prev)))
+                max_placed_ov = max(max_placed_ov, p_ov)
+                cost += 5000.0 * p_ov + 220.0
+            elif pad_inter > 0.0:
+                g_ov = pad_inter / max(1.0, min(b_area, _rect_area(padded_prev)))
+                max_placed_ov = max(max_placed_ov, g_ov)
+                cost += 1200.0 * g_ov + 80.0
 
         max_face_ov = 0.0
         for fp in faces_px:
@@ -1126,12 +1156,25 @@ def resolve_balloon_placement(
         cost += _score_corner_collision(slot_rgb, (int(box[0]), int(box[1]), int(box[2]), int(box[3])))
 
         if req_norm not in ("", "auto"):
-            if name == req_norm and max_eye_ov == 0.0 and max_occ_ov == 0.0 and max_face_ov < 0.08:
+            if (
+                name == req_norm
+                and max_eye_ov == 0.0
+                and max_occ_ov == 0.0
+                and max_placed_ov == 0.0
+                and max_face_ov < 0.08
+            ):
                 cost -= 2.5
             elif name != req_norm:
                 cost += 0.35
         else:
-            if is_caption and name == "top_left" and max_eye_ov == 0.0 and max_occ_ov == 0.0 and max_face_ov < 0.08:
+            if (
+                is_caption
+                and name == "top_left"
+                and max_eye_ov == 0.0
+                and max_occ_ov == 0.0
+                and max_placed_ov == 0.0
+                and max_face_ov < 0.08
+            ):
                 cost -= 1.2
             elif not is_caption and name in ("bottom_left", "bottom_right"):
                 cost -= 0.15
@@ -1225,6 +1268,7 @@ def render_panel_lettering(
             or slot.get("is_inset", False)
         )
         speech_idx = 0
+        bottom_caption_present = False
         default_speaker = str(pdata.get("speaker", "Character"))
 
         for raw_bubble in pdata.get("dialogue", []):
@@ -1297,6 +1341,9 @@ def render_panel_lettering(
                 used_corners.add(resolved_pos)
                 placed_local_boxes.append(local_box)
 
+            if is_caption and (resolved_pos.startswith("bottom") or local_box[3] >= ph * 0.65):
+                bottom_caption_present = True
+
             canvas_box = (
                 x0 + local_box[0],
                 y0 + local_box[1],
@@ -1356,20 +1403,24 @@ def render_panel_lettering(
             "bottom_center": (x0 + pw * 0.50, y0 + ph * 0.84),
             "bottom_right": (x0 + pw * 0.76, y0 + ph * 0.84),
         }
-        sfx_max_w = max(80.0, pw - 24.0)
+        sfx_max_w = max(80.0, pw - 48.0)
 
         def _sfx_box_for_center(cx_val: float, cy_val: float, sw_px: float, sh_px: float) -> tuple[float, float, float, float]:
-            half_w = sw_px * 0.5 + 4.0
-            half_h = sh_px * 0.5 + 4.0
-            clamped_cx = max(x0 + 10.0 + half_w, min(x1 - 10.0 - half_w, cx_val))
-            clamped_cy = max(y0 + 10.0 + half_h, min(y1 - 10.0 - half_h, cy_val))
+            half_w = sw_px * 0.5 + 14.0
+            half_h = sh_px * 0.5 + 14.0
+            min_cx = x0 + 10.0 + half_w
+            max_cx = x1 - 10.0 - half_w
+            clamped_cx = (x0 + x1) * 0.5 if min_cx > max_cx else max(min_cx, min(max_cx, cx_val))
+            min_cy = y0 + 10.0 + half_h
+            max_cy = y1 - 10.0 - half_h
+            clamped_cy = (y0 + y1) * 0.5 if min_cy > max_cy else max(min_cy, min(max_cy, cy_val))
             return (clamped_cx - half_w, clamped_cy - half_h, clamped_cx + half_w, clamped_cy + half_h)
 
         for sfx_item in sfx_items:
             sfx_text = str(sfx_item.get("text") or "").strip()
             if not sfx_text:
                 continue
-            clean_sfx = sanitize_comic_text(sfx_text).strip("*").strip().upper()
+            clean_sfx = normalize_sfx_text(sfx_text)
             if not clean_sfx:
                 continue
             _, sfx_h, sfx_w = _fit_sfx_font_and_size(clean_sfx, max_width=sfx_max_w)
@@ -1391,10 +1442,16 @@ def render_panel_lettering(
                     score = 0.0
                     has_hit = False
                     for pbox in placed_canvas_boxes:
-                        inter = _rect_intersection_area(cbox, pbox)
+                        padded_pbox = (
+                            pbox[0] - 12.0,
+                            pbox[1] - 12.0,
+                            pbox[2] + 12.0,
+                            pbox[3] + 12.0,
+                        )
+                        inter = _rect_intersection_area(cbox, padded_pbox)
                         if inter > 0.0:
                             has_hit = True
-                            score += 12000.0 * (inter / max(1.0, min(c_area, _rect_area(pbox)))) + 600.0
+                            score += 12000.0 * (inter / max(1.0, min(c_area, _rect_area(padded_pbox)))) + 600.0
                     for eg in all_eye_guards_canvas:
                         inter = _rect_intersection_area(cbox, eg)
                         if inter > 0.0:
@@ -1410,6 +1467,8 @@ def render_panel_lettering(
                         out_cnt = sum(1 for pt in pts if not _point_in_polygon(pt, slot_poly_local))
                         if out_cnt > 0:
                             score += out_cnt * 120.0
+                    if bottom_caption_present and cname in ("bottom_left", "bottom_center", "bottom_right"):
+                        score += 25.0
                     if target_pos not in ("", "auto"):
                         if cname == target_pos and not has_hit:
                             score -= 4.0
@@ -1431,7 +1490,7 @@ def render_panel_lettering(
                 page_placed_canvas_boxes.append(chosen_box)
             draw_sfx(
                 draw,
-                sfx_text,
+                clean_sfx,
                 sc,
                 color=str(sfx_item.get("color") or "#fd79a8"),
                 border_color=str(

@@ -692,6 +692,83 @@ def test_headroom_cache_fail_closed_eviction_and_flip_under_3s(monkeypatch, tmp_
     assert cached_after["reachable"] is False
 
 
+def test_probe_node_headroom_single_transient_timeout_retry_and_fail_closed(monkeypatch):
+    """Fix 3: Recover from a single transient timeout while failing closed & evicting cache < 3s on persistent timeout."""
+    import urllib.error
+
+    url = "http://workstation.local:7862/status"
+
+    class _FakeResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps(
+                {
+                    "ok": True,
+                    "power_source": "ac",
+                    "lid_closed": False,
+                    "memory_available_gb": 48.0,
+                    "lmstudio_loaded_models": [],
+                }
+            ).encode()
+
+    # Case A1: Direct TimeoutError recovers on attempt 2
+    attempts = [0]
+
+    def fake_urlopen_timeout_once(req, timeout=1.1):
+        attempts[0] += 1
+        if attempts[0] == 1:
+            raise TimeoutError("timed out")
+        return _FakeResp()
+
+    monkeypatch.setattr("panelpress.approval_gate.urllib.request.urlopen", fake_urlopen_timeout_once)
+    res_ok = probe_node_headroom(url, force_refresh=True)
+    assert res_ok["reachable"] is True
+    assert attempts[0] == 2
+
+    # Case A2: URLError wrapping socket.timeout recovers on attempt 2
+    clear_headroom_cache()
+    attempts_url = [0]
+
+    def fake_urlopen_urlerror_once(req, timeout=1.1):
+        attempts_url[0] += 1
+        if attempts_url[0] == 1:
+            raise urllib.error.URLError(TimeoutError("timed out"))
+        return _FakeResp()
+
+    monkeypatch.setattr("panelpress.approval_gate.urllib.request.urlopen", fake_urlopen_urlerror_once)
+    res_ok2 = probe_node_headroom(url, force_refresh=True)
+    assert res_ok2["reachable"] is True
+    assert attempts_url[0] == 2
+
+    # Case B: Persistent timeouts fail closed, evict warm cache, and stay < 3s
+    attempts_fail = [0]
+
+    def fake_urlopen_always_timeout(req, timeout=1.1):
+        attempts_fail[0] += 1
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr("panelpress.approval_gate.urllib.request.urlopen", fake_urlopen_always_timeout)
+    t0 = time.monotonic()
+    res_fail = probe_node_headroom(url, force_refresh=True)
+    elapsed = time.monotonic() - t0
+    assert res_fail["reachable"] is False
+    assert attempts_fail[0] == 2
+    assert elapsed < 3.0
+
+    # Warm cache was evicted: force_refresh=False must NOT serve stale reachable=True
+    res_after = probe_node_headroom(url, force_refresh=False)
+    assert res_after["reachable"] is False
+    assert attempts_fail[0] == 4
+
+
+
 # ---------------------------------------------------------------------------
 # 6. Qwen Full-Res Image.composite Background Preservation
 # ---------------------------------------------------------------------------

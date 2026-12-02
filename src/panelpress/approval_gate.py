@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import json
+import socket
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Iterator
@@ -93,15 +95,31 @@ def clear_headroom_cache(headroom_url: str | None = None) -> None:
                 _HEADROOM_CACHE.pop(raw, None)
 
 
+def _is_transient_timeout_error(exc: BaseException) -> bool:
+    """Return True only for socket/URL timeout errors eligible for one quick retry."""
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            return True
+        if "timed out" in str(reason).lower():
+            return True
+    if isinstance(exc, OSError) and "timed out" in str(exc).lower():
+        return True
+    return False
+
+
 def probe_node_headroom(
     headroom_url: str | None,
     *,
-    timeout: float = 1.0,
+    timeout: float = 1.1,
     force_refresh: bool = False,
 ) -> dict[str, Any]:
     """
     Query a Protected Node read-only headroom service (`GET /status`).
-    Fail-closed when `headroom_url` is None/empty or unreachable.
+    Retries once (0.15s pause, 1.1s per-attempt timeout) on transient socket timeout,
+    and stays strictly fail-closed when `headroom_url` is None/empty or unreachable.
     """
     raw_url = str(headroom_url or "").strip().rstrip("/")
     target_url = _normalize_headroom_url(headroom_url)
@@ -130,27 +148,36 @@ def probe_node_headroom(
                 if (now - ts) < _HEADROOM_CACHE_TTL_SEC:
                     return dict(data)
 
+    per_attempt_timeout = max(0.05, float(timeout))
+    max_attempts = 2
+    retry_delay_sec = 0.15
     last_err = ""
-    try:
-        req = urllib.request.Request(target_url, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if resp.status == 200:
-                data = json.loads(resp.read().decode("utf-8"))
-                if isinstance(data, dict) and data.get("ok"):
-                    out = {
-                        "reachable": True,
-                        "url": raw_url,
-                        "error": "",
-                        **data,
-                    }
-                    with _HEADROOM_CACHE_LOCK:
-                        _HEADROOM_CACHE[target_url] = (time.monotonic(), dict(out))
-                    return out
-                last_err = "Headroom payload missing ok=true"
-            else:
-                last_err = f"HTTP {resp.status}"
-    except Exception as exc:
-        last_err = str(exc)
+    for attempt in range(1, max_attempts + 1):
+        try:
+            req = urllib.request.Request(target_url, method="GET")
+            with urllib.request.urlopen(req, timeout=per_attempt_timeout) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    if isinstance(data, dict) and data.get("ok"):
+                        out = {
+                            "reachable": True,
+                            "url": raw_url,
+                            "error": "",
+                            **data,
+                        }
+                        with _HEADROOM_CACHE_LOCK:
+                            _HEADROOM_CACHE[target_url] = (time.monotonic(), dict(out))
+                        return out
+                    last_err = "Headroom payload missing ok=true"
+                else:
+                    last_err = f"HTTP {resp.status}"
+                break
+        except Exception as exc:
+            last_err = str(exc)
+            if attempt < max_attempts and _is_transient_timeout_error(exc):
+                time.sleep(retry_delay_sec)
+                continue
+            break
 
     with _HEADROOM_CACHE_LOCK:
         _HEADROOM_CACHE.pop(target_url, None)
@@ -594,7 +621,7 @@ class ProtectedNodeGate:
         headroom: dict[str, Any] | None = None,
         probe_result: EngineProbeResult | None = None,
         wedged_state: dict[str, Any] | None = None,
-        timeout: float = 0.9,
+        timeout: float = 1.1,
         force_refresh: bool = False,
     ) -> HeadroomEvaluation:
         policy = engine.guard_policy

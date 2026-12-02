@@ -25,6 +25,7 @@ from panelpress.compositor.export import (
     extract_512_audit_crop,
 )
 from panelpress.compositor.koma import render_koma_page
+from panelpress.compositor.lettering import normalize_sfx_text
 from panelpress.config import ConfigManager
 from panelpress.json_utils import sanitize_for_json
 from panelpress.model_manager import (
@@ -145,6 +146,27 @@ _CHAR_SUBJECT_RE = re.compile(
     re.IGNORECASE,
 )
 _NO_HUMANS_NEG_RE = re.compile(r"\bno\s+humans?\b", re.IGNORECASE)
+_EXPLICIT_EMPTY_ENV_RE = re.compile(
+    r"\b(?:no\s+humans?|empty|unoccupied)\b",
+    re.IGNORECASE,
+)
+_CHAR_ACTION_OR_FIGURE_RE = re.compile(
+    r"\b(?:"
+    r"standing|running|walking|sitting|sleeping|eating|tasting|peeking|peering|"
+    r"pointing|hugging|smiling|crying|frowning|gasping|shouting|talking|speaking|"
+    r"laughing|weeping|fleeing|chasing|climbing|jumping|kneeling|crouching|"
+    r"leaning|waving|holding|carrying|entering|leaving|staring|glaring|"
+    r"tiptoeing|approaching|retreating|gesturing|nodding|knocking"
+    r")\b"
+    r"|"
+    r"\b(?:"
+    r"girl|boy|child|children|woman|man|women|men|person|people|"
+    r"character|characters|figure|figures|silhouette|silhouettes|"
+    r"bear|bears|wolf|wolves|papa|mama|baby|mother|father|"
+    r"grandmother|grandma|protagonist|hero|heroine|villain"
+    r")(?!['’])\b",
+    re.IGNORECASE,
+)
 
 _TOOL_CALL_TAG_RE = re.compile(
     r"<tool_call>\s*([\s\S]*?)\s*</tool_call>",
@@ -987,11 +1009,21 @@ def _coerce_sfx(raw: Any) -> list[SfxItem]:
     out: list[SfxItem] = []
     for item in raw:
         if isinstance(item, SfxItem):
-            out.append(item)
+            cleaned = normalize_sfx_text(item.text)
+            if cleaned:
+                out.append(item.model_copy(update={"text": cleaned}))
         elif isinstance(item, dict):
-            out.append(SfxItem.model_validate(item))
+            raw_txt = item.get("text")
+            if raw_txt is None or not str(raw_txt).strip():
+                out.append(SfxItem.model_validate(item))
+            else:
+                cleaned = normalize_sfx_text(str(raw_txt))
+                if cleaned:
+                    out.append(SfxItem.model_validate({**item, "text": cleaned}))
         elif isinstance(item, str) and item.strip():
-            out.append(SfxItem(text=item.strip()))
+            cleaned = normalize_sfx_text(item)
+            if cleaned:
+                out.append(SfxItem(text=cleaned))
         else:
             raise ValueError(f"Invalid sfx entry: {item!r}")
     return out
@@ -1041,9 +1073,14 @@ _GAZE_TARGET_RE = re.compile(
 )
 
 
-def _infer_cast_ids_for_slot(slot: Slot, project: Any) -> list[str]:
+def _infer_cast_ids_for_slot(
+    slot: Slot,
+    project: Any,
+    *,
+    allow_environment: bool = False,
+) -> list[str]:
     """Infer matching CastMember IDs from chunks[:3] and spoken dialogue when cast binding was omitted."""
-    if slot.panel_type == "environment":
+    if slot.panel_type == "environment" and not allow_environment:
         return []
     cast_map = getattr(project, "cast", None) or {}
     if not cast_map:
@@ -1051,7 +1088,8 @@ def _infer_cast_ids_for_slot(slot: Slot, project: Any) -> list[str]:
     speakers = [
         str(b.speaker or "").strip().lower()
         for b in slot.balloons
-        if str(b.speaker or "").strip() and str(b.speaker or "").strip().lower() != "caption"
+        if str(b.speaker or "").strip()
+        and str(b.speaker or "").strip().lower() not in {"caption", "narrator", "system"}
     ]
     chunk_text = " ".join(str(c or "") for c in slot.chunks[:3]).lower()
     cleaned_chunks = _GAZE_TARGET_RE.sub(" ", chunk_text)
@@ -1084,7 +1122,36 @@ def _infer_cast_ids_for_slot(slot: Slot, project: Any) -> list[str]:
     return inferred
 
 
-def _apply_slot_patch_to_slot(slot: Slot, patch: dict[str, Any]) -> tuple[Slot, dict[str, Any]]:
+def _should_promote_environment_slot(
+    cur: dict[str, Any],
+    project: Any | None,
+) -> tuple[bool, list[str]]:
+    """Return `(True, inferred_cast)` when an 'environment' slot actually depicts characters."""
+    chunks = [str(c or "") for c in (cur.get("chunks") or ["", "", "", ""])[:4]]
+    joined_all = " ".join(chunks)
+    if _NO_HUMANS_NEG_RE.search(joined_all):
+        return False, []
+
+    inferred_cast: list[str] = []
+    if project is not None:
+        temp_slot = Slot.model_validate(cur)
+        inferred_cast = _infer_cast_ids_for_slot(temp_slot, project, allow_environment=True)
+    if inferred_cast:
+        return True, inferred_cast
+
+    if not _EXPLICIT_EMPTY_ENV_RE.search(joined_all):
+        c0_to_c2 = _CHAR_SUBJECT_RE.sub("", " ".join(chunks[:3]))
+        if _CHAR_ACTION_OR_FIGURE_RE.search(c0_to_c2):
+            return True, []
+
+    return False, []
+
+
+def _apply_slot_patch_to_slot(
+    slot: Slot,
+    patch: dict[str, Any],
+    project: Any | None = None,
+) -> tuple[Slot, dict[str, Any]]:
     if patch.get("model") is not None and _is_video_model(str(patch["model"])):
         raise ValueError(f"Video model {patch['model']!r} is rejected for still panel rendering")
 
@@ -1240,8 +1307,38 @@ def _apply_slot_patch_to_slot(slot: Slot, patch: dict[str, Any]) -> tuple[Slot, 
         cur["sfx"] = [s.model_dump(mode="python") for s in _coerce_sfx(patch["sfx"])]
         changed["sfx"] = len(cur["sfx"])
 
+    patch_sets_subject_or_dialogue = any(
+        k in patch and patch[k] is not None
+        for k in (
+            "chunks",
+            "positive_chunks",
+            "chunk1_identity",
+            "chunk2_wardrobe",
+            "chunk3_accessories",
+            "chunk3_action",
+            "balloons",
+            "dialogue",
+            "append_dialogue",
+        )
+    )
     if cur.get("panel_type") == "environment":
-        _sanitize_environment_slot(cur)
+        should_promote, inferred_cast = (
+            _should_promote_environment_slot(cur, project)
+            if patch_sets_subject_or_dialogue
+            else (False, [])
+        )
+        if should_promote:
+            cur["panel_type"] = "character"
+            changed["panel_type"] = "character"
+            if inferred_cast and not cur.get("character_profile_ids"):
+                cur["character_profile_ids"] = list(inferred_cast)
+                changed["character_profile_ids"] = list(inferred_cast)
+            if cur.get("negative_prompt"):
+                cur["negative_prompt"] = _strip_no_humans_from_negative(str(cur["negative_prompt"]))
+                if "negative_prompt" in changed:
+                    changed["negative_prompt"] = cur["negative_prompt"]
+        else:
+            _sanitize_environment_slot(cur)
     elif cur.get("negative_prompt"):
         cur["negative_prompt"] = _strip_no_humans_from_negative(str(cur["negative_prompt"]))
         if "negative_prompt" in changed:
@@ -1703,7 +1800,7 @@ def _apply_state_mutation_in_place(
                     if member.lora_name:
                         patch_data["lora_name"] = member.lora_name
                         patch_data["lora_strength"] = member.lora_strength
-                    new_slot, _ = _apply_slot_patch_to_slot(slot, patch_data)
+                    new_slot, _ = _apply_slot_patch_to_slot(slot, patch_data, project=project)
                     page.slots[sid] = new_slot
                     applied_to.append(f"p{page.page_number}_{sid}")
             return {
@@ -1759,16 +1856,21 @@ def _apply_state_mutation_in_place(
             if isinstance(p_spec.get("panels"), dict):
                 for sid, panel_patch in p_spec["panels"].items():
                     if sid in page.slots and isinstance(panel_patch, dict):
-                        page.slots[sid], _ = _apply_slot_patch_to_slot(page.slots[sid], panel_patch)
+                        page.slots[sid], _ = _apply_slot_patch_to_slot(
+                            page.slots[sid], panel_patch, project=project
+                        )
             built_pages.append(page)
 
         if replace_existing:
             project.pages = built_pages
         else:
             project.pages.extend(built_pages)
+        page_slot_counts = [len(p.slots) for p in project.pages]
         return {
             "ok": True,
             "summary": f"Planned {len(built_pages)} issue page(s) (total={len(project.pages)})",
+            "total_project_slots": sum(page_slot_counts),
+            "page_slot_counts": page_slot_counts,
             "diff_preview": {
                 "replace_existing": replace_existing,
                 "page_count": len(project.pages),
@@ -1978,7 +2080,7 @@ def _apply_state_mutation_in_place(
         for sid, patch in panel_items:
             if sid not in page.slots:
                 raise SlotNotFoundError(f"Slot {sid!r} not found on page {pnum}")
-            new_slot, _ = _apply_slot_patch_to_slot(page.slots[sid], patch)
+            new_slot, _ = _apply_slot_patch_to_slot(page.slots[sid], patch, project=project)
             if (
                 "character_profile_ids" not in patch
                 and "character_profile_id" not in patch
@@ -1994,7 +2096,12 @@ def _apply_state_mutation_in_place(
             for s in page.slots.values()
             if not any(str(c or "").strip() for c in s.chunks)
         ]
-        summary = f"Wrote {len(updated_sids)} panel(s) on page {pnum}"
+        template_slot_count = len(page.slots)
+        total_project_slots = sum(len(p.slots) for p in project.pages)
+        summary = (
+            f"Wrote {len(updated_sids)}/{template_slot_count} panel(s) on page {pnum} "
+            f"(project total: {total_project_slots} slots)"
+        )
         if empty_slots:
             summary += (
                 f" WARNING: empty prompt chunks remain in {empty_slots}; "
@@ -2004,6 +2111,8 @@ def _apply_state_mutation_in_place(
             "ok": True,
             "summary": summary,
             "empty_slots": empty_slots,
+            "template_slot_count": template_slot_count,
+            "total_project_slots": total_project_slots,
             "diff_preview": {"page_number": pnum, "slots": updated_sids},
         }
 
@@ -2020,7 +2129,7 @@ def _apply_state_mutation_in_place(
             if slot_match is None:
                 raise SlotNotFoundError(f"Slot {sid!r} not found on page {pnum}")
             sid = slot_match.slot_id
-        new_slot, changed = _apply_slot_patch_to_slot(page.slots[sid], args)
+        new_slot, changed = _apply_slot_patch_to_slot(page.slots[sid], args, project=project)
         if (
             "character_profile_ids" not in args
             and "character_profile_id" not in args
@@ -2210,7 +2319,9 @@ def _apply_state_mutation_in_place(
                 p_int = _coerce_page_number(args.get("page_number"))
                 if p_int < 1 or p_int > len(project.pages) or sid not in project.pages[p_int - 1].slots:
                     raise SlotNotFoundError(f"Slot {sid!r} not found on page {p_int}")
-                new_slot, changed = _apply_slot_patch_to_slot(project.pages[p_int - 1].slots[sid], args)
+                new_slot, changed = _apply_slot_patch_to_slot(
+                    project.pages[p_int - 1].slots[sid], args, project=project
+                )
                 project.pages[p_int - 1].slots[sid] = new_slot
                 return {
                     "ok": True,
@@ -2259,7 +2370,7 @@ def _apply_state_mutation_in_place(
             if raw_cc is None:
                 raise ValueError("crop_center is required for recenter_crop")
             slot = project.pages[p_int - 1].slots[sid]
-            new_slot, _ = _apply_slot_patch_to_slot(slot, {"crop_center": raw_cc})
+            new_slot, _ = _apply_slot_patch_to_slot(slot, {"crop_center": raw_cc}, project=project)
             project.pages[p_int - 1].slots[sid] = new_slot
             return {
                 "ok": True,
@@ -4949,7 +5060,9 @@ def _build_system_prompt(
         "(establishing -> encounter -> deception -> climax). When calling manage_character_profile(action='apply'), "
         "target ONLY the specific target_pages and target_slots where that character actually appears in frame; "
         "for two-shots, include both characters cleanly. Never invent non-installed lora_name values.\n"
-        "5. Character vs Environment negatives: ONLY panel_type='environment' panels may include 'no humans'. "
+        "5. Character vs Environment negatives: Use panel_type='environment' ONLY for zero-character scenery/establishing "
+        "panels with no cast members visible; wide shots containing characters or creatures MUST use panel_type='character'. "
+        "ONLY panel_type='environment' panels may include 'no humans'. "
         "NEVER put 'no humans' in a character panel's negative_prompt.\n"
         "6. Zero hallucinated QA or tool output: Never claim QA verdicts, tool calls, or render results unless you "
         "actually invoked the tool in this turn and observed its output.\n"
@@ -4958,7 +5071,9 @@ def _build_system_prompt(
         "Environment panels must not use character LoRAs and must include 'no humans'. "
         "Reject video checkpoints for still comic panels. "
         "Fill EVERY slot of the chosen template in `write_page_panels` (never leave blank `chunks`), or switch template first with `manage_page`. "
+        "Do not call `write_page_panels` twice for the same page in one turn unless fixing a reported `empty_slots` warning, and cite the exact `total_project_slots` returned by tools in your summary. "
         "Put stage directions or muffled/offscreen descriptors like `(muffled, from inside)` in `captions`, NEVER in speech `balloons`. "
+        "Emit pure onomatopoeia only in `sfx[].text` (e.g. 'WHOOSH', 'CRACKLE', 'CREAK'); never append parenthetical descriptors like '(wind)' or '(fire)'. "
         "Ensure `balloons[].speaker`, `character_profile_ids`, and ending resolution stay consistent with the project synopsis."
     )
 

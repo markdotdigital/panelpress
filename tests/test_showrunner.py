@@ -2348,6 +2348,248 @@ def test_showrunner_stage_direction_caption_cast_autobind_and_empty_warning(tmp_
     assert "WARNING: empty prompt chunks remain" in write_trace["summary"]
 
 
+def test_environment_slot_auto_promotes_when_characters_present_and_preserves_empty_scenery(
+    tmp_path: Path,
+) -> None:
+    """Fix 1: Character-containing wide shots tagged 'environment' auto-promote; true scenery stays environment."""
+    client = _make_client(tmp_path)
+    writer = _setup_writer_and_project(client, "env-promote", [])
+
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "tc_cast_1",
+                    "type": "function",
+                    "function": {
+                        "name": "manage_character_profile",
+                        "arguments": json.dumps(
+                            {
+                                "action": "upsert",
+                                "profile_id": "goldilocks",
+                                "name": "Goldilocks",
+                                "canonical_hair_lock": "golden curly hair",
+                                "default_wardrobe": "blue pinafore dress",
+                            }
+                        ),
+                    },
+                },
+                {
+                    "id": "tc_cast_2",
+                    "type": "function",
+                    "function": {
+                        "name": "manage_character_profile",
+                        "arguments": json.dumps(
+                            {
+                                "action": "upsert",
+                                "profile_id": "papa_bear",
+                                "name": "Papa Bear",
+                                "canonical_hair_lock": "brown bear fur",
+                                "default_wardrobe": "plaid vest",
+                            }
+                        ),
+                    },
+                },
+                {
+                    "id": "tc_seed_lora",
+                    "type": "function",
+                    "function": {
+                        "name": "update_panel_slot",
+                        "arguments": json.dumps(
+                            {
+                                "page_number": 1,
+                                "slot_id": "s4",
+                                "lora_name": "some_char.safetensors",
+                                "lora_strength": 0.8,
+                            }
+                        ),
+                    },
+                },
+                {
+                    "id": "tc_write_mixed",
+                    "type": "function",
+                    "function": {
+                        "name": "write_page_panels",
+                        "arguments": json.dumps(
+                            {
+                                "page_number": 1,
+                                "panels": {
+                                    "s1": {
+                                        "panel_type": "environment",
+                                        "shot_scale": "wide_shot",
+                                        "character_profile_ids": [],
+                                        "chunks": [
+                                            "Forest clearing at golden hour, Goldilocks standing alone",
+                                            "blue pinafore dress",
+                                            "looking toward the cottage",
+                                            "sunlit pines",
+                                        ],
+                                    },
+                                    "s2": {
+                                        "panel_type": "environment",
+                                        "shot_scale": "wide_shot",
+                                        "chunks": [
+                                            "Three bears standing together as Papa Bear points at the porch",
+                                            "plaid vest",
+                                            "family gathered by the steps",
+                                            "rustic cottage porch",
+                                        ],
+                                    },
+                                    "s3": {
+                                        "panel_type": "environment",
+                                        "shot_scale": "wide_shot",
+                                        "chunks": [
+                                            "A lone traveler running past the stone bridge",
+                                            "traveling cloak",
+                                            "hurrying down the trail",
+                                            "misty river valley",
+                                        ],
+                                    },
+                                    "s4": {
+                                        "panel_type": "environment",
+                                        "shot_scale": "wide_shot",
+                                        "chunks": [
+                                            "Cozy cottage seen through trees",
+                                            "stone chimney and timber eaves",
+                                            "warm window glow",
+                                            "quiet woodland clearing",
+                                        ],
+                                    },
+                                },
+                            }
+                        ),
+                    },
+                },
+            ]
+        },
+        {"content": "Wrote page 1 panels."},
+    ]
+
+    res = client.post(
+        "/api/projects/env-promote/showrunner/turn",
+        json={"prompt": "Write opening wide shots", "autonomy_level": 5},
+    )
+    assert res.status_code == 200, res.text
+    slots = res.json()["project"]["pages"][0]["slots"]
+
+    assert slots["s1"]["panel_type"] == "character"
+    assert slots["s1"]["character_profile_ids"] == ["goldilocks"]
+    assert "no humans" not in " ".join(slots["s1"]["chunks"]).lower()
+
+    assert slots["s2"]["panel_type"] == "character"
+    assert slots["s2"]["character_profile_ids"] == ["papa_bear"]
+    assert "no humans" not in " ".join(slots["s2"]["chunks"]).lower()
+
+    assert slots["s3"]["panel_type"] == "character"
+    assert "no humans" not in " ".join(slots["s3"]["chunks"]).lower()
+
+    assert slots["s4"]["panel_type"] == "environment"
+    assert slots["s4"]["lora_name"] is None
+    assert slots["s4"]["lora_strength"] == 0.0
+    assert slots["s4"]["character_profile_ids"] == []
+    assert "no humans" in slots["s4"]["chunks"][0].lower()
+
+
+def test_showrunner_sfx_normalization_slot_count_metadata_and_prompt_rules(tmp_path: Path) -> None:
+    """Fix 2 & Fix 4: normalize SFX parentheticals, report exact template/project slot counts, and update prompt rules."""
+    from panelpress.showrunner import _apply_state_mutation_in_place, _build_system_prompt
+
+    client = _make_client(tmp_path)
+    writer = _setup_writer_and_project(client, "sfx-counts", [])
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "tc_plan",
+                    "type": "function",
+                    "function": {
+                        "name": "plan_issue_pages",
+                        "arguments": json.dumps(
+                            {
+                                "replace_existing": True,
+                                "pages": [
+                                    {"template_id": "turning_point_4panel", "scene_header": "PAGE 1"},
+                                    {"template_id": "establishing_5panel", "scene_header": "PAGE 2"},
+                                    {"template_id": "escalation_hero_insets", "scene_header": "PAGE 3"},
+                                    {"template_id": "climax_resolution_spread", "scene_header": "PAGE 4"},
+                                ],
+                            }
+                        ),
+                    },
+                },
+                {
+                    "id": "tc_write_p1",
+                    "type": "function",
+                    "function": {
+                        "name": "write_page_panels",
+                        "arguments": json.dumps(
+                            {
+                                "page_number": 1,
+                                "panels": {
+                                    "s1": {
+                                        "panel_type": "environment",
+                                        "chunks": ["forest breeze", "", "", ""],
+                                        "sfx": [
+                                            {"text": "whoosh (wind)", "position": "top-right"},
+                                            {"text": "crackle (fire)", "position": "top-left"},
+                                        ],
+                                    },
+                                    "s2": {
+                                        "panel_type": "environment",
+                                        "chunks": ["hearth room", "", "", ""],
+                                        "sfx": [
+                                            {"text": "hiss (steam)"},
+                                            {"text": "creak (door)"},
+                                        ],
+                                    },
+                                    "s3": {"panel_type": "environment", "chunks": ["porch", "", "", ""]},
+                                    "s4": {"panel_type": "environment", "chunks": ["path", "", "", ""]},
+                                },
+                            }
+                        ),
+                    },
+                },
+            ]
+        },
+        {"content": "Planned 4 pages (17 total slots)."},
+    ]
+
+    res = client.post(
+        "/api/projects/sfx-counts/showrunner/turn",
+        json={"prompt": "Build 4 pages", "autonomy_level": 5},
+    )
+    assert res.status_code == 200, res.text
+    proj_dict = res.json()["project"]
+    p1_slots = proj_dict["pages"][0]["slots"]
+    assert [s["text"] for s in p1_slots["s1"]["sfx"]] == ["WHOOSH", "CRACKLE"]
+    assert [s["text"] for s in p1_slots["s2"]["sfx"]] == ["HISS", "CREAK"]
+
+    write_trace = [t for t in res.json()["tool_trace"] if t["name"] == "write_page_panels"][0]
+    assert "4/4 panel(s)" in write_trace["summary"]
+    assert "project total: 17 slots" in write_trace["summary"]
+
+    store = client.app.state.project_store
+    proj_obj = store.get_project("sfx-counts")
+    direct_res = _apply_state_mutation_in_place(
+        proj_obj,
+        "write_page_panels",
+        {
+            "page_number": 2,
+            "panels": {
+                "s1": {"panel_type": "environment", "chunks": ["valley", "", "", ""]},
+            },
+        },
+    )
+    assert direct_res["template_slot_count"] == 5
+    assert direct_res["total_project_slots"] == 17
+
+    prompt = _build_system_prompt(proj_obj, 5, 1, None, installed_loras=[])
+    assert "zero-character scenery/establishing" in prompt
+    assert "pure onomatopoeia only" in prompt
+    assert "total_project_slots" in prompt
+
+
+
 
 
 
