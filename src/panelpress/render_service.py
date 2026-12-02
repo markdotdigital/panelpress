@@ -1449,6 +1449,24 @@ class RenderService:
             "render": panel_render.model_dump(mode="json"),
         }
 
+    def _find_dedicated_charsheet_engine(
+        self,
+    ) -> tuple[EngineConfig, Any, str] | None:
+        """Return the first online enabled image engine exposing a dedicated character-sheet model."""
+        for eng in self.config_manager.load().engines:
+            if not eng.enabled or eng.role not in {"image", "both"}:
+                continue
+            adp = self.engine_registry.get_image_adapter(eng.adapter)
+            if adp is None or not hasattr(adp, "resolve_charsheet_model"):
+                continue
+            try:
+                cs_model = adp.resolve_charsheet_model(eng)
+            except Exception:
+                cs_model = None
+            if cs_model:
+                return eng, adp, str(cs_model)
+        return None
+
     def render_cast_sheet(
         self,
         slug: str,
@@ -1459,7 +1477,7 @@ class RenderService:
         seed: int | None = None,
         cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
-        """Generate a 768x768 single-character reference portrait and prepend it to `member.sheet_paths`."""
+        """Generate a character sheet (auto-preferring dedicated turnaround models) and prepend it to `member.sheet_paths`."""
         clean_slug = validate_slug(slug)
         project = self.project_store.get_project(clean_slug)
         member = project.cast.get(profile_id)
@@ -1468,40 +1486,90 @@ class RenderService:
 
         cast_slot_id = "s1"
         panel_id = f"cast_{profile_id}"
-        desc_parts = [
-            f"{member.name}, {member.canonical_hair_lock}" if member.canonical_hair_lock else member.name,
-            member.default_wardrobe,
-            member.accessories,
-            "clean character reference portrait, front-facing upper-body to full figure, neutral studio background, crisp anime linework and cel shading",
-        ]
-        chunks: tuple[str, str, str, str] = (
-            desc_parts[0],
-            member.default_wardrobe or "",
-            member.accessories or "",
-            "clean character reference portrait, front-facing upper-body to full figure, neutral studio background",
+        lead_desc = (
+            f"{member.name}, {member.canonical_hair_lock}"
+            if member.canonical_hair_lock
+            else member.name
         )
-        neg_parts = [
-            UNIVERSAL_NEGATIVE,
-            ", ".join(member.negative_hair_bans),
-            "split screen, multiple views, turnaround, collage, text, watermark",
-        ]
-        raw_neg = ", ".join(p for p in neg_parts if p and p.strip())
-        cast_slot = Slot(
+        cast_slot_stub = Slot(
             slot_id=cast_slot_id,
             panel_id=panel_id,
             panel_type="character",
             shot_scale="medium_shot",
-            chunks=chunks,
-            negative_prompt=raw_neg,
+            chunks=(
+                lead_desc,
+                member.default_wardrobe or "",
+                member.accessories or "",
+                "",
+            ),
             character_profile_ids=[member.id],
         )
 
-        engine, adapter = self._resolve_engine(engine_id, cast_slot, project)
-        chosen_model = model or engine.default_model
+        if engine_id is None and model is None:
+            dedicated = self._find_dedicated_charsheet_engine()
+            if dedicated is not None:
+                engine, adapter, chosen_model = dedicated
+            else:
+                engine, adapter = self._resolve_engine(None, cast_slot_stub, project)
+                chosen_model = engine.default_model
+        else:
+            engine, adapter = self._resolve_engine(engine_id, cast_slot_stub, project)
+            chosen_model = model or engine.default_model
+            if chosen_model is None and hasattr(adapter, "resolve_charsheet_model"):
+                try:
+                    chosen_model = adapter.resolve_charsheet_model(engine)
+                except Exception:
+                    chosen_model = None
+
         if is_video_model_name(chosen_model):
             raise ValueError(
                 f"Video model {chosen_model!r} is rejected for still panel rendering"
             )
+
+        is_dedicated_charsheet = bool(
+            chosen_model and "characterdesignsheet" in chosen_model.lower()
+        )
+        if is_dedicated_charsheet:
+            sheet_width, sheet_height = 1024, 1024
+            desc_parts = [
+                lead_desc,
+                member.default_wardrobe,
+                member.accessories,
+            ]
+            chunks: tuple[str, str, str, str] = (
+                lead_desc,
+                member.default_wardrobe or "",
+                member.accessories or "",
+                "clean solid white studio background",
+            )
+            neg_parts = [
+                UNIVERSAL_NEGATIVE,
+                ", ".join(member.negative_hair_bans),
+                "text, watermark, blurry",
+            ]
+        else:
+            sheet_width, sheet_height = 768, 768
+            desc_parts = [
+                lead_desc,
+                member.default_wardrobe,
+                member.accessories,
+                "clean character reference portrait, front-facing upper-body to full figure, neutral studio background, crisp anime linework and cel shading",
+            ]
+            chunks = (
+                lead_desc,
+                member.default_wardrobe or "",
+                member.accessories or "",
+                "clean character reference portrait, front-facing upper-body to full figure, neutral studio background",
+            )
+            neg_parts = [
+                UNIVERSAL_NEGATIVE,
+                ", ".join(member.negative_hair_bans),
+                "split screen, multiple views, turnaround, collage, text, watermark",
+            ]
+        raw_neg = ", ".join(p for p in neg_parts if p and p.strip())
+        cast_slot = cast_slot_stub.model_copy(
+            update={"chunks": chunks, "negative_prompt": raw_neg}
+        )
 
         job_id = f"cast_{uuid4().hex[:8]}"
         render_id = f"ren_{uuid4().hex[:10]}"
@@ -1573,8 +1641,8 @@ class RenderService:
                         panel_id=panel_id,
                         render_id=render_id,
                         out_path=out_path,
-                        width=768,
-                        height=768,
+                        width=sheet_width,
+                        height=sheet_height,
                         chunks=chunks,
                         prompt=pos_prompt,
                         negative_prompt=neg_prompt,
@@ -1626,9 +1694,24 @@ class RenderService:
             if engine.guard_policy and engine.guard_policy.require_human_approval:
                 self.engine_registry.approval_gate.consume_panel_approval(engine.id, panel_id)
 
+        log_studio_event(
+            "cast_sheet.generated",
+            projects_dir=self.project_store.projects_dir,
+            enabled=bool(saved.telemetry_enabled),
+            slug=clean_slug,
+            profile_id=profile_id,
+            engine_id=engine.id,
+            model=chosen_model,
+            width=sheet_width,
+            height=sheet_height,
+            sheet_path=rel_path,
+        )
+
         return {
             "ok": True,
             "profile_id": profile_id,
+            "engine_id": engine.id,
+            "model": chosen_model,
             "sheet_path": rel_path,
             "cast_member": saved_member.model_dump(mode="json"),
             "project": saved.model_dump(mode="json"),

@@ -1630,6 +1630,23 @@ class TiinyAdapter:
         raw = (engine.extra or {}).get("caller")
         return str(raw).strip() if raw else None
 
+    def resolve_charsheet_model(self, engine: EngineConfig) -> str | None:
+        """Return `TIINY_CHARSHEET_MODEL` when the Tiiny endpoint is up and has it installed."""
+        try:
+            info = discover_tiiny(
+                urls=self._urls_for_engine(engine),
+                timeout=1.2,
+                include_catalog=True,
+                api_key=self._api_key_for_engine(engine),
+                npu_cap=engine.npu_cap_pct,
+                caller=self._caller_for_engine(engine),
+            )
+        except Exception:
+            return None
+        if info.get("up") and info.get("charsheet_available"):
+            return TIINY_CHARSHEET_MODEL
+        return None
+
     def probe(self, engine: EngineConfig) -> EngineProbeResult:
         urls = self._urls_for_engine(engine)
         api_key = self._api_key_for_engine(engine)
@@ -1705,8 +1722,11 @@ class TiinyAdapter:
 
         base_url = str(info["url"])
         chosen = str(req.model or engine.default_model or "").strip()
+        is_cast_sheet_req = str(req.panel_id or "").startswith("cast_")
         if not chosen:
-            if req.panel_type != "environment" and (
+            if is_cast_sheet_req and info.get("charsheet_available"):
+                chosen = TIINY_CHARSHEET_MODEL
+            elif req.panel_type != "environment" and (
                 req.reference_images or info.get("qwen_image_available")
             ):
                 chosen = TIINY_QWEN_IMAGE_MODEL if info.get("qwen_image_available") else TIINY_ZIMAGE_MODEL
@@ -1797,12 +1817,22 @@ class TiinyAdapter:
                         cancel_event=cancel_ev,
                     )
             else:
-                mode = (
-                    "character_sheet"
-                    if "characterdesignsheet" in chosen.lower()
-                    else "environment"
+                is_charsheet_model = "characterdesignsheet" in chosen.lower() or (
+                    is_cast_sheet_req and chosen.lower() == TIINY_CHARSHEET_MODEL.lower()
                 )
-                z_prompt = adapt_chunks_to_zimage_prompt(prompt_src, mode=mode)
+                if is_charsheet_model:
+                    char_name = (
+                        str(req.chunks[0]).split(",")[0].strip()
+                        if req.chunks and str(req.chunks[0]).strip()
+                        else ""
+                    )
+                    z_prompt = adapt_chunks_to_zimage_prompt(
+                        prompt_src,
+                        mode="character_sheet",
+                        character_name=char_name,
+                    )
+                else:
+                    z_prompt = adapt_chunks_to_zimage_prompt(prompt_src, mode="environment")
                 gen_res = generate_tiiny_image(
                     base_url=base_url,
                     prompt=z_prompt,

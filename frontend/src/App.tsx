@@ -1320,7 +1320,10 @@ export function App() {
               engineId: retryQa.payload.engine_id,
             });
           } else if (retryCastSheet && project) {
-            await handleGenerateCastSheet(retryCastSheet.profileId);
+            await handleGenerateCastSheet(retryCastSheet.profileId, {
+              engineId: retryCastSheet.engineId,
+              model: retryCastSheet.model,
+            });
           }
         } catch {
           // handleApprovePlan and handleRunSlotQa already report errors via handleApiError before rethrowing
@@ -1359,19 +1362,39 @@ export function App() {
     }
   };
 
-  const generateCastSheetWithStatus = async (profileId: string): Promise<boolean> => {
+  const generateCastSheetWithStatus = async (
+    profileId: string,
+    opts?: { engineId?: string | null; model?: string | null }
+  ): Promise<boolean> => {
     if (!project) return false;
-    const engineId = project.default_image_engine_id ?? null;
+    const requestedEngineId =
+      opts?.engineId && opts.engineId.trim().length > 0 ? opts.engineId.trim() : null;
+    const requestedModel =
+      opts?.model && opts.model.trim().length > 0 ? opts.model.trim() : null;
+    const payload: {
+      generate: boolean;
+      engine_id?: string | null;
+      model?: string | null;
+    } = { generate: true };
+    if (requestedEngineId) {
+      payload.engine_id = requestedEngineId;
+    }
+    if (requestedModel) {
+      payload.model = requestedModel;
+    }
     try {
-      const { status, data } = await api.pinOrGenerateCastSheet(project.slug, profileId, {
-        generate: true,
-        engine_id: engineId,
-      });
+      const { status, data } = await api.pinOrGenerateCastSheet(project.slug, profileId, payload);
       if (isApprovalRequiredResponse(status, data)) {
-        const alert = buildApprovalAlertFrom202(data, engineId ?? "protected-node");
+        const fallbackEngineId =
+          requestedEngineId ?? project.default_image_engine_id ?? "protected-node";
+        const alert = buildApprovalAlertFrom202(data, fallbackEngineId);
         setApprovalAlert({
           ...alert,
-          retryCastSheet: { profileId, engineId },
+          retryCastSheet: {
+            profileId,
+            engineId: requestedEngineId,
+            model: requestedModel,
+          },
         });
         pushToast("warning", `Approval needed for ${alert.engine_id}`);
         void refreshEnginesAndHealth();
@@ -1379,7 +1402,8 @@ export function App() {
       }
       setProject(data.project);
       setCacheBust(Date.now());
-      pushToast("success", `Generated character sheet for ${profileId}`);
+      const modelLabel = data.model ? ` (${data.model.split("/").pop()})` : "";
+      pushToast("success", `Generated character sheet for ${profileId}${modelLabel}`);
       return true;
     } catch (err) {
       handleApiError(err, "Failed to generate character sheet");
@@ -1387,8 +1411,11 @@ export function App() {
     }
   };
 
-  const handleGenerateCastSheet = async (profileId: string): Promise<void> => {
-    await generateCastSheetWithStatus(profileId);
+  const handleGenerateCastSheet = async (
+    profileId: string,
+    opts?: { engineId?: string | null; model?: string | null }
+  ): Promise<void> => {
+    await generateCastSheetWithStatus(profileId, opts);
   };
 
   const handleSaveCast = async (nextCast: Record<string, CastMember>) => {
@@ -1402,7 +1429,10 @@ export function App() {
     }
   };
 
-  const handleGenerateMissingCastSheets = async () => {
+  const handleGenerateMissingCastSheets = async (opts?: {
+    engineId?: string | null;
+    model?: string | null;
+  }) => {
     if (!project) return;
     const missingIds = Object.entries(project.cast)
       .filter(([, member]) => (member.sheet_paths ?? []).length === 0)
@@ -1413,7 +1443,7 @@ export function App() {
     }
     let completed = 0;
     for (const profileId of missingIds) {
-      const ok = await generateCastSheetWithStatus(profileId);
+      const ok = await generateCastSheetWithStatus(profileId, opts);
       if (!ok) break;
       completed += 1;
     }
@@ -1923,10 +1953,11 @@ export function App() {
           open={castModalOpen}
           onClose={() => setCastModalOpen(false)}
           project={project}
+          engines={engines}
           cacheBust={cacheBust}
           onSaveCast={handleSaveCast}
-          onGenerateCastSheet={async (profileId) => {
-            await handleGenerateCastSheet(profileId);
+          onGenerateCastSheet={async (profileId, opts) => {
+            await handleGenerateCastSheet(profileId, opts);
           }}
           onGenerateMissingSheets={handleGenerateMissingCastSheets}
           onRemoveCastSheet={handleRemoveCastSheet}

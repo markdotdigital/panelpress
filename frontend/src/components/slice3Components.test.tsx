@@ -1042,6 +1042,7 @@ describe("Slice 3 components SSR rendering", () => {
         open={true}
         onClose={() => {}}
         project={project}
+        engines={engines}
         cacheBust={1}
         onSaveCast={async () => {}}
         onGenerateCastSheet={async () => {}}
@@ -1050,6 +1051,7 @@ describe("Slice 3 components SSR rendering", () => {
       />
     );
     expect(modalHtml).toContain('data-testid="cast-bible-modal"');
+    expect(modalHtml).toContain('data-testid="cast-sheet-engine-select"');
     expect(modalHtml).toContain('data-testid="cast-modal-gen-missing"');
     expect(modalHtml).toContain('data-testid="cast-card-papa_bear"');
     expect(modalHtml).toContain('data-testid="cast-card-mama_bear"');

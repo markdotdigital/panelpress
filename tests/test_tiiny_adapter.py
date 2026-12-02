@@ -661,3 +661,177 @@ def test_lmstudio_chat_raises_when_model_load_verification_fails(monkeypatch):
     )
     with pytest.raises(RuntimeError, match="failed to load/verify model qwen2.5-coder"):
         lms_adapter.chat(eng_lms, [{"role": "user", "content": "hello"}])
+
+
+def test_tiiny_charsheet_autoselect_in_adapter_and_render_service(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+
+    from panelpress.adapters.base import AdapterRenderRequest, AdapterRenderResult
+    from panelpress.app import create_app
+
+    # 1. TiinyAdapter selects TIINY_CHARSHEET_MODEL and CharacterDesignIZT for cast_* requests
+    adapter = tiiny.TiinyAdapter()
+    eng = _make_tiiny_engine()
+    monkeypatch.setattr(
+        tiiny,
+        "discover_tiiny",
+        lambda *a, **k: {
+            "up": True,
+            "url": "http://npu-box.local:8848",
+            "npu_used": 20,
+            "npu_cap": 88,
+            "npu_headroom": 68,
+            "running_models": ["Qwen/Qwen3-30B-A3B"],
+            "running_chat_models": ["Qwen/Qwen3-30B-A3B"],
+            "running_vlm_models": [],
+            "running_image_models": [],
+            "chat_models": ["Qwen/Qwen3-30B-A3B"],
+            "vlm_models": [],
+            "image_models": [tiiny.TIINY_ZIMAGE_MODEL, tiiny.TIINY_CHARSHEET_MODEL],
+            "uncensored_models": [],
+            "zimage_available": True,
+            "charsheet_available": True,
+            "qwen_image_available": False,
+            "model_npu_map": {},
+            "reason": "ok",
+        },
+    )
+    assert adapter.resolve_charsheet_model(eng) == tiiny.TIINY_CHARSHEET_MODEL
+
+    captured_tiiny_calls: list[dict[str, object]] = []
+
+    def fake_gen_tiiny_image(base_url, prompt, out_path, **kwargs):
+        captured_tiiny_calls.append(
+            {"base_url": base_url, "prompt": prompt, "model_id": kwargs.get("model_id")}
+        )
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (kwargs["width"], kwargs["height"]), (240, 240, 240)).save(out_path)
+        return {
+            "ok": True,
+            "model": kwargs.get("model_id"),
+            "width": kwargs["width"],
+            "height": kwargs["height"],
+            "render_size": [kwargs["width"], kwargs["height"]],
+            "reference_count": 0,
+            "image_path": str(out_path),
+            "elapsed_sec": 0.1,
+        }
+
+    monkeypatch.setattr(tiiny, "generate_tiiny_image", fake_gen_tiiny_image)
+    out_cs = tmp_path / "papa_cs.png"
+    res = adapter.render_panel(
+        eng,
+        AdapterRenderRequest(
+            job_id="cast_1",
+            project_slug="demo",
+            page_number=1,
+            slot_id="s1",
+            panel_id="cast_papa_bear",
+            render_id="ren_cs1",
+            out_path=out_cs,
+            width=1024,
+            height=1024,
+            chunks=("Papa Bear, brown grizzly", "blue plaid vest", "leather belt", ""),
+            panel_type="character",
+            model=None,
+        ),
+    )
+    assert res.model == tiiny.TIINY_CHARSHEET_MODEL
+    assert captured_tiiny_calls[0]["model_id"] == tiiny.TIINY_CHARSHEET_MODEL
+    assert "CharacterDesignIZT" in str(captured_tiiny_calls[0]["prompt"])
+    assert "Papa Bear" in str(captured_tiiny_calls[0]["prompt"])
+
+    # 2. RenderService.render_cast_sheet auto-routes to dedicated charsheet engine unless overridden
+    cfg_path = tmp_path / "studio.yaml"
+    cfg_path.write_text(
+        "version: 1\nengines:\n"
+        "  - id: blueprint-local\n"
+        "    name: Blueprint Local\n"
+        "    role: image\n"
+        "    adapter: blueprint\n"
+        "    enabled: true\n"
+        "  - id: piper-tiiny\n"
+        "    name: Piper Tiiny\n"
+        "    role: both\n"
+        "    adapter: tiiny_ai\n"
+        "    endpoint: http://127.0.0.1:18843\n"
+        "    enabled: true\n",
+        encoding="utf-8",
+    )
+    app = create_app(config_path=cfg_path, projects_dir=tmp_path / "projects")
+    captured_service_reqs: list[AdapterRenderRequest] = []
+
+    class _FakeCharsheetTiiny:
+        adapter_type = "tiiny_ai"
+
+        def resolve_charsheet_model(self, _eng: EngineConfig) -> str:
+            return tiiny.TIINY_CHARSHEET_MODEL
+
+        def render_panel(self, _eng: EngineConfig, req: AdapterRenderRequest, emit_event=None):
+            del emit_event
+            captured_service_reqs.append(req)
+            req.out_path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (req.width, req.height), (255, 255, 255)).save(req.out_path)
+            return AdapterRenderResult(
+                render_id=req.render_id,
+                engine_id=_eng.id,
+                image_path=req.out_path,
+                seed=req.seed,
+                width=req.width,
+                height=req.height,
+                model=req.model,
+            )
+
+    app.state.engine_registry.register_image_adapter("tiiny_ai", _FakeCharsheetTiiny())
+    client = TestClient(app)
+
+    c_res = client.post(
+        "/api/projects",
+        json={
+            "slug": "cs-auto",
+            "title": "Charsheet Auto",
+            "default_image_engine_id": "blueprint-local",
+            "initial_template": "turning_point_4panel",
+        },
+    )
+    assert c_res.status_code == 201, c_res.text
+
+    p_res = client.patch(
+        "/api/projects/cs-auto",
+        json={
+            "cast": {
+                "papa_bear": {
+                    "id": "papa_bear",
+                    "name": "Papa Bear",
+                    "canonical_hair_lock": "tall brown grizzly bear",
+                    "default_wardrobe": "blue plaid vest",
+                    "accessories": "brown leather belt",
+                    "negative_hair_bans": ["human"],
+                }
+            }
+        },
+    )
+    assert p_res.status_code == 200, p_res.text
+
+    auto_res = client.post(
+        "/api/projects/cs-auto/cast/papa_bear/sheet",
+        json={"generate": True},
+    )
+    assert auto_res.status_code == 200, auto_res.text
+    auto_body = auto_res.json()
+    assert auto_body["engine_id"] == "piper-tiiny"
+    assert auto_body["model"] == tiiny.TIINY_CHARSHEET_MODEL
+    assert len(captured_service_reqs) == 1
+    req_sent = captured_service_reqs[0]
+    assert req_sent.width == 1024 and req_sent.height == 1024
+    assert "turnaround" not in req_sent.negative_prompt.lower()
+
+    # Explicit engine override bypasses auto-routing and uses Blueprint
+    bp_res = client.post(
+        "/api/projects/cs-auto/cast/papa_bear/sheet",
+        json={"generate": True, "engine_id": "blueprint-local"},
+    )
+    assert bp_res.status_code == 200, bp_res.text
+    assert bp_res.json()["engine_id"] == "blueprint-local"
+    assert len(captured_service_reqs) == 1
+

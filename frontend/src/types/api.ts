@@ -686,6 +686,7 @@ export interface ApprovalAlert {
   retryCastSheet?: {
     profileId: string;
     engineId: string | null;
+    model?: string | null;
   };
 }
 

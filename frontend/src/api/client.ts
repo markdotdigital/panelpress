@@ -764,6 +764,8 @@ export async function distillChatThread(
 export interface CastSheetResponse {
   ok: boolean;
   profile_id: string;
+  engine_id?: string | null;
+  model?: string | null;
   sheet_path?: string;
   cast_member: CastMember;
   project: ProjectState;

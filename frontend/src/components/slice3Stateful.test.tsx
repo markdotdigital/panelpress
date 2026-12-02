@@ -2527,7 +2527,10 @@ describe("Slice 3 stateful regression tests", () => {
     };
 
     const savedPayloads: Array<Record<string, unknown>> = [];
-    const generatedIds: string[] = [];
+    const generatedCalls: Array<{
+      profileId: string;
+      opts?: { engineId?: string | null; model?: string | null };
+    }> = [];
 
     await act(async () => {
       harness.root.render(
@@ -2535,12 +2538,13 @@ describe("Slice 3 stateful regression tests", () => {
           open={true}
           onClose={() => {}}
           project={project}
+          engines={makeEngines()}
           cacheBust={1}
           onSaveCast={async (nextCast) => {
             savedPayloads.push(nextCast);
           }}
-          onGenerateCastSheet={async (profileId) => {
-            generatedIds.push(profileId);
+          onGenerateCastSheet={async (profileId, opts) => {
+            generatedCalls.push({ profileId, opts });
           }}
           onGenerateMissingSheets={async () => {}}
           onRemoveCastSheet={async () => {}}
@@ -2571,12 +2575,32 @@ describe("Slice 3 stateful regression tests", () => {
     expect(Object.keys(savedPayloads[0])).toContain("papa_bear");
     expect(Object.keys(savedPayloads[0])).toContain("baby_bear");
 
-    // 2. Trigger cast sheet generation on existing member
+    // 2. Trigger cast sheet generation on existing member with Auto engine by default
+    const engineSelect = harness.container.querySelector(
+      '[data-testid="cast-sheet-engine-select"]'
+    )!;
+    expect(engineSelect).toBeTruthy();
+    expect((engineSelect as unknown as { value: string }).value).toBe("");
+
     const genBtn = harness.container.querySelector('[data-testid="cast-modal-gen-papa_bear"]')!;
     await act(async () => {
       genBtn.dispatchEvent(new MiniEvent("click", { bubbles: true }));
     });
-    expect(generatedIds).toEqual(["papa_bear"]);
+    expect(generatedCalls).toEqual([
+      { profileId: "papa_bear", opts: { engineId: null, model: null } },
+    ]);
+
+    // 3. Selecting a specific engine forwards its engineId
+    await act(async () => {
+      setInputValue(engineSelect, "mac-drawthings");
+    });
+    await act(async () => {
+      genBtn.dispatchEvent(new MiniEvent("click", { bubbles: true }));
+    });
+    expect(generatedCalls[1]).toEqual({
+      profileId: "papa_bear",
+      opts: { engineId: "mac-drawthings", model: null },
+    });
   });
 
   it("syncs browser URL bar and document.title with project, page, open slot, and popstate navigation", async () => {

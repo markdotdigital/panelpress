@@ -1,16 +1,30 @@
 import { useEffect, useState } from "react";
 import { Plus, Save, Sparkles, Trash2, Users, X } from "lucide-react";
-import type { CastMember, ProjectState } from "../types/api";
-import { projectFileUrl } from "../api/client";
+import type {
+  CastMember,
+  EngineEntry,
+  EngineModelEntry,
+  ProjectState,
+} from "../types/api";
+import { fetchEngineModels, projectFileUrl } from "../api/client";
+
+export interface CastSheetGenerationOpts {
+  engineId?: string | null;
+  model?: string | null;
+}
 
 interface CastBibleModalProps {
   open: boolean;
   onClose: () => void;
   project: ProjectState;
+  engines?: EngineEntry[];
   cacheBust: number;
   onSaveCast: (nextCast: Record<string, CastMember>) => Promise<void>;
-  onGenerateCastSheet: (profileId: string) => Promise<void>;
-  onGenerateMissingSheets?: () => Promise<void>;
+  onGenerateCastSheet: (
+    profileId: string,
+    opts?: CastSheetGenerationOpts
+  ) => Promise<void>;
+  onGenerateMissingSheets?: (opts?: CastSheetGenerationOpts) => Promise<void>;
   onRemoveCastSheet: (profileId: string, imagePath: string) => Promise<void>;
 }
 
@@ -36,6 +50,7 @@ export function CastBibleModal({
   open,
   onClose,
   project,
+  engines = [],
   cacheBust,
   onSaveCast,
   onGenerateCastSheet,
@@ -52,6 +67,31 @@ export function CastBibleModal({
   const [addingNew, setAddingNew] = useState(false);
   const [newForm, setNewForm] = useState(emptyCastDraft);
   const [error, setError] = useState<string | null>(null);
+  const [selectedEngineId, setSelectedEngineId] = useState<string>("");
+  const [selectedModel, setSelectedModel] = useState<string>("");
+  const [engineModels, setEngineModels] = useState<EngineModelEntry[]>([]);
+
+  useEffect(() => {
+    if (!open || !selectedEngineId) {
+      setEngineModels([]);
+      return;
+    }
+    let cancelled = false;
+    fetchEngineModels(selectedEngineId, { includeCatalog: false, includeVideo: false })
+      .then((res) => {
+        if (!cancelled) {
+          setEngineModels(res.models ?? []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setEngineModels([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, selectedEngineId]);
 
   useEffect(() => {
     if (open && !dirty) {
@@ -73,6 +113,34 @@ export function CastBibleModal({
   const missingSheetCount = Object.values(project.cast).filter(
     (m) => (m.sheet_paths ?? []).length === 0
   ).length;
+  const imageEngines = engines.filter(
+    (e) => e.enabled && (e.role === "image" || e.role === "both")
+  );
+  const filteredModels = engineModels
+    .filter((m) => {
+      if (!m.installed) return false;
+      if (m.asset_kind && m.asset_kind !== "checkpoint") return false;
+      if (m.media_type === "video") return false;
+      if (m.family === "vlm") return false;
+      const low = `${m.file} ${m.name}`.toLowerCase();
+      if (
+        /(?:gpt-oss|gemma-|huihui|qwen\/qwen3|llama|mistral|deepseek)/.test(low) &&
+        !low.includes("image") &&
+        !low.includes("character")
+      ) {
+        return false;
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      const aCs = a.file.toLowerCase().includes("characterdesignsheet") ? 0 : 1;
+      const bCs = b.file.toLowerCase().includes("characterdesignsheet") ? 0 : 1;
+      return aCs - bCs;
+    });
+  const sheetOpts: CastSheetGenerationOpts = {
+    engineId: selectedEngineId || null,
+    model: selectedModel || null,
+  };
 
   const updateMemberField = (
     id: string,
@@ -196,7 +264,7 @@ export function CastBibleModal({
                 onClick={async () => {
                   setBatchBusy(true);
                   try {
-                    await onGenerateMissingSheets();
+                    await onGenerateMissingSheets(sheetOpts);
                   } finally {
                     setBatchBusy(false);
                   }
@@ -244,6 +312,53 @@ export function CastBibleModal({
         </div>
 
         <div className="p-4 overflow-y-auto space-y-3">
+          {imageEngines.length > 0 && (
+            <div className="p-2.5 rounded-xl bg-[#181B22] border border-white/[0.08] flex flex-wrap items-center gap-2">
+              <label
+                htmlFor="cast-sheet-engine-select"
+                className="text-[11px] font-medium text-[#8C93A3] shrink-0"
+              >
+                Sheet Engine
+              </label>
+              <select
+                id="cast-sheet-engine-select"
+                data-testid="cast-sheet-engine-select"
+                value={selectedEngineId}
+                onChange={(e) => {
+                  setSelectedEngineId(e.target.value);
+                  setSelectedModel("");
+                }}
+                className="min-h-[34px] flex-1 min-w-[190px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
+              >
+                <option value="">
+                  Auto (Dedicated Character Sheet model if available)
+                </option>
+                {imageEngines.map((eng) => (
+                  <option key={eng.id} value={eng.id}>
+                    {eng.name}
+                    {eng.default_model ? ` · ${eng.default_model}` : ""}
+                  </option>
+                ))}
+              </select>
+              {selectedEngineId && (
+                <select
+                  aria-label="Sheet Model"
+                  data-testid="cast-sheet-model-select"
+                  value={selectedModel}
+                  onChange={(e) => setSelectedModel(e.target.value)}
+                  className="min-h-[34px] flex-1 min-w-[180px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                >
+                  <option value="">Auto / Engine Default</option>
+                  {filteredModels.map((m) => (
+                    <option key={m.file} value={m.file}>
+                      {m.name || m.file}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          )}
+
           {error && (
             <div className="p-2.5 rounded-lg bg-[#E5484D]/15 border border-[#E5484D]/50 text-xs text-[#E6E8EC]">
               {error}
@@ -363,7 +478,7 @@ export function CastBibleModal({
                         onClick={async () => {
                           setBusyProfileId(member.id);
                           try {
-                            await onGenerateCastSheet(member.id);
+                            await onGenerateCastSheet(member.id, sheetOpts);
                           } finally {
                             setBusyProfileId(null);
                           }
