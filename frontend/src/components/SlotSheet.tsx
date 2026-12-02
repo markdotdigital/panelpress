@@ -464,16 +464,16 @@ export function SlotSheet({
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
           <div
             data-testid="slot-director-preview-strip"
-            className="px-3 py-2 border-b border-white/[0.08] bg-[#0B0C0F] flex items-center gap-2.5 shrink-0"
+            className="px-3 py-1.5 border-b border-white/[0.08] bg-[#0B0C0F] flex items-center gap-2 shrink-0"
           >
             {livePreviewSrc || fullImageUrl ? (
               <img
                 src={livePreviewSrc || fullImageUrl}
                 alt={`Preview ${slot.panel_id}`}
-                className="w-12 h-14 rounded-lg object-cover border border-white/[0.1] shrink-0"
+                className="w-9 h-10 rounded-md object-cover border border-white/[0.1] shrink-0"
               />
             ) : (
-              <div className="w-12 h-14 rounded-lg bg-[#181B22] border border-white/[0.08] flex items-center justify-center text-[10px] font-mono text-[#8C93A3] shrink-0">
+              <div className="w-9 h-10 rounded-md bg-[#181B22] border border-white/[0.08] flex items-center justify-center text-[9px] font-mono text-[#8C93A3] shrink-0">
                 EMPTY
               </div>
             )}
@@ -502,13 +502,6 @@ export function SlotSheet({
                 {slot.chunks[0] || "Empty prompt"}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => setActiveTab("inspect")}
-              className="min-h-[34px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px] text-[#E6E8EC] hover:border-white/20 shrink-0 cursor-pointer"
-            >
-              Inspect
-            </button>
           </div>
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
             <DirectorChatPane

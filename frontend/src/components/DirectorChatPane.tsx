@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowDown,
   BookOpen,
   Check,
   CheckCircle2,
@@ -15,6 +16,7 @@ import {
   RotateCcw,
   Send,
   ShieldAlert,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Wrench,
@@ -396,6 +398,9 @@ export function DirectorChatPane({
 }: DirectorChatPaneProps) {
   const [prompt, setPrompt] = useState("");
   const [sending, setSending] = useState(false);
+  const [pendingUserMessage, setPendingUserMessage] = useState<string | null>(null);
+  const [controlsOpen, setControlsOpen] = useState<boolean>(() => !embeddedInSlot);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const [expandedReasoning, setExpandedReasoning] = useState<Record<string, boolean>>({});
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
@@ -405,6 +410,8 @@ export function DirectorChatPane({
   const [notesOpen, setNotesOpen] = useState(false);
   const [notesDraft, setNotesDraft] = useState(project.director_notes ?? "");
   const [notesBusy, setNotesBusy] = useState(false);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const shouldAutoScrollRef = useRef(true);
 
   useEffect(() => {
     setNotesDraft(project.director_notes ?? "");
@@ -497,19 +504,71 @@ export function DirectorChatPane({
     stream.tokens.length > 0 ||
     stream.toolCalls.length > 0;
 
+  const showPendingUserBubble =
+    Boolean(pendingUserMessage) &&
+    !(
+      activeMessages.length > 0 &&
+      activeMessages[activeMessages.length - 1].role === "user" &&
+      activeMessages[activeMessages.length - 1].content.trim() ===
+        pendingUserMessage?.trim()
+    );
+
+  const scrollToBottom = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    if (typeof el.scrollHeight === "number") {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, []);
+
+  useEffect(() => {
+    shouldAutoScrollRef.current = true;
+    setShowJumpToLatest(false);
+    scrollToBottom();
+  }, [activeThreadId, scrollToBottom]);
+
+  useEffect(() => {
+    if (!shouldAutoScrollRef.current) return;
+    scrollToBottom();
+  }, [
+    activeMessages.length,
+    pendingUserMessage,
+    stream.active,
+    stream.currentStep,
+    stream.thoughts.length,
+    stream.toolCalls.length,
+    stream.tokens,
+    mergedPlans.length,
+    scrollToBottom,
+  ]);
+
+  const handleFeedScroll = () => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = !Number.isFinite(dist) || dist <= 64;
+    shouldAutoScrollRef.current = nearBottom;
+    setShowJumpToLatest(!nearBottom);
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = prompt.trim();
     if (!trimmed || sending) return;
+    setPrompt("");
+    setPendingUserMessage(trimmed);
     setSending(true);
     setError(null);
+    shouldAutoScrollRef.current = true;
+    setShowJumpToLatest(false);
     try {
       await onSendChat(trimmed);
-      setPrompt("");
     } catch (err) {
+      setPrompt((cur) => cur || trimmed);
       setError(err instanceof Error ? err.message : "Failed to send message");
     } finally {
       setSending(false);
+      setPendingUserMessage(null);
     }
   };
 
@@ -518,103 +577,148 @@ export function DirectorChatPane({
       data-testid="director-chat-pane"
       className="h-full w-full min-w-0 flex flex-col bg-[#12141A] text-[#E6E8EC] min-h-0"
     >
-      {/* Header + Autonomy Slider + Writer Engine Selector */}
-      <div className={`${embeddedInSlot ? "px-3 py-2" : "p-3"} border-b border-white/[0.08] space-y-2 shrink-0`}>
-        {embeddedInSlot && (
+      {/* Compact Header + Collapsible Controls */}
+      <div
+        className={`${
+          embeddedInSlot ? "px-3 py-1.5" : "p-3"
+        } border-b border-white/[0.08] space-y-2 shrink-0`}
+      >
+        {embeddedInSlot ? (
           <div
             data-testid="director-slot-focus-bar"
-            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px]"
+            className="flex items-center justify-between gap-2 min-w-0"
           >
-            <div className="flex items-center gap-1.5 min-w-0">
-              <Sparkles className="w-3.5 h-3.5 text-[#E5484D] shrink-0" />
-              <span className="font-mono font-semibold text-[#E6E8EC] truncate">
-                Focused: P{activePageNumber} · {(activeSlotId ?? "s1").toUpperCase()}
-              </span>
+            <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+              {activeSlotHasRender ? (
+                <span
+                  data-testid="director-vision-badge"
+                  className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/45 text-[10px] font-medium text-emerald-300 inline-flex items-center gap-1 shrink-0"
+                >
+                  <Eye className="w-3 h-3" />
+                  <span>Vision Attached</span>
+                </span>
+              ) : (
+                <span className="px-2 py-0.5 rounded-full bg-[#181B22] border border-white/[0.08] text-[10px] text-[#8C93A3] shrink-0">
+                  Unrendered slot
+                </span>
+              )}
+              {stream.active && (
+                <span className="px-2 py-0.5 rounded-full bg-[#181B22] border border-[#E5484D]/40 text-[10px] font-medium text-[#E6E8EC] inline-flex items-center gap-1 shrink-0">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#E5484D] animate-pulse" />
+                  <span>Step {Math.max(1, stream.currentStep)}</span>
+                </span>
+              )}
             </div>
-            {activeSlotHasRender ? (
-              <span
-                data-testid="director-vision-badge"
-                className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/45 text-[10px] font-medium text-emerald-300 inline-flex items-center gap-1 shrink-0"
-              >
-                <Eye className="w-3 h-3" />
-                <span>Vision Attached</span>
+            <button
+              type="button"
+              data-testid="director-controls-toggle"
+              aria-expanded={controlsOpen}
+              onClick={() => setControlsOpen((v) => !v)}
+              className="min-h-[30px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-mono text-[#E6E8EC] inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+              title="Toggle Autonomy, Writer Engine, Threads & Director Notes"
+            >
+              <SlidersHorizontal className="w-3 h-3 text-[#E5484D]" />
+              <span>L{project.autonomy_level}</span>
+              {controlsOpen ? (
+                <ChevronDown className="w-3 h-3 text-[#8C93A3]" />
+              ) : (
+                <ChevronRight className="w-3 h-3 text-[#8C93A3]" />
+              )}
+            </button>
+          </div>
+        ) : (
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <Sparkles className="w-4 h-4 text-[#E5484D] shrink-0" />
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-[#E6E8EC] truncate">
+                Director Chat
+              </h2>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <span className="px-2 py-0.5 rounded-full bg-[#181B22] border border-white/[0.08] text-[10px] font-medium text-[#8C93A3] inline-flex items-center gap-1.5">
+                {stream.active ? (
+                  <>
+                    <span className="w-2 h-2 rounded-full bg-[#E5484D] animate-pulse" />
+                    <span className="text-[#E6E8EC]">
+                      Showrunner · Step {Math.max(1, stream.currentStep)}
+                    </span>
+                  </>
+                ) : (
+                  <span>Showrunner · Plan-Then-Apply</span>
+                )}
               </span>
-            ) : (
-              <span className="text-[10px] text-[#8C93A3] shrink-0">Unrendered slot</span>
-            )}
+              <button
+                type="button"
+                data-testid="director-controls-toggle"
+                aria-expanded={controlsOpen}
+                onClick={() => setControlsOpen((v) => !v)}
+                className="min-h-[28px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-mono text-[#E6E8EC] inline-flex items-center gap-1 cursor-pointer"
+                title="Toggle Autonomy, Writer Engine, Threads & Director Notes"
+              >
+                <SlidersHorizontal className="w-3 h-3 text-[#E5484D]" />
+                <span>L{project.autonomy_level}</span>
+                {controlsOpen ? (
+                  <ChevronDown className="w-3 h-3 text-[#8C93A3]" />
+                ) : (
+                  <ChevronRight className="w-3 h-3 text-[#8C93A3]" />
+                )}
+              </button>
+            </div>
           </div>
         )}
-        <div className="flex items-center justify-between gap-2 min-w-0">
-          <div className="flex items-center gap-2 min-w-0">
-            <Sparkles className="w-4 h-4 text-[#E5484D] shrink-0" />
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-[#E6E8EC] truncate">
-              Director Chat
-            </h2>
-          </div>
-          <span className="px-2 py-0.5 rounded-full bg-[#181B22] border border-white/[0.08] text-[10px] font-medium text-[#8C93A3] shrink-0 inline-flex items-center gap-1.5">
-            {stream.active ? (
-              <>
-                <span className="w-2 h-2 rounded-full bg-[#E5484D] animate-pulse" />
-                <span className="text-[#E6E8EC]">
-                  Showrunner · Step {Math.max(1, stream.currentStep)}
+
+        {controlsOpen && (
+          <div data-testid="director-controls-panel" className="space-y-2 pt-1">
+            {/* Autonomy 1-5 Slider */}
+            <div className="p-2 rounded-xl bg-[#181B22] border border-white/[0.08] space-y-1">
+              <div className="flex items-center justify-between text-xs">
+                <label htmlFor="autonomy-slider" className="font-medium text-[#E6E8EC]">
+                  Autonomy
+                </label>
+                <span
+                  data-testid="autonomy-level-badge"
+                  className="px-2 py-0.5 rounded bg-[#E5484D]/15 border border-[#E5484D]/40 text-[11px] font-mono font-semibold text-[#E5484D]"
+                >
+                  L{project.autonomy_level} / 5
                 </span>
-              </>
-            ) : (
-              <span>Showrunner · Plan-Then-Apply</span>
-            )}
-          </span>
-        </div>
+              </div>
+              <input
+                id="autonomy-slider"
+                data-testid="autonomy-slider"
+                type="range"
+                min={1}
+                max={5}
+                step={1}
+                value={project.autonomy_level}
+                onChange={(e) => {
+                  const next = Math.max(1, Math.min(5, Number(e.target.value))) as AutonomyLevel;
+                  void onChangeAutonomy(next);
+                }}
+                className="w-full min-h-[32px] accent-[#E5484D] cursor-pointer"
+              />
+              <p className="text-[11px] text-[#8C93A3] leading-snug">
+                {AUTONOMY_HINTS[project.autonomy_level]}
+              </p>
+            </div>
 
-        {/* Autonomy 1-5 Slider */}
-        <div className="p-2.5 rounded-xl bg-[#181B22] border border-white/[0.08] space-y-1.5">
-          <div className="flex items-center justify-between text-xs">
-            <label htmlFor="autonomy-slider" className="font-medium text-[#E6E8EC]">
-              Autonomy
-            </label>
-            <span
-              data-testid="autonomy-level-badge"
-              className="px-2 py-0.5 rounded bg-[#E5484D]/15 border border-[#E5484D]/40 text-[11px] font-mono font-semibold text-[#E5484D]"
-            >
-              L{project.autonomy_level} / 5
-            </span>
-          </div>
-          <input
-            id="autonomy-slider"
-            data-testid="autonomy-slider"
-            type="range"
-            min={1}
-            max={5}
-            step={1}
-            value={project.autonomy_level}
-            onChange={(e) => {
-              const next = Math.max(1, Math.min(5, Number(e.target.value))) as AutonomyLevel;
-              void onChangeAutonomy(next);
-            }}
-            className="w-full min-h-[40px] accent-[#E5484D] cursor-pointer"
-          />
-          <p className="text-[11px] text-[#8C93A3] leading-snug">
-            {AUTONOMY_HINTS[project.autonomy_level]}
-          </p>
-        </div>
-
-        {/* Writer Engine Selector */}
-        <div className="flex items-center gap-2 min-w-0">
-          <Cpu className="w-4 h-4 text-[#8C93A3] shrink-0" />
-          <select
-            aria-label="Writer Engine"
-            data-testid="writer-engine-select"
-            value={project.default_writer_engine_id ?? ""}
-            onChange={(e) => void onChangeWriterEngine(e.target.value || null)}
-            className="flex-1 min-w-0 min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
-          >
-            <option value="">Offline Preview Fallback (no writer engine)</option>
-            {writerEngines.map((eng) => (
-              <option key={eng.id} value={eng.id}>
-                {eng.name} ({eng.adapter})
-              </option>
-            ))}
-          </select>
-        </div>
+            {/* Writer Engine Selector */}
+            <div className="flex items-center gap-2 min-w-0">
+              <Cpu className="w-4 h-4 text-[#8C93A3] shrink-0" />
+              <select
+                aria-label="Writer Engine"
+                data-testid="writer-engine-select"
+                value={project.default_writer_engine_id ?? ""}
+                onChange={(e) => void onChangeWriterEngine(e.target.value || null)}
+                className="flex-1 min-w-0 min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+              >
+                <option value="">Offline Preview Fallback (no writer engine)</option>
+                {writerEngines.map((eng) => (
+                  <option key={eng.id} value={eng.id}>
+                    {eng.name} ({eng.adapter})
+                  </option>
+                ))}
+              </select>
+            </div>
 
         {/* Per-Project Thread Bar + Clear / Rename / Delete */}
         {(onCreateThread || onSwitchThread || onClearChat) && (
@@ -835,11 +939,19 @@ export function DirectorChatPane({
             )}
           </div>
         )}
+          </div>
+        )}
       </div>
 
       {/* Chat History, Live Showrunner Stream & Interactive ActionPlan Cards */}
-      <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2.5">
-        {activeMessages.length === 0 && !showLiveStreamCard ? (
+      <div className="relative flex-1 min-h-0 flex flex-col">
+        <div
+          ref={scrollContainerRef}
+          data-testid="director-message-feed"
+          onScroll={handleFeedScroll}
+          className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2.5"
+        >
+          {activeMessages.length === 0 && !showPendingUserBubble && !showLiveStreamCard ? (
           <div className="p-4 rounded-xl bg-[#181B22]/70 border border-white/[0.08] text-xs text-[#8C93A3] space-y-1.5">
             <p className="font-medium text-[#E6E8EC]">Showrunner Plan-Then-Apply</p>
             <p>
@@ -1001,6 +1113,24 @@ export function DirectorChatPane({
           })
         )}
 
+        {/* Optimistic User Turn while Showrunner runs */}
+        {showPendingUserBubble && pendingUserMessage && (
+          <div
+            data-testid="chat-turn-user-pending"
+            className="p-2.5 rounded-xl border text-xs space-y-1.5 min-w-0 bg-[#181B22] border-white/[0.08] ml-6"
+          >
+            <div className="flex items-center justify-between gap-2 text-[10px] text-[#8C93A3] min-w-0">
+              <span className="uppercase font-semibold tracking-wider text-[#E6E8EC] shrink-0">
+                Director Note
+              </span>
+              <span className="font-mono text-[#8C93A3] shrink-0">Sending...</span>
+            </div>
+            <p className="whitespace-pre-wrap break-words leading-relaxed text-[#E6E8EC]">
+              {pendingUserMessage}
+            </p>
+          </div>
+        )}
+
         {/* Live Showrunner Streaming Trace */}
         {showLiveStreamCard && (
           <div
@@ -1096,6 +1226,23 @@ export function DirectorChatPane({
             onRejectPlan={onRejectPlan}
           />
         ))}
+        </div>
+
+        {showJumpToLatest && (
+          <button
+            type="button"
+            data-testid="director-jump-latest"
+            onClick={() => {
+              shouldAutoScrollRef.current = true;
+              setShowJumpToLatest(false);
+              scrollToBottom();
+            }}
+            className="absolute bottom-3 right-3 px-2.5 py-1.5 rounded-full bg-[#181B22]/95 hover:bg-[#1F232C] border border-[#E5484D]/50 text-[11px] font-medium text-[#E6E8EC] shadow-lg inline-flex items-center gap-1 cursor-pointer z-10"
+          >
+            <ArrowDown className="w-3 h-3 text-[#E5484D]" />
+            <span>Latest</span>
+          </button>
+        )}
       </div>
 
       {/* Composer */}
@@ -1112,10 +1259,15 @@ export function DirectorChatPane({
           <input
             type="text"
             data-testid="director-chat-input"
+            disabled={sending}
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
-            placeholder={`Ask Showrunner (P${activePageNumber}${activeSlotId ? ` · ${activeSlotId}` : ""})...`}
-            className="flex-1 min-w-0 min-h-[44px] px-3 rounded-xl bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+            placeholder={
+              sending
+                ? "Showrunner is working..."
+                : `Ask Showrunner (P${activePageNumber}${activeSlotId ? ` · ${activeSlotId}` : ""})...`
+            }
+            className="flex-1 min-w-0 min-h-[44px] px-3 rounded-xl bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D] disabled:opacity-55 disabled:cursor-not-allowed"
           />
           <button
             type="submit"

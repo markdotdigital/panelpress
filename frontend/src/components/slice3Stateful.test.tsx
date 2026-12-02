@@ -237,6 +237,9 @@ class MiniElement extends MiniNode {
   attributes = new Map<string, string>();
   style: Record<string, string> = {};
   disabled = false;
+  scrollTop = 0;
+  scrollHeight = 0;
+  clientHeight = 0;
   protected _type = "";
   _value = "";
   _checked = false;
@@ -2684,5 +2687,127 @@ describe("Slice 3 stateful regression tests", () => {
     expect(harness.doc.title).toBe("P2 S1 · Demo Comic — PanelPress");
     expect(harness.container.querySelector('[data-testid="director-vision-badge"]')).toBeTruthy();
     expect(harness.historyLog.slice(countBeforePop).some((e) => e.kind === "push")).toBe(false);
+  });
+
+  it("DirectorChatPane clears input immediately, collapses embedded controls, shows optimistic turn, and sticky auto-scrolls", async () => {
+    harness = await setupDom();
+    const project = makeProject();
+    const engines = makeEngines();
+    let resolveChat!: () => void;
+    let rejectChat!: (err: Error) => void;
+    let mode: "resolve" | "reject" = "resolve";
+
+    const sendChat = vi.fn(
+      (_prompt: string) =>
+        new Promise<void>((res, rej) => {
+          resolveChat = res;
+          rejectChat = rej;
+        })
+    );
+
+    const renderPane = (streamActive = false, tokenText = "") => (
+      <DirectorChatPane
+        project={project}
+        engines={engines}
+        activePageNumber={1}
+        activeSlotId="s1"
+        embeddedInSlot={true}
+        activeSlotHasRender={true}
+        lastPlanPreview={null}
+        showrunnerStream={{
+          active: streamActive,
+          currentStep: streamActive ? 2 : 0,
+          thoughts: [],
+          toolCalls: [],
+          tokens: tokenText,
+          latestPlan: null,
+          autoApplied: false,
+        }}
+        onChangeAutonomy={async () => {}}
+        onChangeWriterEngine={async () => {}}
+        onSendChat={sendChat}
+      />
+    );
+
+    await act(async () => {
+      harness!.root.render(renderPane());
+    });
+
+    // 1. Embedded mode starts with controls collapsed while Vision badge stays visible
+    expect(harness.container.querySelector('[data-testid="director-vision-badge"]')).toBeTruthy();
+    expect(harness.container.querySelector('[data-testid="director-controls-panel"]')).toBeNull();
+
+    const controlsToggle = harness.container.querySelector('[data-testid="director-controls-toggle"]')!;
+    await act(async () => {
+      controlsToggle.click();
+    });
+    expect(harness.container.querySelector('[data-testid="director-controls-panel"]')).toBeTruthy();
+    await act(async () => {
+      controlsToggle.click();
+    });
+    expect(harness.container.querySelector('[data-testid="director-controls-panel"]')).toBeNull();
+
+    // 2. Submitting clears input immediately, disables it, and shows optimistic user turn
+    const feed = harness.container.querySelector('[data-testid="director-message-feed"]')!;
+    feed.scrollHeight = 800;
+    feed.clientHeight = 300;
+    feed.scrollTop = 500;
+
+    const chatInput = harness.container.querySelector('[data-testid="director-chat-input"]')!;
+    await act(async () => {
+      setInputValue(chatInput, "Why did the bear family change?");
+    });
+    const chatForm = chatInput.parentNode!.parentNode!;
+    await act(async () => {
+      chatForm.dispatchEvent(new MiniEvent("submit", { bubbles: true, cancelable: true }));
+    });
+
+    expect(sendChat).toHaveBeenCalledWith("Why did the bear family change?");
+    expect((chatInput as unknown as { value: string }).value).toBe("");
+    expect(chatInput.disabled).toBe(true);
+    const pendingTurn = harness.container.querySelector('[data-testid="chat-turn-user-pending"]');
+    expect(pendingTurn).toBeTruthy();
+    expect(pendingTurn!.textContent).toContain("Why did the bear family change?");
+    expect(feed.scrollTop).toBe(800);
+
+    // 3. Scroll up pauses auto-scroll and shows Jump to Latest; clicking snaps back
+    feed.scrollHeight = 1000;
+    feed.scrollTop = 100;
+    await act(async () => {
+      feed.dispatchEvent(new MiniEvent("scroll", { bubbles: false }));
+    });
+    await act(async () => {
+      harness!.root.render(renderPane(true, "Inspecting P1 S1..."));
+    });
+    expect(feed.scrollTop).toBe(100);
+    const jumpBtn = harness.container.querySelector('[data-testid="director-jump-latest"]');
+    expect(jumpBtn).toBeTruthy();
+    await act(async () => {
+      jumpBtn!.click();
+    });
+    expect(feed.scrollTop).toBe(1000);
+    expect(harness.container.querySelector('[data-testid="director-jump-latest"]')).toBeNull();
+
+    // Resolve first send -> input re-enables
+    await act(async () => {
+      if (mode === "resolve") resolveChat();
+    });
+    expect(chatInput.disabled).toBe(false);
+
+    // 4. Rejection restores prompt and displays error
+    mode = "reject";
+    await act(async () => {
+      setInputValue(chatInput, "Retry question");
+    });
+    await act(async () => {
+      chatForm.dispatchEvent(new MiniEvent("submit", { bubbles: true, cancelable: true }));
+    });
+    expect((chatInput as unknown as { value: string }).value).toBe("");
+    await act(async () => {
+      rejectChat(new Error("Writer timeout"));
+    });
+    expect(chatInput.disabled).toBe(false);
+    expect((chatInput as unknown as { value: string }).value).toBe("Retry question");
+    expect(harness.container.textContent).toContain("Writer timeout");
   });
 });
