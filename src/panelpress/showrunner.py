@@ -5176,6 +5176,46 @@ def _coalesce_staged_actions(actions: list[PlannedAction]) -> list[PlannedAction
     return kept
 
 
+_UNEXECUTED_MUTATION_CLAIM_RE = re.compile(
+    r"(?:\b(?:i(?:'|’)?ve|i\s+have)\s+(?:staged|updated|rewritten|applied|fixed|bound|pinned|rerolled)\b"
+    r"|\bwhat\s+i(?:'|’)?ve\s+staged\b"
+    r"|\bstaged\s+(?:a\s+)?(?:reroll|fix|render|update|action|cast\s+sheet)\b"
+    r"|\bchanges\s+have\s+been\s+applied\b"
+    r"|\bapplied\s+the\s+(?:changes|fix|updates?)\b"
+    r"|\bpanel\s+now\s+renders\s+correctly\b"
+    r"|\brewrote\s+the\s+prompt\b"
+    r"|\bbound\s+all\b"
+    r"|\bpinned\s+the\b"
+    r"|✅\s*fixed\b"
+    r"|\bfixed\s*[—–-]\s*p\d+)",
+    re.IGNORECASE,
+)
+
+
+def _reply_claims_unexecuted_mutation(reply_text: str) -> bool:
+    text = (reply_text or "").strip()
+    if not text:
+        return False
+    return bool(_UNEXECUTED_MUTATION_CLAIM_RE.search(text))
+
+
+def _format_prior_assistant_receipt(
+    prior_turn: ChatTurn,
+    plans_by_id: dict[str, ActionPlan],
+) -> str:
+    plan = plans_by_id.get(prior_turn.plan_id) if prior_turn.plan_id else None
+    tool_names = [t.name for t in prior_turn.tool_trace]
+    action_count = len(plan.actions) if plan is not None else 0
+    if tool_names or action_count > 0:
+        tools_label = ", ".join(tool_names[:8]) if tool_names else "none"
+        status_label = plan.status if plan is not None else "none"
+        return (
+            f"\n[System Tool Receipt: called {len(tool_names)} tool(s) ({tools_label}); "
+            f"staged {action_count} action(s), plan_status={status_label}]"
+        )
+    return "\n[System Tool Receipt: 0 tools called, 0 mutations staged — read-only prose reply only]"
+
+
 def _apply_selected_actions_transactionally(
     slug: str,
     actions: list[PlannedAction],
@@ -5902,6 +5942,9 @@ def run_showrunner_turn(
     steps_taken = 0
     final_content = ""
     vision_attached = False
+    mutation_nudge_attempted = False
+    unverified_mutation_warning: str | None = None
+    last_hallucinated_reply: str | None = None
 
     if selected_engine is not None and writer_adapter is not None:
         installed_loras = _get_installed_lora_names(
@@ -5956,12 +5999,17 @@ def run_showrunner_turn(
                 ):
                     base_history.append({"role": "user", "content": prompt_text})
         else:
+            plans_by_id = {p.plan_id: p for p in persisted_project.action_plans}
             for prior_turn in target_thread.messages[-12:]:
                 if prior_turn.role not in {"user", "assistant"}:
                     continue
                 clean_txt, _ = strip_llm_thinking(str(prior_turn.content or ""))
-                if clean_txt.strip():
-                    base_history.append({"role": prior_turn.role, "content": clean_txt})
+                clean_txt = clean_txt.strip()
+                if not clean_txt:
+                    continue
+                if prior_turn.role == "assistant":
+                    clean_txt += _format_prior_assistant_receipt(prior_turn, plans_by_id)
+                base_history.append({"role": prior_turn.role, "content": clean_txt})
             last_m = base_history[-1] if base_history else {}
             if not (
                 last_m.get("role") == "user"
@@ -6045,7 +6093,12 @@ def run_showrunner_turn(
                     else:
                         raise
             except Exception as exc:
-                if not had_successful_llm_step:
+                if mutation_nudge_attempted and not tool_trace and last_hallucinated_reply:
+                    unverified_mutation_warning = (
+                        "No changes were staged or applied (Showrunner called 0 tools)."
+                    )
+                    final_content = f"⚠️ {unverified_mutation_warning}\n\n{last_hallucinated_reply}"
+                elif not had_successful_llm_step:
                     mode = "offline_fallback"
                     final_content = (
                         f"[Showrunner offline fallback — {selected_engine.name} unavailable: {exc}] "
@@ -6089,7 +6142,51 @@ def run_showrunner_turn(
             if not tool_calls:
                 clean_reply, _ = strip_llm_thinking(str(reply.get("content") or raw_visible))
                 clean_reply = _strip_tool_call_tags(clean_reply).strip()
+                claimed_unexecuted_mutation = (
+                    not staged_actions
+                    and not tool_trace
+                    and _reply_claims_unexecuted_mutation(clean_reply)
+                )
+                if (
+                    claimed_unexecuted_mutation
+                    and not mutation_nudge_attempted
+                    and step_idx < eff_max_steps
+                ):
+                    mutation_nudge_attempted = True
+                    last_hallucinated_reply = clean_reply
+                    if req.active_page_number and req.active_slot_id:
+                        active_target_label = (
+                            f"Page {req.active_page_number}, Slot {req.active_slot_id}"
+                        )
+                    elif req.active_page_number:
+                        active_target_label = f"Page {req.active_page_number}"
+                    else:
+                        active_target_label = "the requested panel"
+                    step_turn_groups.append(
+                        [
+                            {"role": "assistant", "content": clean_reply},
+                            {
+                                "role": "user",
+                                "content": (
+                                    "SYSTEM VERIFICATION ERROR: You called 0 tools and staged 0 actions, "
+                                    "yet your reply claimed changes were staged or applied. Do NOT narrate "
+                                    "fake edits or recycle prose from earlier panels. If the user wants a "
+                                    f"change on {active_target_label}, call the actual tools "
+                                    "(e.g. inspect_studio_state, update_panel_slot, render_and_composite) now. "
+                                    "Otherwise clearly state that no changes were staged or applied."
+                                ),
+                            },
+                        ]
+                    )
+                    continue
+
                 final_content = clean_reply or "Showrunner turn completed."
+                if claimed_unexecuted_mutation:
+                    unverified_mutation_warning = (
+                        "No changes were staged or applied (Showrunner called 0 tools)."
+                    )
+                    if not final_content.startswith(f"⚠️ {unverified_mutation_warning}"):
+                        final_content = f"⚠️ {unverified_mutation_warning}\n\n{final_content}"
                 sse_bus.publish(
                     clean_slug,
                     "showrunner.token",
@@ -6517,6 +6614,7 @@ def run_showrunner_turn(
             reasoning=combined_reasoning,
             tool_trace=tool_trace[-20:],
             plan_id=plan.plan_id,
+            unverified_mutation_warning=unverified_mutation_warning,
         )
 
         saved_project = project_store.append_chat_turns(
@@ -6555,6 +6653,8 @@ def run_showrunner_turn(
         raw_staged_count=raw_staged_count,
         staged_count=len(staged_actions),
         auto_applied=auto_applied,
+        hallucination_retry=mutation_nudge_attempted,
+        unverified_mutation_warning=bool(unverified_mutation_warning),
         plan_id=plan.plan_id,
         tools=[t.name for t in tool_trace],
     )
@@ -6573,6 +6673,7 @@ def run_showrunner_turn(
             "elapsed_sec": elapsed_sec,
             "content": final_content,
             "reasoning": combined_reasoning,
+            "unverified_mutation_warning": unverified_mutation_warning,
             "tool_trace": [t.model_dump(mode="json") for t in tool_trace],
             "applied_results": applied_results,
             "project": saved_project.model_dump(mode="json"),

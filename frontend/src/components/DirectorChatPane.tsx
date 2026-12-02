@@ -138,6 +138,7 @@ function ActionPlanCard({
   }, [plan.status]);
 
   const canAct = plan.status === "proposed" || plan.status === "approved";
+  const isNoOpPlan = plan.actions.length === 0;
   const showCheckboxes = plan.status === "proposed" && plan.actions.length > 1;
   const anyTargetsLocked = plan.actions.some((a) => a.targets_locked_or_approved);
   const showOverrideToggle =
@@ -198,26 +199,41 @@ function ActionPlanCard({
     <div
       data-testid={isPrimaryPreview ? "plan-preview-card" : `action-plan-card-${plan.plan_id}`}
       data-plan-id={plan.plan_id}
-      className="p-3 rounded-xl bg-[#181B22] border border-[#E5484D]/45 space-y-2.5 min-w-0"
+      className={
+        isNoOpPlan
+          ? "p-3 rounded-xl bg-[#14171D] border border-white/[0.08] space-y-2.5 min-w-0"
+          : "p-3 rounded-xl bg-[#181B22] border border-[#E5484D]/45 space-y-2.5 min-w-0"
+      }
     >
       <div
         data-testid={`action-plan-${plan.plan_id}`}
         className="flex items-start justify-between gap-2 min-w-0"
       >
         <div className="flex items-center gap-1.5 min-w-0">
-          <ShieldAlert className="w-4 h-4 text-[#E5484D] shrink-0" />
+          <ShieldAlert
+            className={`w-4 h-4 shrink-0 ${isNoOpPlan ? "text-[#8C93A3]" : "text-[#E5484D]"}`}
+          />
           <span className="text-xs font-semibold text-[#E6E8EC] truncate">
             ActionPlan
           </span>
         </div>
         <div className="flex items-center gap-1 shrink-0 flex-wrap justify-end">
-          <span
-            className={`px-2 py-0.5 rounded-full border text-[10px] font-mono uppercase ${statusBadgeClasses(
-              plan.status
-            )}`}
-          >
-            {plan.status}
-          </span>
+          {isNoOpPlan ? (
+            <span
+              data-testid={`plan-noop-badge-${plan.plan_id}`}
+              className="px-2 py-0.5 rounded-full border text-[10px] font-mono uppercase bg-white/[0.05] text-[#8C93A3] border-white/[0.12]"
+            >
+              NO CHANGES
+            </span>
+          ) : (
+            <span
+              className={`px-2 py-0.5 rounded-full border text-[10px] font-mono uppercase ${statusBadgeClasses(
+                plan.status
+              )}`}
+            >
+              {plan.status}
+            </span>
+          )}
           <span className="px-2 py-0.5 rounded-full bg-[#0B0C0F] border border-white/[0.08] text-[10px] font-mono text-[#E6E8EC]">
             L{plan.autonomy_level}
           </span>
@@ -225,7 +241,9 @@ function ActionPlanCard({
       </div>
 
       <p className="text-xs text-[#E6E8EC] leading-relaxed break-words">
-        {plan.summary}
+        {isNoOpPlan && plan.summary.startsWith("No mutations staged")
+          ? "Read-only reply — no edits or renders were staged."
+          : plan.summary}
       </p>
 
       <div className="text-[10px] font-mono text-[#8C93A3] truncate">
@@ -1049,6 +1067,15 @@ export function DirectorChatPane({
                       )}
                     </div>
                   </div>
+
+                  {!isUser && turn.unverified_mutation_warning && (
+                    <div
+                      data-testid={`turn-unverified-warning-${turn.turn_id}`}
+                      className="px-2.5 py-1.5 rounded-lg bg-amber-500/15 border border-amber-400/40 text-[11px] font-medium text-amber-200"
+                    >
+                      ⚠ {turn.unverified_mutation_warning}
+                    </div>
+                  )}
 
                   <p className="whitespace-pre-wrap break-words leading-relaxed text-[#E6E8EC]">
                     {turn.content}

@@ -18,6 +18,24 @@ describe("urlState helpers", () => {
     });
 
     expect(
+      parseStudioUrl("/projects/goldilocks-live-v5/p/4/s/3", "?tab=director")
+    ).toEqual({
+      slug: "goldilocks-live-v5",
+      pageNumber: 4,
+      slotId: "s3",
+      slotTab: "director",
+    });
+
+    expect(
+      parseStudioUrl("/projects/goldilocks-live-v5/p/4/s/s4/", "")
+    ).toEqual({
+      slug: "goldilocks-live-v5",
+      pageNumber: 4,
+      slotId: "s4",
+      slotTab: "inspect",
+    });
+
+    expect(
       parseStudioUrl("/projects/goldilocks-live-v5/p/4/", "?slot=S2&tab=director")
     ).toEqual({
       slug: "goldilocks-live-v5",
@@ -52,7 +70,7 @@ describe("urlState helpers", () => {
         slotId: "s1",
         slotTab: "inspect",
       })
-    ).toBe("/projects/goldilocks-live-v5/p/4?slot=s1");
+    ).toBe("/projects/goldilocks-live-v5/p/4/s/1");
     expect(
       buildStudioUrl({
         slug: "goldilocks-live-v5",
@@ -60,7 +78,15 @@ describe("urlState helpers", () => {
         slotId: "s1",
         slotTab: "director",
       })
-    ).toBe("/projects/goldilocks-live-v5/p/4?slot=s1&tab=director");
+    ).toBe("/projects/goldilocks-live-v5/p/4/s/1?tab=director");
+    expect(
+      buildStudioUrl({
+        slug: "goldilocks-live-v5",
+        pageNumber: 4,
+        slotId: "cover_hero",
+        slotTab: "inspect",
+      })
+    ).toBe("/projects/goldilocks-live-v5/p/4/s/cover_hero");
   });
 
   it("formats studio document titles", () => {

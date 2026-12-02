@@ -231,6 +231,7 @@ export interface ChatTurn {
   reasoning: string | null;
   tool_trace: ToolTraceEntry[];
   plan_id: string | null;
+  unverified_mutation_warning?: string | null;
   created_at: string;
 }
 

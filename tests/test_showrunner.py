@@ -3637,6 +3637,152 @@ def test_plan_progress_sse_cancel_and_telemetry_opt_out_and_auto_recomposite(
     assert any(d.get("status") == "cancelled" and d.get("plan_id") == "plan_cancel_me" for d in prog_events)
 
 
+def test_showrunner_no_tool_hallucination_guard_retry_and_receipts(tmp_path: Path) -> None:
+    from panelpress.telemetry import read_recent_studio_events
+
+    client = _make_client(tmp_path)
+    reg = client.app.state.engine_registry
+    writer = _ScriptedWriter(mode="tiiny_ai")
+    reg.register_writer_adapter("tiiny_ai", writer)
+
+    cfg_path = tmp_path / "studio.yaml"
+    cfg_path.write_text(
+        cfg_path.read_text(encoding="utf-8")
+        + "  - id: tiiny-guard-test\n"
+        + "    name: Tiiny Guard Test\n"
+        + "    role: writer\n"
+        + "    adapter: tiiny_ai\n"
+        + "    endpoint: http://127.0.0.1:1234/v1\n"
+        + "    enabled: true\n",
+        encoding="utf-8",
+    )
+    res_c = client.post(
+        "/api/projects",
+        json={
+            "slug": "sr-guard",
+            "title": "Hallucination Guard",
+            "autonomy_level": 1,
+            "default_image_engine_id": "blueprint-local",
+            "initial_template": "turning_point_4panel",
+        },
+    )
+    assert res_c.status_code == 201, res_c.text
+
+    # 1. Hallucination on step 1 -> SYSTEM VERIFICATION ERROR retry -> writer invokes update_panel_slot
+    writer.steps = [
+        {
+            "content": (
+                "Here's the diagnosis and the fix I've staged:\n"
+                "✅ Fixed — P1 · s1: rewrote the prompt and bound all characters."
+            )
+        },
+        {
+            "tool_calls": [
+                {
+                    "id": "fix_s1",
+                    "type": "function",
+                    "function": {
+                        "name": "update_panel_slot",
+                        "arguments": json.dumps(
+                            {
+                                "page_number": 1,
+                                "slot_id": "s1",
+                                "chunks": [
+                                    "Baby Bear cub in red striped shirt",
+                                    "red striped shirt, brown boots",
+                                    "holding wooden bowl",
+                                    "warm cottage interior",
+                                ],
+                            }
+                        ),
+                    },
+                }
+            ]
+        },
+        {"content": "Staged prompt update on P1 s1. Click Apply Plan to execute."},
+    ]
+    r1 = client.post(
+        "/api/projects/sr-guard/showrunner/turn",
+        json={
+            "prompt": "Fix Baby Bear outfit in this frame",
+            "autonomy_level": 1,
+            "active_page_number": 1,
+            "active_slot_id": "s1",
+            "max_steps": 6,
+        },
+    )
+    assert r1.status_code == 200, r1.text
+    b1 = r1.json()
+    assert b1["unverified_mutation_warning"] is None
+    assert b1["turn"]["unverified_mutation_warning"] is None
+    assert len(b1["plan"]["actions"]) == 1
+    assert b1["plan"]["actions"][0]["tool_name"] == "update_panel_slot"
+    assert any(
+        m.get("role") == "user" and "SYSTEM VERIFICATION ERROR" in str(m.get("content", ""))
+        for m in writer.calls[1]["messages"]
+    )
+
+    # 2. Writer still emits 0 tools after corrective retry -> explicit warning stamped + telemetry logged
+    writer.steps = [
+        {"content": "The changes have been applied and the panel now renders correctly.\n\n## ✅ Fixed — P1 · s2"},
+        {"content": "The changes have been applied and the panel now renders correctly."},
+    ]
+    r2 = client.post(
+        "/api/projects/sr-guard/showrunner/turn",
+        json={
+            "prompt": "Apply those changes on s2",
+            "autonomy_level": 1,
+            "active_page_number": 1,
+            "active_slot_id": "s2",
+            "max_steps": 6,
+        },
+    )
+    assert r2.status_code == 200, r2.text
+    b2 = r2.json()
+    assert b2["plan"]["actions"] == []
+    assert b2["unverified_mutation_warning"] == "No changes were staged or applied (Showrunner called 0 tools)."
+    assert b2["turn"]["unverified_mutation_warning"] == b2["unverified_mutation_warning"]
+    assert b2["content"].startswith("⚠️ No changes were staged or applied (Showrunner called 0 tools).")
+    events = read_recent_studio_events(tmp_path / "projects", slug="sr-guard", limit=10)
+    assert events[0]["hallucination_retry"] is True
+    assert events[0]["unverified_mutation_warning"] is True
+
+    # 3. Follow-up turn receives [System Tool Receipt: ...] on prior assistant turns,
+    #    and a plain diagnostic reply does NOT trigger retry or warning.
+    calls_before_ro = len(writer.calls)
+    writer.steps = [
+        {"content": "Slot S2 currently shows Goldilocks in draft state with 0 renders."}
+    ]
+    r3 = client.post(
+        "/api/projects/sr-guard/showrunner/turn",
+        json={
+            "prompt": "What is currently in s2?",
+            "autonomy_level": 1,
+            "active_page_number": 1,
+            "active_slot_id": "s2",
+            "max_steps": 6,
+        },
+    )
+    assert r3.status_code == 200, r3.text
+    b3 = r3.json()
+    assert len(writer.calls) == calls_before_ro + 1
+    assert b3["unverified_mutation_warning"] is None
+    assistant_hist = [
+        str(m.get("content", ""))
+        for m in writer.calls[-1]["messages"]
+        if m.get("role") == "assistant"
+    ]
+    assert any(
+        "[System Tool Receipt: called 1 tool(s) (update_panel_slot); staged 1 action(s), plan_status=proposed]" in txt
+        for txt in assistant_hist
+    )
+    assert any(
+        "[System Tool Receipt: 0 tools called, 0 mutations staged — read-only prose reply only]" in txt
+        for txt in assistant_hist
+    )
+
+
+
 
 
 

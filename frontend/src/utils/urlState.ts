@@ -7,8 +7,10 @@ export interface StudioUrlState {
   slotTab: SlotSheetTab;
 }
 
-const PROJECT_PATH_RE = /^\/projects\/([^/]+)(?:\/p\/(\d+))?\/?$/i;
+const PROJECT_PATH_RE = /^\/projects\/([^/]+)(?:\/p\/(\d+)(?:\/s\/([^/]+))?)?\/?$/i;
 const SAFE_SLOT_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
+const NUMERIC_SLOT_PATH_RE = /^\d+$/;
+const CANONICAL_S_SLOT_RE = /^s(\d+)$/i;
 
 export function parseStudioUrl(pathname: string, search: string): StudioUrlState {
   const cleanPath = (pathname || "/").trim();
@@ -38,9 +40,25 @@ export function parseStudioUrl(pathname: string, search: string): StudioUrlState
     }
   }
 
+  let pathSlot: string | null = null;
+  if (match[3]) {
+    let rawPathSlot = "";
+    try {
+      rawPathSlot = decodeURIComponent(match[3]).trim();
+    } catch {
+      rawPathSlot = match[3].trim();
+    }
+    if (NUMERIC_SLOT_PATH_RE.test(rawPathSlot)) {
+      pathSlot = `s${rawPathSlot}`;
+    } else if (SAFE_SLOT_RE.test(rawPathSlot)) {
+      pathSlot = rawPathSlot.toLowerCase();
+    }
+  }
+
   const params = new URLSearchParams(search || "");
-  const rawSlot = (params.get("slot") ?? "").trim();
-  const slotId = SAFE_SLOT_RE.test(rawSlot) ? rawSlot.toLowerCase() : null;
+  const rawQuerySlot = (params.get("slot") ?? "").trim();
+  const querySlot = SAFE_SLOT_RE.test(rawQuerySlot) ? rawQuerySlot.toLowerCase() : null;
+  const slotId = pathSlot ?? querySlot;
   const rawTab = (params.get("tab") ?? "").trim().toLowerCase();
   const slotTab: SlotSheetTab = rawTab === "director" ? "director" : "inspect";
 
@@ -61,16 +79,20 @@ export function buildStudioUrl(state: {
   const safePage = Number.isFinite(state.pageNumber)
     ? Math.max(1, Math.floor(state.pageNumber))
     : 1;
-  const basePath = `/projects/${encodeURIComponent(state.slug)}/p/${safePage}`;
   const cleanSlot = state.slotId ? state.slotId.trim() : "";
-  if (!cleanSlot) {
+  let basePath = `/projects/${encodeURIComponent(state.slug)}/p/${safePage}`;
+  if (cleanSlot) {
+    const canonMatch = cleanSlot.match(CANONICAL_S_SLOT_RE);
+    const slotSegment = canonMatch
+      ? canonMatch[1]
+      : encodeURIComponent(cleanSlot.toLowerCase());
+    basePath = `${basePath}/s/${slotSegment}`;
+  }
+  if (!cleanSlot || state.slotTab !== "director") {
     return basePath;
   }
   const params = new URLSearchParams();
-  params.set("slot", cleanSlot);
-  if (state.slotTab === "director") {
-    params.set("tab", "director");
-  }
+  params.set("tab", "director");
   return `${basePath}?${params.toString()}`;
 }
 

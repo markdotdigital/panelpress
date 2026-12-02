@@ -2655,8 +2655,8 @@ describe("Slice 3 stateful regression tests", () => {
       harness!.root.render(<App />);
     });
 
-    // 1. Deep-linked directly onto P2 s1 Director tab
-    expect(harness.getUrl()).toBe("/projects/demo-comic/p/2?slot=s1&tab=director");
+    // 1. Deep-linked via legacy ?slot=s1 upgrades cleanly to canonical /p/2/s/1?tab=director
+    expect(harness.getUrl()).toBe("/projects/demo-comic/p/2/s/1?tab=director");
     expect(harness.doc.title).toBe("P2 S1 · Demo Comic — PanelPress");
     expect(harness.container.querySelector('[data-testid="director-vision-badge"]')).toBeTruthy();
 
@@ -2666,25 +2666,25 @@ describe("Slice 3 stateful regression tests", () => {
     await act(async () => {
       inspectTab.click();
     });
-    expect(harness.getUrl()).toBe("/projects/demo-comic/p/2?slot=s1");
+    expect(harness.getUrl()).toBe("/projects/demo-comic/p/2/s/1");
     expect(harness.historyLog.slice(countBeforeTabFlip).some((e) => e.kind === "push")).toBe(false);
     expect(harness.historyLog.at(-1)?.kind).toBe("replace");
 
-    // 3. Switching to Page 1 pushes /projects/demo-comic/p/1?slot=s1
+    // 3. Switching to Page 1 pushes /projects/demo-comic/p/1/s/1
     const page1Btn = harness.container.querySelector('[data-testid="page-chip-1"]')!;
     await act(async () => {
       page1Btn.click();
     });
-    expect(harness.getUrl()).toBe("/projects/demo-comic/p/1?slot=s1");
+    expect(harness.getUrl()).toBe("/projects/demo-comic/p/1/s/1");
     expect(harness.historyLog.at(-1)?.kind).toBe("push");
     expect(harness.doc.title).toBe("P1 S1 · Demo Comic — PanelPress");
 
     // 4. Browser Back via popstate restores Page 2 s1 Director without pushing again
     const countBeforePop = harness.historyLog.length;
     await act(async () => {
-      harness!.navigatePopstate("/projects/demo-comic/p/2?slot=s1&tab=director");
+      harness!.navigatePopstate("/projects/demo-comic/p/2/s/1?tab=director");
     });
-    expect(harness.getUrl()).toBe("/projects/demo-comic/p/2?slot=s1&tab=director");
+    expect(harness.getUrl()).toBe("/projects/demo-comic/p/2/s/1?tab=director");
     expect(harness.doc.title).toBe("P2 S1 · Demo Comic — PanelPress");
     expect(harness.container.querySelector('[data-testid="director-vision-badge"]')).toBeTruthy();
     expect(harness.historyLog.slice(countBeforePop).some((e) => e.kind === "push")).toBe(false);

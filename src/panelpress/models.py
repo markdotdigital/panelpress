@@ -541,6 +541,7 @@ class ChatTurn(BaseModel):
     reasoning: str | None = None
     tool_trace: list[ToolTraceEntry] = Field(default_factory=list)
     plan_id: str | None = None
+    unverified_mutation_warning: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
 
     @field_validator("tool_trace")

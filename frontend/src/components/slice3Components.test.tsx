@@ -1133,4 +1133,57 @@ describe("Slice 3 components SSR rendering", () => {
     );
     expect(pmHtml).toContain('data-testid="project-telemetry-toggle"');
   });
+
+  it("renders NO CHANGES badge on empty ActionPlans and amber warning on unverified mutation turns", () => {
+    const noopPlan: ActionPlan = {
+      plan_id: "plan_noop_1",
+      summary: "No mutations staged (tiiny_ai)",
+      autonomy_level: 1,
+      actions: [],
+      requires_approval: false,
+      approval_reasons: [],
+      status: "applied",
+      created_at: "2026-12-02T00:00:00Z",
+    };
+
+    const project = makeProject({
+      chat_history: [
+        {
+          turn_id: "turn_warn_1",
+          role: "assistant",
+          content: "⚠️ No changes were staged or applied (Showrunner called 0 tools).\n\nFixed!",
+          model: "test-writer",
+          engine_id: "writer-1",
+          mode: "tiiny_ai",
+          elapsed_sec: 1.0,
+          reasoning: null,
+          tool_trace: [],
+          plan_id: "plan_noop_1",
+          unverified_mutation_warning:
+            "No changes were staged or applied (Showrunner called 0 tools).",
+          created_at: "2026-12-02T00:00:00Z",
+        },
+      ],
+      action_plans: [noopPlan],
+    });
+
+    const html = renderToStaticMarkup(
+      <DirectorChatPane
+        project={project}
+        engines={[]}
+        activePageNumber={4}
+        activeSlotId="s3"
+        lastPlanPreview={null}
+        onChangeAutonomy={async () => {}}
+        onChangeWriterEngine={async () => {}}
+        onSendChat={async () => {}}
+      />
+    );
+
+    expect(html).toContain('data-testid="turn-unverified-warning-turn_warn_1"');
+    expect(html).toContain("No changes were staged or applied (Showrunner called 0 tools).");
+    expect(html).toContain('data-testid="plan-noop-badge-plan_noop_1"');
+    expect(html).toContain("NO CHANGES");
+    expect(html).toContain("Read-only reply — no edits or renders were staged.");
+  });
 });
