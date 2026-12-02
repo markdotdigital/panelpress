@@ -392,6 +392,12 @@ class PanelRender(BaseModel):
         return _validate_64px_dim(v)
 
 
+class LoraSpec(BaseModel):
+    file: str = Field(min_length=1, max_length=256)
+    weight: float = Field(default=0.75, ge=0.0, le=2.0)
+    mode: Literal["all", "base", "refiner"] = "all"
+
+
 class Slot(BaseModel):
     slot_id: str
     panel_id: str = ""
@@ -403,6 +409,7 @@ class Slot(BaseModel):
     reference_images: list[str] = Field(default_factory=list)
     lora_name: str | None = None
     lora_strength: float = Field(default=0.75, ge=0.0, le=2.0)
+    loras: list[LoraSpec] = Field(default_factory=list)
     crop_center: tuple[float, float] = (0.5, 0.35)
     approval_state: SlotApprovalState = "draft"
     locked: bool = False
@@ -455,6 +462,7 @@ class Slot(BaseModel):
         if self.panel_type == "environment":
             self.lora_name = None
             self.lora_strength = 0.0
+            self.loras = []
         return self
 
 

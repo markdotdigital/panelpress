@@ -1029,9 +1029,37 @@ class RenderService:
             ref_labels=ref_labels,
         )
 
-        eff_loras: list[dict[str, Any]] = list(loras or [])
-        if not eff_loras and slot.panel_type != "environment" and slot.lora_name:
-            eff_loras = [{"file": slot.lora_name, "weight": slot.lora_strength, "mode": "all"}]
+        eff_loras: list[dict[str, Any]] = []
+        seen_lora_files: set[str] = set()
+
+        def _add_lora(fname: str | None, weight: float, mode: str = "all") -> None:
+            clean = str(fname or "").strip()
+            if not clean:
+                return
+            key = clean.lower()
+            if key in seen_lora_files:
+                return
+            seen_lora_files.add(key)
+            eff_loras.append({"file": clean, "weight": float(weight), "mode": mode or "all"})
+
+        if slot.panel_type != "environment":
+            if loras:
+                for item in loras:
+                    if isinstance(item, dict):
+                        _add_lora(
+                            item.get("file"),
+                            float(item.get("weight", 0.75)),
+                            str(item.get("mode") or "all"),
+                        )
+            else:
+                for lspec in slot.loras or []:
+                    _add_lora(lspec.file, lspec.weight, lspec.mode)
+                if slot.lora_name:
+                    _add_lora(slot.lora_name, slot.lora_strength, "all")
+                for cid in slot.character_profile_ids or []:
+                    member = project.cast.get(cid)
+                    if member and member.lora_name:
+                        _add_lora(member.lora_name, member.lora_strength, "all")
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1170,11 +1198,16 @@ class RenderService:
         render_id = f"ren_{uuid4().hex[:10]}"
         pdir = self.project_store.project_dir(clean_slug)
         out_path = pdir / "panels" / f"{slot.panel_id}_{render_id}.png"
-        eff_seed = int(
-            req.seed
-            if req.seed is not None
-            else (slot.seed if slot.seed is not None else 888201)
-        )
+        if req.seed is not None:
+            eff_seed = int(req.seed)
+        elif slot.seed is not None:
+            eff_seed = int(slot.seed)
+        else:
+            used_seeds = {int(r.seed) for r in (slot.renders or []) if r.seed is not None}
+            candidate_seed = 888201
+            while candidate_seed in used_seeds:
+                candidate_seed += 17
+            eff_seed = candidate_seed
 
         result = self._execute_candidate_render(
             slug=clean_slug,
@@ -1575,7 +1608,9 @@ class RenderService:
         render_id = f"ren_{uuid4().hex[:10]}"
         pdir = self.project_store.project_dir(clean_slug)
         out_path = pdir / "cast" / f"{profile_id}_sheet_{render_id}.png"
-        eff_seed = int(seed if seed is not None else 888201)
+        eff_seed = int(
+            seed if seed is not None else (888201 + 97 * len(member.sheet_paths or []))
+        )
 
         self._check_protected_node(
             engine=engine,

@@ -16,6 +16,7 @@ import type {
   CoverMeta,
   DotStatus,
   EngineEntry,
+  EngineModelEntry,
   KomaTemplateId,
   KomaTemplateMeta,
   NormPoint,
@@ -66,6 +67,8 @@ export function App() {
     {} as Record<KomaTemplateId, KomaTemplateMeta>
   );
   const [engines, setEngines] = useState<EngineEntry[]>([]);
+  const [activeEngineModels, setActiveEngineModels] = useState<EngineModelEntry[]>([]);
+  const [activeEngineLoras, setActiveEngineLoras] = useState<EngineModelEntry[]>([]);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [project, setProject] = useState<ProjectState | null>(null);
   const [activePageNumber, setActivePageNumber] = useState<number>(1);
@@ -535,6 +538,40 @@ export function App() {
     const list = await api.listProjects();
     setProjects(list);
   };
+
+  const activeImageEngineId = project?.default_image_engine_id ?? null;
+  const activeImageEngine = useMemo(
+    () => engines.find((e) => e.id === activeImageEngineId) ?? null,
+    [engines, activeImageEngineId]
+  );
+  const activeImageModel =
+    activeImageEngine?.default_model || activeImageEngine?.last_probe?.active_model || null;
+
+  useEffect(() => {
+    if (!activeImageEngineId || activeImageEngineId === "blueprint-local") {
+      setActiveEngineModels([]);
+      setActiveEngineLoras([]);
+      return;
+    }
+    let cancelled = false;
+    api
+      .fetchEngineModels(activeImageEngineId, { includeCatalog: false, includeVideo: false })
+      .then((res) => {
+        if (!cancelled) {
+          setActiveEngineModels(res.models ?? []);
+          setActiveEngineLoras(res.loras ?? []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setActiveEngineModels([]);
+          setActiveEngineLoras([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeImageEngineId]);
 
   const handleAddPage = async () => {
     if (!project) return;
@@ -1751,6 +1788,8 @@ export function App() {
                   (e) => e.enabled && (e.role === "image" || e.role === "both")
                 )}
                 activeImageEngineId={project.default_image_engine_id}
+                activeImageModel={activeImageModel}
+                imageEngineModels={activeEngineModels}
                 onOpenCastBible={() => setCastModalOpen(true)}
                 onChangeImageEngine={(engineId) => {
                   void handlePatchProject(project.slug, {
@@ -1765,6 +1804,22 @@ export function App() {
                       );
                     })
                     .catch((err) => handleApiError(err, "Failed to update default image engine"));
+                }}
+                onChangeImageModel={(modelFile) => {
+                  const targetEngineId = project.default_image_engine_id;
+                  if (!targetEngineId || targetEngineId === "blueprint-local") return;
+                  void api
+                    .patchEngine(targetEngineId, { default_model: modelFile || null })
+                    .then(async () => {
+                      await refreshEnginesAndHealth();
+                      pushToast(
+                        "success",
+                        modelFile
+                          ? `Active model set to ${modelFile.split("/").pop()}`
+                          : "Active model reset to engine auto"
+                      );
+                    })
+                    .catch((err) => handleApiError(err, "Failed to switch render model"));
                 }}
                 onComposite={() => void handleCompositePage()}
                 onBlueprintPage={() => void handleRenderAllSlotsOnPage("blueprint-local")}
@@ -1860,6 +1915,8 @@ export function App() {
               slotRole={activeSlotRole}
               engines={engines}
               defaultImageEngineId={project.default_image_engine_id}
+              installedModels={activeEngineModels}
+              installedLoras={activeEngineLoras}
               progress={
                 activeSlot
                   ? getSlotRenderProgress(renderProgress, activePage.page_number, activeSlot.slot_id)
@@ -1915,6 +1972,8 @@ export function App() {
               slotRole={activeSlotRole}
               engines={engines}
               defaultImageEngineId={project.default_image_engine_id}
+              installedModels={activeEngineModels}
+              installedLoras={activeEngineLoras}
               progress={
                 activeSlot
                   ? getSlotRenderProgress(renderProgress, activePage.page_number, activeSlot.slot_id)
@@ -1954,6 +2013,7 @@ export function App() {
           onClose={() => setCastModalOpen(false)}
           project={project}
           engines={engines}
+          installedLoras={activeEngineLoras}
           cacheBust={cacheBust}
           onSaveCast={handleSaveCast}
           onGenerateCastSheet={async (profileId, opts) => {

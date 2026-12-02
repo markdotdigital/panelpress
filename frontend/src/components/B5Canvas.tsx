@@ -1264,14 +1264,19 @@ export function B5Canvas({
                   null
                 : null;
               const qa = activeRender?.qa_report ?? null;
-              const qaPassed = isQaPassed(qa);
               const qaVlmAudited = isVlmAudited(qa);
-              const qaLabel = qaVlmAudited
+              const isBlueprintRender = Boolean(
+                activeRender && activeRender.model === "blueprint-grid-v1" && !qaVlmAudited
+              );
+              const qaPassed = isQaPassed(qa);
+              const qaLabel = isBlueprintRender
+                ? "BLUEPRINT"
+                : qaVlmAudited
                 ? `QA ${qa?.score ?? 0}`
                 : qaPassed
                 ? "TECH OK"
                 : "TECH !";
-              const qaBadgeWidth = qaVlmAudited ? 92 : 104;
+              const qaBadgeWidth = isBlueprintRender ? 116 : qaVlmAudited ? 92 : 104;
               const canPlaceQaTopRight = x1 - x0 >= (isLocked ? 304 : 180);
               const qaX = canPlaceQaTopRight ? x1 - qaBadgeWidth - 12 : x0 + 12;
               const qaY = canPlaceQaTopRight ? y0 + 12 : y0 + 54;
@@ -1538,8 +1543,13 @@ export function B5Canvas({
                 : null;
               const qa = activeRender?.qa_report ?? null;
               const qaVlmAudited = isVlmAudited(qa);
+              const isBlueprintRender = Boolean(
+                activeRender && activeRender.model === "blueprint-grid-v1" && !qaVlmAudited
+              );
               const qaLabel = qa
-                ? qaVlmAudited
+                ? isBlueprintRender
+                  ? "BLUEPRINT"
+                  : qaVlmAudited
                   ? `QA ${qa.score}`
                   : isQaPassed(qa)
                   ? "TECH OK"

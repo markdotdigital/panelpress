@@ -6261,6 +6261,15 @@ def run_showrunner_turn(
                                 )
                             except Exception as exc:
                                 res_payload = {"ok": False, "error": str(exc)}
+                            if ro_dup_streak == 1 and isinstance(res_payload, dict):
+                                res_payload = {
+                                    **res_payload,
+                                    "duplicate_read_warning": (
+                                        f"You already called {canon_name} with these exact arguments in the previous step. "
+                                        "Do NOT call it again — use the state you already have and proceed immediately "
+                                        "to write_page_panels, update_panel_slot, manage_character_profile, or render_and_composite."
+                                    ),
+                                }
                     else:
                         last_ro_sig = None
                         ro_dup_streak = 0

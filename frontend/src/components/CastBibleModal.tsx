@@ -7,6 +7,7 @@ import type {
   ProjectState,
 } from "../types/api";
 import { fetchEngineModels, projectFileUrl } from "../api/client";
+import { filterCompatibleLoras, filterImageCheckpoints } from "../utils/slice3";
 
 export interface CastSheetGenerationOpts {
   engineId?: string | null;
@@ -18,6 +19,7 @@ interface CastBibleModalProps {
   onClose: () => void;
   project: ProjectState;
   engines?: EngineEntry[];
+  installedLoras?: EngineModelEntry[];
   cacheBust: number;
   onSaveCast: (nextCast: Record<string, CastMember>) => Promise<void>;
   onGenerateCastSheet: (
@@ -51,6 +53,7 @@ export function CastBibleModal({
   onClose,
   project,
   engines = [],
+  installedLoras = [],
   cacheBust,
   onSaveCast,
   onGenerateCastSheet,
@@ -70,6 +73,11 @@ export function CastBibleModal({
   const [selectedEngineId, setSelectedEngineId] = useState<string>("");
   const [selectedModel, setSelectedModel] = useState<string>("");
   const [engineModels, setEngineModels] = useState<EngineModelEntry[]>([]);
+  const [lightboxSheet, setLightboxSheet] = useState<{
+    url: string;
+    name: string;
+    path: string;
+  } | null>(null);
 
   useEffect(() => {
     if (!open || !selectedEngineId) {
@@ -116,27 +124,14 @@ export function CastBibleModal({
   const imageEngines = engines.filter(
     (e) => e.enabled && (e.role === "image" || e.role === "both")
   );
-  const filteredModels = engineModels
-    .filter((m) => {
-      if (!m.installed) return false;
-      if (m.asset_kind && m.asset_kind !== "checkpoint") return false;
-      if (m.media_type === "video") return false;
-      if (m.family === "vlm") return false;
-      const low = `${m.file} ${m.name}`.toLowerCase();
-      if (
-        /(?:gpt-oss|gemma-|huihui|qwen\/qwen3|llama|mistral|deepseek)/.test(low) &&
-        !low.includes("image") &&
-        !low.includes("character")
-      ) {
-        return false;
-      }
-      return true;
-    })
-    .sort((a, b) => {
-      const aCs = a.file.toLowerCase().includes("characterdesignsheet") ? 0 : 1;
-      const bCs = b.file.toLowerCase().includes("characterdesignsheet") ? 0 : 1;
-      return aCs - bCs;
-    });
+  const filteredModels = filterImageCheckpoints(engineModels);
+  const activeProjectEngine = engines.find(
+    (e) => e.id === project.default_image_engine_id
+  );
+  const compatibleCastLoras = filterCompatibleLoras(
+    installedLoras,
+    selectedModel || activeProjectEngine?.default_model || activeProjectEngine?.last_probe?.active_model
+  );
   const sheetOpts: CastSheetGenerationOpts = {
     engineId: selectedEngineId || null,
     model: selectedModel || null,
@@ -503,26 +498,43 @@ export function CastBibleModal({
                   {/* Sheet thumbnails */}
                   {sheets.length > 0 && (
                     <div className="flex flex-wrap gap-2">
-                      {sheets.map((sp) => (
-                        <div
-                          key={sp}
-                          className="relative group rounded-lg overflow-hidden border border-white/[0.12] bg-[#0B0C0F]"
-                        >
-                          <img
-                            src={projectFileUrl(project.slug, sp, cacheBust)}
-                            alt={`${member.name} sheet`}
-                            className="w-16 h-16 object-cover block"
-                          />
-                          <button
-                            type="button"
-                            aria-label={`Remove sheet ${sp}`}
-                            onClick={() => void onRemoveCastSheet(member.id, sp)}
-                            className="absolute top-0.5 right-0.5 w-5 h-5 rounded-full bg-black/75 text-white text-[11px] flex items-center justify-center hover:bg-[#E5484D] cursor-pointer"
+                      {sheets.map((sp) => {
+                        const thumbUrl = projectFileUrl(project.slug, sp, cacheBust);
+                        return (
+                          <div
+                            key={sp}
+                            className="relative group rounded-lg overflow-hidden border border-white/[0.12] bg-[#0B0C0F]"
                           >
-                            ×
-                          </button>
-                        </div>
-                      ))}
+                            <button
+                              type="button"
+                              data-testid={`cast-sheet-thumb-${member.id}`}
+                              onClick={() =>
+                                setLightboxSheet({
+                                  url: thumbUrl,
+                                  name: member.name,
+                                  path: sp,
+                                })
+                              }
+                              title="Click to inspect full-size character sheet"
+                              className="block cursor-zoom-in"
+                            >
+                              <img
+                                src={thumbUrl}
+                                alt={`${member.name} sheet`}
+                                className="w-16 h-16 object-cover block"
+                              />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Remove sheet ${sp}`}
+                              onClick={() => void onRemoveCastSheet(member.id, sp)}
+                              className="absolute top-0.5 right-0.5 w-5 h-5 rounded-full bg-black/75 text-white text-[11px] flex items-center justify-center hover:bg-[#E5484D] cursor-pointer"
+                            >
+                              ×
+                            </button>
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
 
@@ -582,6 +594,53 @@ export function CastBibleModal({
                         className="w-full min-h-[36px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
                       />
                     </div>
+                    <div>
+                      <label className="block text-[10px] text-[#8C93A3] mb-0.5">
+                        Character LoRA
+                      </label>
+                      <select
+                        data-testid={`cast-lora-select-${member.id}`}
+                        aria-label={`Character LoRA for ${member.name}`}
+                        value={member.lora_name ?? ""}
+                        onChange={(e) =>
+                          updateMemberField(member.id, { lora_name: e.target.value || null })
+                        }
+                        className="w-full min-h-[36px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                      >
+                        <option value="">None</option>
+                        {member.lora_name &&
+                          !compatibleCastLoras.some((l) => l.file === member.lora_name) && (
+                            <option value={member.lora_name}>{member.lora_name}</option>
+                          )}
+                        {compatibleCastLoras.map((l) => (
+                          <option key={l.file} value={l.file}>
+                            {l.name || l.file}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-[#8C93A3] mb-0.5">
+                        LoRA Strength
+                      </label>
+                      <input
+                        type="number"
+                        data-testid={`cast-lora-strength-${member.id}`}
+                        step="0.05"
+                        min={0}
+                        max={2}
+                        disabled={!member.lora_name}
+                        value={member.lora_strength ?? 0.75}
+                        onChange={(e) => {
+                          const parsed = Number(e.target.value);
+                          if (!Number.isFinite(parsed)) return;
+                          updateMemberField(member.id, {
+                            lora_strength: Math.max(0, Math.min(2, parsed)),
+                          });
+                        }}
+                        className="w-full min-h-[36px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-xs font-mono text-[#E6E8EC] disabled:opacity-45"
+                      />
+                    </div>
                   </div>
                 </div>
               );
@@ -589,6 +648,40 @@ export function CastBibleModal({
           )}
         </div>
       </div>
+
+      {lightboxSheet && (
+        <div
+          data-testid="cast-sheet-lightbox"
+          onClick={() => setLightboxSheet(null)}
+          className="fixed inset-0 z-[60] bg-black/85 backdrop-blur-xs flex flex-col items-center justify-center p-4 gap-3"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex items-center justify-between gap-4 w-full max-w-4xl text-xs text-[#E6E8EC]"
+          >
+            <div className="min-w-0">
+              <span className="font-semibold">{lightboxSheet.name}</span>
+              <span className="ml-2 font-mono text-[#8C93A3] truncate">
+                {lightboxSheet.path}
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="cast-sheet-lightbox-close"
+              onClick={() => setLightboxSheet(null)}
+              className="min-h-[36px] px-3 rounded-lg bg-[#181B22] border border-white/[0.12] text-xs text-[#E6E8EC] hover:bg-[#1F232C] cursor-pointer shrink-0"
+            >
+              Close
+            </button>
+          </div>
+          <img
+            src={lightboxSheet.url}
+            alt={`${lightboxSheet.name} full character sheet`}
+            onClick={(e) => e.stopPropagation()}
+            className="max-w-[90vw] max-h-[82vh] object-contain rounded-xl border border-white/[0.15] bg-[#0B0C0F] shadow-2xl"
+          />
+        </div>
+      )}
     </div>
   );
 }

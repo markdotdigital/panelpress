@@ -9,8 +9,73 @@ import type {
   ApprovalAlert,
   ApprovalRequiredPayload,
   ApprovalScope,
+  EngineModelEntry,
   PlannedAction,
 } from "../types/api";
+
+export function filterImageCheckpoints(models: EngineModelEntry[]): EngineModelEntry[] {
+  return (models ?? [])
+    .filter((m) => {
+      if (!m.installed) return false;
+      if (m.asset_kind && m.asset_kind !== "checkpoint") return false;
+      if (m.media_type === "video") return false;
+      if (m.family === "vlm") return false;
+      const low = `${m.file} ${m.name}`.toLowerCase();
+      if (
+        /(?:gpt-oss|gemma-|huihui|qwen\/qwen3|llama|mistral|deepseek)/.test(low) &&
+        !low.includes("image") &&
+        !low.includes("character")
+      ) {
+        return false;
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      const aCs = a.file.toLowerCase().includes("characterdesignsheet") ? 0 : 1;
+      const bCs = b.file.toLowerCase().includes("characterdesignsheet") ? 0 : 1;
+      return aCs - bCs;
+    });
+}
+
+export function inferModelFamilyHint(modelName: string | null | undefined): string {
+  const low = (modelName ?? "").toLowerCase();
+  if (!low) return "";
+  if (low.includes("qwen")) return "qwen";
+  if (low.includes("flux")) return "flux";
+  if (low.includes("z_image") || low.includes("z-image")) return "z_image";
+  if (
+    low.includes("xl") ||
+    low.includes("noob") ||
+    low.includes("illustrious") ||
+    low.includes("pony")
+  ) {
+    return "sdxl";
+  }
+  return "";
+}
+
+export function filterCompatibleLoras(
+  loras: EngineModelEntry[],
+  modelName: string | null | undefined
+): EngineModelEntry[] {
+  const installed = (loras ?? []).filter((l) => l.installed);
+  const hint = inferModelFamilyHint(modelName);
+  if (!hint) return installed;
+  return [...installed].sort((a, b) => {
+    const aFam = (a.family ?? "").toLowerCase();
+    const bFam = (b.family ?? "").toLowerCase();
+    const aMatch = aFam === hint || `${a.file} ${a.name}`.toLowerCase().includes(hint) ? 0 : 1;
+    const bMatch = bFam === hint || `${b.file} ${b.name}`.toLowerCase().includes(hint) ? 0 : 1;
+    return aMatch - bMatch;
+  });
+}
+
+export function shortModelLabel(modelName: string | null | undefined): string {
+  const raw = (modelName ?? "").trim();
+  if (!raw) return "auto";
+  const parts = raw.split("/");
+  return parts[parts.length - 1] || raw;
+}
 
 export { INITIAL_SHOWRUNNER_STREAM, isQaPassed, reduceShowrunnerEvent };
 

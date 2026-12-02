@@ -1188,4 +1188,137 @@ describe("Slice 3 components SSR rendering", () => {
     expect(html).toContain("NO CHANGES");
     expect(html).toContain("Read-only reply — no edits or renders were staged.");
   });
+
+  it("renders toolbar model selector, effective slot model badge, and BLUEPRINT clarity instead of QA 92", () => {
+    const engines: EngineEntry[] = [
+      {
+        id: "mac-drawthings",
+        name: "Mac Draw Things",
+        role: "image",
+        adapter: "draw_things_grpc",
+        enabled: true,
+        endpoint: "127.0.0.1:7859",
+        secret_env: null,
+        api_key_env: null,
+        default_model: "nova_anime_xl_f16.ckpt",
+        npu_cap_pct: 88,
+        device_limits: null,
+        guard_policy: null,
+        extra: {},
+        last_probe: {
+          engine_id: "mac-drawthings",
+          adapter: "draw_things_grpc",
+          status: "online",
+          online: true,
+          url: null,
+          protocol: null,
+          active_model: "nova_anime_xl_f16.ckpt",
+          models: [],
+          vlm_models: [],
+          loaded_models: [],
+          inventory: {},
+          samplers: [],
+          headroom: null,
+          npu_used: null,
+          npu_cap: null,
+          npu_headroom: null,
+          shared_secret_missing: false,
+          wedged: false,
+          error: null,
+          details: {},
+          probed_at: "2026-12-02T00:00:00Z",
+        },
+        approval: null,
+      },
+    ];
+    const models = [
+      {
+        file: "nova_anime_xl_f16.ckpt",
+        name: "Nova-Anime-XL",
+        family: "sdxl",
+        asset_kind: "checkpoint",
+        media_type: "image",
+        installed: true,
+        loaded: true,
+        source: "installed",
+      },
+      {
+        file: "qwen_image_2.1_turbo_q8p.ckpt",
+        name: "Qwen Image 2.1 Turbo",
+        family: "qwen",
+        asset_kind: "checkpoint",
+        media_type: "image",
+        installed: true,
+        loaded: false,
+        source: "installed",
+      },
+    ];
+    const tbHtml = renderToStaticMarkup(
+      <CanvasToolbar
+        isCover={false}
+        busyAction={null}
+        pdfPath={null}
+        continuityPath={null}
+        pdfUrl="/pdf"
+        continuityUrl="/cont"
+        imageEngines={engines}
+        activeImageEngineId="mac-drawthings"
+        activeImageModel="nova_anime_xl_f16.ckpt"
+        imageEngineModels={models}
+        onChangeImageEngine={() => {}}
+        onChangeImageModel={() => {}}
+        onComposite={() => {}}
+        onBlueprintPage={() => {}}
+        onRenderPage={() => {}}
+        onExportPdf={() => {}}
+        onExportContinuity={() => {}}
+        onOpenCoverMeta={() => {}}
+      />
+    );
+    expect(tbHtml).toContain('data-testid="toolbar-image-model-select"');
+    expect(tbHtml).toContain("Nova-Anime-XL");
+    expect(tbHtml).toContain("Qwen Image 2.1 Turbo");
+
+    const project = makeProject();
+    const bpSlot = {
+      ...project.pages[0].slots.s1,
+      engine_id: null,
+      renders: [
+        {
+          ...project.pages[0].slots.s1.renders[0],
+          engine_id: "blueprint-local",
+          model: "blueprint-grid-v1",
+          qa_report: makeQaReport({
+            score: 92,
+            passed: true,
+            vlm_mode: "deterministic_local",
+            vlm_model: null,
+          }),
+        },
+      ],
+    };
+    const ssHtml = renderToStaticMarkup(
+      <SlotSheet
+        slug={project.slug}
+        pageNumber={1}
+        slot={bpSlot}
+        slotRole="Establishing"
+        engines={engines}
+        defaultImageEngineId="mac-drawthings"
+        progress={undefined}
+        cacheBust={1}
+        isDesktop={true}
+        project={project}
+        onClose={() => {}}
+        onSaveSlot={async () => {}}
+        onToggleLock={async () => {}}
+        onRenderSlot={async () => {}}
+        onRecenterCrop={async () => {}}
+      />
+    );
+    expect(ssHtml).toContain('data-testid="slot-effective-model-badge"');
+    expect(ssHtml).toContain("nova_anime_xl_f16.ckpt");
+    expect(ssHtml).toContain("BLUEPRINT");
+    expect(ssHtml).not.toContain("92/100");
+  });
 });

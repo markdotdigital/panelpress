@@ -25,6 +25,8 @@ import type {
   Balloon,
   Caption,
   EngineEntry,
+  EngineModelEntry,
+  LoraSpec,
   NormPoint,
   PanelType,
   ProjectState,
@@ -34,9 +36,14 @@ import type {
   Slot,
 } from "../types/api";
 import { isQaPassed, isVlmAudited } from "../types/api";
-import { projectFileUrl } from "../api/client";
+import { fetchEngineModels, projectFileUrl } from "../api/client";
 import { clamp } from "../utils/geometry";
-import { qaBadgeClasses } from "../utils/slice3";
+import {
+  filterCompatibleLoras,
+  filterImageCheckpoints,
+  qaBadgeClasses,
+  shortModelLabel,
+} from "../utils/slice3";
 import { DirectorChatPane, type DirectorChatPaneProps } from "./DirectorChatPane";
 
 interface SlotSheetProps {
@@ -46,6 +53,8 @@ interface SlotSheetProps {
   slotRole: string;
   engines: EngineEntry[];
   defaultImageEngineId: string | null;
+  installedModels?: EngineModelEntry[];
+  installedLoras?: EngineModelEntry[];
   progress: RenderProgressState | undefined;
   cacheBust: number;
   isDesktop: boolean;
@@ -99,6 +108,8 @@ export function SlotSheet({
   slotRole,
   engines,
   defaultImageEngineId,
+  installedModels = [],
+  installedLoras = [],
   progress,
   cacheBust,
   isDesktop,
@@ -137,6 +148,12 @@ export function SlotSheet({
   const [runQaOnRender, setRunQaOnRender] = useState(false);
   const [inFlightQaByKey, setInFlightQaByKey] = useState<Record<string, "qa" | "reroll">>({});
   const [qaErrorByKey, setQaErrorByKey] = useState<Record<string, string>>({});
+  const [pendingLoraFile, setPendingLoraFile] = useState<string>("");
+  const [overrideInventory, setOverrideInventory] = useState<{
+    engineId: string;
+    models: EngineModelEntry[];
+    loras: EngineModelEntry[];
+  } | null>(null);
 
   // Local editable draft guarded by dirty tracking so SSE updates never overwrite active edits
   const [draft, setDraft] = useState<Slot | null>(() =>
@@ -198,6 +215,56 @@ export function SlotSheet({
     setDraft((prev) => (prev ? updater(prev) : prev));
   };
 
+  useEffect(() => {
+    const targetEngId = draft?.engine_id ?? null;
+    if (
+      !targetEngId ||
+      targetEngId === defaultImageEngineId ||
+      targetEngId === "blueprint-local"
+    ) {
+      setOverrideInventory(null);
+      return;
+    }
+    let cancelled = false;
+    fetchEngineModels(targetEngId, { includeCatalog: false, includeVideo: false })
+      .then((res) => {
+        if (!cancelled) {
+          setOverrideInventory({
+            engineId: targetEngId,
+            models: res.models ?? [],
+            loras: res.loras ?? [],
+          });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setOverrideInventory(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [draft?.engine_id, defaultImageEngineId]);
+
+  const effectiveEngineId = draft?.engine_id || defaultImageEngineId || "blueprint-local";
+  const effectiveEngine = engines.find((e) => e.id === effectiveEngineId) ?? null;
+  const effectiveModel =
+    draft?.model ||
+    effectiveEngine?.default_model ||
+    effectiveEngine?.last_probe?.active_model ||
+    (effectiveEngineId === "blueprint-local" ? "blueprint-grid-v1" : "auto");
+  const activeModelsForSlot = filterImageCheckpoints(
+    overrideInventory && overrideInventory.engineId === effectiveEngineId
+      ? overrideInventory.models
+      : installedModels
+  );
+  const activeLorasForSlot = filterCompatibleLoras(
+    overrideInventory && overrideInventory.engineId === effectiveEngineId
+      ? overrideInventory.loras
+      : installedLoras,
+    effectiveModel
+  );
+
   const commitDraft = async (): Promise<boolean> => {
     if (!draft) return false;
     setSaving(true);
@@ -211,6 +278,7 @@ export function SlotSheet({
         reference_images: draft.reference_images,
         lora_name: draft.panel_type === "environment" ? null : draft.lora_name,
         lora_strength: draft.panel_type === "environment" ? 0.0 : draft.lora_strength,
+        loras: draft.panel_type === "environment" ? [] : (draft.loras ?? []),
         balloons: draft.balloons,
         captions: draft.captions,
         sfx: draft.sfx,
@@ -719,6 +787,43 @@ export function SlotSheet({
           </div>
         )}
 
+        {/* Always-Visible Model, LoRA Count & Last Render Info */}
+        {(() => {
+          const castInheritedCount =
+            draft.panel_type === "environment" || !project
+              ? 0
+              : draft.character_profile_ids.filter((cid) => Boolean(project.cast[cid]?.lora_name))
+                  .length;
+          const totalLoraCount =
+            draft.panel_type === "environment"
+              ? 0
+              : (draft.loras?.length ?? 0) + (draft.lora_name ? 1 : 0) + castInheritedCount;
+          return (
+            <div
+              data-testid="slot-effective-model-badge"
+              className="px-2.5 py-1.5 rounded-lg bg-[#0B0C0F] border border-white/[0.08] flex items-center justify-between gap-2 text-[11px] flex-wrap"
+            >
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="text-[#8C93A3]">Next:</span>
+                <span className="font-mono text-[#E6E8EC] truncate">
+                  {shortModelLabel(effectiveModel)}
+                </span>
+                {totalLoraCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded bg-[#E5484D]/15 text-[#E5484D] text-[10px] font-mono">
+                    +{totalLoraCount} LoRA
+                  </span>
+                )}
+              </div>
+              {activeRender && (
+                <span className="font-mono text-[10px] text-[#8C93A3] truncate">
+                  Last: {shortModelLabel(activeRender.model || activeRender.engine_id)} · seed{" "}
+                  {activeRender.seed}
+                </span>
+              )}
+            </div>
+          );
+        })()}
+
         {/* Render / Blueprint / Reroll / Save Row */}
         <div className="grid grid-cols-4 gap-1.5">
           <button
@@ -815,38 +920,62 @@ export function SlotSheet({
             </div>
           )}
 
-          {qaReport && (
-            <div
-              data-testid="slot-qa-report"
-              className="p-2.5 rounded-lg bg-[#12141A] border border-white/[0.08] space-y-2 min-w-0"
-            >
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <span
-                    className={`px-2 py-0.5 rounded-full border text-[10px] font-mono font-semibold ${qaBadgeClasses(
-                      qaPassed
-                    )}`}
-                  >
-                    {qaPassed ? "PASS" : "FAIL"}
+          {qaReport && (() => {
+            const isBlueprintRender = Boolean(
+              activeRender &&
+                activeRender.model === "blueprint-grid-v1" &&
+                !isVlmAudited(qaReport)
+            );
+            return (
+              <div
+                data-testid="slot-qa-report"
+                className="p-2.5 rounded-lg bg-[#12141A] border border-white/[0.08] space-y-2 min-w-0"
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {isBlueprintRender ? (
+                      <>
+                        <span className="px-2 py-0.5 rounded-full border text-[10px] font-mono font-semibold bg-white/[0.05] border-white/[0.14] text-[#CBD5E1]">
+                          BLUEPRINT
+                        </span>
+                        <span
+                          data-testid="slot-qa-score"
+                          className="text-[11px] font-mono text-[#8C93A3]"
+                        >
+                          Placeholder wireframe
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span
+                          className={`px-2 py-0.5 rounded-full border text-[10px] font-mono font-semibold ${qaBadgeClasses(
+                            qaPassed
+                          )}`}
+                        >
+                          {qaPassed ? "PASS" : "FAIL"}
+                        </span>
+                        <span
+                          data-testid="slot-qa-score"
+                          className="text-xs font-mono font-semibold text-[#E6E8EC]"
+                        >
+                          {qaReport.score}/100
+                        </span>
+                      </>
+                    )}
+                    {!isBlueprintRender && qaReport.reroll_recommended && (
+                      <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/50 text-[10px] font-mono text-amber-200">
+                        Reroll Suggested
+                      </span>
+                    )}
+                  </div>
+                  <span className="px-2 py-0.5 rounded bg-[#181B22] border border-white/[0.08] text-[10px] font-mono text-[#8C93A3]">
+                    {isBlueprintRender
+                      ? "Blueprint wireframe — render on GPU before QA"
+                      : isVlmAudited(qaReport)
+                      ? qaReport.vlm_mode
+                      : `${qaReport.vlm_mode} · Tech Only (VLM not run)`}
                   </span>
-                  <span
-                    data-testid="slot-qa-score"
-                    className="text-xs font-mono font-semibold text-[#E6E8EC]"
-                  >
-                    {qaReport.score}/100
-                  </span>
-                  {qaReport.reroll_recommended && (
-                    <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/50 text-[10px] font-mono text-amber-200">
-                      Reroll Suggested
-                    </span>
-                  )}
                 </div>
-                <span className="px-2 py-0.5 rounded bg-[#181B22] border border-white/[0.08] text-[10px] font-mono text-[#8C93A3]">
-                  {isVlmAudited(qaReport)
-                    ? qaReport.vlm_mode
-                    : `${qaReport.vlm_mode} · Tech Only (VLM not run)`}
-                </span>
-              </div>
 
               {qaReport.vlm_warning && (
                 <div className="p-2 rounded bg-amber-500/15 border border-amber-400/50 text-[11px] text-amber-200 break-words">
@@ -909,7 +1038,8 @@ export function SlotSheet({
                 {qaReport.vlm_model ? ` · ${qaReport.vlm_model}` : ""}
               </div>
             </div>
-          )}
+            );
+          })()}
         </div>
 
         {/* Panel Type & Shot Scale */}
@@ -926,6 +1056,7 @@ export function SlotSheet({
                   panel_type: nextType,
                   lora_name: nextType === "environment" ? null : prev.lora_name,
                   lora_strength: nextType === "environment" ? 0 : prev.lora_strength,
+                  loras: nextType === "environment" ? [] : prev.loras ?? [],
                 }));
               }}
               className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC]"
@@ -1475,6 +1606,41 @@ export function SlotSheet({
                 </select>
               </div>
 
+              <div>
+                <label className="block text-[11px] text-[#8C93A3] mb-1">
+                  Model Override
+                </label>
+                <select
+                  data-testid="slot-model-override"
+                  aria-label="Slot Model Override"
+                  value={draft.model ?? ""}
+                  onChange={(e) =>
+                    updateDraft((prev) => ({
+                      ...prev,
+                      model: e.target.value || null,
+                    }))
+                  }
+                  className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs font-mono text-[#E6E8EC]"
+                >
+                  <option value="">
+                    Engine Default (
+                    {shortModelLabel(
+                      effectiveEngine?.default_model || effectiveEngine?.last_probe?.active_model
+                    )}
+                    )
+                  </option>
+                  {draft.model &&
+                    !activeModelsForSlot.some((m) => m.file === draft.model) && (
+                      <option value={draft.model}>{shortModelLabel(draft.model)}</option>
+                    )}
+                  {activeModelsForSlot.map((m) => (
+                    <option key={m.file} value={m.file}>
+                      {m.name || shortModelLabel(m.file)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               <div className="grid grid-cols-2 gap-2">
                 <div>
                   <label className="block text-[11px] text-[#8C93A3] mb-1">
@@ -1482,6 +1648,7 @@ export function SlotSheet({
                   </label>
                   <input
                     type="text"
+                    list="slot-installed-loras"
                     data-testid="slot-lora-name"
                     disabled={draft.panel_type === "environment"}
                     value={draft.panel_type === "environment" ? "" : draft.lora_name ?? ""}
@@ -1491,6 +1658,13 @@ export function SlotSheet({
                     placeholder="optional.safetensors"
                     className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC] disabled:opacity-45"
                   />
+                  <datalist id="slot-installed-loras">
+                    {activeLorasForSlot.map((l) => (
+                      <option key={l.file} value={l.file}>
+                        {l.name || l.file}
+                      </option>
+                    ))}
+                  </datalist>
                 </div>
                 <div>
                   <label className="block text-[11px] text-[#8C93A3] mb-1">
@@ -1521,6 +1695,118 @@ export function SlotSheet({
                   />
                 </div>
               </div>
+
+              {draft.panel_type !== "environment" && (
+                <div className="p-2 rounded-lg bg-[#12141A] border border-white/[0.06] space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-[#E6E8EC]">
+                      LoRA Stack ({(draft.loras ?? []).length})
+                    </span>
+                    <div className="flex items-center gap-1 min-w-0">
+                      <select
+                        data-testid="slot-lora-picker-select"
+                        aria-label="Add Installed LoRA"
+                        value={pendingLoraFile}
+                        onChange={(e) => setPendingLoraFile(e.target.value)}
+                        className="min-h-[32px] max-w-[165px] px-2 rounded bg-[#181B22] border border-white/[0.08] text-[11px] font-mono text-[#E6E8EC]"
+                      >
+                        <option value="">Select installed LoRA…</option>
+                        {activeLorasForSlot.map((l) => (
+                          <option key={l.file} value={l.file}>
+                            {l.name || l.file}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        data-testid="slot-lora-add-btn"
+                        disabled={!pendingLoraFile}
+                        onClick={() => {
+                          if (!pendingLoraFile) return;
+                          updateDraft((prev) => {
+                            const existing = prev.loras ?? [];
+                            if (
+                              existing.some(
+                                (item) => item.file.toLowerCase() === pendingLoraFile.toLowerCase()
+                              )
+                            ) {
+                              return prev;
+                            }
+                            const nextSpec: LoraSpec = {
+                              file: pendingLoraFile,
+                              weight: 0.75,
+                              mode: "all",
+                            };
+                            return { ...prev, loras: [...existing, nextSpec] };
+                          });
+                          setPendingLoraFile("");
+                        }}
+                        className="min-h-[32px] px-2.5 rounded bg-[#E5484D] hover:bg-[#d63b40] text-white text-[11px] font-semibold cursor-pointer disabled:opacity-40 shrink-0"
+                      >
+                        + Add
+                      </button>
+                    </div>
+                  </div>
+
+                  {(draft.loras ?? []).map((lItem, idx) => (
+                    <div
+                      key={`${lItem.file}-${idx}`}
+                      data-testid={`slot-lora-stack-item-${idx}`}
+                      className="flex items-center gap-1.5"
+                    >
+                      <span className="flex-1 text-[11px] font-mono text-[#E6E8EC] truncate">
+                        {lItem.file}
+                      </span>
+                      <input
+                        type="number"
+                        step="0.05"
+                        min={0}
+                        max={2}
+                        aria-label={`Weight for ${lItem.file}`}
+                        value={lItem.weight}
+                        onChange={(e) => {
+                          const parsed = Number(e.target.value);
+                          if (!Number.isFinite(parsed)) return;
+                          updateDraft((prev) => ({
+                            ...prev,
+                            loras: (prev.loras ?? []).map((it, i) =>
+                              i === idx ? { ...it, weight: clamp(parsed, 0, 2) } : it
+                            ),
+                          }));
+                        }}
+                        className="w-16 min-h-[30px] px-1.5 rounded bg-[#181B22] border border-white/[0.08] text-[11px] font-mono text-[#E6E8EC]"
+                      />
+                      <button
+                        type="button"
+                        aria-label={`Remove LoRA ${lItem.file}`}
+                        onClick={() =>
+                          updateDraft((prev) => ({
+                            ...prev,
+                            loras: (prev.loras ?? []).filter((_, i) => i !== idx),
+                          }))
+                        }
+                        className="min-h-[30px] min-w-[30px] flex items-center justify-center rounded bg-[#181B22] border border-white/[0.08] text-[#8C93A3] hover:text-[#E5484D] cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ))}
+
+                  {project &&
+                    draft.character_profile_ids.some((cid) =>
+                      Boolean(project.cast[cid]?.lora_name)
+                    ) && (
+                      <div className="text-[10px] text-[#8C93A3] font-mono">
+                        Inherited from Cast:{" "}
+                        {draft.character_profile_ids
+                          .map((cid) => project.cast[cid])
+                          .filter((m) => m && m.lora_name)
+                          .map((m) => `${m.name} → ${m.lora_name} (${m.lora_strength})`)
+                          .join(", ")}
+                      </div>
+                    )}
+                </div>
+              )}
 
               <div className="grid grid-cols-2 gap-2">
                 <div>

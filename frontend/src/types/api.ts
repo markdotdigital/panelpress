@@ -152,6 +152,12 @@ export interface PanelRender {
   created_at: string;
 }
 
+export interface LoraSpec {
+  file: string;
+  weight: number;
+  mode?: "all" | "base" | "refiner";
+}
+
 export interface Slot {
   slot_id: string;
   panel_id: string;
@@ -163,6 +169,7 @@ export interface Slot {
   reference_images: string[];
   lora_name: string | null;
   lora_strength: number;
+  loras?: LoraSpec[];
   crop_center: NormPoint;
   approval_state: SlotApprovalState;
   locked: boolean;

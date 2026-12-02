@@ -2521,10 +2521,22 @@ describe("Slice 3 stateful regression tests", () => {
         accessories: "",
         lora_name: null,
         lora_strength: 0.75,
-        sheet_paths: [],
+        sheet_paths: ["cast/papa_bear_sheet_ren_1.png"],
         variant_sheets: {},
       },
     };
+    const installedLoras = [
+      {
+        file: "fix_hands_slider_lora_f16.ckpt",
+        name: "Fix Hands Slider",
+        family: "sdxl",
+        asset_kind: "lora",
+        media_type: "image",
+        installed: true,
+        loaded: false,
+        source: "installed",
+      },
+    ];
 
     const savedPayloads: Array<Record<string, unknown>> = [];
     const generatedCalls: Array<{
@@ -2539,6 +2551,7 @@ describe("Slice 3 stateful regression tests", () => {
           onClose={() => {}}
           project={project}
           engines={makeEngines()}
+          installedLoras={installedLoras}
           cacheBust={1}
           onSaveCast={async (nextCast) => {
             savedPayloads.push(nextCast);
@@ -2601,6 +2614,27 @@ describe("Slice 3 stateful regression tests", () => {
       profileId: "papa_bear",
       opts: { engineId: "mac-drawthings", model: null },
     });
+
+    // 4. Character LoRA picker + clicking sheet thumbnail opens lightbox
+    const castLoraSelect = harness.container.querySelector(
+      '[data-testid="cast-lora-select-papa_bear"]'
+    )!;
+    expect(castLoraSelect).toBeTruthy();
+    await act(async () => {
+      setInputValue(castLoraSelect, "fix_hands_slider_lora_f16.ckpt");
+    });
+
+    const thumbBtn = harness.container.querySelector('[data-testid="cast-sheet-thumb-papa_bear"]')!;
+    expect(thumbBtn).toBeTruthy();
+    await act(async () => {
+      thumbBtn.dispatchEvent(new MiniEvent("click", { bubbles: true }));
+    });
+    expect(harness.container.querySelector('[data-testid="cast-sheet-lightbox"]')).toBeTruthy();
+    const closeLbBtn = harness.container.querySelector('[data-testid="cast-sheet-lightbox-close"]')!;
+    await act(async () => {
+      closeLbBtn.dispatchEvent(new MiniEvent("click", { bubbles: true }));
+    });
+    expect(harness.container.querySelector('[data-testid="cast-sheet-lightbox"]')).toBeFalsy();
   });
 
   it("syncs browser URL bar and document.title with project, page, open slot, and popstate navigation", async () => {

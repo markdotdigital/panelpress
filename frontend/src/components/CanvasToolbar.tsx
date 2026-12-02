@@ -10,7 +10,8 @@ import {
   Sparkles,
   Users,
 } from "lucide-react";
-import type { EngineEntry } from "../types/api";
+import type { EngineEntry, EngineModelEntry } from "../types/api";
+import { filterImageCheckpoints, shortModelLabel } from "../utils/slice3";
 
 interface CanvasToolbarProps {
   isCover: boolean;
@@ -21,6 +22,8 @@ interface CanvasToolbarProps {
   castCount?: number;
   imageEngines?: EngineEntry[];
   activeImageEngineId?: string | null;
+  activeImageModel?: string | null;
+  imageEngineModels?: EngineModelEntry[];
   pdfPath: string | null;
   continuityPath: string | null;
   pdfUrl: string;
@@ -32,6 +35,7 @@ interface CanvasToolbarProps {
   onAuditPage?: () => void;
   onOpenCastBible?: () => void;
   onChangeImageEngine?: (engineId: string) => void;
+  onChangeImageModel?: (modelFile: string) => void;
   onExportPdf: () => void;
   onExportContinuity: () => void;
   onOpenCoverMeta: () => void;
@@ -48,6 +52,8 @@ export function CanvasToolbar({
   castCount,
   imageEngines,
   activeImageEngineId,
+  activeImageModel,
+  imageEngineModels,
   pdfPath,
   continuityPath,
   pdfUrl,
@@ -59,12 +65,16 @@ export function CanvasToolbar({
   onAuditPage,
   onOpenCastBible,
   onChangeImageEngine,
+  onChangeImageModel,
   onExportPdf,
   onExportContinuity,
   onOpenCoverMeta,
   onToggleBadges,
   onToggleRawArt,
 }: CanvasToolbarProps) {
+  const selectableModels = filterImageCheckpoints(imageEngineModels ?? []);
+  const showModelControl =
+    Boolean(activeImageEngineId) && activeImageEngineId !== "blueprint-local";
   return (
     <div className="w-full px-2 py-1 border-b border-white/[0.06] bg-[#0B0C0F]/95 flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0">
       <button
@@ -129,6 +139,40 @@ export function CanvasToolbar({
           ))}
         </select>
       )}
+
+      {showModelControl &&
+        (onChangeImageModel && selectableModels.length > 0 ? (
+          <select
+            data-testid="toolbar-image-model-select"
+            aria-label="Render Image Model"
+            disabled={Boolean(busyAction)}
+            value={activeImageModel || ""}
+            onChange={(e) => onChangeImageModel(e.target.value)}
+            title="Active checkpoint model for the selected image engine"
+            className="min-h-[40px] max-w-[185px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px] font-mono text-[#E6E8EC] shrink-0 cursor-pointer disabled:opacity-50"
+          >
+            {!activeImageModel && <option value="">Engine Auto Model</option>}
+            {activeImageModel &&
+              !selectableModels.some((m) => m.file === activeImageModel) && (
+                <option value={activeImageModel}>
+                  {shortModelLabel(activeImageModel)}
+                </option>
+              )}
+            {selectableModels.map((m) => (
+              <option key={m.file} value={m.file}>
+                {m.name || shortModelLabel(m.file)}
+              </option>
+            ))}
+          </select>
+        ) : activeImageModel ? (
+          <span
+            data-testid="toolbar-active-model-badge"
+            title={`Active render model: ${activeImageModel}`}
+            className="min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px] font-mono text-[#8C93A3] flex items-center shrink-0 max-w-[180px] truncate"
+          >
+            {shortModelLabel(activeImageModel)}
+          </span>
+        ) : null)}
 
       {onOpenCastBible && (
         <button

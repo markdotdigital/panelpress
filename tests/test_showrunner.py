@@ -457,6 +457,12 @@ def test_ollama_tool_args_converted_to_dict_and_ro_dup_breaker(tmp_path: Path) -
     data = resp.json()
     assert data["steps"] == 3
     assert "duplicate_call_blocked" in data["content"]
+    # Step 2 (ro_dup_streak == 1) emits duplicate_read_warning to nudge forward progress
+    assert any(
+        "duplicate_read_warning" in str(m.get("content", ""))
+        for m in writer.calls[2]["messages"]
+        if m.get("role") == "tool"
+    )
     # Verify Ollama received dict arguments in assistant history
     for m in writer.calls[1]["messages"]:
         if m.get("role") == "assistant" and m.get("tool_calls"):
@@ -3780,6 +3786,144 @@ def test_showrunner_no_tool_hallucination_guard_retry_and_receipts(tmp_path: Pat
         "[System Tool Receipt: 0 tools called, 0 mutations staged — read-only prose reply only]" in txt
         for txt in assistant_hist
     )
+
+
+def test_multi_lora_stacking_cast_inheritance_and_seed_autobump(tmp_path: Path) -> None:
+    from PIL import Image
+
+    from panelpress.adapters.base import AdapterRenderResult
+
+    client = _make_client(tmp_path)
+    captured_reqs: list[AdapterRenderRequest] = []
+
+    class _FakeDrawThingsCapture:
+        adapter_type = "draw_things_grpc"
+
+        def render_panel(self, _eng, req: AdapterRenderRequest, emit_event=None):
+            del emit_event
+            captured_reqs.append(req)
+            req.out_path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (req.width, req.height), (180, 120, 90)).save(req.out_path)
+            return AdapterRenderResult(
+                render_id=req.render_id,
+                engine_id=_eng.id,
+                image_path=req.out_path,
+                seed=req.seed,
+                width=req.width,
+                height=req.height,
+                model=req.model or "nova_anime_xl_f16.ckpt",
+            )
+
+    cfg_path = tmp_path / "studio.yaml"
+    cfg_path.write_text(
+        cfg_path.read_text(encoding="utf-8")
+        + "  - id: dt-capture\n"
+        + "    name: DT Capture\n"
+        + "    role: image\n"
+        + "    adapter: draw_things_grpc\n"
+        + "    endpoint: 127.0.0.1:7859\n"
+        + "    default_model: nova_anime_xl_f16.ckpt\n"
+        + "    enabled: true\n",
+        encoding="utf-8",
+    )
+    client.app.state.engine_registry.register_image_adapter(
+        "draw_things_grpc", _FakeDrawThingsCapture()
+    )
+
+    c_res = client.post(
+        "/api/projects",
+        json={
+            "slug": "lora-seed-demo",
+            "title": "LoRA & Seed Demo",
+            "default_image_engine_id": "dt-capture",
+            "initial_template": "turning_point_4panel",
+        },
+    )
+    assert c_res.status_code == 201, c_res.text
+
+    cast_res = client.patch(
+        "/api/projects/lora-seed-demo",
+        json={
+            "cast": {
+                "goldilocks": {
+                    "id": "goldilocks",
+                    "name": "Goldilocks",
+                    "canonical_hair_lock": "golden curls",
+                    "default_wardrobe": "blue dress",
+                    "lora_name": "goldilocks_char_xl.ckpt",
+                    "lora_strength": 0.85,
+                }
+            }
+        },
+    )
+    assert cast_res.status_code == 200, cast_res.text
+
+    page_res = client.patch(
+        "/api/projects/lora-seed-demo/pages/1",
+        json={
+            "slots": {
+                "s1": {
+                    "panel_type": "character",
+                    "character_profile_ids": ["goldilocks"],
+                    "chunks": ["Goldilocks", "blue dress", "smiling", "cottage interior"],
+                    "loras": [
+                        {"file": "fix_hands_slider_lora_f16.ckpt", "weight": 0.6, "mode": "all"}
+                    ],
+                },
+                "s2": {
+                    "panel_type": "environment",
+                    "chunks": ["Empty forest", "", "", "sunlit pines, no humans"],
+                    "loras": [{"file": "should_be_cleared.ckpt", "weight": 0.8}],
+                },
+            }
+        },
+    )
+    assert page_res.status_code == 200, page_res.text
+    assert page_res.json()["page"]["slots"]["s2"]["loras"] == []
+
+    # First render of s1: multi-LoRA stack + inherited cast LoRA, seed=888201
+    r1 = client.post(
+        "/api/projects/lora-seed-demo/slots/s1/render?page_number=1",
+        json={"engine_id": "dt-capture"},
+    )
+    assert r1.status_code == 200, r1.text
+    assert captured_reqs[-1].seed == 888201
+    assert captured_reqs[-1].loras == [
+        {"file": "fix_hands_slider_lora_f16.ckpt", "weight": 0.6, "mode": "all"},
+        {"file": "goldilocks_char_xl.ckpt", "weight": 0.85, "mode": "all"},
+    ]
+
+    # Second unpinned render of s1: seed auto-bumps instead of repeating 888201
+    r2 = client.post(
+        "/api/projects/lora-seed-demo/slots/s1/render?page_number=1",
+        json={"engine_id": "dt-capture"},
+    )
+    assert r2.status_code == 200, r2.text
+    assert captured_reqs[-1].seed == 888218
+
+    # Environment slot s2 clears all LoRAs
+    r_env = client.post(
+        "/api/projects/lora-seed-demo/slots/s2/render?page_number=1",
+        json={"engine_id": "dt-capture"},
+    )
+    assert r_env.status_code == 200, r_env.text
+    assert captured_reqs[-1].loras == []
+
+    # Cast sheet regeneration auto-bumps seed on subsequent sheets
+    cs1 = client.post(
+        "/api/projects/lora-seed-demo/cast/goldilocks/sheet",
+        json={"generate": True, "engine_id": "dt-capture"},
+    )
+    assert cs1.status_code == 200, cs1.text
+    assert captured_reqs[-1].seed == 888201
+
+    cs2 = client.post(
+        "/api/projects/lora-seed-demo/cast/goldilocks/sheet",
+        json={"generate": True, "engine_id": "dt-capture"},
+    )
+    assert cs2.status_code == 200, cs2.text
+    assert captured_reqs[-1].seed == 888298
+
 
 
 
