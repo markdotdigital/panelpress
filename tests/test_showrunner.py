@@ -2746,6 +2746,154 @@ def test_no_characters_env_stays_environment_and_duplicate_write_guard_advances_
     assert p1_dup_diff_payload["next_unscripted_page"] == 2
 
 
+def test_write_page_panels_schema_additional_properties_and_zero_lettering_warning(
+    tmp_path: Path,
+) -> None:
+    """Ensure write_page_panels exposes structured additionalProperties, warns on 0 lettering, and allows lettering backfill."""
+    from panelpress.showrunner import SHOWRUNNER_TOOLS
+
+    write_tool = next(t for t in SHOWRUNNER_TOOLS if t["function"]["name"] == "write_page_panels")
+    slot_props = write_tool["function"]["parameters"]["properties"]["panels"]["additionalProperties"]["properties"]
+    for key in (
+        "panel_type",
+        "shot_scale",
+        "chunks",
+        "character_profile_ids",
+        "balloons",
+        "captions",
+        "sfx",
+    ):
+        assert key in slot_props
+
+    client = _make_client(tmp_path)
+    writer = _setup_writer_and_project(client, "lettering-guard", [])
+    p1_no_letter = {
+        f"s{idx}": {
+            "panel_type": "environment",
+            "chunks": [f"forest {idx}", "oaks", "mist", "woods"],
+        }
+        for idx in range(1, 5)
+    }
+    p1_with_letter = {
+        **p1_no_letter,
+        "s1": {
+            "panel_type": "environment",
+            "chunks": ["forest 1", "oaks", "mist", "woods"],
+            "captions": [{"text": "Deep in the woods.", "position": "top"}],
+            "sfx": [{"text": "whoosh (wind)", "position": "bottom-right"}],
+        },
+    }
+    p2_with_letter = {
+        f"s{idx}": {
+            "panel_type": "environment",
+            "chunks": [f"cottage {idx}", "roof", "glow", "meadow"],
+            "captions": [{"text": "A cozy cottage."}] if idx == 1 else [],
+        }
+        for idx in range(1, 5)
+    }
+
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "tc_plan",
+                    "type": "function",
+                    "function": {
+                        "name": "plan_issue_pages",
+                        "arguments": json.dumps(
+                            {
+                                "replace_existing": True,
+                                "pages": [
+                                    {"template_id": "turning_point_4panel", "scene_header": "PAGE 1"},
+                                    {"template_id": "escalation_hero_insets", "scene_header": "PAGE 2"},
+                                ],
+                            }
+                        ),
+                    },
+                }
+            ]
+        },
+        {
+            "tool_calls": [
+                {
+                    "id": "tc_p1_nolett",
+                    "type": "function",
+                    "function": {
+                        "name": "write_page_panels",
+                        "arguments": json.dumps({"page_number": 1, "panels": p1_no_letter}),
+                    },
+                }
+            ]
+        },
+        {
+            "tool_calls": [
+                {
+                    "id": "tc_p1_backfill",
+                    "type": "function",
+                    "function": {
+                        "name": "write_page_panels",
+                        "arguments": json.dumps({"page_number": 1, "panels": p1_with_letter}),
+                    },
+                }
+            ]
+        },
+        {
+            "tool_calls": [
+                {
+                    "id": "tc_p1_redundant_after_letter",
+                    "type": "function",
+                    "function": {
+                        "name": "write_page_panels",
+                        "arguments": json.dumps({"page_number": 1, "panels": {**p1_with_letter, "s2": {**p1_no_letter["s2"], "sfx": [{"text": "RUSTLE"}]}}}),
+                    },
+                }
+            ]
+        },
+        {
+            "tool_calls": [
+                {
+                    "id": "tc_p2",
+                    "type": "function",
+                    "function": {
+                        "name": "write_page_panels",
+                        "arguments": json.dumps({"page_number": 2, "panels": p2_with_letter}),
+                    },
+                }
+            ]
+        },
+        {"content": "Scripted and lettered both pages."},
+    ]
+
+    res = client.post(
+        "/api/projects/lettering-guard/showrunner/turn",
+        json={"prompt": "Write 2 pages with lettering", "autonomy_level": 5},
+    )
+    assert res.status_code == 200, res.text
+    tool_msgs = [m for call in writer.calls for m in call["messages"] if m.get("role") == "tool"]
+
+    p1_nolett_payload = json.loads(
+        next(m["content"] for m in tool_msgs if m.get("tool_call_id") == "tc_p1_nolett")
+    )
+    assert p1_nolett_payload["lettering_count"] == 0
+    assert "0 lettering" in p1_nolett_payload["summary"]
+
+    p1_backfill_payload = json.loads(
+        next(m["content"] for m in tool_msgs if m.get("tool_call_id") == "tc_p1_backfill")
+    )
+    assert p1_backfill_payload["ok"] is True
+    assert p1_backfill_payload["lettering_count"] == 2
+
+    p1_redundant_payload = json.loads(
+        next(m["content"] for m in tool_msgs if m.get("tool_call_id") == "tc_p1_redundant_after_letter")
+    )
+    assert p1_redundant_payload["error"] == "page_already_scripted"
+
+    p1_s1 = res.json()["project"]["pages"][0]["slots"]["s1"]
+    assert p1_s1["captions"][0]["text"] == "Deep in the woods."
+    assert p1_s1["sfx"][0]["text"] == "WHOOSH"
+
+
+
 
 
 

@@ -377,14 +377,78 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                     "panels": {
                         "type": "object",
                         "description": (
-                            "Map of slot_id (e.g. s1..s4) to patch object with: panel_type "
-                            "('character'|'environment'), shot_scale ('wide_shot'|'medium_shot'|"
-                            "'medium_close_up'|'close_up'|'extreme_close_up'), chunks (4 strings: "
-                            "identity/subject, wardrobe, action/accessories, environment/lighting), "
-                            "character_profile_ids, negative_prompt (never 'no humans' on character "
-                            "panels), balloons ([{speaker, text, position}]), captions ([{text, position}]), "
-                            "sfx ([{text, position}])."
+                            "Map of slot_id (e.g. s1..s4) to patch object with 4-chunk prompts "
+                            "and comic lettering (balloons, captions, sfx)."
                         ),
+                        "additionalProperties": {
+                            "type": "object",
+                            "properties": {
+                                "panel_type": {
+                                    "type": "string",
+                                    "enum": ["character", "environment"],
+                                },
+                                "shot_scale": {
+                                    "type": "string",
+                                    "enum": [
+                                        "wide_shot",
+                                        "medium_shot",
+                                        "medium_close_up",
+                                        "close_up",
+                                        "extreme_close_up",
+                                    ],
+                                },
+                                "chunks": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": "4 strings: identity/subject, wardrobe, action/accessories, environment/lighting.",
+                                },
+                                "character_profile_ids": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                },
+                                "negative_prompt": {
+                                    "type": "string",
+                                    "description": "Never include 'no humans' on character panels.",
+                                },
+                                "balloons": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "speaker": {"type": "string"},
+                                            "text": {"type": "string"},
+                                            "position": {"type": "string"},
+                                        },
+                                        "required": ["speaker", "text"],
+                                    },
+                                },
+                                "captions": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "text": {"type": "string"},
+                                            "position": {"type": "string"},
+                                        },
+                                        "required": ["text"],
+                                    },
+                                },
+                                "sfx": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "text": {
+                                                "type": "string",
+                                                "description": "Pure onomatopoeia only (e.g. 'WHOOSH', 'KNOCK KNOCK'); never append parenthetical qualifiers.",
+                                            },
+                                            "position": {"type": "string"},
+                                        },
+                                        "required": ["text"],
+                                    },
+                                },
+                            },
+                        },
                     },
                 },
                 "required": ["page_number", "panels"],
@@ -2113,6 +2177,10 @@ def _apply_state_mutation_in_place(
         ]
         template_slot_count = len(page.slots)
         total_project_slots = sum(len(p.slots) for p in project.pages)
+        lettering_count = sum(
+            len(s.balloons) + len(s.captions) + len(s.sfx) for s in page.slots.values()
+        )
+        is_cover_page = bool(KOMA_TEMPLATES.get(page.template_id, {}).get("is_cover"))
         unscripted_pages = [
             p.page_number
             for p in project.pages
@@ -2128,17 +2196,24 @@ def _apply_state_mutation_in_place(
                 f" WARNING: empty prompt chunks remain in {empty_slots}; "
                 "fill every slot of the active template or switch template before rendering."
             )
-        elif unscripted_pages:
-            summary += (
-                f" Next: script page {next_unscripted_page} "
-                f"(remaining_unscripted_pages={unscripted_pages})."
-            )
         else:
-            summary += " All pages are scripted — provide your final summary now."
+            if lettering_count == 0 and not is_cover_page:
+                summary += (
+                    f" WARNING: page {pnum} has 0 lettering (no balloons, captions, or sfx); "
+                    "include balloons/captions/sfx directly inside write_page_panels unless a silent page was requested."
+                )
+            if unscripted_pages:
+                summary += (
+                    f" Next: script page {next_unscripted_page} "
+                    f"(remaining_unscripted_pages={unscripted_pages})."
+                )
+            else:
+                summary += " All pages are scripted — provide your final summary now."
         return {
             "ok": True,
             "summary": summary,
             "empty_slots": empty_slots,
+            "lettering_count": lettering_count,
             "template_slot_count": template_slot_count,
             "total_project_slots": total_project_slots,
             "remaining_unscripted_pages": unscripted_pages,
@@ -5471,11 +5546,34 @@ def run_showrunner_turn(
                             except Exception:
                                 wp_pnum = None
                             rem_pages = _unscripted_pages_in(working_project)
+                            allow_lettering_backfill = False
+                            if wp_pnum is not None and 1 <= wp_pnum <= len(working_project.pages):
+                                wp_page = working_project.pages[wp_pnum - 1]
+                                cur_lettering = sum(
+                                    len(s.balloons) + len(s.captions) + len(s.sfx)
+                                    for s in wp_page.slots.values()
+                                )
+                                raw_p = call_args.get("panels")
+                                incoming_patches = (
+                                    list(raw_p.values())
+                                    if isinstance(raw_p, dict)
+                                    else (list(raw_p) if isinstance(raw_p, list) else [])
+                                )
+                                has_incoming_lettering = any(
+                                    isinstance(sp, dict)
+                                    and any(
+                                        isinstance(sp.get(lk), list) and len(sp.get(lk) or []) > 0
+                                        for lk in ("balloons", "dialogue", "captions", "sfx")
+                                    )
+                                    for sp in incoming_patches
+                                )
+                                allow_lettering_backfill = cur_lettering == 0 and has_incoming_lettering
                             if (
                                 wp_pnum is not None
                                 and wp_pnum in completed_write_pages
                                 and rem_pages
                                 and wp_pnum not in rem_pages
+                                and not allow_lettering_backfill
                             ):
                                 res_payload = {
                                     "ok": False,
