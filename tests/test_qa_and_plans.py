@@ -1987,3 +1987,32 @@ def test_qa_concurrent_renders_cleared_during_vlm_returns_404_not_500(tmp_path: 
     finally:
         if orig_ollama is not None:
             registry.register_writer_adapter("ollama", orig_ollama)
+
+
+def test_vlm_critic_prompt_enforces_subject_species_count_and_cast_ids(tmp_path: Path) -> None:
+    """Track 2: VLM critic checks character/species/count adherence and includes Expected cast IDs."""
+    from panelpress.models import Slot
+    from panelpress.qa_service import build_vlm_critic_messages
+
+    panel_p = tmp_path / "panel.png"
+    _make_structured_png(panel_p, (640, 640))
+    slot = Slot(
+        slot_id="s1",
+        panel_id="p4_s1",
+        panel_type="character",
+        shot_scale="medium_shot",
+        character_profile_ids=["goldilocks", "papa_bear", "mama_bear", "baby_bear"],
+        chunks=[
+            "Goldilocks bowing before three brown bears",
+            "blue dress and bear vests",
+            "apologetic pose",
+            "cottage interior",
+        ],
+    )
+    messages, attached_count = build_vlm_critic_messages(panel_p, None, slot, None)
+    assert attached_count == 1
+    sys_msg = str(messages[0]["content"])
+    user_msg = str(messages[1]["content"][0]["text"])
+    assert "species" in sys_msg.lower()
+    assert "reroll_recommended=true" in sys_msg
+    assert "Expected cast IDs in frame: goldilocks, papa_bear, mama_bear, baby_bear" in user_msg

@@ -257,7 +257,10 @@ def build_vlm_critic_messages(
         "3. face_bbox ([x0, y0, x1, y1] | null): Normalized 0..1 bounding box of the primary character face "
         "in Image 1 (or null for pure environment / no-human scenes).\n"
         "4. style & framing (score 0..100, defects list[str]): Flag artifacts, blur, anatomical errors, or text watermarks.\n"
-        "5. prompt_adherence_ok (bool): Verify the rendered composition matches the requested prompt and shot scale.\n"
+        "5. prompt_adherence_ok (bool): Verify the rendered composition matches the requested prompt, shot scale, "
+        "and exact character/creature count, species, and key subjects — set prompt_adherence_ok=false and "
+        "reroll_recommended=true if any requested character/creature is missing, extra/duplicated, or replaced by the "
+        "wrong species/animal (e.g. a sheep instead of a bear cub).\n"
         "6. identity_match_ok (bool): When a cast reference sheet is attached, verify hair/face/wardrobe identity "
         "matches the cast sheet (set true for environment panels or when no reference sheet is supplied).\n\n"
         "Required JSON schema:\n"
@@ -278,9 +281,14 @@ def build_vlm_critic_messages(
         )
         attached_paths.append(reference_sheet_path)
 
+    cast_line = ""
+    if slot is not None and slot.character_profile_ids:
+        cast_line = f"Expected cast IDs in frame: {', '.join(slot.character_profile_ids)}\n"
+
     user_text = (
         f"Panel type: {panel_type}\n"
         f"Shot scale: {shot_scale}\n"
+        f"{cast_line}"
         f"Expected prompt: {prompt_summary}\n"
         f"Attached images:\n- " + "\n- ".join(image_descriptions) + "\n"
         "Evaluate all 6 points strictly and return valid JSON only."

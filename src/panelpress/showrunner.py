@@ -440,7 +440,7 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                                         "properties": {
                                             "text": {
                                                 "type": "string",
-                                                "description": "Pure onomatopoeia only (e.g. 'WHOOSH', 'KNOCK KNOCK'); never append parenthetical qualifiers.",
+                                                "description": "True sound-effect onomatopoeia only (e.g. 'WHOOSH', 'CRACK', 'CREAK'); never emit moods/emotions/nouns like 'WARMTH' or 'BIRDS', and never append parenthetical qualifiers.",
                                             },
                                             "position": {"type": "string"},
                                         },
@@ -1148,6 +1148,58 @@ _GAZE_TARGET_RE = re.compile(
 )
 
 
+_GROUP_CAST_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "and",
+        "old",
+        "new",
+        "big",
+        "small",
+        "little",
+        "young",
+        "baby",
+        "mama",
+        "papa",
+        "mother",
+        "father",
+        "first",
+        "second",
+        "third",
+        "one",
+        "two",
+        "three",
+        "mr",
+        "mrs",
+        "ms",
+        "dr",
+        "sir",
+        "lady",
+        "king",
+        "queen",
+        "boy",
+        "girl",
+        "man",
+        "woman",
+    }
+)
+
+
+def _plural_group_forms(token: str) -> list[str]:
+    low = token.strip().lower()
+    if not low:
+        return []
+    forms: list[str] = []
+    if low.endswith(("s", "x", "z", "ch", "sh")):
+        forms.append(f"{low}es")
+    elif len(low) >= 2 and low.endswith("y") and low[-2] not in "aeiou":
+        forms.append(f"{low[:-1]}ies")
+    else:
+        forms.append(f"{low}s")
+        forms.append(f"{low}es")
+    return forms
+
+
 def _infer_cast_ids_for_slot(
     slot: Slot,
     project: Any,
@@ -1169,18 +1221,32 @@ def _infer_cast_ids_for_slot(
     chunk_text = " ".join(str(c or "") for c in slot.chunks[:3]).lower()
     cleaned_chunks = _GAZE_TARGET_RE.sub(" ", chunk_text)
     inferred: list[str] = []
+    group_members: dict[str, list[str]] = {}
+
     for member in cast_map.values():
         mid = str(getattr(member, "id", "") or "").strip()
         mname = str(getattr(member, "name", "") or "").strip()
         if not mid:
             continue
         candidates = {mid.lower(), mid.lower().replace("_", " "), mid.lower().replace("-", " ")}
+        token_sources = [mid.lower()]
         if mname:
             name_low = mname.lower()
             candidates.add(name_low)
             paren_clean = re.sub(r"\([^)]*\)", " ", name_low).strip()
             if paren_clean:
                 candidates.add(paren_clean)
+                token_sources.append(paren_clean)
+        member_tokens: set[str] = set()
+        for src in token_sources:
+            for tok in re.split(r"[^a-z0-9]+", src):
+                if len(tok) >= 3 and not tok.isdigit() and tok not in _GROUP_CAST_STOPWORDS:
+                    member_tokens.add(tok)
+        for tok in sorted(member_tokens):
+            mids = group_members.setdefault(tok, [])
+            if mid not in mids:
+                mids.append(mid)
+
         matched = False
         for cand in candidates:
             cand = cand.strip()
@@ -1194,6 +1260,33 @@ def _infer_cast_ids_for_slot(
                 break
         if matched and mid not in inferred:
             inferred.append(mid)
+
+    if not _EXPLICIT_NO_SUBJECT_RE.search(chunk_text) and not _EXPLICIT_EMPTY_ENV_RE.search(
+        chunk_text
+    ):
+        for tok, mids in group_members.items():
+            if len(mids) < 2:
+                continue
+            for plural in _plural_group_forms(tok):
+                non_possessive_chunks = re.sub(
+                    rf"\b{re.escape(plural)}['’](?:s\b)?", " ", cleaned_chunks
+                )
+                in_chunks = bool(
+                    re.search(rf"\b{re.escape(plural)}\b", non_possessive_chunks)
+                )
+                in_speakers = any(
+                    re.search(
+                        rf"\b{re.escape(plural)}\b",
+                        re.sub(rf"\b{re.escape(plural)}['’](?:s\b)?", " ", sp),
+                    )
+                    for sp in speakers
+                )
+                if in_chunks or in_speakers:
+                    for mid in mids:
+                        if mid not in inferred:
+                            inferred.append(mid)
+                    break
+
     return inferred
 
 
@@ -1418,6 +1511,25 @@ def _apply_slot_patch_to_slot(
         cur["negative_prompt"] = _strip_no_humans_from_negative(str(cur["negative_prompt"]))
         if "negative_prompt" in changed:
             changed["negative_prompt"] = cur["negative_prompt"]
+
+    if (
+        cur.get("panel_type") != "environment"
+        and project is not None
+        and patch_sets_subject_or_dialogue
+        and "character_profile_ids" not in patch
+        and "character_profile_id" not in patch
+    ):
+        inferred_group = _infer_cast_ids_for_slot(Slot.model_validate(cur), project)
+        if inferred_group:
+            merged_ids = list(cur.get("character_profile_ids") or [])
+            added = False
+            for mid in inferred_group:
+                if mid not in merged_ids:
+                    merged_ids.append(mid)
+                    added = True
+            if added:
+                cur["character_profile_ids"] = merged_ids
+                changed["character_profile_ids"] = merged_ids
 
     validated = Slot.model_validate(cur)
     return validated, changed
@@ -5158,8 +5270,10 @@ def _build_system_prompt(
         "before running image renders. Call plan_issue_pages ONCE with ALL pages (template_id + scene_header only), "
         "then call write_page_panels once per page to populate prompts and lettering.\n"
         "2. Beat-Driven Layouts: When planning or adding pages, ALWAYS match each page's template_id to its dramatic beat "
-        "(or pass 'auto'). Never stamp the same template across consecutive pages in a multi-page issue, and reserve "
-        "front_cover_hero/back_cover_dossier for actual covers.\n"
+        "(or pass 'auto'). Never stamp the same template across consecutive pages in a multi-page issue. "
+        "Use interior story templates (`establishing_5panel`, `turning_point_4panel`, `escalation_hero_insets`, "
+        "`dialogue_duel_5panel`, `climax_resolution_spread`, etc.) starting on Page 1 for multi-page story requests, "
+        "and NEVER pick `front_cover_hero` or `back_cover_dossier` unless the user explicitly asks for a cover.\n"
         "3. Always letter comic pages: Whenever writing story panels with write_page_panels, include natural comic "
         "lettering (balloons, captions, and/or sfx) directly inside each slot of write_page_panels in one pass "
         "(do not make separate per-slot update_panel_slot calls afterward) unless the user explicitly asks for a silent/wordless sequence.\n"
@@ -5180,7 +5294,9 @@ def _build_system_prompt(
         "Fill EVERY slot of the chosen template in `write_page_panels` (never leave blank `chunks`), or switch template first with `manage_page`. "
         "Do not call `write_page_panels` twice for the same page in one turn unless fixing a reported `empty_slots` warning, and cite the exact `total_project_slots` returned by tools in your summary. "
         "Put stage directions or muffled/offscreen descriptors like `(muffled, from inside)` in `captions`, NEVER in speech `balloons`. "
-        "Emit pure onomatopoeia only in `sfx[].text` (e.g. 'WHOOSH', 'CRACKLE', 'CREAK'); never append parenthetical descriptors like '(wind)' or '(fire)'. "
+        "Emit pure onomatopoeia only (true sound-effect words like 'WHOOSH', 'CRACK', 'CREAK', 'SLURP', 'THUD', 'CHIRP') "
+        "in `sfx[].text`; never emit mood words, emotions, or static nouns like 'WARMTH', 'FEAR', 'SILENCE', or 'BIRDS', "
+        "and never append parenthetical descriptors like '(wind)' or '(fire)'. "
         "Ensure `balloons[].speaker`, `character_profile_ids`, and ending resolution stay consistent with the project synopsis."
     )
 

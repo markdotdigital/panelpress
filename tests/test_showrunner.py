@@ -2893,6 +2893,80 @@ def test_write_page_panels_schema_additional_properties_and_zero_lettering_warni
     assert p1_s1["sfx"][0]["text"] == "WHOOSH"
 
 
+def test_group_plural_cast_inference_and_prompt_rules() -> None:
+    """
+    Track 2:
+    1. Group/plural cast inference binds all bears on 'three bears', while skipping
+       possessive empty scenery ('bears\\' family, empty interior').
+    2. System prompt enforces interior templates on Page 1 by default and rejects
+       mood/noun SFX tokens like WARMTH / BIRDS.
+    """
+    from panelpress.models import CastMember, Page, ProjectState, Slot
+    from panelpress.showrunner import (
+        _apply_slot_patch_to_slot,
+        _build_system_prompt,
+        _infer_cast_ids_for_slot,
+    )
+
+    project = ProjectState(
+        slug="group-cast",
+        title="Goldilocks",
+        cast={
+            "goldilocks": CastMember(id="goldilocks", name="Goldilocks"),
+            "papa_bear": CastMember(id="papa_bear", name="Papa Bear"),
+            "mama_bear": CastMember(id="mama_bear", name="Mama Bear"),
+            "baby_bear": CastMember(id="baby_bear", name="Baby Bear"),
+        },
+        pages=[
+            Page(
+                page_number=1,
+                slots={f"s{i}": Slot(slot_id=f"s{i}", panel_id=f"p1_s{i}") for i in range(1, 5)},
+            )
+        ],
+    )
+
+    # 1. Explicit group phrase infers all 4 cast IDs and auto-merges into patched slot
+    patched_slot, _ = _apply_slot_patch_to_slot(
+        Slot(slot_id="s1", panel_id="p4_s1"),
+        {
+            "panel_type": "character",
+            "chunks": [
+                "Goldilocks bowing apologetically before the three bears inside cottage",
+                "blue dress, vests and aprons",
+                "hands clasped, apologetic expression",
+                "warm cozy cabin",
+            ],
+        },
+        project=project,
+    )
+    assert patched_slot.character_profile_ids == [
+        "goldilocks",
+        "papa_bear",
+        "mama_bear",
+        "baby_bear",
+    ]
+
+    # 2. Possessive + empty scenery phrase must NOT infer bear cast IDs
+    empty_env = Slot(
+        slot_id="s2",
+        panel_id="p1_s2",
+        panel_type="environment",
+        chunks=[
+            "Cozy cottage belonging to the bears' family, empty interior",
+            "wooden bowls on table",
+            "no characters present",
+            "warm sunlight through window",
+        ],
+    )
+    assert _infer_cast_ids_for_slot(empty_env, project, allow_environment=True) == []
+
+    # 3. System prompt rules enforce interior default + pure onomatopoeia SFX
+    prompt = _build_system_prompt(project, 5, 1, None, installed_loras=[])
+    assert "NEVER pick `front_cover_hero`" in prompt
+    assert "WARMTH" in prompt
+    assert "BIRDS" in prompt
+
+
 
 
 
