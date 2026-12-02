@@ -605,6 +605,7 @@ class ProjectState(BaseModel):
     cast: dict[str, CastMember] = Field(default_factory=dict)
     pages: list[Page] = Field(min_length=1)
     director_notes: str = ""
+    telemetry_enabled: bool = True
     chat_history: list[ChatTurn] = Field(default_factory=list)
     chat_threads: list[ChatThread] = Field(default_factory=list)
     active_thread_id: str | None = None
@@ -884,6 +885,7 @@ class ProjectCreateRequest(BaseModel):
     initial_template: str = "escalation_hero_insets"
     page_count: int = Field(default=1, ge=1, le=64)
     include_covers: bool = False
+    telemetry_enabled: bool = True
 
     @field_validator("initial_template")
     @classmethod
@@ -901,6 +903,7 @@ class ProjectPatchRequest(BaseModel):
     default_writer_engine_id: str | None = None
     cast: dict[str, CastMember] | None = None
     director_notes: str | None = None
+    telemetry_enabled: bool | None = None
     active_thread_id: str | None = None
 
 

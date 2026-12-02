@@ -3277,6 +3277,367 @@ def test_showrunner_render_cast_sheet_action_and_protected_gate(tmp_path: Path) 
     assert bp["plan"]["actions"][0]["requires_protected_node"] is True
 
 
+def test_showrunner_plan_coalescing_circuit_breaker_and_auto_reroll_false(
+    tmp_path: Path,
+) -> None:
+    from panelpress.showrunner import (
+        _coalesce_staged_actions,
+        _is_readonly_call,
+    )
+
+    assert (
+        _is_readonly_call(
+            "audit_panel_qa",
+            {"slot_id": "s5", "page_number": 2, "force_reroll": True, "auto_reroll": False},
+        )
+        is True
+    )
+
+    # Coalescing mirrors the 8-action P2 S5 regression -> reduces cleanly to [edit, render, qa]
+    p2_actions = [
+        PlannedAction(
+            action_id="a0",
+            kind="reroll_render",
+            target_page=2,
+            target_slot_id="s5",
+            summary="Pre-edit render",
+            tool_name="render_and_composite",
+            tool_args={"action": "render_slot", "page_number": 2, "slot_id": "s5"},
+        ),
+        PlannedAction(
+            action_id="a1",
+            kind="vlm_auto_reroll",
+            target_page=2,
+            target_slot_id="s5",
+            summary="QA 1",
+            tool_name="audit_panel_qa",
+            tool_args={"page_number": 2, "slot_id": "s5"},
+        ),
+        PlannedAction(
+            action_id="a2",
+            kind="vlm_auto_reroll",
+            target_page=2,
+            target_slot_id="s5",
+            summary="QA 2",
+            tool_name="audit_panel_qa",
+            tool_args={"page_number": 2, "slot_id": "s5"},
+        ),
+        PlannedAction(
+            action_id="a3",
+            kind="edit_text_prompt",
+            target_page=2,
+            target_slot_id="s5",
+            summary="Update p2_s5",
+            tool_name="update_panel_slot",
+            tool_args={"page_number": 2, "slot_id": "s5"},
+        ),
+        PlannedAction(
+            action_id="a4",
+            kind="reroll_render",
+            target_page=2,
+            target_slot_id="s5",
+            summary="Post-edit render",
+            tool_name="render_and_composite",
+            tool_args={"action": "render_slot", "page_number": 2, "slot_id": "s5"},
+        ),
+        PlannedAction(
+            action_id="a5",
+            kind="vlm_auto_reroll",
+            target_page=2,
+            target_slot_id="s5",
+            summary="Final QA 1",
+            tool_name="audit_panel_qa",
+            tool_args={"page_number": 2, "slot_id": "s5"},
+        ),
+        PlannedAction(
+            action_id="a6",
+            kind="vlm_auto_reroll",
+            target_page=2,
+            target_slot_id="s5",
+            summary="Final QA 2",
+            tool_name="audit_panel_qa",
+            tool_args={"page_number": 2, "slot_id": "s5"},
+        ),
+    ]
+    coalesced = _coalesce_staged_actions(p2_actions)
+    assert [a.action_id for a in coalesced] == ["a3", "a4", "a6"]
+
+    client = _make_client(tmp_path)
+    reg = client.app.state.engine_registry
+    writer = _ScriptedWriter(mode="lm_studio")
+    reg.register_writer_adapter("lm_studio", writer)
+
+    cfg_path = tmp_path / "studio.yaml"
+    cfg_path.write_text(
+        cfg_path.read_text(encoding="utf-8")
+        + "  - id: lm-test\n"
+        + "    name: LM Test\n"
+        + "    role: writer\n"
+        + "    adapter: lm_studio\n"
+        + "    endpoint: http://127.0.0.1:1234/v1\n"
+        + "    enabled: true\n",
+        encoding="utf-8",
+    )
+    client.post(
+        "/api/projects",
+        json={
+            "slug": "sr-loop-break",
+            "title": "Loop Break",
+            "autonomy_level": 1,
+            "default_image_engine_id": "blueprint-local",
+            "initial_template": "turning_point_4panel",
+        },
+    )
+    r_seed = client.patch(
+        "/api/projects/sr-loop-break/pages/1",
+        json={"slots": {"s1": {"chunks": ["Heroic fox in forest", "green scarf", "pointing", "sunlit clearing"]}}},
+    )
+    assert r_seed.status_code == 200
+    r_ren = client.post("/api/projects/sr-loop-break/slots/s1/render?page_number=1", json={"engine_id": "blueprint-local"})
+    assert r_ren.status_code == 200
+
+    # Writer tries to restage render_slot + audit_panel_qa 3 times in a row at L1
+    dup_render_tc = {
+        "id": "r1",
+        "type": "function",
+        "function": {
+            "name": "render_and_composite",
+            "arguments": json.dumps(
+                {"action": "render_slot", "page_number": 1, "slot_id": "s1"}
+            ),
+        },
+    }
+    dup_qa_tc = {
+        "id": "q1",
+        "type": "function",
+        "function": {
+            "name": "audit_panel_qa",
+            "arguments": json.dumps(
+                {"page_number": 1, "slot_id": "s1", "force_reroll": True}
+            ),
+        },
+    }
+    writer.steps = [
+        {"tool_calls": [dup_render_tc]},
+        {"tool_calls": [dup_qa_tc]},
+        {"tool_calls": [dup_render_tc]},
+        {"tool_calls": [dup_qa_tc]},
+        {"tool_calls": [dup_render_tc]},
+        {"content": "Should not reach step 6."},
+    ]
+    res = client.post(
+        "/api/projects/sr-loop-break/showrunner/turn",
+        json={"prompt": "Re-render and QA", "autonomy_level": 1, "max_steps": 8},
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["steps"] == 4
+    assert len(body["plan"]["actions"]) == 2
+    assert [a["tool_name"] for a in body["plan"]["actions"]] == [
+        "render_and_composite",
+        "audit_panel_qa",
+    ]
+    assert "Apply Plan" in body["content"]
+
+
+def test_plan_progress_sse_cancel_and_telemetry_opt_out_and_auto_recomposite(
+    tmp_path: Path,
+) -> None:
+    import logging
+
+    from panelpress.telemetry import QuietHealthPollFilter
+
+    filt = QuietHealthPollFilter()
+    rec_noise = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        "",
+        0,
+        '127.0.0.1:1234 - "GET /api/health?probe=false HTTP/1.1" 200',
+        (),
+        None,
+    )
+    rec_err = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        "",
+        0,
+        '127.0.0.1:1234 - "GET /api/health?probe=false HTTP/1.1" 500',
+        (),
+        None,
+    )
+    assert filt.filter(rec_noise) is False
+    assert filt.filter(rec_err) is True
+
+    client = _make_client(tmp_path)
+    reg = client.app.state.engine_registry
+
+    class _SlowAdapter:
+        def __init__(self) -> None:
+            self.started = threading.Event()
+            self.release = threading.Event()
+
+        def probe(self, engine: EngineConfig) -> EngineProbeResult:
+            return EngineProbeResult(
+                engine_id=engine.id,
+                adapter=engine.adapter,
+                status="online",
+                online=True,
+                models=["slow-model"],
+            )
+
+        def render_panel(
+            self,
+            engine: EngineConfig,
+            req: AdapterRenderRequest,
+            *,
+            emit_event: Any = None,
+        ) -> AdapterRenderResult:
+            self.started.set()
+            while not self.release.is_set():
+                if req.cancel_event is not None and req.cancel_event.is_set():
+                    raise RuntimeError("cancelled")
+                time.sleep(0.02)
+            buf = io.BytesIO()
+            Image.new("RGB", (req.width, req.height), (80, 120, 200)).save(buf, format="PNG")
+            return AdapterRenderResult(
+                image_bytes=buf.getvalue(),
+                width=req.width,
+                height=req.height,
+                seed=req.seed or 42,
+                engine_id=engine.id,
+                model=req.model or "slow-model",
+                sampler="DPM",
+                steps=8,
+                cfg_scale=4.0,
+            )
+
+    slow_adapter = _SlowAdapter()
+    reg.register_image_adapter("draw_things_grpc", slow_adapter)
+    cfg_path = tmp_path / "studio.yaml"
+    cfg_path.write_text(
+        cfg_path.read_text(encoding="utf-8")
+        + "  - id: slow-dt\n"
+        + "    name: Slow DT\n"
+        + "    role: image\n"
+        + "    adapter: draw_things_grpc\n"
+        + "    endpoint: 127.0.0.1:7859\n"
+        + "    enabled: true\n"
+        + "    default_model: slow-model\n",
+        encoding="utf-8",
+    )
+
+    c_res = client.post(
+        "/api/projects",
+        json={
+            "slug": "tel-demo",
+            "title": "Telemetry Demo",
+            "page_count": 2,
+            "initial_template": "turning_point_4panel",
+            "default_image_engine_id": "blueprint-local",
+        },
+    )
+    assert c_res.status_code == 201
+    assert c_res.json()["project"]["telemetry_enabled"] is True
+
+    # 1. Composite P1, then render P1 S1 -> auto-recomposite refreshes page_001.png, while P2 stays uncomposited
+    for aid in ("s1", "s2", "s3", "s4"):
+        r = client.post(
+            f"/api/projects/tel-demo/slots/{aid}/render?page_number=1",
+            json={"engine_id": "blueprint-local"},
+        )
+        assert r.status_code == 200, r.text
+    comp_res = client.post("/api/projects/tel-demo/pages/1/composite", json={})
+    assert comp_res.status_code == 200
+    comp_file = tmp_path / "projects" / "tel-demo" / "pages" / "page_001.png"
+    old_mtime = comp_file.stat().st_mtime_ns
+    time.sleep(0.02)
+
+    ch = client.app.state.sse_bus.channel("tel-demo")
+    before_count = len(ch.buffered_events())
+    ren_p1 = client.post("/api/projects/tel-demo/slots/s1/render?page_number=1", json={})
+    assert ren_p1.status_code == 200
+    assert comp_file.stat().st_mtime_ns >= old_mtime
+    sse_after_p1 = ch.buffered_events()[before_count:]
+    assert any(ev.event == "page.composited" for ev in sse_after_p1)
+
+    ren_p2 = client.post("/api/projects/tel-demo/slots/s1/render?page_number=2", json={})
+    assert ren_p2.status_code == 200
+    proj_now = client.get("/api/projects/tel-demo").json()["project"]
+    assert proj_now["pages"][1]["composite_path"] is None
+
+    # Telemetry has recorded render.completed & page.auto_composited
+    tel_res = client.get("/api/telemetry/recent?slug=tel-demo")
+    assert tel_res.status_code == 200
+    ev_names = [e["event"] for e in tel_res.json()["events"]]
+    assert "render.completed" in ev_names
+    assert "page.auto_composited" in ev_names
+
+    # Opting out via PATCH stops writing new events
+    p_off = client.patch("/api/projects/tel-demo", json={"telemetry_enabled": False})
+    assert p_off.status_code == 200
+    assert p_off.json()["project"]["telemetry_enabled"] is False
+    prev_count = tel_res.json()["count"]
+    client.post("/api/projects/tel-demo/slots/s2/render?page_number=1", json={})
+    assert client.get("/api/telemetry/recent?slug=tel-demo").json()["count"] == prev_count
+
+    del_res = client.delete("/api/telemetry/recent?slug=tel-demo")
+    assert del_res.status_code == 200
+    assert client.get("/api/telemetry/recent?slug=tel-demo").json()["count"] == 0
+
+    # 2. Plan cancel + showrunner.plan_progress SSE verification
+    store = client.app.state.project_store
+    plan = ActionPlan(
+        plan_id="plan_cancel_me",
+        summary="Render on slow-dt",
+        autonomy_level=2,
+        actions=[
+            PlannedAction(
+                action_id="act_slow",
+                kind="reroll_render",
+                target_page=1,
+                target_slot_id="s1",
+                summary="Slow render",
+                tool_name="render_and_composite",
+                tool_args={
+                    "action": "render_slot",
+                    "page_number": 1,
+                    "slot_id": "s1",
+                    "engine_id": "slow-dt",
+                },
+            )
+        ],
+        requires_approval=True,
+        status="proposed",
+    )
+    with store.get_lock("tel-demo"):
+        pr = store.get_project("tel-demo")
+        pr.action_plans.append(plan)
+        store.save_project(pr)
+
+    approve_outcome: dict[str, int] = {}
+
+    def _run_approve() -> None:
+        ar = client.post("/api/projects/tel-demo/plans/plan_cancel_me/approve", json={})
+        approve_outcome["status"] = ar.status_code
+
+    t = threading.Thread(target=_run_approve, daemon=True)
+    t.start()
+    assert slow_adapter.started.wait(timeout=3.0)
+    cancel_res = client.post("/api/projects/tel-demo/plans/plan_cancel_me/cancel", json={})
+    assert cancel_res.status_code == 200
+    assert cancel_res.json()["cancelled"] is True
+    t.join(timeout=5.0)
+    assert approve_outcome.get("status") == 409
+
+    prog_events = [
+        ev.data for ev in ch.buffered_events() if ev.event == "showrunner.plan_progress"
+    ]
+    assert any(d.get("status") == "running" and d.get("plan_id") == "plan_cancel_me" for d in prog_events)
+    assert any(d.get("status") == "cancelled" and d.get("plan_id") == "plan_cancel_me" for d in prog_events)
+
+
+
 
 
 

@@ -51,6 +51,7 @@ from panelpress.project_store import (
     validate_slug,
 )
 from panelpress.sse import SSEBus
+from panelpress.telemetry import log_studio_event, telemetry_logger
 from panelpress.templates_meta import KOMA_TEMPLATES
 
 
@@ -887,7 +888,82 @@ class RenderService:
                 "render": panel_render.model_dump(mode="json"),
             },
         )
+        log_studio_event(
+            "render.completed",
+            projects_dir=self.project_store.projects_dir,
+            enabled=bool(saved.telemetry_enabled),
+            slug=slug,
+            page_number=page_number,
+            slot_id=updated_slot.slot_id,
+            render_id=render_id,
+            engine_id=panel_render.engine_id,
+            model=panel_render.model,
+            seed=panel_render.seed,
+            steps=panel_render.steps,
+            cfg_scale=panel_render.cfg_scale,
+            qa_score=qa_rep.score if qa_rep else None,
+            qa_passed=qa_rep.passed if qa_rep else None,
+        )
+        if updated_page.composite_path:
+            self._refresh_existing_page_composite(slug, page_number)
         return updated_slot, panel_render
+
+    def _refresh_existing_page_composite(self, slug: str, page_number: int) -> None:
+        from panelpress.compositor.koma import render_koma_page
+
+        ts_ms = int(time.time() * 1000)
+        rel_composite: str | None = None
+        updated_at: str | None = None
+        telemetry_on = False
+        try:
+            with self.project_store.get_lock(slug):
+                proj = self.project_store.get_project(slug)
+                if page_number < 1 or page_number > len(proj.pages):
+                    return
+                page = proj.pages[page_number - 1]
+                if not page.composite_path:
+                    return
+                pdir = self.project_store.project_dir(slug)
+                page_out = pdir / "pages" / f"page_{page_number:03d}.png"
+                render_koma_page(
+                    page,
+                    str(page_out),
+                    comic_title=proj.title,
+                    project_root=pdir,
+                )
+                rel_composite = f"pages/{page_out.name}"
+                page.composite_path = rel_composite
+                saved = self.project_store.save_project(proj)
+                updated_at = saved.updated_at
+                telemetry_on = bool(saved.telemetry_enabled)
+        except Exception as exc:
+            telemetry_logger.warning(
+                "page.auto_composite_failed slug=%s page=%s err=%s",
+                slug,
+                page_number,
+                exc,
+            )
+            return
+
+        if rel_composite:
+            composite_url = f"/api/projects/{slug}/files/{rel_composite.lstrip('/')}?t={ts_ms}"
+            self.sse_bus.publish(
+                slug,
+                "page.composited",
+                {
+                    "page_number": page_number,
+                    "composite_url": composite_url,
+                    "updated_at": updated_at,
+                },
+            )
+            log_studio_event(
+                "page.auto_composited",
+                projects_dir=self.project_store.projects_dir,
+                enabled=telemetry_on,
+                slug=slug,
+                page_number=page_number,
+                composite_path=rel_composite,
+            )
 
     def _execute_candidate_render(
         self,

@@ -280,6 +280,7 @@ class ProjectStore:
         initial_template: str = "escalation_hero_insets",
         page_count: int = 1,
         include_covers: bool = False,
+        telemetry_enabled: bool = True,
     ) -> ProjectState:
         resolved_image_engine = (
             default_image_engine_id.strip()
@@ -339,6 +340,7 @@ class ProjectStore:
                 autonomy_level=autonomy_level,  # type: ignore[arg-type]
                 default_image_engine_id=resolved_image_engine,
                 default_writer_engine_id=default_writer_engine_id,
+                telemetry_enabled=telemetry_enabled,
                 pages=pages,
                 created_at=now,
                 updated_at=now,
@@ -369,6 +371,7 @@ class ProjectStore:
             "synopsis",
             "autonomy_level",
             "cast",
+            "telemetry_enabled",
         }
         patch_data = (
             patch.model_dump(exclude_unset=True)
@@ -391,6 +394,7 @@ class ProjectStore:
                 "default_writer_engine_id",
                 "cast",
                 "director_notes",
+                "telemetry_enabled",
             ):
                 if field in patch_data:
                     data[field] = patch_data[field]

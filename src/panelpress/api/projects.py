@@ -57,6 +57,7 @@ from panelpress.render_service import (
 from panelpress.showrunner import (
     EmptyPromptError,
     approve_plan,
+    cancel_active_plan,
     reject_plan,
     run_showrunner_turn,
 )
@@ -147,6 +148,7 @@ def create_project(request: Request, body: ProjectCreateRequest) -> dict[str, An
             initial_template=body.initial_template,
             page_count=body.page_count,
             include_covers=body.include_covers,
+            telemetry_enabled=body.telemetry_enabled,
         )
     except ProjectExistsError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
@@ -699,6 +701,23 @@ def reject_action_plan_endpoint(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
+
+
+@router.post("/api/projects/{slug}/plans/{plan_id}/cancel")
+def cancel_action_plan_endpoint(
+    request: Request,
+    slug: str,
+    plan_id: str,
+) -> dict[str, Any]:
+    try:
+        clean_slug = validate_slug(slug)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    cancelled = cancel_active_plan(clean_slug, plan_id)
+    return {"ok": True, "plan_id": plan_id, "cancelled": cancelled}
 
 
 @router.get("/api/projects/{slug}/chat/threads")

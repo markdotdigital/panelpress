@@ -84,6 +84,7 @@ from panelpress.render_service import (
     prepare_inpaint_mask_image,
 )
 from panelpress.sse import SSEBus
+from panelpress.telemetry import log_studio_event
 from panelpress.templates_meta import (
     KOMA_TEMPLATES,
     format_template_catalog_for_prompt,
@@ -3805,6 +3806,7 @@ def _execute_single_action(
     sse_bus: SSEBus,
     engine_registry: EngineRegistry,
     render_service: RenderService,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     tool = act.tool_name
     args = dict(act.tool_args)
@@ -3982,7 +3984,9 @@ def _execute_single_action(
                 auto_align=bool(args.get("auto_align", False)),
                 override_locked=override_locked,
             )
-            inp_res = render_service.inpaint_slot(slug, sid, req)
+            inp_res = render_service.inpaint_slot(
+                slug, sid, req, cancel_event=cancel_event
+            )
             return {
                 "action_id": act.action_id,
                 "tool_name": tool,
@@ -4023,6 +4027,7 @@ def _execute_single_action(
             project_store=project_store,
             engine_registry=engine_registry,
             render_service=render_service,
+            cancel_event=cancel_event,
         )
         rep = qa_res.get("qa_report") or {}
         return {
@@ -4065,7 +4070,9 @@ def _execute_single_action(
                     run_qa=bool(args.get("run_qa", False)),
                     override_locked=override_locked,
                 )
-                ren_res = render_service.render_slot(slug, target_slot.slot_id, req)
+                ren_res = render_service.render_slot(
+                    slug, target_slot.slot_id, req, cancel_event=cancel_event
+                )
                 rid = (ren_res.get("render") or {}).get("render_id")
                 if rid:
                     rendered_ids.append(rid)
@@ -4122,6 +4129,7 @@ def _execute_single_action(
                 engine_id=args.get("engine_id"),
                 model=args.get("model"),
                 seed=args.get("seed"),
+                cancel_event=cancel_event,
             )
             return {
                 "action_id": act.action_id,
@@ -5053,6 +5061,121 @@ def _maybe_auto_composite_rendered_pages(
         _composite_single_page(slug, pnum, project_store=project_store, sse_bus=sse_bus)
 
 
+_ACTIVE_PLAN_CANCELS_LOCK = threading.Lock()
+_ACTIVE_PLAN_CANCELS: dict[tuple[str, str], threading.Event] = {}
+
+
+def cancel_active_plan(slug: str, plan_id: str) -> bool:
+    """Signal cancellation for an in-flight approved ActionPlan."""
+    clean_slug = validate_slug(slug)
+    with _ACTIVE_PLAN_CANCELS_LOCK:
+        ev = _ACTIVE_PLAN_CANCELS.get((clean_slug, plan_id))
+    if ev is None:
+        return False
+    ev.set()
+    return True
+
+
+def _render_qa_dedup_key(act: PlannedAction) -> tuple[Any, ...] | None:
+    if act.tool_name == "render_and_composite":
+        sub = str((act.tool_args or {}).get("action") or "").strip().lower()
+        if sub == "render_slot":
+            if bool((act.tool_args or {}).get("all_pages")):
+                return ("render_slot_all_pages",)
+            return ("render_slot", act.target_page, act.target_slot_id)
+        if sub == "render_cast_sheet":
+            return (
+                "render_cast_sheet",
+                str((act.tool_args or {}).get("profile_id") or "").strip(),
+            )
+        if sub == "composite_page":
+            return ("composite_page", act.target_page)
+        return None
+    if act.tool_name == "audit_panel_qa" and act.kind == "vlm_auto_reroll":
+        return ("audit_panel_qa", act.target_page, act.target_slot_id)
+    return None
+
+
+def _candidate_render_qa_key(
+    canon_name: str,
+    args: dict[str, Any],
+    working_project: ProjectState,
+) -> tuple[Any, ...] | None:
+    try:
+        if canon_name == "audit_panel_qa":
+            pnum = _coerce_page_number(args.get("page_number"))
+            sid = str(args.get("slot_id") or "").strip()
+            if not sid:
+                return None
+            _, w_slot = _resolve_target_slot_safe(working_project, sid, pnum)
+            if w_slot is None:
+                return None
+            return ("audit_panel_qa", pnum, w_slot.slot_id)
+        if canon_name == "render_and_composite":
+            sub = str(args.get("action") or "").strip().lower()
+            if sub == "render_slot":
+                if bool(args.get("all_pages")):
+                    return ("render_slot_all_pages",)
+                pnum = _coerce_page_number(args.get("page_number"))
+                sid = str(args.get("slot_id") or "").strip()
+                if not sid:
+                    return None
+                _, w_slot = _resolve_target_slot_safe(working_project, sid, pnum)
+                if w_slot is None:
+                    return None
+                return ("render_slot", pnum, w_slot.slot_id)
+            if sub == "render_cast_sheet":
+                pid = str(args.get("profile_id") or "").strip()
+                return ("render_cast_sheet", pid) if pid else None
+            if sub == "composite_page":
+                pnum = _coerce_page_number(args.get("page_number"))
+                return ("composite_page", pnum)
+    except Exception:
+        return None
+    return None
+
+
+def _coalesce_staged_actions(actions: list[PlannedAction]) -> list[PlannedAction]:
+    """Drop superseded pre-edit renders/QA checks and deduplicate repeated slot renders/QA."""
+    if len(actions) <= 1:
+        return list(actions)
+
+    drop_pre_edit: set[int] = set()
+    for idx, act in enumerate(actions):
+        key = _render_qa_dedup_key(act)
+        if key is None or key[0] not in {"render_slot", "audit_panel_qa"}:
+            continue
+        t_page, t_slot = key[1], key[2]
+        for later in actions[idx + 1 :]:
+            if later.tool_name == "update_panel_slot":
+                if later.target_page == t_page and (
+                    t_slot is None or later.target_slot_id == t_slot
+                ):
+                    drop_pre_edit.add(idx)
+                    break
+            elif later.tool_name == "write_page_panels" and later.target_page == t_page:
+                drop_pre_edit.add(idx)
+                break
+
+    last_index_by_key: dict[tuple[Any, ...], int] = {}
+    for idx, act in enumerate(actions):
+        if idx in drop_pre_edit:
+            continue
+        key = _render_qa_dedup_key(act)
+        if key is not None:
+            last_index_by_key[key] = idx
+
+    kept: list[PlannedAction] = []
+    for idx, act in enumerate(actions):
+        if idx in drop_pre_edit:
+            continue
+        key = _render_qa_dedup_key(act)
+        if key is not None and last_index_by_key.get(key) != idx:
+            continue
+        kept.append(act)
+    return kept
+
+
 def _apply_selected_actions_transactionally(
     slug: str,
     actions: list[PlannedAction],
@@ -5064,6 +5187,8 @@ def _apply_selected_actions_transactionally(
     engine_registry: EngineRegistry,
     render_service: RenderService,
     added_snapshots_out: list[tuple[int, str]] | None = None,
+    plan_id: str | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> list[dict[str, Any]]:
     with project_store.get_lock(slug):
         baseline_check = project_store.get_project(slug)
@@ -5098,8 +5223,25 @@ def _apply_selected_actions_transactionally(
         project_store.save_project(baseline)
 
     results: list[dict[str, Any]] = []
+    final_progress_status = "completed"
     try:
-        for act in actions:
+        for idx, act in enumerate(actions, start=1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise RenderCancelledError("ActionPlan cancelled by user")
+            if plan_id:
+                sse_bus.publish(
+                    slug,
+                    "showrunner.plan_progress",
+                    {
+                        "project_slug": slug,
+                        "plan_id": plan_id,
+                        "action_index": idx,
+                        "total_actions": len(actions),
+                        "action_id": act.action_id,
+                        "summary": act.summary,
+                        "status": "running",
+                    },
+                )
             res = _execute_single_action(
                 act,
                 slug=slug,
@@ -5109,6 +5251,7 @@ def _apply_selected_actions_transactionally(
                 sse_bus=sse_bus,
                 engine_registry=engine_registry,
                 render_service=render_service,
+                cancel_event=cancel_event,
             )
             results.append(res)
         _maybe_auto_composite_rendered_pages(
@@ -5118,7 +5261,8 @@ def _apply_selected_actions_transactionally(
             sse_bus=sse_bus,
         )
         return results
-    except Exception:
+    except RenderCancelledError:
+        final_progress_status = "cancelled"
         _rollback_scoped_changes(
             project_store,
             slug,
@@ -5128,6 +5272,30 @@ def _apply_selected_actions_transactionally(
             succeeded_count=len(results),
         )
         raise
+    except Exception:
+        final_progress_status = "error"
+        _rollback_scoped_changes(
+            project_store,
+            slug,
+            pre_apply_backup,
+            actions,
+            added_snapshots=added_snapshots,
+            succeeded_count=len(results),
+        )
+        raise
+    finally:
+        if plan_id:
+            sse_bus.publish(
+                slug,
+                "showrunner.plan_progress",
+                {
+                    "project_slug": slug,
+                    "plan_id": plan_id,
+                    "action_index": len(results),
+                    "total_actions": len(actions),
+                    "status": final_progress_status,
+                },
+            )
 
 
 def approve_plan(
@@ -5239,6 +5407,11 @@ def approve_plan(
 
         added_snaps: list[tuple[int, str]] = []
         applied_ok = False
+        cancel_ev = threading.Event()
+        cancel_key = (clean_slug, plan_id)
+        t_apply0 = time.monotonic()
+        with _ACTIVE_PLAN_CANCELS_LOCK:
+            _ACTIVE_PLAN_CANCELS[cancel_key] = cancel_ev
         try:
             results = _apply_selected_actions_transactionally(
                 clean_slug,
@@ -5250,6 +5423,8 @@ def approve_plan(
                 engine_registry=engine_registry,
                 render_service=render_service,
                 added_snapshots_out=added_snaps,
+                plan_id=plan_id,
+                cancel_event=cancel_ev,
             )
             applied_ok = True
 
@@ -5262,7 +5437,39 @@ def approve_plan(
                     actions=actions_copy,
                     requires_approval=False,
                 )
-        except Exception:
+            log_studio_event(
+                "plan.approved",
+                projects_dir=project_store.projects_dir,
+                enabled=bool(saved_project.telemetry_enabled),
+                slug=clean_slug,
+                plan_id=plan_id,
+                action_count=len(selected_actions),
+                executed_count=len(results),
+                elapsed_sec=round(time.monotonic() - t_apply0, 3),
+            )
+        except RenderCancelledError as exc:
+            log_studio_event(
+                "plan.cancelled",
+                projects_dir=project_store.projects_dir,
+                enabled=bool(project.telemetry_enabled),
+                slug=clean_slug,
+                plan_id=plan_id,
+                action_count=len(selected_actions),
+                elapsed_sec=round(time.monotonic() - t_apply0, 3),
+                reason=str(exc),
+            )
+            raise
+        except Exception as exc:
+            log_studio_event(
+                "plan.failed",
+                projects_dir=project_store.projects_dir,
+                enabled=bool(project.telemetry_enabled),
+                slug=clean_slug,
+                plan_id=plan_id,
+                action_count=len(selected_actions),
+                elapsed_sec=round(time.monotonic() - t_apply0, 3),
+                error=str(exc),
+            )
             if applied_ok:
                 _rollback_scoped_changes(
                     project_store,
@@ -5273,6 +5480,10 @@ def approve_plan(
                     succeeded_count=len(selected_actions),
                 )
             raise
+        finally:
+            with _ACTIVE_PLAN_CANCELS_LOCK:
+                if _ACTIVE_PLAN_CANCELS.get(cancel_key) is cancel_ev:
+                    _ACTIVE_PLAN_CANCELS.pop(cancel_key, None)
 
     return sanitize_for_json(
         {
@@ -5574,7 +5785,13 @@ def _build_system_prompt(
         "`character_profile_ids`, spell out every character's canonical wardrobe explicitly in `chunks`, optionally "
         "generate or pin a consistent reference (`render_and_composite(action='render_cast_sheet', profile_id=...)` "
         "or `manage_character_profile(sheet_paths=...)` or `reference_images`), "
-        "and stage `render_and_composite(action='render_slot')`."
+        "and stage `render_and_composite(action='render_slot')`.\n"
+        "9. Active-Panel Anchoring & No Re-Staging Loops: When the user asks about 'this panel', 'this shot', "
+        "or why visual defects happened without specifying a different page/slot, anchor your diagnosis and any edits "
+        f"strictly to `Active focus (page={active_page or 1}, slot={active_slot or 'auto'})` above. "
+        "Answer diagnostic 'why' questions directly before proposing edits. At Autonomy L1–L4, mutating calls return "
+        "`staged: true` and wait for human Apply Plan — NEVER re-call `inspect_studio_state`, `render_slot`, or "
+        "`audit_panel_qa` expecting a staged action to execute in the same turn; stage each needed change ONCE and summarize your plan."
     )
 
 
@@ -5610,6 +5827,8 @@ def _is_readonly_call(canon_name: str, args: dict[str, Any]) -> bool:
     if canon_name == "configure_engines_and_inpaint" and str(args.get("action") or "").lower() == "inspect":
         return True
     if canon_name == "audit_panel_qa":
+        if args.get("auto_reroll") is False:
+            return True
         wants_reroll = bool(
             args.get("reroll_on_defect") or args.get("force_reroll") or args.get("auto_reroll")
         )
@@ -5753,12 +5972,15 @@ def run_showrunner_turn(
         step_turn_groups: list[list[dict[str, Any]]] = []
         completed_step_summaries: list[list[str]] = []
         seen_mutation_sigs: set[str] = set()
+        staged_render_qa_keys: set[tuple[Any, ...]] = set()
+        staged_dup_streak = 0
         completed_write_pages: set[int] = set()
         last_ro_sig: str | None = None
         ro_dup_streak = 0
         had_successful_llm_step = False
         ended_with_tools = False
         dup_blocked = False
+        staged_loop_broken = False
 
         def _unscripted_pages_in(proj: ProjectState) -> list[int]:
             return [
@@ -5914,6 +6136,7 @@ def run_showrunner_turn(
                     if canon_name not in _CANONICAL_TOOL_NAMES:
                         res_payload = {"ok": False, "error": f"Unknown tool: {raw_name!r}"}
                     elif _is_readonly_call(canon_name, call_args):
+                        staged_dup_streak = 0
                         sig = _canonical_ro_signature(canon_name, call_args)
                         if sig == last_ro_sig:
                             ro_dup_streak += 1
@@ -5953,7 +6176,29 @@ def run_showrunner_turn(
                             "plan_issue_pages",
                         }
                         skip_mutation = False
-                        if canon_name in idempotent_script_tools and mut_sig in seen_mutation_sigs:
+                        cand_rq_key = _candidate_render_qa_key(
+                            canon_name, call_args, working_project
+                        )
+                        if cand_rq_key is not None and cand_rq_key in staged_render_qa_keys:
+                            staged_dup_streak += 1
+                            res_payload = {
+                                "ok": True,
+                                "staged": True,
+                                "already_staged": True,
+                                "summary": (
+                                    f"{canon_name} is already staged in this turn's ActionPlan "
+                                    f"(Autonomy L{autonomy} waits for human Apply Plan). "
+                                    "Stop calling tools and summarize your proposed plan for the user."
+                                ),
+                            }
+                            skip_mutation = True
+                        else:
+                            staged_dup_streak = 0
+                        if (
+                            not skip_mutation
+                            and canon_name in idempotent_script_tools
+                            and mut_sig in seen_mutation_sigs
+                        ):
                             rem_pages = _unscripted_pages_in(working_project)
                             next_hint = (
                                 f"Advance immediately to page {rem_pages[0]}."
@@ -6035,8 +6280,34 @@ def run_showrunner_turn(
                                 staged_actions.append(planned_action)
                                 staged_kind = planned_action.kind
                                 seen_mutation_sigs.add(mut_sig)
+                                staged_rq_key = _render_qa_dedup_key(planned_action)
+                                if staged_rq_key is not None:
+                                    staged_render_qa_keys.add(staged_rq_key)
+                                elif planned_action.tool_name == "update_panel_slot":
+                                    staged_render_qa_keys = {
+                                        k
+                                        for k in staged_render_qa_keys
+                                        if not (
+                                            k[0] in {"render_slot", "audit_panel_qa"}
+                                            and k[1] == planned_action.target_page
+                                            and (
+                                                planned_action.target_slot_id is None
+                                                or k[2] == planned_action.target_slot_id
+                                            )
+                                        )
+                                    }
+                                elif planned_action.tool_name == "write_page_panels":
+                                    staged_render_qa_keys = {
+                                        k
+                                        for k in staged_render_qa_keys
+                                        if not (
+                                            k[0] in {"render_slot", "audit_panel_qa"}
+                                            and k[1] == planned_action.target_page
+                                        )
+                                    }
                                 if canon_name in {"plan_issue_pages", "manage_page", "reset_workspace"}:
                                     completed_write_pages.clear()
+                                    staged_render_qa_keys.clear()
                                     seen_mutation_sigs = {
                                         sig
                                         for sig in seen_mutation_sigs
@@ -6119,10 +6390,22 @@ def run_showrunner_turn(
                 ended_with_tools = False
                 break
 
-        if ended_with_tools and not final_content:
-            final_content = (
-                f"Reached step limit ({eff_max_steps} max steps) while staging actions."
-            )
+            if staged_dup_streak >= 2:
+                staged_loop_broken = True
+                ended_with_tools = False
+                break
+
+        if (ended_with_tools or staged_loop_broken) and not final_content:
+            if staged_loop_broken and staged_actions:
+                coalesced_preview = _coalesce_staged_actions(staged_actions)
+                final_content = (
+                    f"Staged {len(coalesced_preview)} action(s) into the ActionPlan awaiting approval; "
+                    "click Apply Plan to run them."
+                )
+            elif ended_with_tools:
+                final_content = (
+                    f"Reached step limit ({eff_max_steps} max steps) while staging actions."
+                )
     else:
         final_content = (
             f"[Showrunner offline fallback] No enabled writer engine for '{persisted_project.title}' "
@@ -6133,6 +6416,8 @@ def run_showrunner_turn(
         final_content = "Showrunner turn completed."
 
     # Compile & evaluate ActionPlan
+    raw_staged_count = len(staged_actions)
+    staged_actions = _coalesce_staged_actions(staged_actions)
     plan_summary = (
         "; ".join(a.summary for a in staged_actions[:3])
         if staged_actions
@@ -6252,6 +6537,26 @@ def run_showrunner_turn(
             "auto_applied": auto_applied,
             **turn_id_extra,
         },
+    )
+    log_studio_event(
+        "showrunner.turn_completed",
+        projects_dir=project_store.projects_dir,
+        enabled=bool(saved_project.telemetry_enabled),
+        slug=clean_slug,
+        thread_id=target_thread_id,
+        active_page=req.active_page_number,
+        active_slot=req.active_slot_id,
+        vision_attached=vision_attached,
+        autonomy=autonomy,
+        mode=mode,
+        model=model_name,
+        steps_taken=steps_taken,
+        elapsed_sec=elapsed_sec,
+        raw_staged_count=raw_staged_count,
+        staged_count=len(staged_actions),
+        auto_applied=auto_applied,
+        plan_id=plan.plan_id,
+        tools=[t.name for t in tool_trace],
     )
 
     return sanitize_for_json(

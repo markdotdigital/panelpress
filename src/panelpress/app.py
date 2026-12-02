@@ -19,6 +19,7 @@ from panelpress.config import ConfigManager
 from panelpress.json_utils import sanitize_for_json, validation_error_detail
 from panelpress.project_store import ProjectStore, resolve_safe_repo_path
 from panelpress.sse import SSEBus
+from panelpress.telemetry import install_access_log_filter
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _sanitize_for_json = sanitize_for_json
@@ -35,6 +36,7 @@ def create_app(
         projects_dir_override=projects_dir,
     )
     cfg = config_manager.load()
+    install_access_log_filter()
 
     project_store = ProjectStore(cfg.server.projects_dir)
     sse_bus = SSEBus()
