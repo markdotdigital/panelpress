@@ -1,12 +1,15 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { reduceModelDownloadEvent } from "../hooks/useProjectStream";
+import { B5Canvas } from "./B5Canvas";
 import { DirectorChatPane } from "./DirectorChatPane";
 import { EnginesDrawer } from "./EnginesDrawer";
+import { RenderStatusBanner } from "./RenderStatusBanner";
 import type {
   ActionPlan,
   EngineEntry,
   EngineModelsResponse,
+  KomaTemplateMeta,
   ProjectState,
 } from "../types/api";
 
@@ -539,5 +542,137 @@ describe("Slice 4 UI & SSE components", () => {
     expect(html).toContain("qwen/qwen3.5-35b-a3b (20.6 GB)");
     expect(html).toContain('data-testid="headroom-unload-lmstudio-dt-workstation"');
     expect(html).toContain('data-testid="recheck-headroom-dt-workstation"');
+  });
+
+  it("renders RenderStatusBanner batch progress, step %, elapsed timer, and Stop Batch button", () => {
+    const html = renderToStaticMarkup(
+      <RenderStatusBanner
+        activePageNumber={3}
+        busyAction="render_page"
+        batchState={{
+          pageNumber: 3,
+          slotOrder: ["s1", "s2", "s3"],
+          completedSlots: ["s1"],
+          failedSlots: [],
+          activeSlotId: "s2",
+          engineName: "Mac Draw Things",
+          model: "nova_anime_xl_f16.ckpt",
+          startedAt: Date.now() - 25_000,
+          stopping: false,
+        }}
+        renderProgress={{
+          "p3:s2": {
+            job_id: "job_1",
+            slot_id: "s2",
+            page_number: 3,
+            step: 14,
+            total_steps: 24,
+            stage: "sampling",
+            status: "rendering",
+          },
+          "p3:s3": {
+            job_id: "",
+            slot_id: "s3",
+            page_number: 3,
+            step: 0,
+            total_steps: 0,
+            stage: "Queued",
+            status: "queued",
+          },
+        }}
+        onStopBatch={() => {}}
+        onJumpToPage={() => {}}
+      />
+    );
+
+    expect(html).toContain('data-testid="render-status-banner"');
+    expect(html).toContain("Rendering Page 3 · S2 (2 of 3)");
+    expect(html).toContain("nova_anime_xl_f16.ckpt");
+    expect(html).toContain("Sampling step 14/24 (58%)");
+    expect(html).toContain('data-testid="stop-render-batch-btn"');
+    expect(html).toContain('data-testid="batch-chip-s1"');
+    expect(html).toContain("S1 · ✓");
+    expect(html).toContain("S2 · 58%");
+    expect(html).toContain("S3 · Queued");
+  });
+
+  it("renders live preview image and progress card inside B5Canvas slot overlay even when page is composited", () => {
+    const project = makeProject();
+    const page = {
+      ...project.pages[0],
+      composite_path: "pages/page_001.png",
+    };
+    const tplMeta: KomaTemplateMeta = {
+      description: "2-panel test",
+      is_cover: false,
+      cover_role: null,
+      slot_count: 2,
+      inset_slots: [],
+      slots: [
+        {
+          slot_id: "s1",
+          role: "Hero",
+          bbox: [40, 40, 600, 860],
+          polygon: [
+            [40, 40],
+            [600, 40],
+            [600, 860],
+            [40, 860],
+          ],
+          is_inset: false,
+          native_size: [1024, 1024],
+        },
+        {
+          slot_id: "s2",
+          role: "Inset",
+          bbox: [620, 40, 1240, 860],
+          polygon: [
+            [620, 40],
+            [1240, 40],
+            [1240, 860],
+            [620, 860],
+          ],
+          is_inset: false,
+          native_size: [1024, 1024],
+        },
+      ],
+    };
+
+    const html = renderToStaticMarkup(
+      <B5Canvas
+        slug={project.slug}
+        page={page}
+        templateMeta={tplMeta}
+        mode="view"
+        activeSlotId="s2"
+        renderProgress={{
+          "p1:s2": {
+            job_id: "job_live",
+            slot_id: "s2",
+            page_number: 1,
+            step: 8,
+            total_steps: 24,
+            stage: "sampling",
+            status: "rendering",
+            model: "nova_anime_xl_f16.ckpt",
+            preview_b64_jpeg: "QUJDREVGRw==",
+          },
+        }}
+        engines={makeEngines()}
+        defaultImageEngineId="dt-workstation"
+        cacheBust={1}
+        onSelectSlot={() => {}}
+        onSwipePage={() => {}}
+        onToggleSlotLock={async () => {}}
+        onCommitLettering={async () => {}}
+        onExitLetterMode={() => {}}
+        onSubmitInpaint={async () => {}}
+      />
+    );
+
+    expect(html).toContain("data:image/jpeg;base64,QUJDREVGRw==");
+    expect(html).toContain('data-testid="slot-progress-overlay-s2"');
+    expect(html).toContain("8/24 sampling · 33%");
+    expect(html).toContain("nova_anime_xl_f16.ckpt");
   });
 });

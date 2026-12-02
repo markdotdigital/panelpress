@@ -1,0 +1,248 @@
+import { useEffect, useState } from "react";
+import { Loader2, Square, Zap } from "lucide-react";
+import type { PageRenderBatchState, RenderProgressState } from "../types/api";
+
+interface RenderStatusBannerProps {
+  activePageNumber: number;
+  renderProgress: Record<string, RenderProgressState>;
+  batchState: PageRenderBatchState | null;
+  busyAction: string | null;
+  onStopBatch?: () => void;
+  onJumpToPage?: (pageNumber: number) => void;
+}
+
+function formatElapsed(startedAt: number | undefined, nowMs: number): string {
+  if (!startedAt || nowMs <= startedAt) return "0:00";
+  const sec = Math.max(0, Math.floor((nowMs - startedAt) / 1000));
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${mins}:${String(rem).padStart(2, "0")}`;
+}
+
+function formatBusyLabel(busyAction: string | null): string | null {
+  switch (busyAction) {
+    case "composite":
+      return "Compositing B5 page layout…";
+    case "pdf":
+      return "Exporting 300 DPI Tankobon PDF…";
+    case "continuity":
+      return "Building Continuity Progression Sheet…";
+    case "blueprint":
+      return "Generating Blueprint page layout…";
+    case "render_page":
+      return "Rendering page panels…";
+    default:
+      return null;
+  }
+}
+
+export function RenderStatusBanner({
+  activePageNumber,
+  renderProgress,
+  batchState,
+  busyAction,
+  onStopBatch,
+  onJumpToPage,
+}: RenderStatusBannerProps) {
+  const entries = Object.values(renderProgress);
+  const primary =
+    entries.find((e) => e.status === "rendering") ??
+    entries.find((e) => e.status === "starting") ??
+    entries[0] ??
+    null;
+
+  const isVisible = Boolean(batchState || primary || formatBusyLabel(busyAction));
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (!isVisible) return;
+    setNowMs(Date.now());
+    if (typeof globalThis.setInterval !== "function") return;
+    const id = globalThis.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => {
+      if (typeof globalThis.clearInterval === "function") {
+        globalThis.clearInterval(id);
+      }
+    };
+  }, [isVisible]);
+
+  if (!isVisible) return null;
+
+  const startedAt = batchState?.startedAt ?? primary?.started_at;
+  const elapsedText = formatElapsed(startedAt, nowMs);
+  const totalSteps = primary?.total_steps ?? 0;
+  const step = primary?.step ?? 0;
+  const hasSteps = totalSteps > 0 && step > 0;
+  const stepPct = hasSteps
+    ? Math.max(1, Math.min(100, Math.round((step / totalSteps) * 100)))
+    : null;
+
+  const isWarmingUp = Boolean(
+    primary && (!hasSteps || primary.status === "starting" || primary.status === "queued")
+  );
+  const stageLabel = primary
+    ? hasSteps
+      ? `Sampling step ${step}/${totalSteps} (${stepPct}%)`
+      : primary.status === "queued"
+      ? "Queued"
+      : primary.stage && primary.stage !== "rendering"
+      ? primary.stage
+      : "Loading model / encoding prompt…"
+    : formatBusyLabel(busyAction) ?? "Working…";
+
+  const headline = batchState
+    ? batchState.activeSlotId
+      ? `Rendering Page ${batchState.pageNumber} · ${batchState.activeSlotId.toUpperCase()} (${Math.min(
+          batchState.slotOrder.length,
+          batchState.completedSlots.length + batchState.failedSlots.length + 1
+        )} of ${batchState.slotOrder.length})`
+      : busyAction === "composite"
+      ? `Compositing Page ${batchState.pageNumber}…`
+      : `Finishing Page ${batchState.pageNumber}…`
+    : primary
+    ? `Rendering ${
+        primary.page_number ? `P${primary.page_number} ` : ""
+      }${primary.slot_id.toUpperCase()}`
+    : formatBusyLabel(busyAction) ?? "Working…";
+
+  const engineModelTag = batchState
+    ? [batchState.engineName, batchState.model].filter(Boolean).join(" · ")
+    : [primary?.engine_name || primary?.engine_id, primary?.model].filter(Boolean).join(" · ");
+
+  const targetPageNum = batchState?.pageNumber ?? primary?.page_number ?? null;
+  const showJumpToPage =
+    Boolean(onJumpToPage) &&
+    targetPageNum !== null &&
+    targetPageNum !== activePageNumber;
+
+  const overallBatchPct = batchState
+    ? Math.max(
+        4,
+        Math.min(
+          100,
+          Math.round(
+            ((batchState.completedSlots.length +
+              batchState.failedSlots.length +
+              (stepPct != null ? stepPct / 100 : 0.1)) /
+              Math.max(1, batchState.slotOrder.length)) *
+              100
+          )
+        )
+      )
+    : stepPct;
+
+  return (
+    <div
+      data-testid="render-status-banner"
+      aria-live="polite"
+      className="shrink-0 bg-[#141720] border-b border-[#E5484D]/40 px-3 py-2 space-y-1.5 z-10"
+    >
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="relative flex h-2.5 w-2.5 shrink-0">
+            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#E5484D] opacity-75" />
+            <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#E5484D]" />
+          </span>
+          <span className="text-xs font-semibold text-[#E6E8EC] truncate">{headline}</span>
+          {engineModelTag && (
+            <span className="hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#181B22] border border-white/[0.08] text-[10px] font-mono text-[#8C93A3] truncate max-w-[260px]">
+              <Zap className="w-2.5 h-2.5 text-amber-300 shrink-0" />
+              <span className="truncate">{engineModelTag}</span>
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0 text-[11px]">
+          <span className="text-[#8C93A3] flex items-center gap-1">
+            {isWarmingUp && <Loader2 className="w-3 h-3 animate-spin text-[#E5484D]" />}
+            <span>{stageLabel}</span>
+          </span>
+          {startedAt && (
+            <span
+              data-testid="render-banner-elapsed"
+              className="font-mono text-[#E6E8EC] px-1.5 py-0.5 rounded bg-[#0B0C0F] border border-white/[0.08]"
+            >
+              {elapsedText}
+            </span>
+          )}
+          {showJumpToPage && targetPageNum && (
+            <button
+              type="button"
+              onClick={() => onJumpToPage?.(targetPageNum)}
+              className="px-2 py-0.5 rounded bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.12] text-[10px] font-medium text-[#E6E8EC] cursor-pointer"
+            >
+              Go to P{targetPageNum}
+            </button>
+          )}
+          {batchState && onStopBatch && (
+            <button
+              type="button"
+              data-testid="stop-render-batch-btn"
+              disabled={batchState.stopping}
+              onClick={onStopBatch}
+              className="px-2 py-0.5 rounded bg-[#E5484D]/15 hover:bg-[#E5484D]/30 border border-[#E5484D]/60 text-[10px] font-semibold text-[#E5484D] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+            >
+              <Square className="w-2.5 h-2.5" />
+              <span>{batchState.stopping ? "Stopping…" : "Stop Batch"}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Determinate or warming-up progress bar */}
+      <div className="w-full h-1.5 rounded-full bg-[#0B0C0F] overflow-hidden">
+        <div
+          className={`h-full transition-all duration-300 ${
+            isWarmingUp && overallBatchPct === null
+              ? "w-1/3 bg-[#E5484D] animate-pulse"
+              : "bg-gradient-to-r from-[#E5484D] to-emerald-400"
+          }`}
+          style={
+            overallBatchPct !== null
+              ? { width: `${overallBatchPct}%` }
+              : undefined
+          }
+        />
+      </div>
+
+      {/* Per-slot batch chips */}
+      {batchState && batchState.slotOrder.length > 0 && (
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {batchState.slotOrder.map((sid) => {
+            const isDone = batchState.completedSlots.includes(sid);
+            const isFailed = batchState.failedSlots.includes(sid);
+            const isActive = batchState.activeSlotId === sid;
+            const slotProg =
+              renderProgress[`p${batchState.pageNumber}:${sid}`] ?? renderProgress[sid];
+            const chipDetail = isDone
+              ? "✓"
+              : isFailed
+              ? "!"
+              : isActive
+              ? slotProg && slotProg.total_steps > 0 && slotProg.step > 0
+                ? `${Math.round((slotProg.step / slotProg.total_steps) * 100)}%`
+                : "Running"
+              : "Queued";
+            return (
+              <span
+                key={sid}
+                data-testid={`batch-chip-${sid}`}
+                className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${
+                  isDone
+                    ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
+                    : isFailed
+                    ? "bg-[#E5484D]/20 border-[#E5484D]/60 text-[#E5484D]"
+                    : isActive
+                    ? "bg-[#E5484D]/15 border-[#E5484D] text-[#E6E8EC]"
+                    : "bg-[#181B22] border-white/[0.08] text-[#8C93A3]"
+                }`}
+              >
+                {sid.toUpperCase()} · {chipDetail}
+              </span>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}

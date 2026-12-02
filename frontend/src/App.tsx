@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Plus, ShieldAlert, X } from "lucide-react";
 import * as api from "./api/client";
 import { ApiError, isApprovalRequiredResponse, projectFileUrl } from "./api/client";
@@ -18,6 +18,7 @@ import type {
   KomaTemplateId,
   KomaTemplateMeta,
   NormPoint,
+  PageRenderBatchState,
   ProjectState,
   ProjectSummary,
   SfxItem,
@@ -33,6 +34,7 @@ import { TopBar } from "./components/TopBar";
 import { ProjectModal } from "./components/ProjectModal";
 import { PageStrip } from "./components/PageStrip";
 import { CanvasToolbar } from "./components/CanvasToolbar";
+import { RenderStatusBanner } from "./components/RenderStatusBanner";
 import { B5Canvas } from "./components/B5Canvas";
 import { ModePill } from "./components/ModePill";
 import { SlotSheet } from "./components/SlotSheet";
@@ -72,6 +74,8 @@ export function App() {
   const [cacheBust, setCacheBust] = useState<number>(() => Date.now());
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [bootLoading, setBootLoading] = useState(true);
+  const [pageBatch, setPageBatch] = useState<PageRenderBatchState | null>(null);
+  const stopBatchRef = useRef(false);
 
   const pushToast = useCallback((kind: ToastItem["kind"], message: string) => {
     const id = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -159,6 +163,8 @@ export function App() {
 
   const {
     renderProgress,
+    setOptimisticRenderProgress,
+    clearSlotRenderProgress,
     approvalAlert,
     setApprovalAlert,
     modelDownloads,
@@ -373,7 +379,20 @@ export function App() {
     }
   };
 
-  const handleRenderSlot = async (
+  const renderingPages = useMemo(() => {
+    const pageSet = new Set<number>();
+    for (const p of Object.values(renderProgress)) {
+      if (typeof p.page_number === "number" && p.page_number > 0) {
+        pageSet.add(p.page_number);
+      }
+    }
+    if (pageBatch?.pageNumber) {
+      pageSet.add(pageBatch.pageNumber);
+    }
+    return Array.from(pageSet);
+  }, [renderProgress, pageBatch]);
+
+  const executeSlotRender = async (
     pageNumber: number,
     slotId: string,
     opts: {
@@ -382,15 +401,32 @@ export function App() {
       overrideLocked?: boolean;
       runQa?: boolean;
     }
-  ) => {
-    if (!project) return;
+  ): Promise<"ok" | "approval_needed" | "error"> => {
+    if (!project) return "error";
+    const resolvedEngineId =
+      opts.engineId ?? project.default_image_engine_id ?? "blueprint-local";
+    const engineMeta = engines.find((e) => e.id === resolvedEngineId) ?? null;
+    const targetPage = project.pages.find((p) => p.page_number === pageNumber);
+    const targetSlot = targetPage?.slots[slotId];
+    const resolvedModel =
+      targetSlot?.model ||
+      engineMeta?.last_probe?.active_model ||
+      engineMeta?.default_model ||
+      null;
     const payload: api.RenderSlotInput = {
       page_number: pageNumber,
-      engine_id: opts.engineId ?? project.default_image_engine_id ?? "blueprint-local",
+      engine_id: resolvedEngineId,
       seed: opts.seed ?? null,
       override_locked: opts.overrideLocked ?? false,
       run_qa: opts.runQa ?? false,
     };
+    setOptimisticRenderProgress(pageNumber, slotId, {
+      status: "starting",
+      stage: "Loading model / encoding…",
+      engine_id: resolvedEngineId,
+      engine_name: engineMeta?.name ?? resolvedEngineId,
+      model: resolvedModel,
+    });
     try {
       const { status, data } = await api.renderSlot(project.slug, slotId, payload);
       if (isApprovalRequiredResponse(status, data)) {
@@ -408,10 +444,11 @@ export function App() {
           },
         });
         pushToast("warning", `Approval needed for ${alert.engine_id}`);
-        return;
+        return "approval_needed";
       }
       setCacheBust(Date.now());
       await loadProjectBySlug(project.slug);
+      return "ok";
     } catch (err) {
       handleApiError(err, "Slot render failed");
       if (
@@ -421,7 +458,23 @@ export function App() {
       ) {
         setEnginesDrawerOpen(true);
       }
+      return "error";
+    } finally {
+      clearSlotRenderProgress(pageNumber, slotId);
     }
+  };
+
+  const handleRenderSlot = async (
+    pageNumber: number,
+    slotId: string,
+    opts: {
+      engineId?: string | null;
+      seed?: number | null;
+      overrideLocked?: boolean;
+      runQa?: boolean;
+    }
+  ) => {
+    await executeSlotRender(pageNumber, slotId, opts);
   };
 
   const handleRunSlotQa = async (
@@ -685,30 +738,113 @@ export function App() {
 
   const handleRenderAllSlotsOnPage = async (engineOverride?: string) => {
     if (!project || !activePage) return;
+    const targetPageNum = activePage.page_number;
+    const targetEngine =
+      engineOverride ?? project.default_image_engine_id ?? "blueprint-local";
+    const engineMeta = engines.find((e) => e.id === targetEngine) ?? null;
+    const engineName = engineMeta?.name ?? targetEngine;
+    const defaultModel =
+      engineMeta?.last_probe?.active_model || engineMeta?.default_model || null;
+
+    const queuedSlots = Object.values(activePage.slots).filter(
+      (s) => !s.locked && s.approval_state !== "approved"
+    );
+    if (queuedSlots.length === 0) {
+      pushToast("info", `All slots on Page ${targetPageNum} are locked.`);
+      return;
+    }
+
+    stopBatchRef.current = false;
     setBusyAction(engineOverride === "blueprint-local" ? "blueprint" : "render_page");
+    for (const slot of queuedSlots) {
+      setOptimisticRenderProgress(targetPageNum, slot.slot_id, {
+        status: "queued",
+        stage: "Queued",
+        engine_id: targetEngine,
+        engine_name: engineName,
+        model: slot.model || defaultModel,
+      });
+    }
+    setPageBatch({
+      pageNumber: targetPageNum,
+      slotOrder: queuedSlots.map((s) => s.slot_id),
+      completedSlots: [],
+      failedSlots: [],
+      activeSlotId: queuedSlots[0].slot_id,
+      engineName,
+      model: defaultModel,
+      startedAt: Date.now(),
+      stopping: false,
+    });
+
+    let haltedReason: "stopped" | "approval" | "error" | null = null;
     try {
-      const targetEngine =
-        engineOverride ?? project.default_image_engine_id ?? "blueprint-local";
-      for (const slot of Object.values(activePage.slots)) {
-        if (slot.locked || slot.approval_state === "approved") continue;
-        await handleRenderSlot(activePage.page_number, slot.slot_id, {
+      for (const slot of queuedSlots) {
+        if (stopBatchRef.current) {
+          haltedReason = "stopped";
+          break;
+        }
+        const slotModel = slot.model || defaultModel;
+        setPageBatch((prev) =>
+          prev
+            ? { ...prev, activeSlotId: slot.slot_id, model: slotModel }
+            : prev
+        );
+        const outcome = await executeSlotRender(targetPageNum, slot.slot_id, {
           engineId: targetEngine,
           overrideLocked: false,
         });
-      }
-      try {
-        await api.compositePage(project.slug, activePage.page_number, false);
-      } catch (compErr) {
-        if (!(compErr instanceof ApiError && compErr.isUnimplementedRoute)) {
-          throw compErr;
+        if (outcome === "ok") {
+          setPageBatch((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  completedSlots: [...prev.completedSlots, slot.slot_id],
+                }
+              : prev
+          );
+        } else if (outcome === "approval_needed") {
+          haltedReason = "approval";
+          break;
+        } else {
+          setPageBatch((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  failedSlots: [...prev.failedSlots, slot.slot_id],
+                }
+              : prev
+          );
+          haltedReason = "error";
+          break;
         }
       }
-      setCacheBust(Date.now());
-      await loadProjectBySlug(project.slug);
-      pushToast("success", `Rendered Page ${activePage.page_number}`);
+
+      if (haltedReason !== "approval" && haltedReason !== "error") {
+        setPageBatch((prev) => (prev ? { ...prev, activeSlotId: null } : prev));
+        setBusyAction("composite");
+        try {
+          await api.compositePage(project.slug, targetPageNum, false);
+        } catch (compErr) {
+          if (!(compErr instanceof ApiError && compErr.isUnimplementedRoute)) {
+            throw compErr;
+          }
+        }
+        setCacheBust(Date.now());
+        await loadProjectBySlug(project.slug);
+        if (haltedReason === "stopped") {
+          pushToast("info", `Stopped Page ${targetPageNum} batch`);
+        } else {
+          pushToast("success", `Rendered Page ${targetPageNum}`);
+        }
+      }
     } catch (err) {
       handleApiError(err, "Page render failed");
     } finally {
+      for (const slot of queuedSlots) {
+        clearSlotRenderProgress(targetPageNum, slot.slot_id);
+      }
+      setPageBatch(null);
       setBusyAction(null);
     }
   };
@@ -913,6 +1049,7 @@ export function App() {
                 slug={project.slug}
                 pages={project.pages}
                 activePageNumber={activePage.page_number}
+                renderingPages={renderingPages}
                 templates={templates}
                 cacheBust={cacheBust}
                 onSelectPage={(n) => {
@@ -939,6 +1076,21 @@ export function App() {
                 onExportPdf={() => void handleExportPdf()}
                 onExportContinuity={() => void handleExportContinuity()}
                 onOpenCoverMeta={() => setCoverModalOpen(true)}
+              />
+
+              <RenderStatusBanner
+                activePageNumber={activePage.page_number}
+                renderProgress={renderProgress}
+                batchState={pageBatch}
+                busyAction={busyAction}
+                onStopBatch={() => {
+                  stopBatchRef.current = true;
+                  setPageBatch((prev) => (prev ? { ...prev, stopping: true } : prev));
+                }}
+                onJumpToPage={(n) => {
+                  setActivePageNumber(n);
+                  setCanvasMode("view");
+                }}
               />
 
               <B5Canvas

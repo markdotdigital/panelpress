@@ -497,22 +497,50 @@ export function SlotSheet({
 
           {/* SSE Render Progress Bar */}
           {progress && (
-            <div className="px-3 py-2 border-t border-white/[0.06] bg-[#181B22] space-y-1">
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="text-[#E6E8EC] font-medium">{progress.stage}</span>
-                <span className="font-mono text-[#8C93A3]">
-                  {progress.step}/{progress.total_steps}
+            <div
+              data-testid="slot-sheet-progress"
+              className="px-3 py-2 border-t border-white/[0.06] bg-[#181B22] space-y-1.5"
+            >
+              <div className="flex items-center justify-between text-[11px] gap-2">
+                <span className="text-[#E6E8EC] font-medium truncate">
+                  {progress.total_steps > 0 && progress.step > 0
+                    ? `Sampling step ${progress.step}/${progress.total_steps}`
+                    : progress.status === "queued"
+                    ? "Queued for render…"
+                    : progress.stage && progress.stage !== "rendering"
+                    ? progress.stage
+                    : "Loading model / encoding…"}
+                </span>
+                <span className="font-mono text-[#8C93A3] shrink-0">
+                  {progress.total_steps > 0 && progress.step > 0
+                    ? `${Math.round((progress.step / progress.total_steps) * 100)}%`
+                    : "…"}
                 </span>
               </div>
+              {progress.model && (
+                <div className="text-[10px] font-mono text-[#8C93A3] truncate">
+                  {[progress.engine_name || progress.engine_id, progress.model]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </div>
+              )}
               <div className="h-1.5 w-full rounded-full bg-[#0B0C0F] overflow-hidden">
                 <div
-                  className="h-full bg-[#E5484D] transition-all"
-                  style={{
-                    width: `${Math.min(
-                      100,
-                      Math.round((progress.step / Math.max(1, progress.total_steps)) * 100)
-                    )}%`,
-                  }}
+                  className={`h-full transition-all ${
+                    progress.total_steps > 0 && progress.step > 0
+                      ? "bg-gradient-to-r from-[#E5484D] to-emerald-400"
+                      : "w-1/3 bg-[#E5484D] animate-pulse"
+                  }`}
+                  style={
+                    progress.total_steps > 0 && progress.step > 0
+                      ? {
+                          width: `${Math.min(
+                            100,
+                            Math.round((progress.step / progress.total_steps) * 100)
+                          )}%`,
+                        }
+                      : undefined
+                  }
                 />
               </div>
             </div>

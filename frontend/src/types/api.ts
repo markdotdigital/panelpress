@@ -608,6 +608,23 @@ export interface RenderProgressState {
   total_steps: number;
   stage: string;
   preview_b64_jpeg?: string;
+  status?: "queued" | "starting" | "rendering";
+  started_at?: number;
+  engine_id?: string | null;
+  engine_name?: string | null;
+  model?: string | null;
+}
+
+export interface PageRenderBatchState {
+  pageNumber: number;
+  slotOrder: string[];
+  completedSlots: string[];
+  failedSlots: string[];
+  activeSlotId: string | null;
+  engineName: string;
+  model: string | null;
+  startedAt: number;
+  stopping: boolean;
 }
 
 export interface ApprovalAlert {

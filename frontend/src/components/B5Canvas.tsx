@@ -1238,12 +1238,21 @@ export function B5Canvas({
             viewBox={`0 0 ${B5_WIDTH} ${B5_HEIGHT}`}
             className="absolute inset-0 w-full h-full pointer-events-none"
           >
+            <defs>
+              {slotMetaList.map((meta) => (
+                <clipPath key={`overlay-clip-${meta.slot_id}`} id={`overlay-clip-${meta.slot_id}`}>
+                  <polygon points={meta.polygon.map((p) => p.join(",")).join(" ")} />
+                </clipPath>
+              ))}
+            </defs>
             {slotMetaList.map((meta) => {
               const slot = page.slots[meta.slot_id];
               const isSelected = meta.slot_id === resolvedSlotId;
               const isLocked = Boolean(slot?.locked || slot?.approval_state === "approved");
               const prog = getSlotRenderProgress(renderProgress, page.page_number, meta.slot_id);
-              const [x0, y0, x1] = meta.bbox;
+              const [x0, y0, x1, y1] = meta.bbox;
+              const boxW = Math.max(1, x1 - x0);
+              const boxH = Math.max(1, y1 - y0);
               const activeRender = slot
                 ? slot.renders.find((r) => r.render_id === slot.active_render_id) ??
                   slot.renders[slot.renders.length - 1] ??
@@ -1254,20 +1263,91 @@ export function B5Canvas({
               const qaBadgeWidth = 92;
               const canPlaceQaTopRight = x1 - x0 >= (isLocked ? 304 : 180);
               const qaX = canPlaceQaTopRight ? x1 - qaBadgeWidth - 12 : x0 + 12;
-              const qaY = canPlaceQaTopRight ? y0 + 12 : prog ? y0 + 96 : y0 + 54;
+              const qaY = canPlaceQaTopRight ? y0 + 12 : y0 + 54;
+              const polyPoints = meta.polygon.map((p) => p.join(",")).join(" ");
+              const isQueued = prog?.status === "queued";
+              const hasSteps = Boolean(prog && prog.total_steps > 0 && prog.step > 0);
+              const pct =
+                prog && hasSteps
+                  ? Math.max(1, Math.min(100, Math.round((prog.step / prog.total_steps) * 100)))
+                  : null;
+              const cardW = Math.max(170, Math.min(360, boxW - 24));
+              const showModelLine = Boolean(prog?.model && boxH >= 220);
+              const cardH = showModelLine ? 74 : 56;
+              const cardX = x0 + Math.max(12, Math.round((boxW - cardW) / 2));
+              const cardY = Math.max(y0 + 56, y1 - cardH - 14);
+              const barTrackW = Math.max(80, cardW - 24);
+              const barFillW =
+                pct !== null
+                  ? Math.max(8, Math.round((barTrackW * pct) / 100))
+                  : Math.round(barTrackW * (isQueued ? 0.14 : 0.35));
+              const progLabel = prog
+                ? hasSteps
+                  ? `${prog.step}/${prog.total_steps} ${
+                      prog.stage || "sampling"
+                    } · ${pct}%`
+                  : isQueued
+                  ? "Queued…"
+                  : prog.stage && prog.stage !== "rendering"
+                  ? prog.stage
+                  : "Loading model…"
+                : "";
 
               return (
                 <g key={`overlay-${meta.slot_id}`}>
+                  {/* Live denoising preview frame rendered inside slot even if page is composited */}
+                  {prog?.preview_b64_jpeg && (
+                    <image
+                      href={`data:image/jpeg;base64,${prog.preview_b64_jpeg}`}
+                      x={x0}
+                      y={y0}
+                      width={boxW}
+                      height={boxH}
+                      preserveAspectRatio="xMidYMid slice"
+                      clipPath={`url(#overlay-clip-${meta.slot_id})`}
+                    />
+                  )}
+                  {prog && (
+                    <rect
+                      x={x0}
+                      y={y0}
+                      width={boxW}
+                      height={boxH}
+                      fill={
+                        prog.preview_b64_jpeg
+                          ? "rgba(11,12,15,0.2)"
+                          : isQueued
+                          ? "rgba(11,12,15,0.42)"
+                          : "rgba(11,12,15,0.5)"
+                      }
+                      clipPath={`url(#overlay-clip-${meta.slot_id})`}
+                    />
+                  )}
                   <polygon
-                    points={meta.polygon.map((p) => p.join(",")).join(" ")}
+                    points={polyPoints}
                     fill={
                       mode === "mask" && !isSelected
                         ? "rgba(11,12,15,0.45)"
                         : "transparent"
                     }
-                    stroke={isSelected ? "#E5484D" : "rgba(255,255,255,0.16)"}
-                    strokeWidth={isSelected ? 6 : 2}
-                    strokeDasharray={isSelected && mode !== "view" ? "14 8" : undefined}
+                    stroke={
+                      prog
+                        ? isQueued
+                          ? "#F59E0B"
+                          : "#E5484D"
+                        : isSelected
+                        ? "#E5484D"
+                        : "rgba(255,255,255,0.16)"
+                    }
+                    strokeWidth={prog ? 5 : isSelected ? 6 : 2}
+                    strokeDasharray={
+                      isQueued
+                        ? "12 8"
+                        : isSelected && mode !== "view"
+                        ? "14 8"
+                        : undefined
+                    }
+                    className={prog && !isQueued ? "animate-pulse" : undefined}
                   />
                   {/* Slot tag */}
                   <rect
@@ -1343,28 +1423,57 @@ export function B5Canvas({
                     </g>
                   )}
 
-                  {/* Active SSE Progress Badge */}
+                  {/* Active SSE / Optimistic Progress Card */}
                   {prog && (
-                    <g>
+                    <g data-testid={`slot-progress-overlay-${meta.slot_id}`}>
                       <rect
-                        x={x0 + 12}
-                        y={y0 + 56}
-                        width={170}
-                        height={34}
-                        rx={8}
-                        fill="rgba(18,20,26,0.9)"
-                        stroke="#E5484D"
+                        x={cardX}
+                        y={cardY}
+                        width={cardW}
+                        height={cardH}
+                        rx={10}
+                        fill="rgba(11,12,15,0.92)"
+                        stroke={isQueued ? "#F59E0B" : "#E5484D"}
                         strokeWidth={2}
                       />
                       <text
-                        x={x0 + 24}
-                        y={y0 + 79}
+                        x={cardX + 12}
+                        y={cardY + 24}
                         fill="#E6E8EC"
-                        fontSize={18}
+                        fontSize={17}
+                        fontWeight="600"
                         fontFamily="monospace"
                       >
-                        {prog.step}/{prog.total_steps} {prog.stage}
+                        {progLabel.slice(0, 26)}
                       </text>
+                      <rect
+                        x={cardX + 12}
+                        y={cardY + 34}
+                        width={barTrackW}
+                        height={10}
+                        rx={5}
+                        fill="#181B22"
+                      />
+                      <rect
+                        x={cardX + 12}
+                        y={cardY + 34}
+                        width={barFillW}
+                        height={10}
+                        rx={5}
+                        fill={isQueued ? "#F59E0B" : hasSteps ? "#10B981" : "#E5484D"}
+                        className={!hasSteps && !isQueued ? "animate-pulse" : undefined}
+                      />
+                      {showModelLine && prog.model && (
+                        <text
+                          x={cardX + 12}
+                          y={cardY + 62}
+                          fill="#8C93A3"
+                          fontSize={13}
+                          fontFamily="monospace"
+                        >
+                          {prog.model.slice(0, 34)}
+                        </text>
+                      )}
                     </g>
                   )}
                 </g>

@@ -238,6 +238,50 @@ export function useProjectStream(
     setShowrunnerStream(INITIAL_SHOWRUNNER_STREAM);
   }, []);
 
+  const setOptimisticRenderProgress = useCallback(
+    (pageNumber: number, slotId: string, patch: Partial<RenderProgressState>) => {
+      const key = renderProgressKey(slotId, pageNumber);
+      setRenderProgress((prev) => {
+        const cur = prev[key];
+        const status = patch.status ?? cur?.status ?? "starting";
+        return {
+          ...prev,
+          [key]: {
+            job_id: patch.job_id ?? cur?.job_id ?? "",
+            slot_id: slotId,
+            panel_id: patch.panel_id ?? cur?.panel_id ?? `p${Math.trunc(pageNumber)}_${slotId}`,
+            page_number: pageNumber,
+            step: patch.step ?? cur?.step ?? 0,
+            total_steps: patch.total_steps ?? cur?.total_steps ?? 0,
+            stage:
+              patch.stage ??
+              cur?.stage ??
+              (status === "queued" ? "Queued" : "Starting…"),
+            preview_b64_jpeg: patch.preview_b64_jpeg ?? cur?.preview_b64_jpeg,
+            status,
+            started_at: patch.started_at ?? cur?.started_at ?? Date.now(),
+            engine_id: patch.engine_id !== undefined ? patch.engine_id : cur?.engine_id,
+            engine_name:
+              patch.engine_name !== undefined ? patch.engine_name : cur?.engine_name,
+            model: patch.model !== undefined ? patch.model : cur?.model,
+          },
+        };
+      });
+    },
+    []
+  );
+
+  const clearSlotRenderProgress = useCallback((pageNumber: number, slotId: string) => {
+    const key = renderProgressKey(slotId, pageNumber);
+    setRenderProgress((prev) => {
+      if (!(key in prev) && !(slotId in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      delete next[slotId];
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
     seenEventIdsRef.current.clear();
     lastEventIdRef.current = null;
@@ -339,6 +383,11 @@ export function useProjectStream(
             total_steps: Number(data.total_steps ?? 1),
             stage: String(data.stage ?? "rendering"),
             preview_b64_jpeg: prev[key]?.preview_b64_jpeg,
+            status: "rendering",
+            started_at: prev[key]?.started_at ?? Date.now(),
+            engine_id: prev[key]?.engine_id ?? null,
+            engine_name: prev[key]?.engine_name ?? null,
+            model: prev[key]?.model ?? null,
           },
         }));
       });
@@ -366,6 +415,11 @@ export function useProjectStream(
             total_steps: prev[key]?.total_steps ?? 1,
             stage: prev[key]?.stage ?? "preview",
             preview_b64_jpeg: b64,
+            status: "rendering",
+            started_at: prev[key]?.started_at ?? Date.now(),
+            engine_id: prev[key]?.engine_id ?? null,
+            engine_name: prev[key]?.engine_name ?? null,
+            model: prev[key]?.model ?? null,
           },
         }));
       });
@@ -563,6 +617,8 @@ export function useProjectStream(
     connected,
     renderProgress,
     setRenderProgress,
+    setOptimisticRenderProgress,
+    clearSlotRenderProgress,
     approvalAlert,
     setApprovalAlert,
     modelDownloads,

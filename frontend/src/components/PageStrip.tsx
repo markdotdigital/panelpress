@@ -16,6 +16,7 @@ interface PageStripProps {
   slug: string;
   pages: Page[];
   activePageNumber: number;
+  renderingPages?: number[];
   templates: Record<KomaTemplateId, KomaTemplateMeta>;
   cacheBust: number;
   onSelectPage: (pageNumber: number) => void;
@@ -30,6 +31,7 @@ export function PageStrip({
   slug,
   pages,
   activePageNumber,
+  renderingPages = [],
   templates,
   cacheBust,
   onSelectPage,
@@ -64,6 +66,7 @@ export function PageStrip({
         <div className="flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto no-scrollbar py-1">
           {pages.map((p) => {
             const isActive = p.page_number === activePageNumber;
+            const isRenderingPage = renderingPages.includes(p.page_number);
             const tpl = templates[p.template_id];
             const slotList = Object.values(p.slots);
             const renderedCount = slotList.filter((s) => Boolean(s.active_render_id)).length;
@@ -77,12 +80,22 @@ export function PageStrip({
                 type="button"
                 data-testid={`page-chip-${p.page_number}`}
                 onClick={() => onSelectPage(p.page_number)}
-                className={`min-h-[40px] min-w-[44px] h-[42px] px-2 rounded-lg border flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer ${
+                className={`relative min-h-[40px] min-w-[44px] h-[42px] px-2 rounded-lg border flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer ${
                   isActive
                     ? "bg-[#181B22] border-[#E5484D] ring-1 ring-[#E5484D]/70 text-[#E6E8EC]"
                     : "bg-[#181B22]/60 border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC]"
                 }`}
               >
+                {isRenderingPage && (
+                  <span
+                    data-testid={`page-rendering-dot-${p.page_number}`}
+                    title={`Rendering Page ${p.page_number}`}
+                    className="absolute -top-1 -right-1 flex h-2.5 w-2.5"
+                  >
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#E5484D] opacity-75" />
+                    <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#E5484D]" />
+                  </span>
+                )}
                 {thumbUrl ? (
                   <img
                     src={thumbUrl}
