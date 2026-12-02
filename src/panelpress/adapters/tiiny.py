@@ -114,8 +114,17 @@ class TiinyBusyError(RuntimeError):
 
 def default_tiiny_urls() -> list[str]:
     env_raw = os.environ.get("TIINY_BROKER_URLS") or os.environ.get("TIINY_BROKER_URL") or ""
+    urls: list[str] = []
     if env_raw.strip():
-        return [u.strip().rstrip("/") for u in env_raw.split(",") if u.strip()]
+        urls.extend(u.strip().rstrip("/") for u in env_raw.split(",") if u.strip())
+    for extra_key in ("PANELPRESS_TIINY_ENDPOINT", "TIINY_BASE"):
+        raw = (os.environ.get(extra_key) or "").strip().rstrip("/")
+        if raw.lower().endswith("/v1"):
+            raw = raw[:-3].rstrip("/")
+        if raw and raw not in urls:
+            urls.append(raw)
+    if urls:
+        return urls
     return [u.rstrip("/") for u in TIINY_DEFAULT_URLS]
 
 
@@ -192,7 +201,13 @@ def tiiny_headers(
         or TIINY_CALLER
     ).strip() or "panelpress"
     key = (
-        api_key if api_key is not None else os.environ.get("TIINY_API_KEY") or TIINY_API_KEY
+        api_key
+        if api_key is not None
+        else (
+            os.environ.get("TIINY_API_KEY")
+            or os.environ.get("TIINY_KEY")
+            or TIINY_API_KEY
+        )
     ).strip() or "local"
     hdrs: dict[str, str] = {
         "Authorization": f"Bearer {key}",

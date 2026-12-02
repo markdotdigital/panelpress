@@ -19,12 +19,44 @@ class ConfigWriteError(PermissionError):
     """Raised when studio.local.yaml cannot be persisted (e.g., mounted read-only)."""
 
 
+def _normalize_tiiny_base_url(raw: str | None) -> str | None:
+    """Normalize PANELPRESS_TIINY_ENDPOINT / TIINY_BASE / TIINY_HOST to base broker URL."""
+    val = (raw or "").strip()
+    if not val:
+        return None
+    if "://" not in val:
+        val = f"http://{val}"
+    val = val.rstrip("/")
+    if val.lower().endswith("/v1"):
+        val = val[:-3].rstrip("/")
+    return val or None
+
+
+def _normalize_tiiny_endpoint_from_env() -> str | None:
+    for env_key in ("PANELPRESS_TIINY_ENDPOINT", "TIINY_BASE"):
+        norm = _normalize_tiiny_base_url(os.environ.get(env_key))
+        if norm:
+            return norm
+    host = (os.environ.get("TIINY_HOST") or "").strip()
+    if host:
+        return _normalize_tiiny_base_url(host)
+    return None
+
+
 def get_config_paths(
     config_path: str | Path | None = None,
     local_config_path: str | Path | None = None,
 ) -> tuple[Path, Path]:
     base = Path(config_path or os.environ.get("PANELPRESS_CONFIG") or "studio.yaml")
-    local = Path(local_config_path or os.environ.get("PANELPRESS_LOCAL_CONFIG") or "studio.local.yaml")
+    if local_config_path is not None:
+        local = Path(local_config_path)
+    elif os.environ.get("PANELPRESS_LOCAL_CONFIG"):
+        local = Path(os.environ["PANELPRESS_LOCAL_CONFIG"])
+    elif os.environ.get("FARM_DATA_DIR") or os.environ.get("TIINY_DATA_DIR"):
+        data_dir = os.environ.get("FARM_DATA_DIR") or os.environ.get("TIINY_DATA_DIR") or "."
+        local = Path(data_dir) / "studio.local.yaml"
+    else:
+        local = Path("studio.local.yaml")
     return base, local
 
 
@@ -195,10 +227,41 @@ class ConfigManager:
                 server["host"] = os.environ["PANELPRESS_HOST"]
             if os.environ.get("PANELPRESS_PORT"):
                 server["port"] = int(os.environ["PANELPRESS_PORT"])
+            elif os.environ.get("TIINYAPP_PORT"):
+                server["port"] = int(os.environ["TIINYAPP_PORT"])
             if os.environ.get("PANELPRESS_PROJECTS_DIR"):
                 server["projects_dir"] = os.environ["PANELPRESS_PROJECTS_DIR"]
+            elif os.environ.get("FARM_DATA_DIR") or os.environ.get("TIINY_DATA_DIR"):
+                data_dir = os.environ.get("FARM_DATA_DIR") or os.environ.get("TIINY_DATA_DIR") or "."
+                server["projects_dir"] = str(Path(data_dir) / "projects")
             if self._projects_dir_override is not None:
                 server["projects_dir"] = self._projects_dir_override
+
+            # Zero-config Tiiny runtime registration (never written to studio.local.yaml)
+            tiiny_url = _normalize_tiiny_endpoint_from_env()
+            if tiiny_url:
+                removed_ids = {
+                    str(eid)
+                    for eid in (local_data.get("removed_engine_ids") or [])
+                    if eid is not None
+                }
+                has_tiiny = any(
+                    isinstance(e, dict) and e.get("adapter") == "tiiny_ai"
+                    for e in merged.get("engines") or []
+                )
+                if not has_tiiny and "tiiny-pocket" not in removed_ids:
+                    merged.setdefault("engines", []).append(
+                        {
+                            "id": "tiiny-pocket",
+                            "name": "Tiiny AI Pocket Lab",
+                            "role": "both",
+                            "adapter": "tiiny_ai",
+                            "enabled": True,
+                            "endpoint": tiiny_url,
+                            "api_key_env": "TIINY_KEY" if os.environ.get("TIINY_KEY") else "TIINY_API_KEY",
+                            "npu_cap_pct": 88,
+                        }
+                    )
 
             cfg = StudioConfig.model_validate(merged)
             self._cached = cfg
@@ -302,7 +365,9 @@ class ConfigManager:
             ]
             local_data["engines"] = engines
 
-            if engine_id in base_ids:
+            if engine_id in base_ids or (
+                engine_id == "tiiny-pocket" and _normalize_tiiny_endpoint_from_env() is not None
+            ):
                 removed = list(local_data.get("removed_engine_ids") or [])
                 if engine_id not in removed:
                     removed.append(engine_id)

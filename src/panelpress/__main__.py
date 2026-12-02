@@ -1,4 +1,6 @@
-"""Support `python -m panelpress` execution."""
+"""Allow running PanelPress via `python -m panelpress`."""
+
+from __future__ import annotations
 
 from panelpress.cli import main
 

@@ -1,0 +1,45 @@
+{
+  "$schema": "https://tiinyapp.farm/manifests/manifest.schema.json",
+  "id": "panelpress",
+  "name": "PanelPress",
+  "pitch": "Mobile-first comic & manga studio with Koma-Wari print layout, AI Showrunner, and Tiiny NPU support.",
+  "description": "PanelPress is an open-source, mobile-first comic and manga production studio built with FastAPI, Pillow/OpenCV Koma-Wari print compositing, and a pre-built React SPA. Create multi-page B5 tankobon issues with 10 dynamic polygon templates, 14 bundled open-source comic fonts, eye-band collision avoidance, touch-draggable balloons/captions/SFX, character cast sheets, take history rollback, and 300 DPI PDF export. Runs zero-GPU via its built-in Blueprint engine or connects to your Tiiny AI Pocket Lab (single-device chat, VLM critic, and image generation via TIINY_BASE/TIINY_KEY) and local OpenAI-compatible/Draw Things backends. Requires Python 3.12+ with fastapi, uvicorn, pydantic, pyyaml, pillow, numpy, opencv-python-headless, grpcio, flatbuffers, fpzip, python-multipart, and httpx installed in the environment (pip install .).",
+  "version": "0.1.0",
+  "author": {
+    "name": "Mark Campos",
+    "url": "https://github.com/markdotdigital",
+    "tiinyverse": "https://www.tiinyverse.com/users/REPLACE_WITH_TIINYVERSE_USER_ID"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/markdotdigital/panelpress",
+  "repo": "https://github.com/markdotdigital/panelpress",
+  "screenshots": [],
+  "entry": {
+    "python": "panelpress",
+    "args": ["--host", "0.0.0.0", "--port", "8090"]
+  },
+  "port": {
+    "argv": "--port"
+  },
+  "health": "/api/health",
+  "selfcheck": false,
+  "requires": {
+    "python": "3.12",
+    "ports": [8090],
+    "device": {
+      "models": ["chat"],
+      "npuUnits": 0,
+      "prefers": ["image"]
+    }
+  },
+  "permissions": ["files", "network", "device"],
+  "tags": ["comics", "manga", "creative", "image", "studio"],
+  "verified": false,
+  "addedAt": "2026-12-02",
+  "updatedAt": "2026-12-02",
+  "links": {
+    "repo": "https://github.com/markdotdigital/panelpress",
+    "homepage": "https://github.com/markdotdigital/panelpress"
+  },
+  "updates": "auto"
+}

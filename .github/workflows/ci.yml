@@ -19,6 +19,11 @@ jobs:
       - name: Install dependencies
         run: uv sync --dev
 
+      - name: Clean-room hygiene check
+        run: |
+          ! grep -rnE '100\.(84|87|126)\.|tail3ef763|/Users/mark' \
+            src tests frontend fonts docs README.md studio.yaml docker-compose.yml
+
       - name: Lint with ruff
         run: uv run ruff check src tests
 
@@ -37,7 +42,9 @@ jobs:
             tests/test_protected_node_gate.py \
             tests/test_tier5_adversarial.py \
             tests/test_qa_and_plans.py \
-            tests/test_showrunner.py
+            tests/test_showrunner.py \
+            tests/test_fonts_and_ux_sprint.py \
+            tests/test_launch_prep.py
 
   frontend:
     runs-on: ubuntu-latest

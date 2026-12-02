@@ -4,15 +4,18 @@ services:
     image: panelpress:latest
     container_name: panelpress
     restart: unless-stopped
-    network_mode: host
+    ports:
+      - "8090:8090"
     environment:
-      # Exposed on port 8090 via host networking
       PANELPRESS_HOST: "0.0.0.0"
       PANELPRESS_PORT: "8090"
       PANELPRESS_PROJECTS_DIR: "/app/projects"
       PANELPRESS_CONFIG: "/app/studio.yaml"
       PANELPRESS_LOCAL_CONFIG: "/app/config/studio.local.yaml"
+      PANELPRESS_TIINY_ENDPOINT: "${PANELPRESS_TIINY_ENDPOINT:-}"
+      TIINY_BASE: "${TIINY_BASE:-}"
+      TIINY_API_KEY: "${TIINY_API_KEY:-}"
+      TIINY_KEY: "${TIINY_KEY:-}"
     volumes:
       - ./projects:/app/projects
       - ./config:/app/config:rw
-      - /var/run/tailscale:/run/tailscale:ro

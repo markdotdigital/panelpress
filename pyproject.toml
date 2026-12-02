@@ -6,8 +6,11 @@ build-backend = "hatchling.build"
 name = "panelpress"
 version = "0.1.0"
 description = "Mobile-first, OSS-clean comic & manga production studio"
+readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
+authors = [{ name = "Mark Campos" }]
+keywords = ["comic", "manga", "ai", "tiiny", "draw-things", "fastapi", "koma-wari"]
 dependencies = [
   "fastapi>=0.115.0",
   "uvicorn[standard]>=0.32.0",
@@ -22,6 +25,11 @@ dependencies = [
   "python-multipart>=0.0.9",
   "httpx>=0.27.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/markdotdigital/panelpress"
+Repository = "https://github.com/markdotdigital/panelpress"
+Issues = "https://github.com/markdotdigital/panelpress/issues"
 
 [dependency-groups]
 dev = [
