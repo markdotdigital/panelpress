@@ -6,6 +6,9 @@ import base64
 import io
 import re
 import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -529,6 +532,37 @@ class RenderService:
                 self._generic_locks[engine.id] = lock
             return lock
 
+    @contextmanager
+    def _track_active_render(
+        self,
+        *,
+        engine_id: str,
+        job_id: str,
+        slug: str,
+        page_number: int,
+        slot: Slot,
+        model: str | None,
+        kind: Literal["render", "inpaint"],
+    ) -> Iterator[None]:
+        """Track the active render/inpaint on `engine_id` for cross-tab busy reporting."""
+        self.engine_registry.set_active_render(
+            engine_id,
+            {
+                "job_id": job_id,
+                "project_slug": slug,
+                "page_number": page_number,
+                "slot_id": slot.slot_id,
+                "panel_id": slot.panel_id,
+                "model": model,
+                "started_at": time.time(),
+                "kind": kind,
+            },
+        )
+        try:
+            yield
+        finally:
+            self.engine_registry.clear_active_render(engine_id, job_id=job_id)
+
     def _resolve_engine(
         self,
         requested_engine_id: str | None,
@@ -993,7 +1027,16 @@ class RenderService:
                     cancel_event=eff_cancel,
                 )
                 try:
-                    result = adapter.render_panel(engine, adapter_req, emit_event=_emit)
+                    with self._track_active_render(
+                        engine_id=engine.id,
+                        job_id=job_id,
+                        slug=slug,
+                        page_number=page.page_number,
+                        slot=slot,
+                        model=chosen_model,
+                        kind="render",
+                    ):
+                        result = adapter.render_panel(engine, adapter_req, emit_event=_emit)
                     self.engine_registry.clear_wedged(engine.id)
                     return result
                 except Exception as exc:
@@ -1271,7 +1314,16 @@ class RenderService:
                     is_masked=is_masked,
                 )
                 try:
-                    result = adapter.inpaint_panel(engine, adapter_req, emit_event=_emit)
+                    with self._track_active_render(
+                        engine_id=engine.id,
+                        job_id=job_id,
+                        slug=clean_slug,
+                        page_number=page.page_number,
+                        slot=slot,
+                        model=chosen_model,
+                        kind="inpaint",
+                    ):
+                        result = adapter.inpaint_panel(engine, adapter_req, emit_event=_emit)
                     self.engine_registry.clear_wedged(engine.id)
                 except Exception as exc:
                     wedged = is_drawthings_wedge_error(exc)

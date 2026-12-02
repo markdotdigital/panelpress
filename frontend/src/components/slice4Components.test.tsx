@@ -2,9 +2,11 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { reduceModelDownloadEvent } from "../hooks/useProjectStream";
 import { B5Canvas } from "./B5Canvas";
+import { CanvasToolbar } from "./CanvasToolbar";
 import { DirectorChatPane } from "./DirectorChatPane";
 import { EnginesDrawer } from "./EnginesDrawer";
 import { RenderStatusBanner } from "./RenderStatusBanner";
+import { TopBar } from "./TopBar";
 import type {
   ActionPlan,
   EngineEntry,
@@ -674,5 +676,81 @@ describe("Slice 4 UI & SSE components", () => {
     expect(html).toContain('data-testid="slot-progress-overlay-s2"');
     expect(html).toContain("8/24 sampling · 33%");
     expect(html).toContain("nova_anime_xl_f16.ckpt");
+  });
+
+  it("renders external cross-tab busy notice, Retry Failed banner, Render Missing button, and Busy TopBar badge", () => {
+    const bannerHtml = renderToStaticMarkup(
+      <RenderStatusBanner
+        activePageNumber={4}
+        renderProgress={{}}
+        batchState={null}
+        busyAction={null}
+        externalBusyEngines={[
+          {
+            engineId: "mac-drawthings",
+            engineName: "Mac Draw Things",
+            activeRender: {
+              job_id: "job_ext",
+              project_slug: "goldilocks-live-v5",
+              page_number: 2,
+              slot_id: "s3",
+              panel_id: "p2_s3",
+              model: "qwen.ckpt",
+              started_at: 1000,
+              elapsed_sec: 42,
+              kind: "render",
+            },
+          },
+        ]}
+        failedBatch={{
+          pageNumber: 4,
+          slotIds: ["s3", "s4"],
+          engineName: "Mac Draw Things",
+        }}
+        onRetryFailed={() => {}}
+        onDismissFailed={() => {}}
+      />
+    );
+
+    expect(bannerHtml).toContain('data-testid="external-busy-banner"');
+    expect(bannerHtml).toContain("Mac Draw Things busy: goldilocks-live-v5 · P2 S3 (0:42)");
+    expect(bannerHtml).toContain('data-testid="failed-batch-banner"');
+    expect(bannerHtml).toContain('data-testid="retry-failed-slots-btn"');
+    expect(bannerHtml).toContain("Retry Failed (2)");
+
+    const toolbarHtml = renderToStaticMarkup(
+      <CanvasToolbar
+        isCover={false}
+        busyAction={null}
+        missingSlotCount={1}
+        pdfPath={null}
+        continuityPath={null}
+        pdfUrl=""
+        continuityUrl=""
+        onComposite={() => {}}
+        onBlueprintPage={() => {}}
+        onRenderPage={() => {}}
+        onRenderMissing={() => {}}
+        onExportPdf={() => {}}
+        onExportContinuity={() => {}}
+        onOpenCoverMeta={() => {}}
+      />
+    );
+    expect(toolbarHtml).toContain('data-testid="toolbar-render-missing-btn"');
+    expect(toolbarHtml).toContain("Render Missing (1)");
+
+    const topBarHtml = renderToStaticMarkup(
+      <TopBar
+        project={makeProject()}
+        studioView="canvas"
+        onChangeView={() => {}}
+        dotStatus="online"
+        busyEngineCount={1}
+        onOpenProjects={() => {}}
+        onOpenEngines={() => {}}
+      />
+    );
+    expect(topBarHtml).toContain('data-testid="engines-busy-badge"');
+    expect(topBarHtml).toContain("Busy");
   });
 });

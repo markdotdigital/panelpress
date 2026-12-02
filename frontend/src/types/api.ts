@@ -417,6 +417,18 @@ export interface EngineProbeResult {
   probed_at: string;
 }
 
+export interface ActiveEngineRender {
+  job_id: string;
+  project_slug: string;
+  page_number: number;
+  slot_id: string;
+  panel_id: string;
+  model: string | null;
+  started_at: number;
+  elapsed_sec?: number;
+  kind: "render" | "inpaint" | string;
+}
+
 export interface EngineEntry {
   id: string;
   name: string;
@@ -433,6 +445,7 @@ export interface EngineEntry {
   extra: Record<string, unknown>;
   last_probe: EngineProbeResult;
   approval: ApprovalState | null;
+  active_render?: ActiveEngineRender | null;
 }
 
 export interface HealthEngineSummary {
@@ -446,6 +459,7 @@ export interface HealthEngineSummary {
   active_model: string | null;
   requires_human_approval: boolean;
   approval: ApprovalState | null;
+  active_render?: ActiveEngineRender | null;
 }
 
 export interface HealthResponse {

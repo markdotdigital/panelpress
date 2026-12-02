@@ -6,6 +6,7 @@ interface TopBarProps {
   studioView: StudioView;
   onChangeView: (view: StudioView) => void;
   dotStatus: DotStatus;
+  busyEngineCount?: number;
   onOpenProjects: () => void;
   onOpenEngines: () => void;
 }
@@ -22,6 +23,7 @@ export function TopBar({
   studioView,
   onChangeView,
   dotStatus,
+  busyEngineCount = 0,
   onOpenProjects,
   onOpenEngines,
 }: TopBarProps) {
@@ -95,6 +97,14 @@ export function TopBar({
       >
         <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${statusStyle.dot}`} />
         <span className="text-[11px] sm:text-xs font-medium text-[#E6E8EC]">Engines</span>
+        {busyEngineCount > 0 && (
+          <span
+            data-testid="engines-busy-badge"
+            className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-[10px] font-semibold text-amber-200 animate-pulse"
+          >
+            Busy
+          </span>
+        )}
       </button>
     </header>
   );

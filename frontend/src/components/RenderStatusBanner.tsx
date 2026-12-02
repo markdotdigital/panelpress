@@ -1,14 +1,34 @@
 import { useEffect, useState } from "react";
-import { Loader2, Square, Zap } from "lucide-react";
-import type { PageRenderBatchState, RenderProgressState } from "../types/api";
+import { AlertTriangle, Loader2, RotateCcw, Square, X, Zap } from "lucide-react";
+import type {
+  ActiveEngineRender,
+  PageRenderBatchState,
+  RenderProgressState,
+} from "../types/api";
+
+export interface ExternalBusyEngine {
+  engineId: string;
+  engineName: string;
+  activeRender: ActiveEngineRender;
+}
+
+export interface FailedBatchSummary {
+  pageNumber: number;
+  slotIds: string[];
+  engineName?: string;
+}
 
 interface RenderStatusBannerProps {
   activePageNumber: number;
   renderProgress: Record<string, RenderProgressState>;
   batchState: PageRenderBatchState | null;
   busyAction: string | null;
+  externalBusyEngines?: ExternalBusyEngine[];
+  failedBatch?: FailedBatchSummary | null;
   onStopBatch?: () => void;
   onJumpToPage?: (pageNumber: number) => void;
+  onRetryFailed?: () => void;
+  onDismissFailed?: () => void;
 }
 
 function formatElapsed(startedAt: number | undefined, nowMs: number): string {
@@ -43,8 +63,12 @@ export function RenderStatusBanner({
   renderProgress,
   batchState,
   busyAction,
+  externalBusyEngines = [],
+  failedBatch = null,
   onStopBatch,
   onJumpToPage,
+  onRetryFailed,
+  onDismissFailed,
 }: RenderStatusBannerProps) {
   const entries = Object.values(renderProgress);
   const primary =
@@ -53,7 +77,16 @@ export function RenderStatusBanner({
     entries[0] ??
     null;
 
-  const isVisible = Boolean(batchState || primary || formatBusyLabel(busyAction));
+  const hasLocalActivity = Boolean(batchState || primary || formatBusyLabel(busyAction));
+  const hasExternalBusy = externalBusyEngines.length > 0;
+  const hasRetryBanner = Boolean(
+    !batchState &&
+      failedBatch &&
+      failedBatch.pageNumber === activePageNumber &&
+      failedBatch.slotIds.length > 0 &&
+      onRetryFailed
+  );
+  const isVisible = hasLocalActivity || hasExternalBusy || hasRetryBanner;
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   useEffect(() => {
@@ -69,6 +102,81 @@ export function RenderStatusBanner({
   }, [isVisible]);
 
   if (!isVisible) return null;
+
+  const extBar = hasExternalBusy ? (
+    <div
+      data-testid="external-busy-banner"
+      className="flex items-center justify-between gap-2 flex-wrap px-2.5 py-1.5 rounded-lg bg-amber-500/15 border border-amber-400/45 text-[11px] text-amber-100"
+    >
+      <div className="flex items-center gap-2 min-w-0">
+        <Zap className="w-3.5 h-3.5 text-amber-300 shrink-0 animate-pulse" />
+        <span className="truncate">
+          {externalBusyEngines
+            .map(({ engineName, activeRender }) => {
+              const sec = Math.max(
+                0,
+                Math.floor(activeRender.elapsed_sec ?? 0)
+              );
+              const mins = Math.floor(sec / 60);
+              const rem = sec % 60;
+              return `${engineName} busy: ${activeRender.project_slug} · P${activeRender.page_number} ${activeRender.slot_id.toUpperCase()} (${mins}:${String(rem).padStart(2, "0")})`;
+            })
+            .join(" | ")}
+        </span>
+      </div>
+    </div>
+  ) : null;
+
+  const retryBar = hasRetryBanner && failedBatch ? (
+    <div
+      data-testid="failed-batch-banner"
+      className="flex items-center justify-between gap-2 flex-wrap px-2.5 py-1.5 rounded-lg bg-[#E5484D]/15 border border-[#E5484D]/50 text-[11px] text-[#E6E8EC]"
+    >
+      <div className="flex items-center gap-2 min-w-0">
+        <AlertTriangle className="w-3.5 h-3.5 text-[#E5484D] shrink-0" />
+        <span className="truncate">
+          Page {failedBatch.pageNumber} halted ({failedBatch.slotIds.map((s) => s.toUpperCase()).join(", ")})
+          {failedBatch.engineName ? ` on ${failedBatch.engineName}` : ""}
+        </span>
+      </div>
+      <div className="flex items-center gap-1.5 shrink-0">
+        <button
+          type="button"
+          data-testid="retry-failed-slots-btn"
+          disabled={Boolean(busyAction)}
+          onClick={onRetryFailed}
+          className="px-2.5 py-1 rounded bg-[#E5484D] hover:bg-[#d63b40] text-white text-[10px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+        >
+          <RotateCcw className="w-3 h-3" />
+          <span>Retry Failed ({failedBatch.slotIds.length})</span>
+        </button>
+        {onDismissFailed && (
+          <button
+            type="button"
+            data-testid="dismiss-failed-slots-btn"
+            aria-label="Dismiss failed batch notice"
+            onClick={onDismissFailed}
+            className="p-1 rounded text-[#8C93A3] hover:text-[#E6E8EC] cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        )}
+      </div>
+    </div>
+  ) : null;
+
+  if (!hasLocalActivity) {
+    return (
+      <div
+        data-testid="render-status-banner"
+        aria-live="polite"
+        className="shrink-0 bg-[#141720] border-b border-white/[0.08] px-3 py-2 space-y-1.5 z-10"
+      >
+        {extBar}
+        {retryBar}
+      </div>
+    );
+  }
 
   const startedAt = batchState?.startedAt ?? primary?.started_at;
   const elapsedText = formatElapsed(startedAt, nowMs);
@@ -139,6 +247,8 @@ export function RenderStatusBanner({
       aria-live="polite"
       className="shrink-0 bg-[#141720] border-b border-[#E5484D]/40 px-3 py-2 space-y-1.5 z-10"
     >
+      {extBar}
+      {retryBar}
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <div className="flex items-center gap-2 min-w-0">
           <span className="relative flex h-2.5 w-2.5 shrink-0">

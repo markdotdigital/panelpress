@@ -193,6 +193,7 @@ class EngineRegistry:
         self._image_adapters: dict[str, ImageEngineAdapter] = {}
         self._writer_adapters: dict[str, WriterEngineAdapter] = {}
         self._probe_cache: dict[str, EngineProbeResult] = {}
+        self._active_renders: dict[str, dict[str, Any]] = {}
         self._approval_provider: Callable[[EngineConfig], ApprovalState | None] | None = None
 
         self.approval_gate = ProtectedNodeGate()
@@ -267,6 +268,34 @@ class EngineRegistry:
         from panelpress.adapters.drawthings_client import get_drawthings_wedged_state
 
         return get_drawthings_wedged_state(engine_id)
+
+    def set_active_render(self, engine_id: str, info: dict[str, Any]) -> None:
+        """Record metadata for an in-flight render or inpaint running on `engine_id`."""
+        payload = dict(info)
+        payload.setdefault("started_at", time.time())
+        with self._lock:
+            self._active_renders[engine_id] = payload
+
+    def clear_active_render(self, engine_id: str, job_id: str | None = None) -> None:
+        """Clear the active render record for `engine_id` if `job_id` matches (or is None)."""
+        with self._lock:
+            cur = self._active_renders.get(engine_id)
+            if cur is None:
+                return
+            if job_id is not None and cur.get("job_id") != job_id:
+                return
+            self._active_renders.pop(engine_id, None)
+
+    def get_active_render(self, engine_id: str) -> dict[str, Any] | None:
+        """Return a shallow copy of the current active render on `engine_id` with elapsed_sec."""
+        with self._lock:
+            cur = self._active_renders.get(engine_id)
+            if cur is None:
+                return None
+            out = dict(cur)
+        started_at = float(out.get("started_at") or time.time())
+        out["elapsed_sec"] = round(max(0.0, time.time() - started_at), 1)
+        return out
 
     def cached_probe(self, engine: EngineConfig) -> EngineProbeResult:
         with self._lock:

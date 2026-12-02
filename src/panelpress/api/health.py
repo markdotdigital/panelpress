@@ -43,6 +43,7 @@ def get_health(
                 "active_model": pr.active_model,
                 "requires_human_approval": requires_approval,
                 "approval": approval.model_dump(mode="json") if approval else None,
+                "active_render": registry.get_active_render(eng.id),
             }
         )
 

@@ -66,6 +66,7 @@ def list_engines(request: Request) -> dict[str, Any]:
         entry = eng.model_dump(mode="json")
         entry["last_probe"] = pr.model_dump(mode="json")
         entry["approval"] = approval.model_dump(mode="json") if approval else None
+        entry["active_render"] = registry.get_active_render(eng.id)
         items.append(entry)
     return {"ok": True, "engines": items}
 

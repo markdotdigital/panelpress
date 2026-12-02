@@ -75,6 +75,12 @@ export function App() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [bootLoading, setBootLoading] = useState(true);
   const [pageBatch, setPageBatch] = useState<PageRenderBatchState | null>(null);
+  const [failedBatch, setFailedBatch] = useState<{
+    pageNumber: number;
+    slotIds: string[];
+    engineId: string;
+    engineName: string;
+  } | null>(null);
   const stopBatchRef = useRef(false);
 
   const pushToast = useCallback((kind: ToastItem["kind"], message: string) => {
@@ -101,6 +107,19 @@ export function App() {
       setDotStatus("offline");
     }
   }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.setInterval !== "function") {
+      return;
+    }
+    const id = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      void refreshEnginesAndHealth();
+    }, 8000);
+    return () => window.clearInterval(id);
+  }, [refreshEnginesAndHealth]);
 
   const loadProjectBySlug = useCallback(async (slug: string) => {
     const loaded = await api.getProject(slug);
@@ -240,6 +259,7 @@ export function App() {
       setLastPlanPreview(null);
       setPlanNotices({});
       setApprovalAlert(null);
+      setFailedBatch(null);
       resetShowrunnerStream();
     } catch (err) {
       handleApiError(err, "Failed to open project");
@@ -456,7 +476,8 @@ export function App() {
       if (
         err instanceof api.ApiError &&
         err.status === 409 &&
-        /headroom|lm studio|guard/i.test(err.message)
+        /lm studio|battery|lid|memory|guard/i.test(err.message) &&
+        !/timed out/i.test(err.message)
       ) {
         setEnginesDrawerOpen(true);
       }
@@ -738,7 +759,10 @@ export function App() {
     }
   };
 
-  const handleRenderAllSlotsOnPage = async (engineOverride?: string) => {
+  const handleRenderAllSlotsOnPage = async (
+    engineOverride?: string,
+    opts?: { slotIds?: string[]; onlyUnrendered?: boolean }
+  ) => {
     if (!project || !activePage) return;
     const targetPageNum = activePage.page_number;
     const targetEngine =
@@ -754,8 +778,13 @@ export function App() {
       (s) => !s.locked && s.approval_state !== "approved"
     );
     const hasPrompt = (s: Slot) => s.chunks.some((c) => Boolean(c && c.trim()));
-    const emptySlots = isBlueprint ? [] : unlockedSlots.filter((s) => !hasPrompt(s));
-    const queuedSlots = isBlueprint ? unlockedSlots : unlockedSlots.filter(hasPrompt);
+    const baseCandidates = opts?.slotIds
+      ? unlockedSlots.filter((s) => opts.slotIds?.includes(s.slot_id))
+      : opts?.onlyUnrendered
+      ? unlockedSlots.filter((s) => !s.active_render_id && s.renders.length === 0)
+      : unlockedSlots;
+    const emptySlots = isBlueprint ? [] : baseCandidates.filter((s) => !hasPrompt(s));
+    const queuedSlots = isBlueprint ? baseCandidates : baseCandidates.filter(hasPrompt);
     if (queuedSlots.length === 0) {
       pushToast(
         emptySlots.length > 0 ? "warning" : "info",
@@ -763,6 +792,8 @@ export function App() {
           ? `No prompt-ready slots on Page ${targetPageNum} (skipped empty: ${emptySlots
               .map((s) => s.slot_id.toUpperCase())
               .join(", ")})`
+          : opts?.onlyUnrendered
+          ? `All prompt-ready slots on Page ${targetPageNum} are already rendered.`
           : `All slots on Page ${targetPageNum} are locked.`
       );
       return;
@@ -777,6 +808,7 @@ export function App() {
     }
 
     stopBatchRef.current = false;
+    setFailedBatch((prev) => (prev?.pageNumber === targetPageNum ? null : prev));
     setBusyAction(engineOverride === "blueprint-local" ? "blueprint" : "render_page");
     for (const slot of queuedSlots) {
       setOptimisticRenderProgress(targetPageNum, slot.slot_id, {
@@ -801,7 +833,8 @@ export function App() {
 
     let haltedReason: "stopped" | "approval" | "error" | null = null;
     try {
-      for (const slot of queuedSlots) {
+      for (let idx = 0; idx < queuedSlots.length; idx += 1) {
+        const slot = queuedSlots[idx];
         if (stopBatchRef.current) {
           haltedReason = "stopped";
           break;
@@ -829,6 +862,7 @@ export function App() {
           haltedReason = "approval";
           break;
         } else {
+          const remainingIds = queuedSlots.slice(idx).map((s) => s.slot_id);
           setPageBatch((prev) =>
             prev
               ? {
@@ -837,6 +871,12 @@ export function App() {
                 }
               : prev
           );
+          setFailedBatch({
+            pageNumber: targetPageNum,
+            slotIds: remainingIds,
+            engineId: targetEngine,
+            engineName,
+          });
           haltedReason = "error";
           break;
         }
@@ -857,6 +897,7 @@ export function App() {
         if (haltedReason === "stopped") {
           pushToast("info", `Stopped Page ${targetPageNum} batch`);
         } else {
+          setFailedBatch((prev) => (prev?.pageNumber === targetPageNum ? null : prev));
           pushToast("success", `Rendered Page ${targetPageNum}`);
         }
       }
@@ -1042,6 +1083,47 @@ export function App() {
     ? projectFileUrl(project.slug, project.continuity_sheet_path, cacheBust)
     : "";
 
+  const externalBusyEngines = useMemo(
+    () =>
+      engines
+        .filter((e) => {
+          const ar = e.active_render;
+          if (!ar) return false;
+          if (busyAction && project && ar.project_slug === project.slug) {
+            return false;
+          }
+          return true;
+        })
+        .map((e) => ({
+          engineId: e.id,
+          engineName: e.name,
+          activeRender: e.active_render!,
+        })),
+    [engines, busyAction, project]
+  );
+
+  const busyEngineCount = useMemo(
+    () => engines.filter((e) => Boolean(e.active_render)).length,
+    [engines]
+  );
+
+  const missingSlotCount = useMemo(() => {
+    if (!activePage) return 0;
+    const allSlots = Object.values(activePage.slots);
+    const hasAnyRendered = allSlots.some(
+      (s) => Boolean(s.active_render_id) || s.renders.length > 0
+    );
+    if (!hasAnyRendered) return 0;
+    return allSlots.filter(
+      (s) =>
+        !s.locked &&
+        s.approval_state !== "approved" &&
+        !s.active_render_id &&
+        s.renders.length === 0 &&
+        s.chunks.some((c) => Boolean(c && c.trim()))
+    ).length;
+  }, [activePage]);
+
   const showCanvasPane = isDesktop || studioView === "canvas";
   const showDirectorRail =
     (isDesktop && (studioView === "director" || !slotSheetOpen)) ||
@@ -1059,6 +1141,7 @@ export function App() {
           }
         }}
         dotStatus={dotStatus}
+        busyEngineCount={busyEngineCount}
         onOpenProjects={() => setProjectsModalOpen(true)}
         onOpenEngines={() => setEnginesDrawerOpen(true)}
       />
@@ -1154,6 +1237,7 @@ export function App() {
               <CanvasToolbar
                 isCover={activeTemplateMeta.is_cover}
                 busyAction={busyAction}
+                missingSlotCount={missingSlotCount}
                 pdfPath={project.pdf_path}
                 continuityPath={project.continuity_sheet_path}
                 pdfUrl={pdfUrl}
@@ -1161,6 +1245,9 @@ export function App() {
                 onComposite={() => void handleCompositePage()}
                 onBlueprintPage={() => void handleRenderAllSlotsOnPage("blueprint-local")}
                 onRenderPage={() => void handleRenderAllSlotsOnPage()}
+                onRenderMissing={() =>
+                  void handleRenderAllSlotsOnPage(undefined, { onlyUnrendered: true })
+                }
                 onAuditPage={() => void handleAuditAllSlotsOnPage()}
                 onExportPdf={() => void handleExportPdf()}
                 onExportContinuity={() => void handleExportContinuity()}
@@ -1172,6 +1259,8 @@ export function App() {
                 renderProgress={renderProgress}
                 batchState={pageBatch}
                 busyAction={busyAction}
+                externalBusyEngines={externalBusyEngines}
+                failedBatch={failedBatch}
                 onStopBatch={() => {
                   stopBatchRef.current = true;
                   setPageBatch((prev) => (prev ? { ...prev, stopping: true } : prev));
@@ -1180,6 +1269,13 @@ export function App() {
                   setActivePageNumber(n);
                   setCanvasMode("view");
                 }}
+                onRetryFailed={() => {
+                  if (!failedBatch) return;
+                  void handleRenderAllSlotsOnPage(failedBatch.engineId, {
+                    slotIds: failedBatch.slotIds,
+                  });
+                }}
+                onDismissFailed={() => setFailedBatch(null)}
               />
 
               <B5Canvas

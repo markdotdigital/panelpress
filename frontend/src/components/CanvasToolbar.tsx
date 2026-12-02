@@ -11,6 +11,7 @@ import {
 interface CanvasToolbarProps {
   isCover: boolean;
   busyAction: string | null;
+  missingSlotCount?: number;
   pdfPath: string | null;
   continuityPath: string | null;
   pdfUrl: string;
@@ -18,6 +19,7 @@ interface CanvasToolbarProps {
   onComposite: () => void;
   onBlueprintPage: () => void;
   onRenderPage: () => void;
+  onRenderMissing?: () => void;
   onAuditPage?: () => void;
   onExportPdf: () => void;
   onExportContinuity: () => void;
@@ -27,6 +29,7 @@ interface CanvasToolbarProps {
 export function CanvasToolbar({
   isCover,
   busyAction,
+  missingSlotCount = 0,
   pdfPath,
   continuityPath,
   pdfUrl,
@@ -34,6 +37,7 @@ export function CanvasToolbar({
   onComposite,
   onBlueprintPage,
   onRenderPage,
+  onRenderMissing,
   onAuditPage,
   onExportPdf,
   onExportContinuity,
@@ -73,6 +77,19 @@ export function CanvasToolbar({
         <Play className="w-3.5 h-3.5 text-[#E5484D]" />
         <span>{busyAction === "render_page" ? "Rendering..." : "Render Page"}</span>
       </button>
+
+      {onRenderMissing && missingSlotCount > 0 && (
+        <button
+          type="button"
+          data-testid="toolbar-render-missing-btn"
+          disabled={Boolean(busyAction)}
+          onClick={onRenderMissing}
+          className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/50 text-[11px] font-medium text-amber-200 flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+        >
+          <Play className="w-3.5 h-3.5 text-amber-300" />
+          <span>Render Missing ({missingSlotCount})</span>
+        </button>
+      )}
 
       {onAuditPage && (
         <button

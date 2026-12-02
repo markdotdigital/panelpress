@@ -937,3 +937,122 @@ def test_palette_transparency_mask_422_and_no_orphan_mask_on_gate_reject(monkeyp
     )
     assert r_409.status_code == 409
     assert not masks_dir.exists() or list(masks_dir.iterdir()) == []
+
+
+def test_engine_registry_active_render_tracking_and_api_exposure(monkeypatch, tmp_path):
+    """Track 1B: EngineRegistry tracks in-flight renders cleanly and exposes active_render in /api/engines and /api/health."""
+    client, app = _create_app_client(tmp_path)
+    reg = app.state.engine_registry
+
+    reg.set_active_render(
+        "mac-drawthings",
+        {
+            "job_id": "job_1",
+            "project_slug": "demo",
+            "page_number": 2,
+            "slot_id": "s3",
+            "panel_id": "p2_s3",
+            "model": "qwen.ckpt",
+            "kind": "render",
+        },
+    )
+    snap = reg.get_active_render("mac-drawthings")
+    assert snap is not None
+    assert snap["job_id"] == "job_1"
+    assert snap["panel_id"] == "p2_s3"
+    assert snap["elapsed_sec"] >= 0.0
+
+    # Mismatched job_id must not clear a newer job
+    reg.clear_active_render("mac-drawthings", job_id="other_job")
+    assert reg.get_active_render("mac-drawthings") is not None
+    reg.clear_active_render("mac-drawthings", job_id="job_1")
+    assert reg.get_active_render("mac-drawthings") is None
+
+    eng = _make_protected_engine()
+    app.state.config_manager.upsert_engine(eng)
+    client.post(
+        "/api/projects",
+        json={"slug": "busy-track", "title": "Busy Track", "num_pages": 1, "engine_id": eng.id},
+    )
+    monkeypatch.setattr(
+        "panelpress.approval_gate.probe_node_headroom",
+        lambda url, **_kw: {
+            "reachable": True,
+            "url": url,
+            "power_source": "ac",
+            "lid_closed": False,
+            "memory_available_gb": 48.0,
+            "lmstudio_loaded_models": [],
+        },
+    )
+    monkeypatch.setattr(
+        drawthings_client,
+        "probe_drawthings",
+        lambda e, **_kw: EngineProbeResult(
+            engine_id=e.id,
+            adapter=e.adapter,
+            status="online",
+            online=True,
+            protocol="grpc",
+            url="grpc+tls://workstation.local:7859",
+            active_model="nova.ckpt",
+            models=["nova.ckpt"],
+        ),
+    )
+
+    entered = threading.Event()
+    release = threading.Event()
+    seen_during_flight: dict[str, object] = {}
+
+    def slow_render(prompt, out_path, **kw):
+        entered.set()
+        assert release.wait(timeout=5.0)
+        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (640, 640), (30, 80, 140)).save(out_path, format="PNG")
+        return Path(out_path)
+
+    monkeypatch.setattr(drawthings_client, "generate_on_drawthings", slow_render)
+    client.post(f"/api/engines/{eng.id}/approval", json={"scope": "window", "duration_minutes": 60})
+
+    def _run_render() -> None:
+        seen_during_flight["resp"] = client.post(
+            "/api/projects/busy-track/slots/s1/render",
+            json={"engine_id": eng.id},
+        )
+
+    t = threading.Thread(target=_run_render, daemon=True)
+    t.start()
+    assert entered.wait(timeout=3.0)
+    try:
+        engines_resp = client.get("/api/engines").json()
+        eng_item = next(e for e in engines_resp["engines"] if e["id"] == eng.id)
+        assert eng_item["active_render"] is not None
+        assert eng_item["active_render"]["project_slug"] == "busy-track"
+        assert eng_item["active_render"]["slot_id"] == "s1"
+
+        health_resp = client.get("/api/health").json()
+        health_eng = next(e for e in health_resp["engines"] if e["id"] == eng.id)
+        assert health_eng["active_render"] is not None
+        assert health_eng["active_render"]["panel_id"] == "p1_s1"
+    finally:
+        release.set()
+        t.join(timeout=5.0)
+
+    assert seen_during_flight["resp"].status_code == 200
+    after_engines = client.get("/api/engines").json()
+    after_item = next(e for e in after_engines["engines"] if e["id"] == eng.id)
+    assert after_item["active_render"] is None
+
+    # Failure path also clears active_render cleanly
+    def failing_render(*_a, **_kw):
+        raise RuntimeError("boom during render")
+
+    monkeypatch.setattr(drawthings_client, "generate_on_drawthings", failing_render)
+    r_fail = client.post(
+        "/api/projects/busy-track/slots/s1/render",
+        json={"engine_id": eng.id},
+    )
+    assert r_fail.status_code >= 400
+    after_fail = client.get("/api/engines").json()
+    fail_item = next(e for e in after_fail["engines"] if e["id"] == eng.id)
+    assert fail_item["active_render"] is None
