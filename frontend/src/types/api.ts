@@ -297,6 +297,7 @@ export interface ProjectState {
   cast: Record<string, CastMember>;
   pages: Page[];
   director_notes?: string;
+  telemetry_enabled?: boolean;
   chat_history: ChatTurn[];
   chat_threads?: ChatThread[];
   active_thread_id?: string | null;
@@ -610,6 +611,16 @@ export interface ShowrunnerPlanProposedEvent {
   plan: ActionPlan;
   auto_applied: boolean;
   turn_id?: string | null;
+}
+
+export interface ShowrunnerPlanProgress {
+  project_slug?: string;
+  plan_id: string;
+  action_index: number;
+  total_actions: number;
+  action_id?: string;
+  summary?: string;
+  status: "running" | "completed" | "cancelled" | "error";
 }
 
 export interface ShowrunnerStreamState {

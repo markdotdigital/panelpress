@@ -17,6 +17,7 @@ interface CanvasToolbarProps {
   busyAction: string | null;
   missingSlotCount?: number;
   showBadges?: boolean;
+  showRawArt?: boolean;
   castCount?: number;
   imageEngines?: EngineEntry[];
   activeImageEngineId?: string | null;
@@ -35,6 +36,7 @@ interface CanvasToolbarProps {
   onExportContinuity: () => void;
   onOpenCoverMeta: () => void;
   onToggleBadges?: () => void;
+  onToggleRawArt?: () => void;
 }
 
 export function CanvasToolbar({
@@ -42,6 +44,7 @@ export function CanvasToolbar({
   busyAction,
   missingSlotCount = 0,
   showBadges = false,
+  showRawArt = false,
   castCount,
   imageEngines,
   activeImageEngineId,
@@ -60,6 +63,7 @@ export function CanvasToolbar({
   onExportContinuity,
   onOpenCoverMeta,
   onToggleBadges,
+  onToggleRawArt,
 }: CanvasToolbarProps) {
   return (
     <div className="w-full px-2 py-1 border-b border-white/[0.06] bg-[#0B0C0F]/95 flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0">
@@ -205,6 +209,24 @@ export function CanvasToolbar({
         >
           <BookOpen className="w-3.5 h-3.5 text-[#E5484D]" />
           <span>Cover Meta</span>
+        </button>
+      )}
+
+      {onToggleRawArt && (
+        <button
+          type="button"
+          data-testid="toolbar-raw-art-toggle"
+          aria-pressed={Boolean(showRawArt)}
+          onClick={onToggleRawArt}
+          title="Show clean per-panel artwork without baked balloons, captions, or borders"
+          className={`min-h-[40px] min-w-[40px] px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 shrink-0 cursor-pointer ${
+            showRawArt
+              ? "bg-[#E5484D]/20 border-[#E5484D]/55 text-[#E6E8EC]"
+              : "bg-[#181B22] hover:bg-[#1F232C] border-white/[0.08] text-[#8C93A3]"
+          }`}
+        >
+          <Layers className="w-3.5 h-3.5 text-[#E5484D]" />
+          <span>{showRawArt ? "Lettered" : "Raw Art"}</span>
         </button>
       )}
 

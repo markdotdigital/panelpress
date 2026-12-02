@@ -28,6 +28,7 @@ import type {
   AutonomyLevel,
   EngineEntry,
   ProjectState,
+  ShowrunnerPlanProgress,
   ShowrunnerStreamState,
 } from "../types/api";
 import {
@@ -53,6 +54,7 @@ export interface DirectorChatPaneProps {
   showrunnerStream?: ShowrunnerStreamState;
   busyPlanId?: string | null;
   planNotices?: Record<string, PlanNotice>;
+  planProgress?: Record<string, ShowrunnerPlanProgress>;
   onChangeAutonomy: (level: AutonomyLevel) => Promise<void>;
   onChangeWriterEngine: (engineId: string | null) => Promise<void>;
   onSendChat: (prompt: string) => Promise<void>;
@@ -61,6 +63,7 @@ export interface DirectorChatPaneProps {
     opts?: ActionPlanApproveRequest
   ) => Promise<{ status: number; approvalNeeded?: boolean; error?: string }>;
   onRejectPlan?: (planId: string, reason?: string) => Promise<void>;
+  onCancelPlan?: (planId: string) => Promise<void>;
   onCreateThread?: (title?: string) => Promise<void>;
   onSwitchThread?: (threadId: string) => Promise<void>;
   onRenameThread?: (threadId: string, title: string) => Promise<void>;
@@ -83,11 +86,13 @@ interface ActionPlanCardProps {
   isPrimaryPreview: boolean;
   isBusy: boolean;
   externalNotice?: PlanNotice | null;
+  planProgress?: ShowrunnerPlanProgress | null;
   onApprovePlan?: (
     planId: string,
     opts?: ActionPlanApproveRequest
   ) => Promise<{ status: number; approvalNeeded?: boolean; error?: string }>;
   onRejectPlan?: (planId: string, reason?: string) => Promise<void>;
+  onCancelPlan?: (planId: string) => Promise<void>;
   onCreateThread?: (title?: string) => Promise<void>;
   onSwitchThread?: (threadId: string) => Promise<void>;
   onRenameThread?: (threadId: string, title: string) => Promise<void>;
@@ -102,13 +107,16 @@ function ActionPlanCard({
   isPrimaryPreview,
   isBusy,
   externalNotice,
+  planProgress,
   onApprovePlan,
   onRejectPlan,
+  onCancelPlan,
 }: ActionPlanCardProps) {
   const [selectedActionIds, setSelectedActionIds] = useState<string[]>(() =>
     plan.actions.map((a) => a.action_id)
   );
   const [overrideLocked, setOverrideLocked] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [notice, setNotice] = useState<PlanNotice | null>(() => externalNotice ?? null);
   const [expandedDiffs, setExpandedDiffs] = useState<Record<string, boolean>>({});
   const actionIdsKey = JSON.stringify(plan.actions.map((a) => a.action_id));
@@ -345,6 +353,42 @@ function ActionPlanCard({
         </div>
       )}
 
+      {canAct && (isBusy || planProgress?.status === "running") && (
+        <div
+          data-testid={`plan-progress-${plan.plan_id}`}
+          className="p-2 rounded-lg bg-[#0B0C0F] border border-[#E5484D]/45 flex items-center justify-between gap-2 text-[11px] text-[#E6E8EC]"
+        >
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="w-2 h-2 rounded-full bg-[#E5484D] animate-pulse shrink-0" />
+            <span className="truncate">
+              {planProgress?.status === "running"
+                ? `Action ${planProgress.action_index}/${planProgress.total_actions}${
+                    planProgress.summary ? ` · ${planProgress.summary}` : ""
+                  }`
+                : "Applying ActionPlan..."}
+            </span>
+          </div>
+          {onCancelPlan && (
+            <button
+              type="button"
+              data-testid={`plan-cancel-${plan.plan_id}`}
+              disabled={cancelling}
+              onClick={async () => {
+                setCancelling(true);
+                try {
+                  await onCancelPlan(plan.plan_id);
+                } finally {
+                  setCancelling(false);
+                }
+              }}
+              className="min-h-[30px] px-2.5 rounded-md bg-[#E5484D]/20 hover:bg-[#E5484D]/35 border border-[#E5484D]/50 text-[11px] font-semibold text-[#E5484D] shrink-0 cursor-pointer disabled:opacity-50"
+            >
+              {cancelling ? "Stopping..." : "Cancel"}
+            </button>
+          )}
+        </div>
+      )}
+
       {canAct && onApprovePlan && onRejectPlan && (
         <div className="flex items-center gap-2 pt-0.5">
           <button
@@ -383,11 +427,13 @@ export function DirectorChatPane({
   showrunnerStream,
   busyPlanId = null,
   planNotices,
+  planProgress,
   onChangeAutonomy,
   onChangeWriterEngine,
   onSendChat,
   onApprovePlan,
   onRejectPlan,
+  onCancelPlan,
   onCreateThread,
   onSwitchThread,
   onRenameThread,
@@ -1104,8 +1150,10 @@ export function DirectorChatPane({
                     externalNotice={
                       planNotices ? (planNotices[linkedPlan.plan_id] ?? null) : undefined
                     }
+                    planProgress={planProgress ? (planProgress[linkedPlan.plan_id] ?? null) : null}
                     onApprovePlan={onApprovePlan}
                     onRejectPlan={onRejectPlan}
+                    onCancelPlan={onCancelPlan}
                   />
                 )}
               </div>
@@ -1222,8 +1270,10 @@ export function DirectorChatPane({
             isPrimaryPreview={plan.plan_id === primaryPreviewPlanId}
             isBusy={busyPlanId === plan.plan_id}
             externalNotice={planNotices ? (planNotices[plan.plan_id] ?? null) : undefined}
+            planProgress={planProgress ? (planProgress[plan.plan_id] ?? null) : null}
             onApprovePlan={onApprovePlan}
             onRejectPlan={onRejectPlan}
+            onCancelPlan={onCancelPlan}
           />
         ))}
         </div>

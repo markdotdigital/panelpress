@@ -54,6 +54,7 @@ interface B5CanvasProps {
   defaultImageEngineId: string | null;
   cacheBust: number;
   showViewBadges?: boolean;
+  showRawArt?: boolean;
   onSelectSlot: (slotId: string, opts?: { openSheet?: boolean }) => void;
   onSwipePage: (delta: -1 | 1) => void;
   onToggleSlotLock: (pageNumber: number, slotId: string) => Promise<void>;
@@ -94,6 +95,7 @@ export function B5Canvas({
   defaultImageEngineId,
   cacheBust,
   showViewBadges = true,
+  showRawArt = false,
   onSelectSlot,
   onSwipePage,
   onToggleSlotLock,
@@ -1166,7 +1168,7 @@ export function B5Canvas({
           className="relative rounded-[4px] overflow-hidden shadow-[0_20px_60px_rgba(0,0,0,0.75)] border border-white/[0.12] bg-[#14171F]"
         >
           {/* Base Composited Image OR Polygon Slot Renders */}
-          {compositeUrl ? (
+          {compositeUrl && !showRawArt ? (
             <img
               src={compositeUrl}
               alt={`Page ${page.page_number}`}

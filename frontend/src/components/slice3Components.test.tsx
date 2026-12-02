@@ -1056,4 +1056,81 @@ describe("Slice 3 components SSR rendering", () => {
     expect(modalHtml).toContain('data-testid="cast-modal-gen-papa_bear"');
     expect(modalHtml).toContain('data-testid="cast-modal-gen-mama_bear"');
   });
+
+  it("renders Raw Art toolbar toggle, switches B5Canvas to per-slot SVG art, and renders ProjectModal telemetry toggle", () => {
+    const project = makeProject();
+    project.pages[0].composite_path = "pages/page_001.png";
+
+    const tbHtml = renderToStaticMarkup(
+      <CanvasToolbar
+        isCover={false}
+        busyAction={null}
+        showBadges={false}
+        showRawArt={true}
+        pdfPath={null}
+        continuityPath={null}
+        pdfUrl="/pdf"
+        continuityUrl="/cont"
+        onComposite={() => {}}
+        onBlueprintPage={() => {}}
+        onRenderPage={() => {}}
+        onExportPdf={() => {}}
+        onExportContinuity={() => {}}
+        onOpenCoverMeta={() => {}}
+        onToggleBadges={() => {}}
+        onToggleRawArt={() => {}}
+      />
+    );
+    expect(tbHtml).toContain('data-testid="toolbar-raw-art-toggle"');
+    expect(tbHtml).toContain("Lettered");
+
+    const rawCanvasHtml = renderToStaticMarkup(
+      <B5Canvas
+        slug={project.slug}
+        page={project.pages[0]}
+        templateMeta={TEMPLATE_META}
+        mode="view"
+        activeSlotId="s1"
+        renderProgress={{}}
+        engines={[]}
+        defaultImageEngineId="blueprint-local"
+        cacheBust={1}
+        showRawArt={true}
+        onSelectSlot={() => {}}
+        onSwipePage={() => {}}
+        onToggleSlotLock={async () => {}}
+        onCommitLettering={async () => {}}
+        onExitLetterMode={() => {}}
+        onSubmitInpaint={async () => {}}
+      />
+    );
+    expect(rawCanvasHtml).not.toContain("/files/pages/page_001.png");
+    expect(rawCanvasHtml).toContain("/files/renders/p1_s1_r1.png");
+
+    const pmHtml = renderToStaticMarkup(
+      <ProjectModal
+        open={true}
+        onClose={() => {}}
+        projects={[
+          {
+            slug: project.slug,
+            title: project.title,
+            subtitle: project.subtitle,
+            issue_badge: project.issue_badge,
+            page_count: 1,
+            autonomy_level: 3,
+            updated_at: project.updated_at,
+            created_at: project.created_at,
+          },
+        ]}
+        activeProject={project}
+        templates={{} as Record<any, any>}
+        engines={[]}
+        onSelectProject={() => {}}
+        onCreateProject={async () => {}}
+        onPatchProject={async () => {}}
+      />
+    );
+    expect(pmHtml).toContain('data-testid="project-telemetry-toggle"');
+  });
 });

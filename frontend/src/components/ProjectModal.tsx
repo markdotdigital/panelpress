@@ -53,6 +53,7 @@ export function ProjectModal({
   const [initialTemplate, setInitialTemplate] = useState<KomaTemplateId>("escalation_hero_insets");
   const [pageCount, setPageCount] = useState(1);
   const [includeCovers, setIncludeCovers] = useState(false);
+  const [newTelemetryEnabled, setNewTelemetryEnabled] = useState(true);
   const [newImageEngine, setNewImageEngine] = useState<string>(() =>
     pickDefaultImageEngineId(engines)
   );
@@ -63,6 +64,9 @@ export function ProjectModal({
   const [editIssueBadge, setEditIssueBadge] = useState(activeProject?.issue_badge ?? "");
   const [editImageEngine, setEditImageEngine] = useState(
     activeProject?.default_image_engine_id ?? "blueprint-local"
+  );
+  const [editTelemetryEnabled, setEditTelemetryEnabled] = useState(
+    activeProject?.telemetry_enabled !== false
   );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -93,6 +97,7 @@ export function ProjectModal({
       setEditSubtitle(activeProject.subtitle);
       setEditIssueBadge(activeProject.issue_badge);
       setEditImageEngine(activeProject.default_image_engine_id ?? "blueprint-local");
+      setEditTelemetryEnabled(activeProject.telemetry_enabled !== false);
     }
     setError(null);
     setTab("edit");
@@ -115,6 +120,7 @@ export function ProjectModal({
         page_count: pageCount,
         include_covers: includeCovers,
         default_image_engine_id: newImageEngine || undefined,
+        telemetry_enabled: newTelemetryEnabled,
       });
       setTitle("");
       setSlug("");
@@ -142,6 +148,7 @@ export function ProjectModal({
         subtitle: editSubtitle,
         issue_badge: editIssueBadge.trim() || "ISSUE #01",
         default_image_engine_id: editImageEngine || null,
+        telemetry_enabled: editTelemetryEnabled,
       });
       onClose();
     } catch (err) {
@@ -271,6 +278,44 @@ export function ProjectModal({
                   );
                 })
               )}
+
+              {activeProject && (
+                <div className="pt-2 border-t border-white/[0.08]">
+                  <label className="min-h-[44px] px-3 py-2 rounded-xl bg-[#181B22] border border-white/[0.08] flex items-center justify-between gap-3 cursor-pointer">
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-[#E6E8EC]">
+                        Project Activity Logs
+                      </div>
+                      <div className="text-[11px] text-[#8C93A3]">
+                        Save Showrunner &amp; render diagnostics for {activeProject.title}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      data-testid="project-telemetry-toggle"
+                      disabled={busy}
+                      checked={activeProject.telemetry_enabled !== false}
+                      onChange={async (e) => {
+                        const next = e.target.checked;
+                        setBusy(true);
+                        setError(null);
+                        try {
+                          await onPatchProject(activeProject.slug, {
+                            telemetry_enabled: next,
+                          });
+                        } catch (err) {
+                          setError(
+                            err instanceof Error ? err.message : "Failed to update logging setting"
+                          );
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                      className="accent-[#E5484D] w-4 h-4 shrink-0 cursor-pointer"
+                    />
+                  </label>
+                </div>
+              )}
             </div>
           )}
 
@@ -384,6 +429,17 @@ export function ProjectModal({
                 <span className="text-xs text-[#E6E8EC]">Include Front & Back Tankobon Covers</span>
               </label>
 
+              <label className="min-h-[40px] flex items-center gap-2.5 px-3 rounded-lg bg-[#181B22] border border-white/[0.08] cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="new-project-telemetry-toggle"
+                  checked={newTelemetryEnabled}
+                  onChange={(e) => setNewTelemetryEnabled(e.target.checked)}
+                  className="accent-[#E5484D] w-4 h-4"
+                />
+                <span className="text-xs text-[#E6E8EC]">Save project activity logs (telemetry)</span>
+              </label>
+
               <button
                 type="submit"
                 disabled={busy}
@@ -448,6 +504,16 @@ export function ProjectModal({
                   ))}
                 </select>
               </div>
+              <label className="min-h-[40px] flex items-center gap-2.5 px-3 rounded-lg bg-[#181B22] border border-white/[0.08] cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="edit-project-telemetry-toggle"
+                  checked={editTelemetryEnabled}
+                  onChange={(e) => setEditTelemetryEnabled(e.target.checked)}
+                  className="accent-[#E5484D] w-4 h-4"
+                />
+                <span className="text-xs text-[#E6E8EC]">Save project activity logs (telemetry)</span>
+              </label>
               <button
                 type="submit"
                 disabled={busy}

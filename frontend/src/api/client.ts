@@ -263,6 +263,7 @@ export interface CreateProjectInput {
   initial_template?: KomaTemplateId;
   page_count?: number;
   include_covers?: boolean;
+  telemetry_enabled?: boolean;
 }
 
 export async function createProject(payload: CreateProjectInput): Promise<ProjectState> {
@@ -289,6 +290,7 @@ export interface PatchProjectInput {
   default_image_engine_id?: string | null;
   default_writer_engine_id?: string | null;
   director_notes?: string;
+  telemetry_enabled?: boolean;
   active_thread_id?: string;
   cast?: Record<string, CastMember>;
 }
@@ -559,6 +561,20 @@ export async function rejectPlan(
     {
       method: "POST",
       body: JSON.stringify(payload ?? {}),
+    }
+  );
+  return data;
+}
+
+export async function cancelPlan(
+  slug: string,
+  planId: string
+): Promise<{ ok: boolean; plan_id: string; cancelled: boolean }> {
+  const { data } = await requestJson<{ ok: boolean; plan_id: string; cancelled: boolean }>(
+    `/api/projects/${encodeURIComponent(slug)}/plans/${encodeURIComponent(planId)}/cancel`,
+    {
+      method: "POST",
+      body: JSON.stringify({}),
     }
   );
   return data;

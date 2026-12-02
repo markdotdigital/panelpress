@@ -4,6 +4,7 @@ import type {
   ApprovalAlert,
   EngineModelDownloadEvent,
   RenderProgressState,
+  ShowrunnerPlanProgress,
   ShowrunnerStreamState,
   ShowrunnerToolCallEvent,
 } from "../types/api";
@@ -188,6 +189,7 @@ export function useProjectStream(
   const [renderProgress, setRenderProgress] = useState<Record<string, RenderProgressState>>({});
   const [approvalAlert, setApprovalAlert] = useState<ApprovalAlert | null>(null);
   const [modelDownloads, setModelDownloads] = useState<Record<string, EngineModelDownloadEvent>>({});
+  const [planProgress, setPlanProgress] = useState<Record<string, ShowrunnerPlanProgress>>({});
   const [showrunnerStream, setShowrunnerStream] = useState<ShowrunnerStreamState>(
     INITIAL_SHOWRUNNER_STREAM
   );
@@ -575,6 +577,35 @@ export function useProjectStream(
         }
         handlersRef.current.onProjectRefresh();
       });
+
+      es.addEventListener("showrunner.plan_progress", (ev) => {
+        const data = parseAndAccept(ev as MessageEvent);
+        if (!data) return;
+        const pid = String(data.plan_id ?? "").trim();
+        if (!pid) return;
+        const st = String(data.status ?? "running") as ShowrunnerPlanProgress["status"];
+        if (st === "running") {
+          setPlanProgress((prev) => ({
+            ...prev,
+            [pid]: {
+              project_slug: typeof data.project_slug === "string" ? data.project_slug : undefined,
+              plan_id: pid,
+              action_index: Number(data.action_index ?? 1),
+              total_actions: Number(data.total_actions ?? 1),
+              action_id: typeof data.action_id === "string" ? data.action_id : undefined,
+              summary: typeof data.summary === "string" ? data.summary : undefined,
+              status: "running",
+            },
+          }));
+        } else {
+          setPlanProgress((prev) => {
+            if (!(pid in prev)) return prev;
+            const next = { ...prev };
+            delete next[pid];
+            return next;
+          });
+        }
+      });
     };
 
     connect();
@@ -609,6 +640,7 @@ export function useProjectStream(
       setRenderProgress({});
       setApprovalAlert(null);
       setModelDownloads({});
+      setPlanProgress({});
       setShowrunnerStream(INITIAL_SHOWRUNNER_STREAM);
     };
   }, [slug]);
@@ -622,6 +654,7 @@ export function useProjectStream(
     approvalAlert,
     setApprovalAlert,
     modelDownloads,
+    planProgress,
     showrunnerStream,
     beginShowrunnerTurn,
     completeShowrunnerTurn,

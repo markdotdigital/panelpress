@@ -59,6 +59,7 @@ export function App() {
   const [studioView, setStudioView] = useState<StudioView>("canvas");
   const [canvasMode, setCanvasMode] = useState<CanvasMode>("view");
   const [showCanvasBadges, setShowCanvasBadges] = useState(false);
+  const [showRawArt, setShowRawArt] = useState(false);
 
   const [dotStatus, setDotStatus] = useState<DotStatus>("offline");
   const [templates, setTemplates] = useState<Record<KomaTemplateId, KomaTemplateMeta>>(
@@ -279,6 +280,7 @@ export function App() {
     approvalAlert,
     setApprovalAlert,
     modelDownloads,
+    planProgress,
     showrunnerStream,
     beginShowrunnerTurn,
     completeShowrunnerTurn,
@@ -897,6 +899,20 @@ export function App() {
     }
   };
 
+  const handleCancelPlan = async (planId: string) => {
+    if (!project) return;
+    try {
+      const res = await api.cancelPlan(project.slug, planId);
+      if (res.cancelled) {
+        pushToast("warning", "Cancelling ActionPlan execution...");
+      } else {
+        pushToast("info", "No active execution to cancel");
+      }
+    } catch (err) {
+      handleApiError(err, "Failed to cancel ActionPlan");
+    }
+  };
+
   const handleSubmitInpaint = async (
     pageNumber: number,
     slotId: string,
@@ -1482,6 +1498,7 @@ export function App() {
           showrunnerStream,
           busyPlanId,
           planNotices,
+          planProgress,
           onChangeAutonomy: async (level: AutonomyLevel) => {
             const updated = await api.patchProject(project.slug, {
               autonomy_level: level,
@@ -1525,6 +1542,7 @@ export function App() {
           },
           onApprovePlan: handleApprovePlan,
           onRejectPlan: handleRejectPlan,
+          onCancelPlan: handleCancelPlan,
           onCreateThread: async (title) => {
             const { project: nextProj } = await api.createChatThread(project.slug, {
               title: title || "New Thread",
@@ -1693,6 +1711,7 @@ export function App() {
                 busyAction={busyAction}
                 missingSlotCount={missingSlotCount}
                 showBadges={showCanvasBadges}
+                showRawArt={showRawArt}
                 pdfPath={project.pdf_path}
                 continuityPath={project.continuity_sheet_path}
                 pdfUrl={pdfUrl}
@@ -1728,6 +1747,7 @@ export function App() {
                 onExportContinuity={() => void handleExportContinuity()}
                 onOpenCoverMeta={() => setCoverModalOpen(true)}
                 onToggleBadges={() => setShowCanvasBadges((v) => !v)}
+                onToggleRawArt={() => setShowRawArt((v) => !v)}
               />
 
               <RenderStatusBanner
@@ -1765,6 +1785,7 @@ export function App() {
                 defaultImageEngineId={project.default_image_engine_id}
                 cacheBust={cacheBust}
                 showViewBadges={showCanvasBadges}
+                showRawArt={showRawArt}
                 onSelectSlot={(slotId, opts) => {
                   setActiveSlotId(slotId);
                   if (opts?.openSheet) {

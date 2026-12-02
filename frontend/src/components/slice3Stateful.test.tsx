@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { CastBibleModal } from "./CastBibleModal";
 import { DirectorChatPane } from "./DirectorChatPane";
+import { ProjectModal } from "./ProjectModal";
 import { SlotSheet } from "./SlotSheet";
 import type {
   ActionPlan,
@@ -2809,5 +2810,114 @@ describe("Slice 3 stateful regression tests", () => {
     expect(chatInput.disabled).toBe(false);
     expect((chatInput as unknown as { value: string }).value).toBe("Retry question");
     expect(harness.container.textContent).toContain("Writer timeout");
+  });
+
+  it("supports per-project telemetry opt-out in ProjectModal and live ActionPlan progress + cancel", async () => {
+    harness = await setupDom();
+    const project = makeProject();
+    const engines = makeEngines();
+    const patchedCalls: Array<{ slug: string; patch: Record<string, unknown> }> = [];
+    const cancelledPlanIds: string[] = [];
+
+    await act(async () => {
+      harness!.root.render(
+        <ProjectModal
+          open={true}
+          onClose={() => {}}
+          projects={[
+            {
+              slug: project.slug,
+              title: project.title,
+              subtitle: project.subtitle,
+              issue_badge: project.issue_badge,
+              page_count: 1,
+              autonomy_level: 3,
+              updated_at: project.updated_at,
+              created_at: project.created_at,
+            },
+          ]}
+          activeProject={project}
+          templates={{ turning_point_4panel: TEMPLATE_META } as Record<any, any>}
+          engines={engines}
+          onSelectProject={() => {}}
+          onCreateProject={async () => {}}
+          onPatchProject={async (slug, patch) => {
+            patchedCalls.push({ slug, patch: patch as Record<string, unknown> });
+          }}
+        />
+      );
+    });
+
+    const telemetryCheckbox = harness.container.querySelector(
+      '[data-testid="project-telemetry-toggle"]'
+    )!;
+    await act(async () => {
+      setCheckboxChecked(telemetryCheckbox, false);
+    });
+    expect(patchedCalls).toEqual([
+      { slug: "demo-comic", patch: { telemetry_enabled: false } },
+    ]);
+
+    const runningPlan: ActionPlan = {
+      plan_id: "plan_live_1",
+      summary: "Fix p2_s5",
+      autonomy_level: 1,
+      actions: [
+        {
+          action_id: "act_1",
+          kind: "reroll_render",
+          target_page: 2,
+          target_slot_id: "s5",
+          targets_locked_or_approved: false,
+          requires_protected_node: false,
+          summary: "Render p2_s5",
+          diff_preview: {},
+          tool_name: "render_and_composite",
+          tool_args: { action: "render_slot", page_number: 2, slot_id: "s5" },
+        },
+      ],
+      requires_approval: true,
+      approval_reasons: [],
+      status: "proposed",
+      created_at: "2026-12-01T00:00:00Z",
+    };
+
+    await act(async () => {
+      harness!.root.render(
+        <DirectorChatPane
+          project={project}
+          engines={engines}
+          activePageNumber={2}
+          activeSlotId="s5"
+          lastPlanPreview={runningPlan}
+          busyPlanId="plan_live_1"
+          planProgress={{
+            plan_live_1: {
+              plan_id: "plan_live_1",
+              action_index: 2,
+              total_actions: 3,
+              summary: "Render p2_s5",
+              status: "running",
+            },
+          }}
+          onChangeAutonomy={async () => {}}
+          onChangeWriterEngine={async () => {}}
+          onSendChat={async () => {}}
+          onApprovePlan={async () => ({ status: 200 })}
+          onRejectPlan={async () => {}}
+          onCancelPlan={async (planId) => {
+            cancelledPlanIds.push(planId);
+          }}
+        />
+      );
+    });
+
+    const progBanner = harness.container.querySelector('[data-testid="plan-progress-plan_live_1"]')!;
+    expect(progBanner.textContent).toContain("Action 2/3 · Render p2_s5");
+    const cancelBtn = harness.container.querySelector('[data-testid="plan-cancel-plan_live_1"]')!;
+    await act(async () => {
+      cancelBtn.click();
+    });
+    expect(cancelledPlanIds).toEqual(["plan_live_1"]);
   });
 });
