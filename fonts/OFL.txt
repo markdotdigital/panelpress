@@ -8,6 +8,46 @@ Copyright 2014 The Comic Neue Project Authors (https://github.com/crozynski/comi
 Designed by Craig Rozynski
 Licensed under the SIL Open Font License, Version 1.1
 
+Comic Relief (ComicRelief-Regular.ttf, ComicRelief-Bold.ttf)
+Designed by Jeff Davis (https://github.com/google/fonts/tree/main/ofl/comicrelief)
+Licensed under the SIL Open Font License, Version 1.1
+
+Mouse Memoirs (MouseMemoirs-Regular.ttf)
+Designed by Astigmatic (https://github.com/google/fonts/tree/main/ofl/mousememoirs)
+Licensed under the SIL Open Font License, Version 1.1
+
+Acme (Acme-Regular.ttf)
+Designed by Juan Pablo del Peral, HT Fonts (https://github.com/google/fonts/tree/main/ofl/acme)
+Licensed under the SIL Open Font License, Version 1.1
+
+Creepster (Creepster-Regular.ttf)
+Designed by Sideshow (https://github.com/google/fonts/tree/main/ofl/creepster)
+Licensed under the SIL Open Font License, Version 1.1
+
+Bubblegum Sans (BubblegumSans-Regular.ttf)
+Designed by Sudtipos (https://github.com/google/fonts/tree/main/ofl/bubblegumsans)
+Licensed under the SIL Open Font License, Version 1.1
+
+Mystery Quest (MysteryQuest-Regular.ttf)
+Designed by Sideshow (https://github.com/google/fonts/tree/main/ofl/mysteryquest)
+Licensed under the SIL Open Font License, Version 1.1
+
+McLaren (McLaren-Regular.ttf)
+Designed by Astigmatic (https://github.com/google/fonts/tree/main/ofl/mclaren)
+Licensed under the SIL Open Font License, Version 1.1
+
+Patrick Hand SC (PatrickHandSC-Regular.ttf)
+Designed by Patrick Wagesreiter (https://github.com/google/fonts/tree/main/ofl/patrickhandsc)
+Licensed under the SIL Open Font License, Version 1.1
+
+Patrick Hand (PatrickHand-Regular.ttf)
+Designed by Patrick Wagesreiter (https://github.com/google/fonts/tree/main/ofl/patrickhand)
+Licensed under the SIL Open Font License, Version 1.1
+
+Dekko (Dekko-Regular.ttf)
+Designed by Sorkin Type (https://github.com/google/fonts/tree/main/ofl/dekko)
+Licensed under the SIL Open Font License, Version 1.1
+
 ----------------------------------------------------------------------
 
 SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007

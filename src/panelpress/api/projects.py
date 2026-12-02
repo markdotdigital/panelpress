@@ -149,6 +149,9 @@ def create_project(request: Request, body: ProjectCreateRequest) -> dict[str, An
             page_count=body.page_count,
             include_covers=body.include_covers,
             telemetry_enabled=body.telemetry_enabled,
+            dialogue_font=body.dialogue_font,
+            sfx_font=body.sfx_font,
+            title_font=body.title_font,
         )
     except ProjectExistsError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc

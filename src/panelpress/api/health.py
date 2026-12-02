@@ -5,8 +5,16 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi.responses import FileResponse
 
 from panelpress import SCHEMA_VERSION, __version__
+from panelpress.compositor.fonts import (
+    DEFAULT_DIALOGUE_FONT,
+    DEFAULT_SFX_FONT,
+    DEFAULT_TITLE_FONT,
+    list_bundled_fonts,
+    resolve_catalog_font_file,
+)
 from panelpress.project_store import validate_slug
 from panelpress.telemetry import clear_project_studio_events, read_recent_studio_events
 from panelpress.templates_meta import TEMPLATE_ALIASES, serialize_koma_templates_metadata
@@ -95,3 +103,31 @@ def clear_recent_telemetry(
         ) from exc
     removed = clear_project_studio_events(store.projects_dir, clean_slug)
     return {"ok": True, "slug": clean_slug, "removed": removed}
+
+
+@router.get("/api/fonts")
+def get_fonts() -> dict[str, Any]:
+    return {
+        "ok": True,
+        "fonts": list_bundled_fonts(),
+        "defaults": {
+            "dialogue_font": DEFAULT_DIALOGUE_FONT,
+            "sfx_font": DEFAULT_SFX_FONT,
+            "title_font": DEFAULT_TITLE_FONT,
+        },
+    }
+
+
+@router.get("/api/fonts/{filename}")
+def serve_font_file(filename: str) -> FileResponse:
+    font_path = resolve_catalog_font_file(filename)
+    if font_path is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Font file {filename!r} not found",
+        )
+    return FileResponse(
+        path=font_path,
+        media_type="font/ttf",
+        headers={"Cache-Control": "public, max-age=604800"},
+    )

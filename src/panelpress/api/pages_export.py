@@ -35,6 +35,7 @@ from panelpress.project_store import (
     resolve_safe_repo_path,
     validate_slug,
 )
+from panelpress.telemetry import log_studio_event
 from panelpress.templates_meta import KOMA_TEMPLATES
 
 
@@ -43,6 +44,12 @@ class PageCompositeBody(BaseModel):
     scene_header: str | None = None
     cover_meta: CoverMeta | dict[str, Any] | None = None
     slots: dict[str, dict[str, Any]] | None = None
+
+
+class ActiveRenderBody(BaseModel):
+    render_id: str
+    page_number: int | None = None
+    override_locked: bool = False
 
 
 class ExportPdfBody(BaseModel):
@@ -214,6 +221,9 @@ def composite_page(
                 comic_title=validated.title,
                 project_root=pdir,
                 metadata_out=meta_out,
+                dialogue_font=validated.dialogue_font,
+                sfx_font=validated.sfx_font,
+                title_font=validated.title_font,
             )
         except (UnidentifiedImageError, OSError) as exc:
             raise HTTPException(
@@ -432,6 +442,9 @@ def export_pdf(
                     str(page_out),
                     comic_title=project.title,
                     project_root=pdir,
+                    dialogue_font=project.dialogue_font,
+                    sfx_font=project.sfx_font,
+                    title_font=project.title_font,
                 )
             except (UnidentifiedImageError, OSError) as exc:
                 raise HTTPException(
@@ -529,6 +542,8 @@ def export_continuity(
                 pdir / "panels",
                 out_path,
                 project_dir=pdir,
+                dialogue_font=project.dialogue_font,
+                title_font=project.title_font,
             )
         except (UnidentifiedImageError, OSError) as exc:
             raise HTTPException(
@@ -547,5 +562,137 @@ def export_continuity(
         "rendered_panel_count": rendered_count,
         "continuity_sheet_path": rel_sheet,
         "continuity_sheet_url": sheet_url,
+        "project": saved.model_dump(mode="json"),
+    }
+
+
+@router.post("/api/projects/{slug}/slots/{slot_id}/active-render")
+def set_slot_active_render(
+    request: Request,
+    slug: str,
+    slot_id: str,
+    body: ActiveRenderBody,
+) -> dict[str, Any]:
+    store = request.app.state.project_store
+    sse_bus = request.app.state.sse_bus
+
+    try:
+        clean_slug = validate_slug(slug)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+
+    target_render_id = body.render_id.strip()
+    if not target_render_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="render_id is required"
+        )
+
+    ts_ms = int(time.time() * 1000)
+    recomposited = False
+    composite_url: str | None = None
+    with store.get_lock(clean_slug):
+        try:
+            project = store.get_project(clean_slug)
+            page, slot = store.resolve_slot(
+                project, slot_id, page_number=body.page_number
+            )
+        except ProjectNotFoundError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+            ) from exc
+        except SlotNotFoundError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+            ) from exc
+        except AmbiguousSlotError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=validation_error_detail(exc),
+            ) from exc
+
+        if (slot.locked or slot.approval_state == "approved") and not body.override_locked:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Slot {slot.panel_id or slot.slot_id} is locked/approved; "
+                    "pass override_locked=true to switch takes."
+                ),
+            )
+
+        target_render = next(
+            (r for r in slot.renders if r.render_id == target_render_id),
+            None,
+        )
+        if target_render is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Render {target_render_id!r} not found in slot {slot.panel_id or slot.slot_id}",
+            )
+
+        slot.active_render_id = target_render.render_id
+        pdir = store.project_dir(clean_slug)
+        if page.composite_path:
+            page_out = pdir / "pages" / f"page_{page.page_number:03d}.png"
+            try:
+                render_koma_page(
+                    page,
+                    str(page_out),
+                    comic_title=project.title,
+                    project_root=pdir,
+                    dialogue_font=project.dialogue_font,
+                    sfx_font=project.sfx_font,
+                    title_font=project.title_font,
+                )
+                rel_comp = f"pages/{page_out.name}"
+                page.composite_path = rel_comp
+                recomposited = True
+                composite_url = _file_url(clean_slug, rel_comp, ts_ms)
+            except (UnidentifiedImageError, OSError) as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Corrupt or unreadable panel image during take recomposite: {exc}",
+                ) from exc
+
+        saved = store.save_project(project)
+        saved_page = saved.pages[page.page_number - 1]
+        saved_slot = saved_page.slots[slot.slot_id]
+
+    if recomposited and composite_url:
+        sse_bus.publish(
+            clean_slug,
+            "page.composited",
+            {
+                "page_number": saved_page.page_number,
+                "composite_url": composite_url,
+                "updated_at": saved.updated_at,
+            },
+        )
+
+    log_studio_event(
+        "slot.active_render_switched",
+        projects_dir=store.projects_dir,
+        enabled=bool(saved.telemetry_enabled),
+        slug=clean_slug,
+        page_number=saved_page.page_number,
+        slot_id=saved_slot.slot_id,
+        render_id=target_render.render_id,
+        model=target_render.model,
+        seed=target_render.seed,
+        recomposited=recomposited,
+    )
+
+    return {
+        "ok": True,
+        "page_number": saved_page.page_number,
+        "slot": saved_slot.model_dump(mode="json"),
+        "render": target_render.model_dump(mode="json"),
+        "recomposited": recomposited,
+        "composite_url": composite_url,
         "project": saved.model_dump(mode="json"),
     }

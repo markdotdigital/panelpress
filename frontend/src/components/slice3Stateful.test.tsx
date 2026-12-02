@@ -2,10 +2,12 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
+import { B5Canvas } from "./B5Canvas";
 import { CastBibleModal } from "./CastBibleModal";
 import { DirectorChatPane } from "./DirectorChatPane";
 import { ProjectModal } from "./ProjectModal";
 import { SlotSheet } from "./SlotSheet";
+import { TelemetryDrawer } from "./TelemetryDrawer";
 import type {
   ActionPlan,
   EngineEntry,
@@ -2977,5 +2979,223 @@ describe("Slice 3 stateful regression tests", () => {
       cancelBtn.click();
     });
     expect(cancelledPlanIds).toEqual(["plan_live_1"]);
+  });
+
+  it("supports take switching, B5Canvas Auto-Avoid Faces, ProjectModal font pickers, and TelemetryDrawer", async () => {
+    harness = await setupDom();
+    const project = makeProject({
+      active_render_id: "r2",
+      renders: [
+        {
+          render_id: "r1",
+          image_path: "renders/r1.png",
+          crop_512_path: "renders/r1_512.png",
+          width: 1024,
+          height: 1024,
+          seed: 11,
+          engine_id: "old-engine",
+          model: "flux1",
+          sampler: "DPM++ 2M",
+          steps: 20,
+          cfg_scale: 4.5,
+          is_inpaint: false,
+          qa_report: makeQaReport({ eye_band_bbox: [0.35, 0.3, 0.65, 0.4] }),
+          created_at: "2026-12-01T00:00:00Z",
+        },
+        {
+          render_id: "r2",
+          image_path: "renders/r2.png",
+          crop_512_path: "renders/r2_512.png",
+          width: 1024,
+          height: 1024,
+          seed: 28,
+          engine_id: "old-engine",
+          model: "flux1",
+          sampler: "DPM++ 2M",
+          steps: 20,
+          cfg_scale: 4.5,
+          is_inpaint: false,
+          qa_report: makeQaReport({ eye_band_bbox: [0.35, 0.3, 0.65, 0.4] }),
+          created_at: "2026-12-01T00:01:00Z",
+        },
+      ],
+      balloons: [
+        {
+          id: "b1",
+          speaker: "Kai",
+          text: "Look out!",
+          position: "auto",
+          coords: [0.32, 0.28, 0.66, 0.44],
+          tail_target: null,
+          lock_coords: true,
+        },
+      ],
+    });
+    const engines = makeEngines();
+    const takeCalls: Array<{ pageNumber: number; slotId: string; renderId: string }> = [];
+    const letteringCommits: Array<{ balloons: any[] }> = [];
+
+    await act(async () => {
+      harness!.root.render(
+        <SlotSheet
+          slug={project.slug}
+          pageNumber={1}
+          slot={project.pages[0].slots.s1}
+          slotRole="Hero"
+          engines={engines}
+          defaultImageEngineId="old-engine"
+          progress={undefined}
+          cacheBust={1}
+          isDesktop={true}
+          project={project}
+          onClose={() => {}}
+          onSaveSlot={async () => {}}
+          onToggleLock={async () => {}}
+          onRenderSlot={async () => {}}
+          onRecenterCrop={async () => {}}
+          onSelectTake={async (pageNumber, slotId, renderId) => {
+            takeCalls.push({ pageNumber, slotId, renderId });
+          }}
+        />
+      );
+    });
+    const takeR1Btn = harness.container.querySelector('[data-testid="slot-take-r1"]')!;
+    await act(async () => {
+      takeR1Btn.click();
+    });
+    expect(takeCalls).toEqual([{ pageNumber: 1, slotId: "s1", renderId: "r1" }]);
+
+    await act(async () => {
+      harness!.root.render(
+        <B5Canvas
+          slug={project.slug}
+          page={project.pages[0]}
+          templateMeta={TEMPLATE_META}
+          mode="letter"
+          activeSlotId="s1"
+          renderProgress={{}}
+          engines={engines}
+          defaultImageEngineId="old-engine"
+          cacheBust={1}
+          dialogueFontFamily='"PanelPressFont_comic_relief", sans-serif'
+          sfxFontFamily='"PanelPressFont_creepster", sans-serif'
+          onSelectSlot={() => {}}
+          onSwipePage={() => {}}
+          onToggleSlotLock={async () => {}}
+          onCommitLettering={async (_p, _s, lettering) => {
+            letteringCommits.push({ balloons: lettering.balloons });
+          }}
+          onExitLetterMode={() => {}}
+          onSubmitInpaint={async () => {}}
+        />
+      );
+    });
+    const balloonEl = harness.container.querySelector('[data-testid="letter-balloon-0"]')!;
+    expect(balloonEl.style.fontFamily).toContain("PanelPressFont_comic_relief");
+    expect(harness.container.querySelector('[data-testid="eye-clearance-warning"]')).not.toBeNull();
+    const avoidBtn = harness.container.querySelector('[data-testid="letter-auto-avoid-btn"]')!;
+    await act(async () => {
+      avoidBtn.click();
+    });
+    expect(harness.container.querySelector('[data-testid="eye-clearance-warning"]')).toBeNull();
+    const doneBtn = harness.container.querySelector('[data-testid="letter-done-btn"]')!;
+    await act(async () => {
+      doneBtn.click();
+    });
+    expect(letteringCommits).toHaveLength(1);
+    expect(letteringCommits[0].balloons[0].coords).not.toEqual([0.32, 0.28, 0.66, 0.44]);
+
+    const fontPatches: Array<Record<string, unknown>> = [];
+    await act(async () => {
+      harness!.root.render(
+        <ProjectModal
+          open={true}
+          onClose={() => {}}
+          projects={[
+            {
+              slug: project.slug,
+              title: project.title,
+              subtitle: project.subtitle,
+              issue_badge: project.issue_badge,
+              page_count: 1,
+              autonomy_level: 3,
+              updated_at: project.updated_at,
+              created_at: project.created_at,
+            },
+          ]}
+          activeProject={project}
+          templates={{ turning_point_4panel: TEMPLATE_META } as Record<any, any>}
+          engines={engines}
+          onSelectProject={() => {}}
+          onCreateProject={async () => {}}
+          onPatchProject={async (_slug, patch) => {
+            fontPatches.push(patch as Record<string, unknown>);
+          }}
+        />
+      );
+    });
+    await act(async () => {
+      harness!.container.querySelector('[data-testid="tab-edit-project"]')!.click();
+    });
+    const dlgFontSel = harness.container.querySelector(
+      '[data-testid="edit-project-dialogue-font"]'
+    )!;
+    await act(async () => {
+      setSelectValue(dlgFontSel, "comic_relief");
+    });
+    const editForm = harness.container.querySelector("form")!;
+    await act(async () => {
+      editForm.dispatchEvent(new MiniEvent("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(fontPatches[0]?.dialogue_font).toBe("comic_relief");
+
+    const fetchCalls: Array<{ url: string; method: string }> = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : String(input);
+      const method = init?.method ?? "GET";
+      fetchCalls.push({ url, method });
+      const body =
+        url.includes("/api/telemetry/recent") && method === "DELETE"
+          ? { ok: true, slug: project.slug, removed: 1 }
+          : {
+              ok: true,
+              events: [
+                {
+                  ts: "2026-12-02T12:00:00Z",
+                  event: "render.completed",
+                  slug: project.slug,
+                  slot_id: "s1",
+                  model: "flux1",
+                  seed: 28,
+                },
+              ],
+              count: 1,
+            };
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "application/json" }),
+        json: async () => body,
+        text: async () => JSON.stringify(body),
+      } as unknown as Response;
+    }) as typeof fetch;
+
+    await act(async () => {
+      harness!.root.render(
+        <TelemetryDrawer
+          open={true}
+          onClose={() => {}}
+          activeProject={project}
+          onToggleProjectTelemetry={async () => {}}
+        />
+      );
+    });
+    expect(harness.container.textContent).toContain("render.completed");
+    await act(async () => {
+      harness!.container.querySelector('[data-testid="telemetry-clear-btn"]')!.click();
+    });
+    expect(fetchCalls.some((c) => c.method === "DELETE" && c.url.includes("slug=demo-comic"))).toBe(
+      true
+    );
   });
 });

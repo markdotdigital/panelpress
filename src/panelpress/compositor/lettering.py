@@ -70,6 +70,7 @@ def draw_editorial_caption(
     text: str,
     bbox: tuple[float, float, float, float],
     accent_color: str = "#E5484D",
+    dialogue_font: str | None = None,
 ) -> None:
     """Draw a graphic-novel narrative caption box with a Hanko Vermilion accent bar."""
     x0, y0, x1, y1 = [int(round(v)) for v in bbox]
@@ -78,7 +79,7 @@ def draw_editorial_caption(
     draw.rectangle([x0, y0, x1, y1], fill="#12151f", outline="#2d3446", width=2)
     draw.rectangle([x0, y0, x0 + 6, y1], fill=accent_color or "#E5484D")
 
-    font = get_comic_font(14, bold=True)
+    font = get_comic_font(14, bold=True, font_id=dialogue_font)
     lines = wrap_vertical_manga_text(text, font, max(40, (x1 - x0) - 28))
     line_h = 18
     total_h = len(lines) * line_h
@@ -163,13 +164,20 @@ def draw_manga_balloon(
     extra_eye_guard_bboxes: list[tuple[float, float, float, float]] | None = None,
     accent_color: str = "#E5484D",
     draw_tail: bool = True,
+    dialogue_font: str | None = None,
 ) -> None:
     """
     Draw a rounded-oval manga speech balloon with a crisp ink border and short
     stepped pointer tail that never crosses into protected eye bands.
     """
     if speaker.lower() in ("narrator", "caption", "system"):
-        draw_editorial_caption(draw, text, bbox, accent_color=accent_color)
+        draw_editorial_caption(
+            draw,
+            text,
+            bbox,
+            accent_color=accent_color,
+            dialogue_font=dialogue_font,
+        )
         return
 
     x0, y0, x1, y1 = [float(v) for v in bbox]
@@ -255,12 +263,12 @@ def draw_manga_balloon(
         draw.line([edge_p2, tip], fill=INK_BORDER_COLOR, width=3)
 
     # Render centered dialogue text strictly inside [x0, y0, x1, y1] with oval margin
-    font = get_comic_font(15, bold=True)
+    font = get_comic_font(15, bold=True, font_id=dialogue_font)
     line_h = 19
     max_text_w = max(48, int(bw - 36))
     lines = wrap_vertical_manga_text(text, font, max_text_w)
     for cand_size, cand_lh in ((15, 19), (13, 16), (11, 14)):
-        cand_font = get_comic_font(cand_size, bold=True)
+        cand_font = get_comic_font(cand_size, bold=True, font_id=dialogue_font)
         cand_w = max(44, int(bw - (36 if cand_size >= 15 else 30)))
         cand_lines = wrap_vertical_manga_text(text, cand_font, cand_w)
         font = cand_font
@@ -285,14 +293,16 @@ def draw_manga_balloon(
 
 
 def _fit_sfx_font_and_size(
-    clean_text: str, max_width: float | None = None
+    clean_text: str,
+    max_width: float | None = None,
+    sfx_font: str | None = None,
 ) -> tuple[ImageFont.ImageFont | ImageFont.FreeTypeFont, int, float]:
     chosen_size = 42
-    chosen_font = get_sfx_font(chosen_size)
+    chosen_font = get_sfx_font(chosen_size, font_id=sfx_font)
     chosen_w = measure_text_width(chosen_font, clean_text)
     if max_width is not None and max_width > 40.0 and chosen_w > max_width:
         for cand_size in (34, 28, 22, 18):
-            cand_font = get_sfx_font(cand_size)
+            cand_font = get_sfx_font(cand_size, font_id=sfx_font)
             cand_w = measure_text_width(cand_font, clean_text)
             chosen_size, chosen_font, chosen_w = cand_size, cand_font, cand_w
             if cand_w <= max_width:
@@ -308,14 +318,15 @@ def draw_sfx(
     border_color: str = INK_BORDER_COLOR,
     outline_color: str | None = None,
     max_width: float | None = None,
+    sfx_font: str | None = None,
 ) -> tuple[float, float, float, float] | None:
-    """Draw bold dynamic comic SFX using LuckiestGuy/Bangers typography with ink stroke."""
+    """Draw bold dynamic comic SFX using bundled comic display/SFX typography with ink stroke."""
     cx, cy = center
     clean_text = normalize_sfx_text(text)
     if not clean_text:
         return None
 
-    font, h, w = _fit_sfx_font_and_size(clean_text, max_width=max_width)
+    font, h, w = _fit_sfx_font_and_size(clean_text, max_width=max_width, sfx_font=sfx_font)
     effective_border = outline_color or border_color or INK_BORDER_COLOR
 
     tx = cx - w / 2.0
@@ -979,6 +990,7 @@ def resolve_balloon_placement(
     occluding_boxes: list[tuple[float, float, float, float]] | None = None,
     slot_polygon_local: list[tuple[float, float]] | None = None,
     text: str = "",
+    dialogue_font: str | None = None,
 ) -> tuple[str, tuple[float, float, float, float]]:
     """
     Resolve a `(bx0, by0, bx1, by1)` box (slot-local `[0..pw, 0..ph]`) avoiding ALL
@@ -1018,10 +1030,10 @@ def resolve_balloon_placement(
         if not text:
             return bh
         if is_caption:
-            c_font = get_comic_font(14, bold=True)
+            c_font = get_comic_font(14, bold=True, font_id=dialogue_font)
             c_lines = wrap_vertical_manga_text(text, c_font, max(60, int(cand_w - 28)))
             return float(max(46, len(c_lines) * 18 + 20))
-        b_font = get_comic_font(15, bold=True)
+        b_font = get_comic_font(15, bold=True, font_id=dialogue_font)
         b_lines = wrap_vertical_manga_text(text, b_font, max(48, int(cand_w - 36)))
         return float(max(88, len(b_lines) * 19 + 36))
 
@@ -1204,6 +1216,8 @@ def render_panel_lettering(
     slot_rgb_override: Image.Image | None = None,
     occluding_canvas_boxes: list[tuple[float, float, float, float]] | None = None,
     page_placed_canvas_boxes: list[tuple[float, float, float, float]] | None = None,
+    dialogue_font: str | None = None,
+    sfx_font: str | None = None,
 ) -> dict[str, Any]:
     """
     Render dialogue balloons, narrative captions, and SFX for a panel after panels
@@ -1213,7 +1227,7 @@ def render_panel_lettering(
     x0, y0, x1, y1 = slot["bbox"]
     pw = x1 - x0
     ph = y1 - y0
-    font = get_comic_font(15, bold=True)
+    font = get_comic_font(15, bold=True, font_id=dialogue_font)
     pdata = normalize_panel_data(panel_data)
 
     owns_slot_rgb = slot_rgb_override is None
@@ -1282,7 +1296,7 @@ def render_panel_lettering(
 
             if is_caption:
                 bw = _positive_dim_or(bubble.get("width"), min(390, int(pw * 0.78)))
-                cap_font = get_comic_font(14, bold=True)
+                cap_font = get_comic_font(14, bold=True, font_id=dialogue_font)
                 lines = wrap_vertical_manga_text(text, cap_font, max(60, int(bw) - 28))
                 bh = _positive_dim_or(bubble.get("height"), max(46, len(lines) * 18 + 20))
             else:
@@ -1337,6 +1351,7 @@ def render_panel_lettering(
                     occluding_boxes=local_occluders,
                     slot_polygon_local=slot_poly_local,
                     text=text,
+                    dialogue_font=dialogue_font,
                 )
                 used_corners.add(resolved_pos)
                 placed_local_boxes.append(local_box)
@@ -1379,6 +1394,7 @@ def render_panel_lettering(
                 eye_guard_bbox=eye_guard_canvas,
                 extra_eye_guard_bboxes=all_eye_guards_canvas[1:],
                 draw_tail=draw_tail,
+                dialogue_font=dialogue_font,
             )
             resolved_balloons.append(
                 {
@@ -1423,7 +1439,9 @@ def render_panel_lettering(
             clean_sfx = normalize_sfx_text(sfx_text)
             if not clean_sfx:
                 continue
-            _, sfx_h, sfx_w = _fit_sfx_font_and_size(clean_sfx, max_width=sfx_max_w)
+            _, sfx_h, sfx_w = _fit_sfx_font_and_size(
+                clean_sfx, max_width=sfx_max_w, sfx_font=sfx_font
+            )
 
             sfx_coords = sfx_item.get("coords")
             s_pos = _normalize_pos_token(sfx_item.get("position"))
@@ -1499,6 +1517,7 @@ def render_panel_lettering(
                     or INK_BORDER_COLOR
                 ),
                 max_width=sfx_max_w,
+                sfx_font=sfx_font,
             )
             resolved_sfx.append(
                 {

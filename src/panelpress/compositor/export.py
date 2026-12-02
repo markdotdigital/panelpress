@@ -149,6 +149,8 @@ def build_continuity_progression_sheet(
     out_path: Path | str,
     *,
     project_dir: Path | str | None = None,
+    dialogue_font: str | None = None,
+    title_font: str | None = None,
 ) -> Path:
     """
     Build a 5-column Multi-Scene Continuity Progression Sheet showing all rendered panels
@@ -168,13 +170,13 @@ def build_continuity_progression_sheet(
     sheet = Image.new("RGB", (cols * tw, header_h + rows * th), color="#0d1017")
     try:
         draw = ImageDraw.Draw(sheet)
-        title_font = get_title_font(28)
-        label_font = get_comic_font(12, bold=True)
+        resolved_title_font = get_title_font(28, font_id=title_font)
+        label_font = get_comic_font(12, bold=True, font_id=dialogue_font)
 
         draw.text(
             (20, 16),
             f"{str(title or 'PANELPRESS').upper()} • {total_panels}-PANEL CONTINUITY PROGRESSION SHEET",
-            font=title_font,
+            font=resolved_title_font,
             fill="#E5484D",
         )
 

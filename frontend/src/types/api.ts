@@ -306,6 +306,9 @@ export interface ProjectState {
   pages: Page[];
   director_notes?: string;
   telemetry_enabled?: boolean;
+  dialogue_font?: string;
+  sfx_font?: string;
+  title_font?: string;
   chat_history: ChatTurn[];
   chat_threads?: ChatThread[];
   active_thread_id?: string | null;
@@ -758,4 +761,39 @@ export interface ToastItem {
   id: string;
   kind: "info" | "success" | "warning" | "error";
   message: string;
+}
+
+export interface FontCatalogEntry {
+  id: string;
+  name: string;
+  category: string;
+  license: string;
+  recommended_roles: string[];
+  regular_file: string;
+  bold_file: string | null;
+  regular_url: string;
+  bold_url: string | null;
+}
+
+export interface FontsResponse {
+  ok: boolean;
+  fonts: FontCatalogEntry[];
+  defaults: {
+    dialogue_font: string;
+    sfx_font: string;
+    title_font: string;
+  };
+}
+
+export interface TelemetryEvent {
+  ts?: string;
+  event: string;
+  slug?: string;
+  [k: string]: unknown;
+}
+
+export interface TelemetryRecentResponse {
+  ok: boolean;
+  events: TelemetryEvent[];
+  count: number;
 }

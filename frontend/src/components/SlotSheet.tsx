@@ -88,6 +88,11 @@ interface SlotSheetProps {
     cropCenter: NormPoint,
     renderId?: string | null
   ) => Promise<void>;
+  onSelectTake?: (
+    pageNumber: number,
+    slotId: string,
+    renderId: string
+  ) => Promise<void>;
   onRunSlotQa?: (
     pageNumber: number,
     slotId: string,
@@ -126,8 +131,10 @@ export function SlotSheet({
   onToggleLock,
   onRenderSlot,
   onRecenterCrop,
+  onSelectTake,
   onRunSlotQa,
 }: SlotSheetProps) {
+  const [switchingTakeId, setSwitchingTakeId] = useState<string | null>(null);
   const [internalTab, setInternalTab] = useState<"inspect" | "director">(
     controlledTab ?? "inspect"
   );
@@ -750,6 +757,105 @@ export function SlotSheet({
                       : undefined
                   }
                 />
+              </div>
+            </div>
+          )}
+          {/* Render Take History Strip */}
+          {slot.renders.length > 0 && (
+            <div
+              data-testid="slot-takes-strip"
+              className="px-2.5 py-2 border-t border-white/[0.06] bg-[#12141A]/90 space-y-1.5"
+            >
+              <div className="flex items-center justify-between text-[10px] text-[#8C93A3]">
+                <span className="font-semibold text-[#E6E8EC]">
+                  Takes ({slot.renders.length})
+                </span>
+                {slot.renders.length > 1 && (
+                  <span>Click any take to switch</span>
+                )}
+              </div>
+              <div className="flex items-stretch gap-2 overflow-x-auto pb-1">
+                {[...slot.renders].reverse().map((r) => {
+                  const isActiveTake = r.render_id === activeRender?.render_id;
+                  const takeQa = r.qa_report;
+                  const takePass = takeQa ? isQaPassed(takeQa) : false;
+                  const takeVlm = isVlmAudited(takeQa);
+                  const isBlueprint =
+                    r.model === "blueprint-grid-v1" && !takeVlm;
+                  const takeLabel = !takeQa
+                    ? "UNAUDITED"
+                    : isBlueprint
+                    ? "BP"
+                    : takeVlm
+                    ? takePass
+                      ? "PASS"
+                      : "FAIL"
+                    : takePass
+                    ? "CV OK"
+                    : "CV FAIL";
+                  const takeBusy = switchingTakeId === r.render_id;
+                  return (
+                    <button
+                      key={r.render_id}
+                      type="button"
+                      data-testid={`slot-take-${r.render_id}`}
+                      disabled={
+                        isActiveTake ||
+                        !onSelectTake ||
+                        isLocked ||
+                        switchingTakeId !== null
+                      }
+                      onClick={async () => {
+                        if (!onSelectTake || isActiveTake || isLocked) return;
+                        setSwitchingTakeId(r.render_id);
+                        try {
+                          await onSelectTake(pageNumber, slot.slot_id, r.render_id);
+                        } finally {
+                          setSwitchingTakeId(null);
+                        }
+                      }}
+                      className={`w-[104px] shrink-0 rounded-lg border p-1 text-left transition-colors ${
+                        isActiveTake
+                          ? "bg-[#181B22] border-[#E5484D] ring-1 ring-[#E5484D]/40"
+                          : "bg-[#0B0C0F] border-white/[0.08] hover:border-white/[0.25] cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                      }`}
+                    >
+                      <div className="relative h-14 w-full rounded overflow-hidden bg-[#0B0C0F] mb-1">
+                        <img
+                          src={projectFileUrl(slug, r.image_path, cacheBust)}
+                          alt={`Take ${r.seed}`}
+                          className="h-full w-full object-cover"
+                        />
+                        <span
+                          className={`absolute top-1 left-1 px-1 py-0.5 rounded text-[9px] font-bold border ${
+                            isActiveTake
+                              ? "bg-[#E5484D] border-[#E5484D] text-white"
+                              : "bg-black/75 border-white/15 text-[#E6E8EC]"
+                          }`}
+                        >
+                          {takeBusy ? "..." : isActiveTake ? "ACTIVE" : "Use"}
+                        </span>
+                        <span
+                          className={`absolute bottom-1 right-1 px-1 py-0.5 rounded text-[9px] font-bold border ${
+                            !takeQa
+                              ? "bg-[#181B22]/90 border-white/15 text-[#8C93A3]"
+                              : isBlueprint
+                              ? "bg-amber-950/90 border-amber-400/50 text-amber-200"
+                              : qaBadgeClasses(takePass)
+                          }`}
+                        >
+                          {takeLabel}
+                        </span>
+                      </div>
+                      <div className="text-[10px] font-mono text-[#E6E8EC] truncate">
+                        {shortModelLabel(r.model)}
+                      </div>
+                      <div className="text-[9px] font-mono text-[#8C93A3] truncate">
+                        seed {r.seed}
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
             </div>
           )}

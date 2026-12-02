@@ -17,6 +17,7 @@ import type {
   DotStatus,
   EngineEntry,
   EngineModelEntry,
+  FontCatalogEntry,
   KomaTemplateId,
   KomaTemplateMeta,
   NormPoint,
@@ -50,6 +51,8 @@ import { EnginesDrawer } from "./components/EnginesDrawer";
 import { DirectorChatPane, type DirectorChatPaneProps, type PlanNotice } from "./components/DirectorChatPane";
 import { CoverMetaModal } from "./components/CoverMetaModal";
 import { CastBibleModal } from "./components/CastBibleModal";
+import { TelemetryDrawer } from "./components/TelemetryDrawer";
+import { DEFAULT_BUNDLED_FONTS, cssFontFamilyFor, ensureFontFacesLoaded } from "./utils/fonts";
 
 const ACTIVE_SLUG_KEY = "panelpress.activeSlug";
 
@@ -91,8 +94,10 @@ export function App() {
 
   const [projectsModalOpen, setProjectsModalOpen] = useState(false);
   const [enginesDrawerOpen, setEnginesDrawerOpen] = useState(false);
+  const [activityDrawerOpen, setActivityDrawerOpen] = useState(false);
   const [coverModalOpen, setCoverModalOpen] = useState(false);
   const [castModalOpen, setCastModalOpen] = useState(false);
+  const [bundledFonts, setBundledFonts] = useState<FontCatalogEntry[]>(DEFAULT_BUNDLED_FONTS);
 
   const [lastPlanPreview, setLastPlanPreview] = useState<ActionPlan | null>(null);
   const [planNotices, setPlanNotices] = useState<Record<string, PlanNotice>>({});
@@ -215,16 +220,23 @@ export function App() {
     let active = true;
     (async () => {
       try {
-        const [h, engList, projList] = await Promise.all([
+        const [h, engList, projList, fontsRes] = await Promise.all([
           api.fetchHealth(false),
           api.fetchEngines(),
           api.listProjects(),
+          api.fetchFonts().catch(() => null),
         ]);
         if (!active) return;
         setDotStatus(h.dot_status);
         setTemplates(h.koma_templates);
         setEngines(engList);
         setProjects(projList);
+        if (fontsRes?.fonts?.length) {
+          setBundledFonts(fontsRes.fonts);
+          ensureFontFacesLoaded(fontsRes.fonts);
+        } else {
+          ensureFontFacesLoaded(DEFAULT_BUNDLED_FONTS);
+        }
 
         const initialUrl =
           typeof window !== "undefined" && window.location
@@ -533,10 +545,25 @@ export function App() {
   };
 
   const handlePatchProject = async (slug: string, patch: api.PatchProjectInput) => {
+    const prevProj = projectRef.current;
     const updated = await api.patchProject(slug, patch);
     setProject(updated);
     const list = await api.listProjects();
     setProjects(list);
+    const fontsChanged =
+      prevProj &&
+      prevProj.slug === updated.slug &&
+      (prevProj.dialogue_font !== updated.dialogue_font ||
+        prevProj.sfx_font !== updated.sfx_font ||
+        prevProj.title_font !== updated.title_font);
+    if (fontsChanged && activePage?.composite_path) {
+      try {
+        await api.compositePage(updated.slug, activePage.page_number, false);
+        setCacheBust(Date.now());
+      } catch {
+        // Non-fatal if composite refresh cannot run immediately
+      }
+    }
   };
 
   const activeImageEngineId = project?.default_image_engine_id ?? null;
@@ -1013,6 +1040,25 @@ export function App() {
       pushToast("success", `Audit crop recentered [${cropCenter[0]}, ${cropCenter[1]}]`);
     } catch (err) {
       handleApiError(err, "Failed to recenter audit crop");
+    }
+  };
+
+  const handleSelectSlotTake = async (
+    pageNumber: number,
+    slotId: string,
+    renderId: string
+  ) => {
+    if (!project) return;
+    try {
+      const res = await api.setSlotActiveRender(project.slug, slotId, renderId, pageNumber);
+      setProject(res.project);
+      setCacheBust(Date.now());
+      pushToast(
+        "success",
+        `Switched ${slotId.toUpperCase()} active take${res.recomposited ? " & refreshed page" : ""}`
+      );
+    } catch (err) {
+      handleApiError(err, "Failed to switch render take");
     }
   };
 
@@ -1683,6 +1729,7 @@ export function App() {
         busyEngineCount={busyEngineCount}
         onOpenProjects={() => setProjectsModalOpen(true)}
         onOpenEngines={() => setEnginesDrawerOpen(true)}
+        onOpenActivity={() => setActivityDrawerOpen(true)}
       />
 
       {/* Protected Node Inline Approval Banner */}
@@ -1871,6 +1918,14 @@ export function App() {
                 cacheBust={cacheBust}
                 showViewBadges={showCanvasBadges}
                 showRawArt={showRawArt}
+                dialogueFontFamily={cssFontFamilyFor(
+                  project.dialogue_font ?? "comic_neue",
+                  bundledFonts
+                )}
+                sfxFontFamily={cssFontFamilyFor(
+                  project.sfx_font ?? "luckiest_guy",
+                  bundledFonts
+                )}
                 onSelectSlot={(slotId, opts) => {
                   setActiveSlotId(slotId);
                   if (opts?.openSheet) {
@@ -1943,6 +1998,7 @@ export function App() {
               onToggleLock={handleToggleSlotLock}
               onRenderSlot={handleRenderSlot}
               onRecenterCrop={handleRecenterCrop}
+              onSelectTake={handleSelectSlotTake}
               onRunSlotQa={handleRunSlotQa}
             />
           )}
@@ -2000,6 +2056,7 @@ export function App() {
               onToggleLock={handleToggleSlotLock}
               onRenderSlot={handleRenderSlot}
               onRecenterCrop={handleRecenterCrop}
+              onSelectTake={handleSelectSlotTake}
               onRunSlotQa={handleRunSlotQa}
             />
           )}
@@ -2031,11 +2088,22 @@ export function App() {
           activeProject={project}
           templates={templates}
           engines={engines}
+          fonts={bundledFonts}
           onSelectProject={(slug) => void handleSelectProject(slug)}
           onCreateProject={handleCreateProject}
           onPatchProject={handlePatchProject}
         />
       )}
+
+      <TelemetryDrawer
+        open={activityDrawerOpen}
+        onClose={() => setActivityDrawerOpen(false)}
+        activeProject={project}
+        onToggleProjectTelemetry={async (slug, enabled) => {
+          await handlePatchProject(slug, { telemetry_enabled: enabled });
+          pushToast("info", `Activity logs ${enabled ? "enabled" : "disabled"} for ${slug}`);
+        }}
+      />
 
       <EnginesDrawer
         open={enginesDrawerOpen}

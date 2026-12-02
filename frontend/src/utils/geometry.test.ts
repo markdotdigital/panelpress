@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   align64,
+  autoAvoidRectsForFaces,
   clamp,
   clampNormPoint,
   clampNormRect,
@@ -124,5 +125,19 @@ describe("geometry utilities", () => {
 
     const alphas100 = Array.from({ length: 200 }, (_, i) => (i < 100 ? 128 : 0));
     expect(countActiveMaskPixels(makeCtx(alphas100), 20, 10)).toBe(100);
+  });
+
+  it("relocates eye-overlapping rects cleanly via autoAvoidRectsForFaces", () => {
+    const faceEyeObstacle: NormRect = [0.28, 0.25, 0.72, 0.45];
+    const items = [
+      { id: "colliding", rect: [0.25, 0.22, 0.65, 0.42] as NormRect },
+      { id: "clear", rect: [0.05, 0.76, 0.42, 0.94] as NormRect },
+    ];
+    const solved = autoAvoidRectsForFaces(items, [faceEyeObstacle]);
+    expect(solved).toHaveLength(2);
+    expect(solved[0].moved).toBe(true);
+    expect(rectsIntersect(solved[0].rect, faceEyeObstacle)).toBe(false);
+    expect(solved[1].moved).toBe(false);
+    expect(solved[1].rect).toEqual(items[1].rect);
   });
 });

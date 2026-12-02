@@ -1,4 +1,4 @@
-import { ChevronDown, LayoutGrid, MessageSquare } from "lucide-react";
+import { Activity, ChevronDown, LayoutGrid, MessageSquare } from "lucide-react";
 import type { DotStatus, ProjectState, StudioView } from "../types/api";
 
 interface TopBarProps {
@@ -9,6 +9,7 @@ interface TopBarProps {
   busyEngineCount?: number;
   onOpenProjects: () => void;
   onOpenEngines: () => void;
+  onOpenActivity?: () => void;
 }
 
 const DOT_STYLES: Record<DotStatus, { dot: string; label: string }> = {
@@ -26,6 +27,7 @@ export function TopBar({
   busyEngineCount = 0,
   onOpenProjects,
   onOpenEngines,
+  onOpenActivity,
 }: TopBarProps) {
   const statusStyle = DOT_STYLES[dotStatus] ?? DOT_STYLES.offline;
 
@@ -87,25 +89,40 @@ export function TopBar({
         </button>
       </nav>
 
-      {/* Right: Single Engines Status Dot */}
-      <button
-        type="button"
-        onClick={onOpenEngines}
-        data-testid="engines-status-btn"
-        aria-label={`Engines status: ${statusStyle.label}`}
-        className="min-h-[40px] min-w-[40px] px-2 sm:px-3 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
-      >
-        <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${statusStyle.dot}`} />
-        <span className="text-[11px] sm:text-xs font-medium text-[#E6E8EC]">Engines</span>
-        {busyEngineCount > 0 && (
-          <span
-            data-testid="engines-busy-badge"
-            className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-[10px] font-semibold text-amber-200 animate-pulse"
+      {/* Right: Activity Drawer + Single Engines Status Dot */}
+      <div className="flex items-center gap-1.5 shrink-0">
+        {onOpenActivity && (
+          <button
+            type="button"
+            onClick={onOpenActivity}
+            data-testid="activity-log-btn"
+            aria-label="Open activity and telemetry log"
+            title="Activity & Telemetry Log"
+            className="min-h-[40px] min-w-[40px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
           >
-            Busy
-          </span>
+            <Activity className="w-3.5 h-3.5 text-[#00CEC9] shrink-0" />
+            <span className="hidden md:inline text-xs font-medium text-[#E6E8EC]">Logs</span>
+          </button>
         )}
-      </button>
+        <button
+          type="button"
+          onClick={onOpenEngines}
+          data-testid="engines-status-btn"
+          aria-label={`Engines status: ${statusStyle.label}`}
+          className="min-h-[40px] min-w-[40px] px-2 sm:px-3 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+        >
+          <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${statusStyle.dot}`} />
+          <span className="text-[11px] sm:text-xs font-medium text-[#E6E8EC]">Engines</span>
+          {busyEngineCount > 0 && (
+            <span
+              data-testid="engines-busy-badge"
+              className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-[10px] font-semibold text-amber-200 animate-pulse"
+            >
+              Busy
+            </span>
+          )}
+        </button>
+      </div>
     </header>
   );
 }

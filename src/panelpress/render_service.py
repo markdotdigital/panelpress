@@ -930,6 +930,9 @@ class RenderService:
                     str(page_out),
                     comic_title=proj.title,
                     project_root=pdir,
+                    dialogue_font=proj.dialogue_font,
+                    sfx_font=proj.sfx_font,
+                    title_font=proj.title_font,
                 )
                 rel_composite = f"pages/{page_out.name}"
                 page.composite_path = rel_composite

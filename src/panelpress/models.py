@@ -615,6 +615,9 @@ class ProjectState(BaseModel):
     pages: list[Page] = Field(min_length=1)
     director_notes: str = ""
     telemetry_enabled: bool = True
+    dialogue_font: str = "comic_neue"
+    sfx_font: str = "luckiest_guy"
+    title_font: str = "bangers"
     chat_history: list[ChatTurn] = Field(default_factory=list)
     chat_threads: list[ChatThread] = Field(default_factory=list)
     active_thread_id: str | None = None
@@ -638,6 +641,33 @@ class ProjectState(BaseModel):
         if v is None:
             return ""
         return str(v).strip()[:4000]
+
+    @field_validator("dialogue_font", mode="before")
+    @classmethod
+    def _norm_dialogue_font(cls, v: Any) -> str:
+        from panelpress.compositor.fonts import DEFAULT_DIALOGUE_FONT, normalize_font_id
+
+        return normalize_font_id(
+            None if v is None else str(v), default=DEFAULT_DIALOGUE_FONT, strict=False
+        )
+
+    @field_validator("sfx_font", mode="before")
+    @classmethod
+    def _norm_sfx_font(cls, v: Any) -> str:
+        from panelpress.compositor.fonts import DEFAULT_SFX_FONT, normalize_font_id
+
+        return normalize_font_id(
+            None if v is None else str(v), default=DEFAULT_SFX_FONT, strict=False
+        )
+
+    @field_validator("title_font", mode="before")
+    @classmethod
+    def _norm_title_font(cls, v: Any) -> str:
+        from panelpress.compositor.fonts import DEFAULT_TITLE_FONT, normalize_font_id
+
+        return normalize_font_id(
+            None if v is None else str(v), default=DEFAULT_TITLE_FONT, strict=False
+        )
 
     @field_validator("chat_history")
     @classmethod
@@ -895,11 +925,35 @@ class ProjectCreateRequest(BaseModel):
     page_count: int = Field(default=1, ge=1, le=64)
     include_covers: bool = False
     telemetry_enabled: bool = True
+    dialogue_font: str = "comic_neue"
+    sfx_font: str = "luckiest_guy"
+    title_font: str = "bangers"
 
     @field_validator("initial_template")
     @classmethod
     def _check_initial_template(cls, v: str) -> str:
         return resolve_template_id(v)
+
+    @field_validator("dialogue_font")
+    @classmethod
+    def _check_create_dialogue_font(cls, v: str) -> str:
+        from panelpress.compositor.fonts import DEFAULT_DIALOGUE_FONT, normalize_font_id
+
+        return normalize_font_id(v, default=DEFAULT_DIALOGUE_FONT, strict=True)
+
+    @field_validator("sfx_font")
+    @classmethod
+    def _check_create_sfx_font(cls, v: str) -> str:
+        from panelpress.compositor.fonts import DEFAULT_SFX_FONT, normalize_font_id
+
+        return normalize_font_id(v, default=DEFAULT_SFX_FONT, strict=True)
+
+    @field_validator("title_font")
+    @classmethod
+    def _check_create_title_font(cls, v: str) -> str:
+        from panelpress.compositor.fonts import DEFAULT_TITLE_FONT, normalize_font_id
+
+        return normalize_font_id(v, default=DEFAULT_TITLE_FONT, strict=True)
 
 
 class ProjectPatchRequest(BaseModel):
@@ -913,7 +967,37 @@ class ProjectPatchRequest(BaseModel):
     cast: dict[str, CastMember] | None = None
     director_notes: str | None = None
     telemetry_enabled: bool | None = None
+    dialogue_font: str | None = None
+    sfx_font: str | None = None
+    title_font: str | None = None
     active_thread_id: str | None = None
+
+    @field_validator("dialogue_font")
+    @classmethod
+    def _check_patch_dialogue_font(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        from panelpress.compositor.fonts import DEFAULT_DIALOGUE_FONT, normalize_font_id
+
+        return normalize_font_id(v, default=DEFAULT_DIALOGUE_FONT, strict=True)
+
+    @field_validator("sfx_font")
+    @classmethod
+    def _check_patch_sfx_font(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        from panelpress.compositor.fonts import DEFAULT_SFX_FONT, normalize_font_id
+
+        return normalize_font_id(v, default=DEFAULT_SFX_FONT, strict=True)
+
+    @field_validator("title_font")
+    @classmethod
+    def _check_patch_title_font(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        from panelpress.compositor.fonts import DEFAULT_TITLE_FONT, normalize_font_id
+
+        return normalize_font_id(v, default=DEFAULT_TITLE_FONT, strict=True)
 
 
 class PageCreateRequest(BaseModel):

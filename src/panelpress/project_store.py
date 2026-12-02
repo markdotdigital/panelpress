@@ -281,6 +281,9 @@ class ProjectStore:
         page_count: int = 1,
         include_covers: bool = False,
         telemetry_enabled: bool = True,
+        dialogue_font: str = "comic_neue",
+        sfx_font: str = "luckiest_guy",
+        title_font: str = "bangers",
     ) -> ProjectState:
         resolved_image_engine = (
             default_image_engine_id.strip()
@@ -341,6 +344,9 @@ class ProjectStore:
                 default_image_engine_id=resolved_image_engine,
                 default_writer_engine_id=default_writer_engine_id,
                 telemetry_enabled=telemetry_enabled,
+                dialogue_font=dialogue_font,
+                sfx_font=sfx_font,
+                title_font=title_font,
                 pages=pages,
                 created_at=now,
                 updated_at=now,
@@ -372,6 +378,9 @@ class ProjectStore:
             "autonomy_level",
             "cast",
             "telemetry_enabled",
+            "dialogue_font",
+            "sfx_font",
+            "title_font",
         }
         patch_data = (
             patch.model_dump(exclude_unset=True)
@@ -395,6 +404,9 @@ class ProjectStore:
                 "cast",
                 "director_notes",
                 "telemetry_enabled",
+                "dialogue_font",
+                "sfx_font",
+                "title_font",
             ):
                 if field in patch_data:
                     data[field] = patch_data[field]

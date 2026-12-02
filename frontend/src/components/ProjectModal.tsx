@@ -2,12 +2,14 @@ import { useEffect, useRef, useState } from "react";
 import { Check, FolderOpen, Plus, X } from "lucide-react";
 import type {
   EngineEntry,
+  FontCatalogEntry,
   KomaTemplateId,
   KomaTemplateMeta,
   ProjectState,
   ProjectSummary,
 } from "../types/api";
 import type { CreateProjectInput, PatchProjectInput } from "../api/client";
+import { DEFAULT_BUNDLED_FONTS, cssFontFamilyFor } from "../utils/fonts";
 
 interface ProjectModalProps {
   open: boolean;
@@ -16,6 +18,7 @@ interface ProjectModalProps {
   activeProject: ProjectState | null;
   templates: Record<KomaTemplateId, KomaTemplateMeta>;
   engines: EngineEntry[];
+  fonts?: FontCatalogEntry[];
   onSelectProject: (slug: string) => void;
   onCreateProject: (input: CreateProjectInput) => Promise<void>;
   onPatchProject: (slug: string, patch: PatchProjectInput) => Promise<void>;
@@ -39,10 +42,12 @@ export function ProjectModal({
   activeProject,
   templates,
   engines,
+  fonts = DEFAULT_BUNDLED_FONTS,
   onSelectProject,
   onCreateProject,
   onPatchProject,
 }: ProjectModalProps) {
+  const fontOptions = fonts.length > 0 ? fonts : DEFAULT_BUNDLED_FONTS;
   const [tab, setTab] = useState<"switch" | "new" | "edit">(
     activeProject || projects.length > 0 ? "switch" : "new"
   );
@@ -54,6 +59,9 @@ export function ProjectModal({
   const [pageCount, setPageCount] = useState(1);
   const [includeCovers, setIncludeCovers] = useState(false);
   const [newTelemetryEnabled, setNewTelemetryEnabled] = useState(true);
+  const [newDialogueFont, setNewDialogueFont] = useState("comic_neue");
+  const [newSfxFont, setNewSfxFont] = useState("luckiest_guy");
+  const [newTitleFont, setNewTitleFont] = useState("bangers");
   const [newImageEngine, setNewImageEngine] = useState<string>(() =>
     pickDefaultImageEngineId(engines)
   );
@@ -67,6 +75,15 @@ export function ProjectModal({
   );
   const [editTelemetryEnabled, setEditTelemetryEnabled] = useState(
     activeProject?.telemetry_enabled !== false
+  );
+  const [editDialogueFont, setEditDialogueFont] = useState(
+    activeProject?.dialogue_font ?? "comic_neue"
+  );
+  const [editSfxFont, setEditSfxFont] = useState(
+    activeProject?.sfx_font ?? "luckiest_guy"
+  );
+  const [editTitleFont, setEditTitleFont] = useState(
+    activeProject?.title_font ?? "bangers"
   );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -98,6 +115,9 @@ export function ProjectModal({
       setEditIssueBadge(activeProject.issue_badge);
       setEditImageEngine(activeProject.default_image_engine_id ?? "blueprint-local");
       setEditTelemetryEnabled(activeProject.telemetry_enabled !== false);
+      setEditDialogueFont(activeProject.dialogue_font ?? "comic_neue");
+      setEditSfxFont(activeProject.sfx_font ?? "luckiest_guy");
+      setEditTitleFont(activeProject.title_font ?? "bangers");
     }
     setError(null);
     setTab("edit");
@@ -121,6 +141,9 @@ export function ProjectModal({
         include_covers: includeCovers,
         default_image_engine_id: newImageEngine || undefined,
         telemetry_enabled: newTelemetryEnabled,
+        dialogue_font: newDialogueFont,
+        sfx_font: newSfxFont,
+        title_font: newTitleFont,
       });
       setTitle("");
       setSlug("");
@@ -149,6 +172,9 @@ export function ProjectModal({
         issue_badge: editIssueBadge.trim() || "ISSUE #01",
         default_image_engine_id: editImageEngine || null,
         telemetry_enabled: editTelemetryEnabled,
+        dialogue_font: editDialogueFont,
+        sfx_font: editSfxFont,
+        title_font: editTitleFont,
       });
       onClose();
     } catch (err) {
@@ -440,6 +466,77 @@ export function ProjectModal({
                 <span className="text-xs text-[#E6E8EC]">Save project activity logs (telemetry)</span>
               </label>
 
+              <div className="p-2.5 rounded-xl bg-[#181B22]/70 border border-white/[0.08] space-y-2">
+                <div className="text-[11px] font-semibold text-[#E6E8EC]">Comic Typography</div>
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <label className="block text-[10px] text-[#8C93A3] mb-1">Dialogue</label>
+                    <select
+                      data-testid="new-project-dialogue-font"
+                      value={newDialogueFont}
+                      onChange={(e) => setNewDialogueFont(e.target.value)}
+                      className="w-full min-h-[36px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                    >
+                      {fontOptions.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-[#8C93A3] mb-1">SFX</label>
+                    <select
+                      data-testid="new-project-sfx-font"
+                      value={newSfxFont}
+                      onChange={(e) => setNewSfxFont(e.target.value)}
+                      className="w-full min-h-[36px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                    >
+                      {fontOptions.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-[#8C93A3] mb-1">Title / Header</label>
+                    <select
+                      data-testid="new-project-title-font"
+                      value={newTitleFont}
+                      onChange={(e) => setNewTitleFont(e.target.value)}
+                      className="w-full min-h-[36px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                    >
+                      {fontOptions.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded bg-[#0B0C0F] border border-white/[0.06] text-xs">
+                  <span
+                    className="text-[#E5484D] truncate"
+                    style={{ fontFamily: cssFontFamilyFor(newTitleFont, fontOptions, "sans-serif") }}
+                  >
+                    ISSUE TITLE
+                  </span>
+                  <span
+                    className="text-[#E6E8EC] truncate"
+                    style={{ fontFamily: cssFontFamilyFor(newDialogueFont, fontOptions, "sans-serif") }}
+                  >
+                    &ldquo;Let&apos;s move!&rdquo;
+                  </span>
+                  <span
+                    className="text-[#fd79a8] truncate"
+                    style={{ fontFamily: cssFontFamilyFor(newSfxFont, fontOptions, "sans-serif") }}
+                  >
+                    KRAAK!
+                  </span>
+                </div>
+              </div>
+
               <button
                 type="submit"
                 disabled={busy}
@@ -514,6 +611,78 @@ export function ProjectModal({
                 />
                 <span className="text-xs text-[#E6E8EC]">Save project activity logs (telemetry)</span>
               </label>
+
+              <div className="p-2.5 rounded-xl bg-[#181B22]/70 border border-white/[0.08] space-y-2">
+                <div className="text-[11px] font-semibold text-[#E6E8EC]">Comic Typography</div>
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <label className="block text-[10px] text-[#8C93A3] mb-1">Dialogue</label>
+                    <select
+                      data-testid="edit-project-dialogue-font"
+                      value={editDialogueFont}
+                      onChange={(e) => setEditDialogueFont(e.target.value)}
+                      className="w-full min-h-[36px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                    >
+                      {fontOptions.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-[#8C93A3] mb-1">SFX</label>
+                    <select
+                      data-testid="edit-project-sfx-font"
+                      value={editSfxFont}
+                      onChange={(e) => setEditSfxFont(e.target.value)}
+                      className="w-full min-h-[36px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                    >
+                      {fontOptions.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-[#8C93A3] mb-1">Title / Header</label>
+                    <select
+                      data-testid="edit-project-title-font"
+                      value={editTitleFont}
+                      onChange={(e) => setEditTitleFont(e.target.value)}
+                      className="w-full min-h-[36px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                    >
+                      {fontOptions.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded bg-[#0B0C0F] border border-white/[0.06] text-xs">
+                  <span
+                    className="text-[#E5484D] truncate"
+                    style={{ fontFamily: cssFontFamilyFor(editTitleFont, fontOptions, "sans-serif") }}
+                  >
+                    {editTitle || "ISSUE TITLE"}
+                  </span>
+                  <span
+                    className="text-[#E6E8EC] truncate"
+                    style={{ fontFamily: cssFontFamilyFor(editDialogueFont, fontOptions, "sans-serif") }}
+                  >
+                    &ldquo;Watch closely!&rdquo;
+                  </span>
+                  <span
+                    className="text-[#fd79a8] truncate"
+                    style={{ fontFamily: cssFontFamilyFor(editSfxFont, fontOptions, "sans-serif") }}
+                  >
+                    KRAAK!
+                  </span>
+                </div>
+              </div>
+
               <button
                 type="submit"
                 disabled={busy}

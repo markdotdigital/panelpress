@@ -6,6 +6,7 @@ import {
   Eraser,
   Lock,
   RotateCcw,
+  Sparkles,
   Trash2,
   ZoomIn,
   ZoomOut,
@@ -31,6 +32,7 @@ import {
   B5_HEIGHT,
   B5_WIDTH,
   align64,
+  autoAvoidRectsForFaces,
   clamp,
   clampNormPoint,
   clampNormRect,
@@ -55,6 +57,8 @@ interface B5CanvasProps {
   cacheBust: number;
   showViewBadges?: boolean;
   showRawArt?: boolean;
+  dialogueFontFamily?: string;
+  sfxFontFamily?: string;
   onSelectSlot: (slotId: string, opts?: { openSheet?: boolean }) => void;
   onSwipePage: (delta: -1 | 1) => void;
   onToggleSlotLock: (pageNumber: number, slotId: string) => Promise<void>;
@@ -96,6 +100,8 @@ export function B5Canvas({
   cacheBust,
   showViewBadges = true,
   showRawArt = false,
+  dialogueFontFamily,
+  sfxFontFamily,
   onSelectSlot,
   onSwipePage,
   onToggleSlotLock,
@@ -518,6 +524,52 @@ export function B5Canvas({
     return false;
   }, [eyeBands, letterBalloons, letterCaptions, letterSfx]);
 
+  const letterObstacles = useMemo(() => {
+    const out: NormRect[] = [...eyeBands];
+    const fb = activeRender?.qa_report?.face_bbox;
+    if (fb && !eyeBands.some((b) => rectsIntersect(b, fb))) {
+      out.push(fb);
+    }
+    return out;
+  }, [eyeBands, activeRender]);
+
+  const handleAutoAvoidFaces = () => {
+    if (letterObstacles.length === 0) return;
+    const combined: Array<{ id: string; rect: NormRect }> = [
+      ...letterBalloons.map((b, idx) => ({
+        id: `b:${b.id}`,
+        rect: b.coords ?? defaultBalloonRect(idx, b.position),
+      })),
+      ...letterCaptions.map((c, idx) => ({
+        id: `c:${c.id}`,
+        rect: c.coords ?? defaultCaptionRect(idx, c.position),
+      })),
+    ];
+    if (combined.length === 0) return;
+    const solved = autoAvoidRectsForFaces(combined, letterObstacles);
+    const byKey = new Map(solved.map((s) => [s.id, s]));
+    let anyMoved = false;
+    setLetterBalloons((prev) =>
+      prev.map((b) => {
+        const res = byKey.get(`b:${b.id}`);
+        if (!res) return b;
+        if (res.moved) anyMoved = true;
+        return { ...b, coords: res.rect, lock_coords: true };
+      })
+    );
+    setLetterCaptions((prev) =>
+      prev.map((c) => {
+        const res = byKey.get(`c:${c.id}`);
+        if (!res) return c;
+        if (res.moved) anyMoved = true;
+        return { ...c, coords: res.rect, lock_coords: true };
+      })
+    );
+    if (anyMoved || solved.some((s) => s.moved)) {
+      setLetterDirty(true);
+    }
+  };
+
   const registerLetterPointerDown = (e: React.PointerEvent<HTMLElement>): boolean => {
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (pointersRef.current.size >= 2) {
@@ -913,16 +965,37 @@ export function B5Canvas({
               </span>
             )}
           </div>
-          <button
-            type="button"
-            disabled={letterSaving}
-            data-testid="letter-done-btn"
-            onClick={() => void handleLetterDone()}
-            className="min-h-[40px] px-3 rounded-lg bg-[#E5484D] hover:bg-[#d63b40] text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-50"
-          >
-            <Check className="w-3.5 h-3.5" />
-            <span>{letterSaving ? "Saving..." : "Done"}</span>
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              disabled={
+                letterSaving ||
+                letterObstacles.length === 0 ||
+                (letterBalloons.length === 0 && letterCaptions.length === 0)
+              }
+              data-testid="letter-auto-avoid-btn"
+              onClick={handleAutoAvoidFaces}
+              title={
+                letterObstacles.length === 0
+                  ? "No detected face/eye band on this render"
+                  : "Move overlapping balloons & captions clear of faces"
+              }
+              className="min-h-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1E222B] border border-white/[0.12] text-[#E6E8EC] text-xs font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-[#00CEC9]" />
+              <span>Auto-Avoid Faces</span>
+            </button>
+            <button
+              type="button"
+              disabled={letterSaving}
+              data-testid="letter-done-btn"
+              onClick={() => void handleLetterDone()}
+              className="min-h-[40px] px-3 rounded-lg bg-[#E5484D] hover:bg-[#d63b40] text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-50"
+            >
+              <Check className="w-3.5 h-3.5" />
+              <span>{letterSaving ? "Saving..." : "Done"}</span>
+            </button>
+          </div>
         </div>
       )}
 
@@ -1687,6 +1760,7 @@ export function B5Canvas({
                         height: `${(rect[3] - rect[1]) * 100}%`,
                         zIndex: isActive ? 25 : 10,
                         touchAction: "none",
+                        ...(dialogueFontFamily ? { fontFamily: dialogueFontFamily } : {}),
                       }}
                       className={`absolute rounded-xl px-1.5 py-1 bg-white/90 text-[#10131A] text-[10px] font-bold leading-tight flex items-center justify-center text-center cursor-grab active:cursor-grabbing shadow-md ${
                         eyeHit
@@ -1766,6 +1840,7 @@ export function B5Canvas({
                       height: `${(rect[3] - rect[1]) * 100}%`,
                       zIndex: isActive ? 25 : 10,
                       touchAction: "none",
+                      ...(dialogueFontFamily ? { fontFamily: dialogueFontFamily } : {}),
                     }}
                     className={`absolute rounded px-1.5 py-0.5 bg-[#10131A]/90 text-white text-[10px] font-semibold flex items-center justify-center text-center cursor-grab ${
                       eyeHit ? "ring-2 ring-[#E5484D]" : "border border-white/40"
@@ -1813,6 +1888,7 @@ export function B5Canvas({
                       textShadow: `0 1px 2px ${s.outline_color}`,
                       zIndex: isActive ? 25 : 10,
                       touchAction: "none",
+                      ...(sfxFontFamily ? { fontFamily: sfxFontFamily } : {}),
                     }}
                     className={`absolute -translate-x-1/2 -translate-y-1/2 min-w-[40px] min-h-[40px] inline-flex items-center justify-center px-2 py-1 rounded text-xs font-black tracking-wider cursor-grab ${
                       eyeHit ? "ring-2 ring-[#E5484D] bg-black/60" : "bg-black/40"

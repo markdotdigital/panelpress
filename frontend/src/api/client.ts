@@ -19,6 +19,7 @@ import type {
   EngineModelsResponse,
   EngineProbeResult,
   EngineRole,
+  FontsResponse,
   GuardPolicy,
   HealthResponse,
   KomaTemplateId,
@@ -32,6 +33,7 @@ import type {
   SlotApprovalState,
   SlotQaRequest,
   SlotQaResponse,
+  TelemetryRecentResponse,
 } from "../types/api";
 
 export class ApiError extends Error {
@@ -264,6 +266,9 @@ export interface CreateProjectInput {
   page_count?: number;
   include_covers?: boolean;
   telemetry_enabled?: boolean;
+  dialogue_font?: string;
+  sfx_font?: string;
+  title_font?: string;
 }
 
 export async function createProject(payload: CreateProjectInput): Promise<ProjectState> {
@@ -291,6 +296,9 @@ export interface PatchProjectInput {
   default_writer_engine_id?: string | null;
   director_notes?: string;
   telemetry_enabled?: boolean;
+  dialogue_font?: string;
+  sfx_font?: string;
+  title_font?: string;
   active_thread_id?: string;
   cast?: Record<string, CastMember>;
 }
@@ -805,6 +813,66 @@ export async function removeCastSheet(
     {
       method: "DELETE",
     }
+  );
+  return data;
+}
+
+export async function fetchFonts(): Promise<FontsResponse> {
+  const { data } = await requestJson<FontsResponse>("/api/fonts");
+  return data;
+}
+
+export async function setSlotActiveRender(
+  slug: string,
+  slotId: string,
+  renderId: string,
+  pageNumber?: number
+): Promise<{
+  ok: boolean;
+  page_number: number;
+  slot: Slot;
+  recomposited: boolean;
+  project: ProjectState;
+}> {
+  const { data } = await requestJson<{
+    ok: boolean;
+    page_number: number;
+    slot: Slot;
+    recomposited: boolean;
+    project: ProjectState;
+  }>(
+    `/api/projects/${encodeURIComponent(slug)}/slots/${encodeURIComponent(slotId)}/active-render`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        render_id: renderId,
+        ...(pageNumber !== undefined ? { page_number: pageNumber } : {}),
+      }),
+    }
+  );
+  return data;
+}
+
+export async function fetchRecentTelemetry(opts?: {
+  slug?: string | null;
+  limit?: number;
+}): Promise<TelemetryRecentResponse> {
+  const params = new URLSearchParams();
+  if (opts?.slug) params.set("slug", opts.slug);
+  if (opts?.limit) params.set("limit", String(opts.limit));
+  const qs = params.toString();
+  const { data } = await requestJson<TelemetryRecentResponse>(
+    `/api/telemetry/recent${qs ? `?${qs}` : ""}`
+  );
+  return data;
+}
+
+export async function clearRecentTelemetry(
+  slug: string
+): Promise<{ ok: boolean; slug: string; removed: number }> {
+  const { data } = await requestJson<{ ok: boolean; slug: string; removed: number }>(
+    `/api/telemetry/recent?slug=${encodeURIComponent(slug)}`,
+    { method: "DELETE" }
   );
   return data;
 }

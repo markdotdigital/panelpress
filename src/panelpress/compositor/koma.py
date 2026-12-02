@@ -326,6 +326,9 @@ def render_front_cover_overlay(
     canvas: Image.Image,
     page_spec: dict[str, Any],
     comic_title: str,
+    *,
+    dialogue_font: str | None = None,
+    title_font: str | None = None,
 ) -> None:
     """
     Render Tankobon Front Cover masthead typography, issue badge, optional tagline, and credits
@@ -358,7 +361,7 @@ def render_front_cover_overlay(
         odraw.rectangle([24, 1718, PAGE_W - 24, 1792], fill=(10, 13, 21, 248))
 
         odraw.rectangle([48, 44, 420, 50], fill=(*accent_rgb, 255))
-        eyebrow_font = get_comic_font(15, bold=True)
+        eyebrow_font = get_comic_font(15, bold=True, font_id=dialogue_font)
         odraw.text(
             (48, 58),
             "PANELPRESS  //  TANKOBON EDITION",
@@ -367,7 +370,7 @@ def render_front_cover_overlay(
         )
 
         badge_text = sanitize_comic_text(meta["issue_badge"]).upper()
-        badge_font = get_comic_font(18, bold=True)
+        badge_font = get_comic_font(18, bold=True, font_id=dialogue_font)
         bw = int(measure_text_width(badge_font, badge_text)) + 36
         bx1 = PAGE_W - 48
         bx0 = bx1 - max(136, bw)
@@ -383,11 +386,11 @@ def render_front_cover_overlay(
 
         title_upper = sanitize_comic_text(meta["cover_title"]).upper()
         max_title_w = PAGE_W - 96
-        chosen_font = get_title_font(88)
+        chosen_font = get_title_font(88, font_id=title_font)
         chosen_size = 88
         title_lines = [title_upper]
         for candidate_size in (92, 80, 68, 58, 48):
-            cand_font = get_title_font(candidate_size)
+            cand_font = get_title_font(candidate_size, font_id=title_font)
             wrapped = _wrap_cover_text(title_upper, cand_font, max_title_w, uppercase=True)
             if len(wrapped) <= 2 and all(
                 measure_text_width(cand_font, ln) <= max_title_w for ln in wrapped
@@ -397,7 +400,7 @@ def render_front_cover_overlay(
                 title_lines = wrapped[:2]
                 break
         else:
-            chosen_font = get_title_font(46)
+            chosen_font = get_title_font(46, font_id=title_font)
             chosen_size = 46
             title_lines = _wrap_cover_text(title_upper, chosen_font, max_title_w, uppercase=True)[:2]
 
@@ -417,7 +420,7 @@ def render_front_cover_overlay(
             cur_y += line_step
 
         if meta["cover_subtitle"]:
-            sub_font = get_comic_font(22, bold=True)
+            sub_font = get_comic_font(22, bold=True, font_id=dialogue_font)
             sub_lines = _wrap_cover_text(
                 meta["cover_subtitle"], sub_font, max_title_w - 36, uppercase=True
             )[:2]
@@ -445,7 +448,7 @@ def render_front_cover_overlay(
 
         if meta["tagline"]:
             tag_max_w = (PAGE_W - 112) if meta["hide_inset"] else 772
-            tag_font = get_comic_font(21, bold=True)
+            tag_font = get_comic_font(21, bold=True, font_id=dialogue_font)
             tag_lines = _wrap_cover_text(meta["tagline"], tag_font, tag_max_w - 32, uppercase=False)[:3]
             if tag_lines:
                 card_h = 18 + len(tag_lines) * 26
@@ -468,7 +471,7 @@ def render_front_cover_overlay(
                     )
 
         odraw.line([(48, 1726), (PAGE_W - 48, 1726)], fill=(*accent_rgb, 235), width=3)
-        cred_font = get_comic_font(15, bold=True)
+        cred_font = get_comic_font(15, bold=True, font_id=dialogue_font)
         ed_mark = "FULL-COLOR B5"
         em_w = int(measure_text_width(cred_font, ed_mark))
         credits_text = _ellipsize_to_width(
@@ -495,6 +498,9 @@ def render_back_cover_overlay(
     canvas: Image.Image,
     page_spec: dict[str, Any],
     comic_title: str,
+    *,
+    dialogue_font: str | None = None,
+    title_font: str | None = None,
 ) -> None:
     """
     Render Tankobon Back Cover & Dossier layout: top classification header, synopsis card,
@@ -506,21 +512,21 @@ def render_back_cover_overlay(
 
     draw.rectangle([0, 0, PAGE_W, 70], fill=HEADER_BG_COLOR)
     draw.rectangle([0, 67, PAGE_W, 71], fill=meta["accent_color"])
-    hdr_meta_font = get_comic_font(15, bold=True)
+    hdr_meta_font = get_comic_font(15, bold=True, font_id=dialogue_font)
     badge_str = f"BACK COVER DOSSIER  •  {sanitize_comic_text(meta['issue_badge']).upper()}"
     bw = int(measure_text_width(hdr_meta_font, badge_str))
     max_hdr_title_w = max(240, PAGE_W - 72 - bw - 28)
     raw_hdr_title = sanitize_comic_text(meta["cover_title"]).upper()
-    hdr_title_font = get_title_font(30)
+    hdr_title_font = get_title_font(30, font_id=title_font)
     hdr_title_y = 16
     for cand_sz, cand_y in ((30, 16), (26, 19), (22, 22)):
-        cf = get_title_font(cand_sz)
+        cf = get_title_font(cand_sz, font_id=title_font)
         if measure_text_width(cf, raw_hdr_title) <= max_hdr_title_w:
             hdr_title_font = cf
             hdr_title_y = cand_y
             break
     else:
-        hdr_title_font = get_title_font(22)
+        hdr_title_font = get_title_font(22, font_id=title_font)
         hdr_title_y = 22
     title_str = _ellipsize_to_width(raw_hdr_title, hdr_title_font, max_hdr_title_w)
     draw.text((36, hdr_title_y), title_str, font=hdr_title_font, fill="#ffffff")
@@ -538,8 +544,8 @@ def render_back_cover_overlay(
     )
     draw.rectangle([syn_x0, syn_y0, syn_x0 + 8, syn_y1], fill=meta["accent_color"])
 
-    eyebrow_font = get_comic_font(15, bold=True)
-    body_font = get_comic_font(20, bold=False)
+    eyebrow_font = get_comic_font(15, bold=True, font_id=dialogue_font)
+    body_font = get_comic_font(20, bold=False, font_id=dialogue_font)
     sub_hdr = sanitize_comic_text(meta["cover_subtitle"] or "STORY SYNOPSIS").upper()
     draw.text((syn_x0 + 24, syn_y0 + 16), sub_hdr, font=eyebrow_font, fill=meta["accent_color"])
     draw.line([(syn_x0 + 24, syn_y0 + 40), (syn_x1 - 24, syn_y0 + 40)], fill="#262f45", width=2)
@@ -562,7 +568,7 @@ def render_back_cover_overlay(
     draw.rectangle([dos_x0, dos_y0 + 38, dos_x1, dos_y0 + 48], fill="#181f30")
     draw.line([(dos_x0, dos_y0 + 48), (dos_x1, dos_y0 + 48)], fill=meta["accent_color"], width=2)
 
-    subj_font = get_comic_font(16, bold=True)
+    subj_font = get_comic_font(16, bold=True, font_id=dialogue_font)
     subj_text = _ellipsize_to_width(
         meta["dossier_subject"].upper(), subj_font, (dos_x1 - dos_x0) - 44
     )
@@ -570,8 +576,8 @@ def render_back_cover_overlay(
 
     rows = meta["dossier_fields"]
     col_w = (dos_x1 - dos_x0 - 56) // 2
-    lbl_font = get_comic_font(13, bold=True)
-    val_font = get_comic_font(17, bold=True)
+    lbl_font = get_comic_font(13, bold=True, font_id=dialogue_font)
+    val_font = get_comic_font(17, bold=True, font_id=dialogue_font)
     for idx, (label, value) in enumerate(rows[:6]):
         col = idx % 2
         row = idx // 2
@@ -601,7 +607,7 @@ def render_back_cover_overlay(
         outline="#232a3d",
         width=2,
     )
-    col_font = get_comic_font(14, bold=True)
+    col_font = get_comic_font(14, bold=True, font_id=dialogue_font)
     col_lines = _wrap_cover_text(meta["colophon"], col_font, 880, uppercase=True)[:2]
     for idx, cline in enumerate(col_lines):
         draw.text((56, col_y0 + 22 + idx * 24), cline, font=col_font, fill="#b2bec3")
@@ -626,7 +632,7 @@ def render_back_cover_overlay(
             draw.rectangle([bar_x, bc_y0 + 8, bar_x + w, bc_y1 - 22], fill=INK_BORDER_COLOR)
         bar_x += w + gap
         i += 1
-    bc_font = get_comic_font(11, bold=True)
+    bc_font = get_comic_font(11, bold=True, font_id=dialogue_font)
     cw = int(measure_text_width(bc_font, code_str))
     draw.text(
         (bc_x0 + max(8, ((bc_x1 - bc_x0) - cw) // 2), bc_y1 - 19),
@@ -643,6 +649,9 @@ def render_koma_page(
     *,
     project_root: str | Path | None = None,
     metadata_out: dict[str, Any] | None = None,
+    dialogue_font: str | None = None,
+    sfx_font: str | None = None,
+    title_font: str | None = None,
 ) -> str:
     """
     Render a single 1280x1816 B5 portrait tankobon page (interior or Front/Back Cover).
@@ -689,7 +698,7 @@ def render_koma_page(
             draw.rectangle([0, 0, PAGE_W, 54], fill=HEADER_BG_COLOR)
             draw.rectangle([0, 52, PAGE_W, 55], fill="#E5484D")
 
-            meta_font = get_comic_font(14, bold=True)
+            meta_font = get_comic_font(14, bold=True, font_id=dialogue_font)
             p_num = int(spec_dict.get("page_number", 1))
             scene_label = sanitize_comic_text(
                 spec_dict.get("scene_header")
@@ -702,25 +711,27 @@ def render_koma_page(
 
             raw_comic_title = sanitize_comic_text(comic_title).upper()
             max_title_budget = max(240.0, min(620.0, folio_x - 280.0))
-            title_font = get_title_font(28)
+            resolved_title_font = get_title_font(28, font_id=title_font)
             title_y = 12
             for cand_sz, cand_y in ((28, 12), (24, 14), (20, 16)):
-                cf = get_title_font(cand_sz)
+                cf = get_title_font(cand_sz, font_id=title_font)
                 if measure_text_width(cf, raw_comic_title) <= max_title_budget:
-                    title_font = cf
+                    resolved_title_font = cf
                     title_y = cand_y
                     break
             else:
-                title_font = get_title_font(20)
+                resolved_title_font = get_title_font(20, font_id=title_font)
                 title_y = 16
-            fitted_title = _ellipsize_to_width(raw_comic_title, title_font, max_title_budget)
-            title_w = measure_text_width(title_font, fitted_title)
+            fitted_title = _ellipsize_to_width(
+                raw_comic_title, resolved_title_font, max_title_budget
+            )
+            title_w = measure_text_width(resolved_title_font, fitted_title)
 
             scene_x = max(220.0, 32.0 + title_w + 18.0)
             max_scene_w = max(80.0, folio_x - scene_x - 20.0)
             fitted_scene = _ellipsize_to_width(f"•  {scene_label}", meta_font, max_scene_w)
 
-            draw.text((32, title_y), fitted_title, font=title_font, fill="#E5484D")
+            draw.text((32, title_y), fitted_title, font=resolved_title_font, fill="#E5484D")
             if fitted_scene:
                 draw.text((scene_x, 19), fitted_scene, font=meta_font, fill="#dfe6e9")
             draw.text((folio_x, 19), folio_text, font=meta_font, fill="#00cec9")
@@ -776,6 +787,8 @@ def render_koma_page(
                 slot_rgb_override=fitted_by_idx.get(idx),
                 occluding_canvas_boxes=occluders,
                 page_placed_canvas_boxes=page_placed_canvas_boxes,
+                dialogue_font=dialogue_font,
+                sfx_font=sfx_font,
             )
             p_norm = normalize_panel_data(p_data)
             panel_lettering_out.append(
@@ -788,9 +801,21 @@ def render_koma_page(
 
         # Pass 3: Cover Overlays
         if cover_role == "front":
-            render_front_cover_overlay(canvas, spec_dict, comic_title)
+            render_front_cover_overlay(
+                canvas,
+                spec_dict,
+                comic_title,
+                dialogue_font=dialogue_font,
+                title_font=title_font,
+            )
         elif cover_role == "back":
-            render_back_cover_overlay(canvas, spec_dict, comic_title)
+            render_back_cover_overlay(
+                canvas,
+                spec_dict,
+                comic_title,
+                dialogue_font=dialogue_font,
+                title_font=title_font,
+            )
 
         draw = ImageDraw.Draw(canvas)
         draw.rectangle([6, 6, PAGE_W - 6, PAGE_H - 6], outline=INK_BORDER_COLOR, width=3)
