@@ -21,6 +21,17 @@ interface ProjectModalProps {
   onPatchProject: (slug: string, patch: PatchProjectInput) => Promise<void>;
 }
 
+export function pickDefaultImageEngineId(engines: EngineEntry[]): string {
+  const imageEngines = engines.filter(
+    (e) => e.enabled && (e.role === "image" || e.role === "both")
+  );
+  const drawThings = imageEngines.find((e) => e.adapter === "draw_things_grpc");
+  if (drawThings) return drawThings.id;
+  const nonBlueprint = imageEngines.find((e) => e.adapter !== "blueprint");
+  if (nonBlueprint) return nonBlueprint.id;
+  return imageEngines[0]?.id ?? "blueprint-local";
+}
+
 export function ProjectModal({
   open,
   onClose,
@@ -42,6 +53,10 @@ export function ProjectModal({
   const [initialTemplate, setInitialTemplate] = useState<KomaTemplateId>("escalation_hero_insets");
   const [pageCount, setPageCount] = useState(1);
   const [includeCovers, setIncludeCovers] = useState(false);
+  const [newImageEngine, setNewImageEngine] = useState<string>(() =>
+    pickDefaultImageEngineId(engines)
+  );
+  const [newImageEngineTouched, setNewImageEngineTouched] = useState(false);
 
   const [editTitle, setEditTitle] = useState(activeProject?.title ?? "");
   const [editSubtitle, setEditSubtitle] = useState(activeProject?.subtitle ?? "");
@@ -56,9 +71,17 @@ export function ProjectModal({
     if (open && !prevOpenRef.current) {
       setError(null);
       setTab(activeProject || projects.length > 0 ? "switch" : "new");
+      setNewImageEngineTouched(false);
+      setNewImageEngine(pickDefaultImageEngineId(engines));
     }
     prevOpenRef.current = open;
-  }, [open, activeProject, projects.length]);
+  }, [open, activeProject, projects.length, engines]);
+
+  useEffect(() => {
+    if (!newImageEngineTouched) {
+      setNewImageEngine(pickDefaultImageEngineId(engines));
+    }
+  }, [engines, newImageEngineTouched]);
 
   if (!open) return null;
 
@@ -91,6 +114,7 @@ export function ProjectModal({
         initial_template: initialTemplate,
         page_count: pageCount,
         include_covers: includeCovers,
+        default_image_engine_id: newImageEngine || undefined,
       });
       setTitle("");
       setSlug("");
@@ -323,6 +347,31 @@ export function ProjectModal({
                     className="w-full min-h-[40px] px-3 rounded-lg bg-[#181B22] border border-white/[0.08] text-sm text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
                   />
                 </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                  Default Image Engine
+                </label>
+                <select
+                  data-testid="new-project-image-engine"
+                  value={newImageEngine}
+                  onChange={(e) => {
+                    setNewImageEngineTouched(true);
+                    setNewImageEngine(e.target.value);
+                  }}
+                  className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                >
+                  {imageEngines.length === 0 ? (
+                    <option value="blueprint-local">blueprint-local (blueprint)</option>
+                  ) : (
+                    imageEngines.map((eng) => (
+                      <option key={eng.id} value={eng.id}>
+                        {eng.name} ({eng.adapter})
+                      </option>
+                    ))
+                  )}
+                </select>
               </div>
 
               <label className="min-h-[40px] flex items-center gap-2.5 px-3 rounded-lg bg-[#181B22] border border-white/[0.08] cursor-pointer">

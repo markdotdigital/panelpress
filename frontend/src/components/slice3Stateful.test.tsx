@@ -2291,4 +2291,171 @@ describe("Slice 3 stateful regression tests", () => {
     });
     expect(harness.container.textContent).not.toContain("3/8 sampling_step_3");
   });
+
+  it("Track E: SlotSheet toggles cast/reference images, pins cast sheet, and opens embedded Director Chat with Vision badge", async () => {
+    harness = await setupDom();
+    const saveCalls: Array<Partial<Slot>> = [];
+    const pinCalls: Array<[string, string]> = [];
+    const sentPrompts: string[] = [];
+
+    const slot1 = makeSlot({
+      slot_id: "s1",
+      panel_id: "p1_s1",
+      character_profile_ids: [],
+      reference_images: [],
+      renders: [
+        {
+          render_id: "r1",
+          image_path: "panels/p1_s1_r1.png",
+          crop_512_path: "crops/p1_s1_r1_512.png",
+          width: 1024,
+          height: 832,
+          seed: 42,
+          engine_id: "blueprint-local",
+          model: "blueprint-v1",
+          sampler: "DPM++ 2M",
+          steps: 24,
+          cfg_scale: 5.5,
+          is_inpaint: false,
+          qa_report: makeQaReport(),
+          created_at: "2026-12-02T00:00:00Z",
+        },
+      ],
+      active_render_id: "r1",
+    });
+    const slot2 = makeSlot({
+      slot_id: "s2",
+      panel_id: "p1_s2",
+      renders: [
+        {
+          render_id: "r2",
+          image_path: "panels/p1_s2_r2.png",
+          crop_512_path: "crops/p1_s2_r2_512.png",
+          width: 768,
+          height: 768,
+          seed: 99,
+          engine_id: "blueprint-local",
+          model: "blueprint-v1",
+          sampler: "DPM++ 2M",
+          steps: 24,
+          cfg_scale: 5.5,
+          is_inpaint: false,
+          qa_report: makeQaReport(),
+          created_at: "2026-12-02T00:00:00Z",
+        },
+      ],
+      active_render_id: "r2",
+    });
+
+    const baseProj = makeProject();
+    const project: ProjectState = {
+      ...baseProj,
+      cast: {
+        papa_bear: {
+          id: "papa_bear",
+          name: "Papa Bear",
+          canonical_hair_lock: "large brown grizzly bear",
+          negative_hair_bans: [],
+          default_wardrobe: "blue plaid vest",
+          accessories: "",
+          lora_name: null,
+          lora_strength: 0,
+          sheet_paths: [],
+          variant_sheets: {},
+        },
+      },
+      pages: [
+        {
+          page_number: 1,
+          template_id: "turning_point_4panel",
+          scene_header: "Cottage",
+          cover_meta: null,
+          composite_path: null,
+          slots: { s1: slot1, s2: slot2 },
+          snapshots: [],
+        },
+      ],
+    };
+
+    await act(async () => {
+      harness!.root.render(
+        <SlotSheet
+          slug={project.slug}
+          pageNumber={1}
+          slot={slot1}
+          slotRole="Establishing"
+          engines={makeEngines()}
+          defaultImageEngineId="blueprint-local"
+          progress={undefined}
+          cacheBust={1}
+          isDesktop={true}
+          project={project}
+          directorChatProps={{
+            project,
+            engines: makeEngines(),
+            lastPlanPreview: null,
+            onChangeAutonomy: async () => {},
+            onChangeWriterEngine: async () => {},
+            onSendChat: async (txt) => {
+              sentPrompts.push(txt);
+            },
+          }}
+          onPinCastSheet={async (pid, img) => {
+            pinCalls.push([pid, img]);
+          }}
+          onClose={() => {}}
+          onSaveSlot={async (_p, _s, patch) => {
+            saveCalls.push(patch);
+          }}
+          onToggleLock={async () => {}}
+          onRenderSlot={async () => {}}
+          onRecenterCrop={async () => {}}
+          onRunSlotQa={async () => {}}
+        />
+      );
+    });
+
+    // 1. Toggle cast pill + add panel ref + Save
+    const castPill = harness.container.querySelector('[data-testid="slot-cast-pill-papa_bear"]')!;
+    const refSelect = harness.container.querySelector('[data-testid="slot-add-ref-panel-select"]')!;
+    await act(async () => {
+      castPill.dispatchEvent(new MiniEvent("click", { bubbles: true }));
+      setSelectValue(refSelect, "panels/p1_s2_r2.png");
+    });
+
+    const saveBtn = harness.container.querySelector('[data-testid="slot-save-btn"]')!;
+    await act(async () => {
+      saveBtn.dispatchEvent(new MiniEvent("click", { bubbles: true }));
+    });
+    expect(saveCalls.length).toBe(1);
+    expect(saveCalls[0].character_profile_ids).toEqual(["papa_bear"]);
+    expect(saveCalls[0].reference_images).toEqual(["panels/p1_s2_r2.png"]);
+
+    // 2. Pin active panel onto Papa Bear cast sheet
+    const pinBtn = harness.container.querySelector('[data-testid="pin-panel-to-papa_bear"]')!;
+    await act(async () => {
+      pinBtn.dispatchEvent(new MiniEvent("click", { bubbles: true }));
+    });
+    expect(pinCalls).toEqual([["papa_bear", "panels/p1_s1_r1.png"]]);
+
+    // 3. Switch to Director tab via Fix w/ Director and submit scoped prompt
+    const fixDirBtn = harness.container.querySelector('[data-testid="slot-open-director-btn"]')!;
+    await act(async () => {
+      fixDirBtn.dispatchEvent(new MiniEvent("click", { bubbles: true }));
+    });
+
+    expect(harness.container.querySelector('[data-testid="slot-director-preview-strip"]')).toBeTruthy();
+    expect(harness.container.querySelector('[data-testid="director-vision-badge"]')).toBeTruthy();
+
+    const chatInput = harness.container.querySelector('[data-testid="director-chat-input"]')!;
+    expect(chatInput.getAttribute("placeholder")).toContain("P1 · s1");
+    await act(async () => {
+      setInputValue(chatInput, "Fix the bears' uniforms and replace the lamb");
+    });
+    const chatForm = chatInput.parentNode!.parentNode!;
+    await act(async () => {
+      chatForm.dispatchEvent(new MiniEvent("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(sentPrompts).toEqual(["Fix the bears' uniforms and replace the lamb"]);
+  });
 });

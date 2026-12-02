@@ -6,8 +6,10 @@ import {
   ChevronUp,
   Crosshair,
   Dices,
+  Eye,
   Lock,
   LockOpen,
+  MessageSquare,
   Play,
   Plus,
   RefreshCw,
@@ -15,6 +17,7 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  Users,
   X,
   XCircle,
 } from "lucide-react";
@@ -24,6 +27,7 @@ import type {
   EngineEntry,
   NormPoint,
   PanelType,
+  ProjectState,
   RenderProgressState,
   SfxItem,
   ShotScale,
@@ -33,6 +37,7 @@ import { isQaPassed, isVlmAudited } from "../types/api";
 import { projectFileUrl } from "../api/client";
 import { clamp } from "../utils/geometry";
 import { qaBadgeClasses } from "../utils/slice3";
+import { DirectorChatPane, type DirectorChatPaneProps } from "./DirectorChatPane";
 
 interface SlotSheetProps {
   slug: string;
@@ -45,6 +50,14 @@ interface SlotSheetProps {
   cacheBust: number;
   isDesktop: boolean;
   qaBusy?: boolean;
+  project?: ProjectState | null;
+  directorChatProps?: Omit<
+    DirectorChatPaneProps,
+    "activePageNumber" | "activeSlotId" | "embeddedInSlot" | "activeSlotHasRender"
+  >;
+  onPinCastSheet?: (profileId: string, imagePath: string) => Promise<void>;
+  onRemoveCastSheet?: (profileId: string, imagePath: string) => Promise<void>;
+  onGenerateCastSheet?: (profileId: string) => Promise<void>;
   onClose: () => void;
   onSaveSlot: (pageNumber: number, slotId: string, patch: Partial<Slot>) => Promise<void>;
   onToggleLock: (pageNumber: number, slotId: string) => Promise<void>;
@@ -88,6 +101,11 @@ export function SlotSheet({
   cacheBust,
   isDesktop,
   qaBusy = false,
+  project = null,
+  directorChatProps,
+  onPinCastSheet,
+  onRemoveCastSheet,
+  onGenerateCastSheet,
   onClose,
   onSaveSlot,
   onToggleLock,
@@ -95,6 +113,8 @@ export function SlotSheet({
   onRecenterCrop,
   onRunSlotQa,
 }: SlotSheetProps) {
+  const [activeTab, setActiveTab] = useState<"inspect" | "director">("inspect");
+  const [refBusyKey, setRefBusyKey] = useState<string | null>(null);
   const [snapExpanded, setSnapExpanded] = useState(false);
   const [previewMode, setPreviewMode] = useState<"full" | "crop">("full");
   const [recenterArmed, setRecenterArmed] = useState(false);
@@ -176,6 +196,8 @@ export function SlotSheet({
         shot_scale: draft.shot_scale,
         chunks: draft.chunks,
         negative_prompt: draft.negative_prompt,
+        character_profile_ids: draft.character_profile_ids,
+        reference_images: draft.reference_images,
         lora_name: draft.panel_type === "environment" ? null : draft.lora_name,
         lora_strength: draft.panel_type === "environment" ? 0.0 : draft.lora_strength,
         balloons: draft.balloons,
@@ -390,7 +412,105 @@ export function SlotSheet({
         </div>
       </div>
 
-      {/* Scrollable Inspector Body */}
+      {/* Inspect / Director Tab Strip */}
+      {directorChatProps && (
+        <div className="px-3 py-1.5 border-b border-white/[0.08] flex items-center gap-1.5 shrink-0 bg-[#101218]">
+          <button
+            type="button"
+            data-testid="slot-tab-inspect"
+            onClick={() => setActiveTab("inspect")}
+            className={`flex-1 min-h-[36px] px-2.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+              activeTab === "inspect"
+                ? "bg-[#181B22] text-[#E6E8EC] border border-[#E5484D]/70"
+                : "text-[#8C93A3] hover:text-[#E6E8EC] border border-transparent"
+            }`}
+          >
+            <span>Inspect</span>
+          </button>
+          <button
+            type="button"
+            data-testid="slot-tab-director"
+            onClick={() => {
+              setActiveTab("director");
+              if (!isDesktop) setSnapExpanded(true);
+            }}
+            className={`flex-1 min-h-[36px] px-2.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+              activeTab === "director"
+                ? "bg-[#181B22] text-[#E6E8EC] border border-[#E5484D]/70"
+                : "text-[#8C93A3] hover:text-[#E6E8EC] border border-transparent"
+            }`}
+          >
+            <MessageSquare className="w-3.5 h-3.5 text-[#E5484D]" />
+            <span>Director</span>
+            {directorChatProps.showrunnerStream?.active && (
+              <span className="w-2 h-2 rounded-full bg-[#E5484D] animate-pulse" />
+            )}
+          </button>
+        </div>
+      )}
+
+      {directorChatProps && activeTab === "director" ? (
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+          <div
+            data-testid="slot-director-preview-strip"
+            className="px-3 py-2 border-b border-white/[0.08] bg-[#0B0C0F] flex items-center gap-2.5 shrink-0"
+          >
+            {livePreviewSrc || fullImageUrl ? (
+              <img
+                src={livePreviewSrc || fullImageUrl}
+                alt={`Preview ${slot.panel_id}`}
+                className="w-12 h-14 rounded-lg object-cover border border-white/[0.1] shrink-0"
+              />
+            ) : (
+              <div className="w-12 h-14 rounded-lg bg-[#181B22] border border-white/[0.08] flex items-center justify-center text-[10px] font-mono text-[#8C93A3] shrink-0">
+                EMPTY
+              </div>
+            )}
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="text-[11px] font-mono font-semibold text-[#E6E8EC]">
+                  P{pageNumber} · {slot.slot_id.toUpperCase()}
+                </span>
+                {activeRender && (
+                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px] font-mono inline-flex items-center gap-1">
+                    <Eye className="w-2.5 h-2.5" />
+                    Vision
+                  </span>
+                )}
+                {qaReport && (
+                  <span
+                    className={`px-1.5 py-0.5 rounded border text-[10px] font-mono ${qaBadgeClasses(
+                      qaPassed
+                    )}`}
+                  >
+                    QA {qaReport.score}
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-[#8C93A3] truncate">
+                {slot.chunks[0] || "Empty prompt"}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveTab("inspect")}
+              className="min-h-[34px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px] text-[#E6E8EC] hover:border-white/20 shrink-0 cursor-pointer"
+            >
+              Inspect
+            </button>
+          </div>
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            <DirectorChatPane
+              {...directorChatProps}
+              activePageNumber={pageNumber}
+              activeSlotId={slot.slot_id}
+              embeddedInSlot={true}
+              activeSlotHasRender={Boolean(activeRender)}
+            />
+          </div>
+        </div>
+      ) : (
+      /* Scrollable Inspector Body */
       <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3 pb-[max(16px,env(safe-area-inset-bottom))]">
         {/* Preview & 512x512 Audit Crop Toggle */}
         <div className="rounded-xl bg-[#0B0C0F] border border-white/[0.08] overflow-hidden">
@@ -425,21 +545,37 @@ export function SlotSheet({
               </button>
             </div>
 
-            {activeRender && previewMode === "full" && (
-              <button
-                type="button"
-                data-testid="recenter-crop-btn"
-                onClick={() => setRecenterArmed((v) => !v)}
-                className={`min-h-[40px] min-w-[40px] px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1 cursor-pointer ${
-                  recenterArmed
-                    ? "bg-[#E5484D] border-[#E5484D] text-white"
-                    : "bg-[#181B22] border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC]"
-                }`}
-              >
-                <Crosshair className="w-3.5 h-3.5" />
-                <span>{recenterArmed ? "Tap Image" : "Recenter"}</span>
-              </button>
-            )}
+            <div className="flex items-center gap-1 shrink-0">
+              {directorChatProps && (
+                <button
+                  type="button"
+                  data-testid="slot-open-director-btn"
+                  onClick={() => {
+                    setActiveTab("director");
+                    if (!isDesktop) setSnapExpanded(true);
+                  }}
+                  className="min-h-[40px] px-2.5 rounded-lg bg-[#E5484D]/15 hover:bg-[#E5484D]/25 border border-[#E5484D]/50 text-[11px] font-semibold text-[#E6E8EC] flex items-center gap-1 cursor-pointer"
+                >
+                  <MessageSquare className="w-3.5 h-3.5 text-[#E5484D]" />
+                  <span>Fix w/ Director</span>
+                </button>
+              )}
+              {activeRender && previewMode === "full" && (
+                <button
+                  type="button"
+                  data-testid="recenter-crop-btn"
+                  onClick={() => setRecenterArmed((v) => !v)}
+                  className={`min-h-[40px] min-w-[40px] px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1 cursor-pointer ${
+                    recenterArmed
+                      ? "bg-[#E5484D] border-[#E5484D] text-white"
+                      : "bg-[#181B22] border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC]"
+                  }`}
+                >
+                  <Crosshair className="w-3.5 h-3.5" />
+                  <span>{recenterArmed ? "Tap Image" : "Recenter"}</span>
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Preview Stage */}
@@ -812,6 +948,215 @@ export function SlotSheet({
             </select>
           </div>
         </div>
+
+        {/* Cast & Visual References Card */}
+        {project && (
+          <div
+            data-testid="slot-references-card"
+            className="p-2.5 rounded-xl bg-[#0B0C0F] border border-white/[0.08] space-y-2.5 min-w-0"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-[#E6E8EC]">
+                <Users className="w-3.5 h-3.5 text-[#E5484D] shrink-0" />
+                <span>Cast & Visual References</span>
+              </div>
+              <span className="text-[10px] font-mono text-[#8C93A3]">
+                {draft.character_profile_ids.length} cast · {draft.reference_images.length} ref
+              </span>
+            </div>
+
+            {Object.values(project.cast).length > 0 ? (
+              <div className="space-y-2">
+                <div className="flex flex-wrap gap-1.5">
+                  {Object.values(project.cast).map((member) => {
+                    const bound = draft.character_profile_ids.includes(member.id);
+                    const refCount = (member.sheet_paths ?? []).length;
+                    return (
+                      <button
+                        key={member.id}
+                        type="button"
+                        data-testid={`slot-cast-pill-${member.id}`}
+                        onClick={() =>
+                          updateDraft((prev) => {
+                            const exists = prev.character_profile_ids.includes(member.id);
+                            return {
+                              ...prev,
+                              character_profile_ids: exists
+                                ? prev.character_profile_ids.filter((id) => id !== member.id)
+                                : [...prev.character_profile_ids, member.id],
+                            };
+                          })
+                        }
+                        className={`min-h-[34px] px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 cursor-pointer transition-colors ${
+                          bound
+                            ? "bg-[#E5484D]/20 border-[#E5484D] text-[#E6E8EC]"
+                            : "bg-[#181B22] border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC]"
+                        }`}
+                      >
+                        <span>{member.name}</span>
+                        {refCount > 0 && (
+                          <span className="px-1 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[9px] font-mono">
+                            {refCount} ref
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Cast sheet management rows */}
+                {(onPinCastSheet || onGenerateCastSheet) && (
+                  <div className="space-y-1.5">
+                    {Object.values(project.cast).map((member) => {
+                      const sheets = member.sheet_paths ?? [];
+                      const isGenBusy = refBusyKey === `gen:${member.id}`;
+                      const isPinBusy = refBusyKey === `pin:${member.id}`;
+                      return (
+                        <div
+                          key={`cast-ref-${member.id}`}
+                          className="p-2 rounded-lg bg-[#12141A] border border-white/[0.06] flex items-center justify-between gap-2 flex-wrap"
+                        >
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="text-[11px] font-medium text-[#E6E8EC] truncate">
+                              {member.name}
+                            </span>
+                            {sheets.slice(0, 2).map((sp) => (
+                              <div key={sp} className="relative inline-flex items-center">
+                                <img
+                                  src={projectFileUrl(slug, sp, cacheBust)}
+                                  alt={`${member.name} ref`}
+                                  className="w-7 h-7 rounded object-cover border border-white/15"
+                                />
+                                {onRemoveCastSheet && (
+                                  <button
+                                    type="button"
+                                    aria-label={`Remove ${member.name} sheet`}
+                                    onClick={() => void onRemoveCastSheet(member.id, sp)}
+                                    className="ml-0.5 px-1 rounded bg-[#181B22] text-[10px] text-[#8C93A3] hover:text-[#E5484D] cursor-pointer"
+                                  >
+                                    ×
+                                  </button>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {activeRender && onPinCastSheet && (
+                              <button
+                                type="button"
+                                data-testid={`pin-panel-to-${member.id}`}
+                                disabled={Boolean(refBusyKey)}
+                                onClick={async () => {
+                                  setRefBusyKey(`pin:${member.id}`);
+                                  try {
+                                    await onPinCastSheet(member.id, activeRender.image_path);
+                                  } finally {
+                                    setRefBusyKey(null);
+                                  }
+                                }}
+                                className="min-h-[30px] px-2 rounded bg-[#181B22] border border-white/[0.08] text-[10px] text-[#E6E8EC] hover:border-[#E5484D]/60 disabled:opacity-45 cursor-pointer"
+                              >
+                                {isPinBusy ? "..." : "Pin Panel"}
+                              </button>
+                            )}
+                            {onGenerateCastSheet && (
+                              <button
+                                type="button"
+                                data-testid={`gen-cast-sheet-${member.id}`}
+                                disabled={Boolean(refBusyKey)}
+                                onClick={async () => {
+                                  setRefBusyKey(`gen:${member.id}`);
+                                  try {
+                                    await onGenerateCastSheet(member.id);
+                                  } finally {
+                                    setRefBusyKey(null);
+                                  }
+                                }}
+                                className="min-h-[30px] px-2 rounded bg-[#181B22] border border-white/[0.08] text-[10px] text-[#8C93A3] hover:text-[#E6E8EC] disabled:opacity-45 cursor-pointer"
+                              >
+                                {isGenBusy ? "..." : "Gen Sheet"}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <p className="text-[11px] text-[#8C93A3]">
+                No cast bible profiles yet — Director Chat can create them.
+              </p>
+            )}
+
+            {/* Slot Explicit Reference Images */}
+            <div className="pt-1.5 border-t border-white/[0.06] space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-[#8C93A3]">Slot Reference Panels</span>
+                <select
+                  data-testid="slot-add-ref-panel-select"
+                  value=""
+                  onChange={(e) => {
+                    const chosen = e.target.value;
+                    if (!chosen) return;
+                    updateDraft((prev) => ({
+                      ...prev,
+                      reference_images: prev.reference_images.includes(chosen)
+                        ? prev.reference_images
+                        : [...prev.reference_images, chosen],
+                    }));
+                  }}
+                  className="max-w-[190px] min-h-[34px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                >
+                  <option value="">+ Pin rendered panel…</option>
+                  {project.pages.flatMap((pg) =>
+                    Object.values(pg.slots).flatMap((sl) => {
+                      const ren =
+                        sl.renders.find((r) => r.render_id === sl.active_render_id) ??
+                        sl.renders[sl.renders.length - 1];
+                      if (!ren || ren.image_path === activeRender?.image_path) return [];
+                      return [
+                        <option key={ren.image_path} value={ren.image_path}>
+                          P{pg.page_number} · {sl.slot_id.toUpperCase()} ({sl.panel_id})
+                        </option>,
+                      ];
+                    })
+                  )}
+                </select>
+              </div>
+              {draft.reference_images.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {draft.reference_images.map((refPath) => (
+                    <div
+                      key={refPath}
+                      className="flex items-center gap-1 p-1 rounded-lg bg-[#12141A] border border-white/[0.08]"
+                    >
+                      <img
+                        src={projectFileUrl(slug, refPath, cacheBust)}
+                        alt={refPath}
+                        className="w-8 h-8 rounded object-cover"
+                      />
+                      <button
+                        type="button"
+                        aria-label={`Remove reference ${refPath}`}
+                        onClick={() =>
+                          updateDraft((prev) => ({
+                            ...prev,
+                            reference_images: prev.reference_images.filter((p) => p !== refPath),
+                          }))
+                        }
+                        className="px-1.5 text-xs text-[#8C93A3] hover:text-[#E5484D] cursor-pointer"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* 4-Chunk CLIP Prompt Editor */}
         <div className="space-y-2">
@@ -1349,6 +1694,7 @@ export function SlotSheet({
           )}
         </div>
       </div>
+      )}
     </div>
   );
 

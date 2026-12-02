@@ -3,9 +3,11 @@ import { describe, expect, it } from "vitest";
 import { B5Canvas } from "./B5Canvas";
 import { CanvasToolbar } from "./CanvasToolbar";
 import { DirectorChatPane } from "./DirectorChatPane";
+import { pickDefaultImageEngineId, ProjectModal } from "./ProjectModal";
 import { SlotSheet } from "./SlotSheet";
 import type {
   ActionPlan,
+  EngineEntry,
   KomaTemplateMeta,
   Page,
   ProjectState,
@@ -778,5 +780,156 @@ describe("Slice 3 components SSR rendering", () => {
     );
     expect(toolbarHtml).toContain('data-testid="toolbar-toggle-badges-btn"');
     expect(toolbarHtml).toContain("Badges");
+  });
+
+  it("Track A: ProjectModal picks enabled non-blueprint engine by default on New Project tab", () => {
+    const makeProbe = (engineId: string, adapter: EngineEntry["adapter"]): EngineEntry["last_probe"] => ({
+      engine_id: engineId,
+      adapter,
+      status: "online",
+      online: true,
+      url: null,
+      protocol: null,
+      active_model: null,
+      models: [],
+      vlm_models: [],
+      loaded_models: [],
+      inventory: {},
+      samplers: [],
+      headroom: null,
+      npu_used: null,
+      npu_cap: null,
+      npu_headroom: null,
+      shared_secret_missing: false,
+      wedged: false,
+      error: null,
+      details: {},
+      probed_at: "2026-12-02T00:00:00Z",
+    });
+
+    const bpOnly: EngineEntry[] = [
+      {
+        id: "blueprint-local",
+        name: "Blueprint",
+        role: "image",
+        adapter: "blueprint",
+        enabled: true,
+        endpoint: null,
+        secret_env: null,
+        api_key_env: null,
+        default_model: null,
+        npu_cap_pct: 88,
+        device_limits: null,
+        guard_policy: null,
+        extra: {},
+        last_probe: makeProbe("blueprint-local", "blueprint"),
+        approval: null,
+      },
+    ];
+    expect(pickDefaultImageEngineId(bpOnly)).toBe("blueprint-local");
+
+    const withDt: EngineEntry[] = [
+      ...bpOnly,
+      {
+        id: "mac-drawthings",
+        name: "Mac Draw Things",
+        role: "image",
+        adapter: "draw_things_grpc",
+        enabled: true,
+        endpoint: "workstation.local:7859",
+        secret_env: null,
+        api_key_env: null,
+        default_model: "qwen.ckpt",
+        npu_cap_pct: 88,
+        device_limits: null,
+        guard_policy: null,
+        extra: {},
+        last_probe: makeProbe("mac-drawthings", "draw_things_grpc"),
+        approval: null,
+      },
+    ];
+    expect(pickDefaultImageEngineId(withDt)).toBe("mac-drawthings");
+
+    const modalHtml = renderToStaticMarkup(
+      <ProjectModal
+        open={true}
+        onClose={() => {}}
+        projects={[]}
+        activeProject={null}
+        templates={{
+          establishing_5panel: TEMPLATE_META,
+          turning_point_4panel: TEMPLATE_META,
+          escalation_hero_insets: TEMPLATE_META,
+          climax_resolution_spread: TEMPLATE_META,
+          chapter_cover_splash: TEMPLATE_META,
+          dialogue_duel_5panel: TEMPLATE_META,
+          domino_contagion_insets: TEMPLATE_META,
+          harem_ensemble_spread: TEMPLATE_META,
+          front_cover_hero: TEMPLATE_META,
+          back_cover_dossier: TEMPLATE_META,
+        }}
+        engines={withDt}
+        onSelectProject={() => {}}
+        onCreateProject={async () => {}}
+        onPatchProject={async () => {}}
+      />
+    );
+    expect(modalHtml).toContain('data-testid="new-project-image-engine"');
+    expect(modalHtml).toContain("Mac Draw Things (draw_things_grpc)");
+  });
+
+  it("Track E: SlotSheet renders Inspect/Director tabs, Fix w/ Director, and Cast & Visual References card", () => {
+    const project = makeProject({
+      cast: {
+        papa_bear: {
+          id: "papa_bear",
+          name: "Papa Bear",
+          canonical_hair_lock: "large brown grizzly bear",
+          negative_hair_bans: [],
+          default_wardrobe: "blue plaid vest",
+          accessories: "",
+          lora_name: null,
+          lora_strength: 0,
+          sheet_paths: ["cast/papa_bear_sheet_1.png"],
+          variant_sheets: {},
+        },
+      },
+    });
+    const html = renderToStaticMarkup(
+      <SlotSheet
+        slug={project.slug}
+        pageNumber={1}
+        slot={project.pages[0].slots.s1}
+        slotRole="Hero Panel"
+        engines={[]}
+        defaultImageEngineId="blueprint-local"
+        progress={undefined}
+        cacheBust={1}
+        isDesktop={true}
+        project={project}
+        directorChatProps={{
+          project,
+          engines: [],
+          lastPlanPreview: null,
+          onChangeAutonomy: async () => {},
+          onChangeWriterEngine: async () => {},
+          onSendChat: async () => {},
+        }}
+        onPinCastSheet={async () => {}}
+        onGenerateCastSheet={async () => {}}
+        onClose={() => {}}
+        onSaveSlot={async () => {}}
+        onToggleLock={async () => {}}
+        onRenderSlot={async () => {}}
+        onRecenterCrop={async () => {}}
+      />
+    );
+    expect(html).toContain('data-testid="slot-tab-inspect"');
+    expect(html).toContain('data-testid="slot-tab-director"');
+    expect(html).toContain('data-testid="slot-open-director-btn"');
+    expect(html).toContain('data-testid="slot-references-card"');
+    expect(html).toContain('data-testid="slot-cast-pill-papa_bear"');
+    expect(html).toContain('data-testid="pin-panel-to-papa_bear"');
+    expect(html).toContain('data-testid="slot-add-ref-panel-select"');
   });
 });

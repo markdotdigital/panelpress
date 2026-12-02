@@ -39,7 +39,7 @@ import { B5Canvas } from "./components/B5Canvas";
 import { ModePill } from "./components/ModePill";
 import { SlotSheet } from "./components/SlotSheet";
 import { EnginesDrawer } from "./components/EnginesDrawer";
-import { DirectorChatPane, type PlanNotice } from "./components/DirectorChatPane";
+import { DirectorChatPane, type DirectorChatPaneProps, type PlanNotice } from "./components/DirectorChatPane";
 import { CoverMetaModal } from "./components/CoverMetaModal";
 
 const ACTIVE_SLUG_KEY = "panelpress.activeSlug";
@@ -1030,6 +1030,7 @@ export function App() {
         const retrySlot = matchingAlert.retrySlot;
         const retryPlan = matchingAlert.retryPlan;
         const retryQa = matchingAlert.retryQa;
+        const retryCastSheet = matchingAlert.retryCastSheet;
         setApprovalAlert(null);
         try {
           if (retrySlot && project) {
@@ -1058,6 +1059,8 @@ export function App() {
               overrideLocked: Boolean(retryQa.payload.override_locked),
               engineId: retryQa.payload.engine_id,
             });
+          } else if (retryCastSheet && project) {
+            await handleGenerateCastSheet(retryCastSheet.profileId);
           }
         } catch {
           // handleApprovePlan and handleRunSlotQa already report errors via handleApiError before rethrowing
@@ -1065,6 +1068,60 @@ export function App() {
       }
     } catch (err) {
       handleApiError(err, "Failed to grant approval");
+    }
+  };
+
+  const handlePinCastSheet = async (profileId: string, imagePath: string) => {
+    if (!project) return;
+    try {
+      const { status, data } = await api.pinOrGenerateCastSheet(project.slug, profileId, {
+        image_path: imagePath,
+      });
+      if (!isApprovalRequiredResponse(status, data)) {
+        setProject(data.project);
+        setCacheBust(Date.now());
+        pushToast("success", `Pinned panel as reference for ${profileId}`);
+      }
+    } catch (err) {
+      handleApiError(err, "Failed to pin cast reference");
+    }
+  };
+
+  const handleRemoveCastSheet = async (profileId: string, imagePath: string) => {
+    if (!project) return;
+    try {
+      const res = await api.removeCastSheet(project.slug, profileId, imagePath);
+      setProject(res.project);
+      setCacheBust(Date.now());
+      pushToast("info", `Removed reference from ${profileId}`);
+    } catch (err) {
+      handleApiError(err, "Failed to remove cast reference");
+    }
+  };
+
+  const handleGenerateCastSheet = async (profileId: string) => {
+    if (!project) return;
+    const engineId = project.default_image_engine_id ?? null;
+    try {
+      const { status, data } = await api.pinOrGenerateCastSheet(project.slug, profileId, {
+        generate: true,
+        engine_id: engineId,
+      });
+      if (isApprovalRequiredResponse(status, data)) {
+        const alert = buildApprovalAlertFrom202(data, engineId ?? "protected-node");
+        setApprovalAlert({
+          ...alert,
+          retryCastSheet: { profileId, engineId },
+        });
+        pushToast("warning", `Approval needed for ${alert.engine_id}`);
+        void refreshEnginesAndHealth();
+        return;
+      }
+      setProject(data.project);
+      setCacheBust(Date.now());
+      pushToast("success", `Generated character sheet for ${profileId}`);
+    } catch (err) {
+      handleApiError(err, "Failed to generate character sheet");
     }
   };
 
@@ -1129,6 +1186,121 @@ export function App() {
   const showDirectorRail =
     (isDesktop && (studioView === "director" || !slotSheetOpen)) ||
     (!isDesktop && studioView === "director");
+
+  const sharedDirectorChatProps:
+    | Omit<
+        DirectorChatPaneProps,
+        "activePageNumber" | "activeSlotId" | "embeddedInSlot" | "activeSlotHasRender"
+      >
+    | undefined =
+    project && activePage
+      ? {
+          project,
+          engines,
+          lastPlanPreview,
+          showrunnerStream,
+          busyPlanId,
+          planNotices,
+          onChangeAutonomy: async (level: AutonomyLevel) => {
+            const updated = await api.patchProject(project.slug, {
+              autonomy_level: level,
+            });
+            setProject(updated);
+          },
+          onChangeWriterEngine: async (engineId) => {
+            const updated = await api.patchProject(project.slug, {
+              default_writer_engine_id: engineId,
+            });
+            setProject(updated);
+          },
+          onSendChat: async (text) => {
+            const turnId =
+              typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+                ? `sr_${crypto.randomUUID()}`
+                : `sr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+            beginShowrunnerTurn(turnId);
+            try {
+              const res = await api.runShowrunnerTurn(project.slug, {
+                prompt: text,
+                engine_id: project.default_writer_engine_id,
+                thread_id: project.active_thread_id ?? undefined,
+                active_page_number: activePage.page_number,
+                active_slot_id: activeSlot?.slot_id ?? null,
+                attach_active_slot_image: true,
+                autonomy_level: project.autonomy_level,
+                turn_id: turnId,
+              });
+              setProject(res.project);
+              setLastPlanPreview(res.plan);
+              if (res.auto_applied) {
+                setCacheBust(Date.now());
+              }
+              completeShowrunnerTurn(true, turnId);
+            } catch (err) {
+              completeShowrunnerTurn(false, turnId);
+              handleApiError(err, "Showrunner turn failed");
+              throw err;
+            }
+          },
+          onApprovePlan: handleApprovePlan,
+          onRejectPlan: handleRejectPlan,
+          onCreateThread: async (title) => {
+            const { project: nextProj } = await api.createChatThread(project.slug, {
+              title: title || "New Thread",
+              switch: true,
+            });
+            setProject(nextProj);
+            setLastPlanPreview(null);
+            resetShowrunnerStream();
+          },
+          onSwitchThread: async (threadId) => {
+            const { project: nextProj } = await api.updateChatThread(project.slug, threadId, {
+              activate: true,
+            });
+            setProject(nextProj);
+            setLastPlanPreview(null);
+            resetShowrunnerStream();
+          },
+          onRenameThread: async (threadId, title) => {
+            const { project: nextProj } = await api.updateChatThread(project.slug, threadId, {
+              title,
+            });
+            setProject(nextProj);
+          },
+          onDeleteThread: async (threadId) => {
+            const nextProj = await api.deleteChatThread(project.slug, threadId, true);
+            setProject(nextProj);
+            setLastPlanPreview(null);
+            resetShowrunnerStream();
+            pushToast("info", "Deleted chat thread");
+          },
+          onClearChat: async (expirePendingPlans, turnId) => {
+            const res = await api.clearChat(project.slug, {
+              thread_id: project.active_thread_id ?? undefined,
+              turn_id: turnId,
+              expire_pending_plans: expirePendingPlans,
+            });
+            setProject(res.project);
+            setLastPlanPreview(null);
+            resetShowrunnerStream();
+            pushToast("info", turnId ? "Rewound chat thread" : "Cleared chat thread");
+          },
+          onDistillThread: async (threadId) => {
+            const res = await api.distillChatThread(project.slug, threadId, {
+              append: true,
+            });
+            setProject(res.project);
+            pushToast("success", "Distilled thread into Director Notes");
+          },
+          onSaveDirectorNotes: async (notes) => {
+            const nextProj = await api.patchProject(project.slug, {
+              director_notes: notes,
+            });
+            setProject(nextProj);
+            pushToast("success", "Saved Director Notes");
+          },
+        }
+      : undefined;
 
   return (
     <div className="h-[100dvh] w-full bg-[#0B0C0F] text-[#E6E8EC] flex flex-col overflow-hidden">
@@ -1347,6 +1519,11 @@ export function App() {
                 qaBusySlotKey ===
                 `${activePage.page_number}:${activeSlot?.slot_id ?? ""}`
               }
+              project={project}
+              directorChatProps={sharedDirectorChatProps}
+              onPinCastSheet={handlePinCastSheet}
+              onRemoveCastSheet={handleRemoveCastSheet}
+              onGenerateCastSheet={handleGenerateCastSheet}
               onClose={() => setSlotSheetOpen(false)}
               onSaveSlot={handleSaveSlot}
               onToggleLock={handleToggleSlotLock}
@@ -1356,7 +1533,7 @@ export function App() {
             />
           )}
 
-          {showDirectorRail && (
+          {showDirectorRail && sharedDirectorChatProps && (
             <aside
               className={
                 isDesktop
@@ -1365,111 +1542,9 @@ export function App() {
               }
             >
               <DirectorChatPane
-                project={project}
-                engines={engines}
+                {...sharedDirectorChatProps}
                 activePageNumber={activePage.page_number}
                 activeSlotId={activeSlot?.slot_id ?? null}
-                lastPlanPreview={lastPlanPreview}
-                showrunnerStream={showrunnerStream}
-                busyPlanId={busyPlanId}
-                planNotices={planNotices}
-                onChangeAutonomy={async (level: AutonomyLevel) => {
-                  const updated = await api.patchProject(project.slug, {
-                    autonomy_level: level,
-                  });
-                  setProject(updated);
-                }}
-                onChangeWriterEngine={async (engineId) => {
-                  const updated = await api.patchProject(project.slug, {
-                    default_writer_engine_id: engineId,
-                  });
-                  setProject(updated);
-                }}
-                onSendChat={async (text) => {
-                  const turnId =
-                    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-                      ? `sr_${crypto.randomUUID()}`
-                      : `sr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-                  beginShowrunnerTurn(turnId);
-                  try {
-                    const res = await api.runShowrunnerTurn(project.slug, {
-                      prompt: text,
-                      engine_id: project.default_writer_engine_id,
-                      thread_id: project.active_thread_id ?? undefined,
-                      active_page_number: activePage.page_number,
-                      active_slot_id: activeSlot?.slot_id ?? null,
-                      autonomy_level: project.autonomy_level,
-                      turn_id: turnId,
-                    });
-                    setProject(res.project);
-                    setLastPlanPreview(res.plan);
-                    if (res.auto_applied) {
-                      setCacheBust(Date.now());
-                    }
-                    completeShowrunnerTurn(true, turnId);
-                  } catch (err) {
-                    completeShowrunnerTurn(false, turnId);
-                    handleApiError(err, "Showrunner turn failed");
-                    throw err;
-                  }
-                }}
-                onApprovePlan={handleApprovePlan}
-                onRejectPlan={handleRejectPlan}
-                onCreateThread={async (title) => {
-                  const { project: nextProj } = await api.createChatThread(project.slug, {
-                    title: title || "New Thread",
-                    switch: true,
-                  });
-                  setProject(nextProj);
-                  setLastPlanPreview(null);
-                  resetShowrunnerStream();
-                }}
-                onSwitchThread={async (threadId) => {
-                  const { project: nextProj } = await api.updateChatThread(project.slug, threadId, {
-                    activate: true,
-                  });
-                  setProject(nextProj);
-                  setLastPlanPreview(null);
-                  resetShowrunnerStream();
-                }}
-                onRenameThread={async (threadId, title) => {
-                  const { project: nextProj } = await api.updateChatThread(project.slug, threadId, {
-                    title,
-                  });
-                  setProject(nextProj);
-                }}
-                onDeleteThread={async (threadId) => {
-                  const nextProj = await api.deleteChatThread(project.slug, threadId, true);
-                  setProject(nextProj);
-                  setLastPlanPreview(null);
-                  resetShowrunnerStream();
-                  pushToast("info", "Deleted chat thread");
-                }}
-                onClearChat={async (expirePendingPlans, turnId) => {
-                  const res = await api.clearChat(project.slug, {
-                    thread_id: project.active_thread_id ?? undefined,
-                    turn_id: turnId,
-                    expire_pending_plans: expirePendingPlans,
-                  });
-                  setProject(res.project);
-                  setLastPlanPreview(null);
-                  resetShowrunnerStream();
-                  pushToast("info", turnId ? "Rewound chat thread" : "Cleared chat thread");
-                }}
-                onDistillThread={async (threadId) => {
-                  const res = await api.distillChatThread(project.slug, threadId, {
-                    append: true,
-                  });
-                  setProject(res.project);
-                  pushToast("success", "Distilled thread into Director Notes");
-                }}
-                onSaveDirectorNotes={async (notes) => {
-                  const nextProj = await api.patchProject(project.slug, {
-                    director_notes: notes,
-                  });
-                  setProject(nextProj);
-                  pushToast("success", "Saved Director Notes");
-                }}
               />
             </aside>
           )}
@@ -1494,6 +1569,11 @@ export function App() {
                 qaBusySlotKey ===
                 `${activePage.page_number}:${activeSlot?.slot_id ?? ""}`
               }
+              project={project}
+              directorChatProps={sharedDirectorChatProps}
+              onPinCastSheet={handlePinCastSheet}
+              onRemoveCastSheet={handleRemoveCastSheet}
+              onGenerateCastSheet={handleGenerateCastSheet}
               onClose={() => setSlotSheetOpen(false)}
               onSaveSlot={handleSaveSlot}
               onToggleLock={handleToggleSlotLock}

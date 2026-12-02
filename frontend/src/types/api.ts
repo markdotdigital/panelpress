@@ -492,6 +492,7 @@ export interface ShowrunnerTurnRequest {
   autonomy_level?: AutonomyLevel;
   active_page_number?: number | null;
   active_slot_id?: string | null;
+  attach_active_slot_image?: boolean;
   turn_id?: string | null;
   max_steps?: number;
 }
@@ -502,6 +503,7 @@ export interface ShowrunnerTurnResponse {
   turn: ChatTurn;
   plan: ActionPlan;
   auto_applied: boolean;
+  vision_attached?: boolean;
   mode: string;
   model: string;
   steps: number;
@@ -668,6 +670,10 @@ export interface ApprovalAlert {
     pageNumber: number;
     slotId: string;
     payload: SlotQaRequest;
+  };
+  retryCastSheet?: {
+    profileId: string;
+    engineId: string | null;
   };
 }
 

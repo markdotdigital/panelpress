@@ -9,6 +9,7 @@ import type {
   ApprovalScope,
   ApprovalState,
   AutonomyLevel,
+  CastMember,
   ChatThread,
   CoverMeta,
   DeviceLimits,
@@ -740,5 +741,51 @@ export async function distillChatThread(
     method: "POST",
     body: JSON.stringify(payload ?? {}),
   });
+  return data;
+}
+
+export interface CastSheetResponse {
+  ok: boolean;
+  profile_id: string;
+  sheet_path?: string;
+  cast_member: CastMember;
+  project: ProjectState;
+}
+
+export async function pinOrGenerateCastSheet(
+  slug: string,
+  profileId: string,
+  payload: {
+    image_path?: string;
+    generate?: boolean;
+    engine_id?: string | null;
+    model?: string | null;
+    seed?: number | null;
+  }
+): Promise<{ status: number; data: CastSheetResponse | ApprovalRequiredPayload }> {
+  return requestJson<CastSheetResponse | ApprovalRequiredPayload>(
+    `/api/projects/${encodeURIComponent(slug)}/cast/${encodeURIComponent(profileId)}/sheet`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function removeCastSheet(
+  slug: string,
+  profileId: string,
+  imagePath?: string
+): Promise<CastSheetResponse> {
+  const qs =
+    imagePath !== undefined && imagePath.trim()
+      ? `?image_path=${encodeURIComponent(imagePath.trim())}`
+      : "";
+  const { data } = await requestJson<CastSheetResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/cast/${encodeURIComponent(profileId)}/sheet${qs}`,
+    {
+      method: "DELETE",
+    }
+  );
   return data;
 }
