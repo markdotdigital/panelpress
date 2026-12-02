@@ -274,13 +274,21 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "plan_issue_pages",
             "description": (
-                "Replace or append a multi-page Koma-Wari issue layout with templates, "
-                "scene headers, and optional per-panel prompts."
+                "Replace or append a multi-page Koma-Wari issue layout (template_id and "
+                "scene_header for all pages in one lightweight call). Write panel prompts "
+                "afterward page-by-page via write_page_panels."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "replace_existing": {"type": "boolean", "default": True},
+                    "replace_existing": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": (
+                            "True (default) replaces all pages with the full pages array — "
+                            "pass ALL planned pages in one call, or set false to append."
+                        ),
+                    },
                     "pages": {
                         "type": "array",
                         "items": {
@@ -297,7 +305,6 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                                 },
                                 "scene_header": {"type": "string"},
                                 "cover_meta": {"type": "object"},
-                                "panels": {"type": "object"},
                             },
                         },
                     },
@@ -1866,10 +1873,14 @@ def _apply_state_mutation_in_place(
         else:
             project.pages.extend(built_pages)
         page_slot_counts = [len(p.slots) for p in project.pages]
+        total_slots = sum(page_slot_counts)
         return {
             "ok": True,
-            "summary": f"Planned {len(built_pages)} issue page(s) (total={len(project.pages)})",
-            "total_project_slots": sum(page_slot_counts),
+            "summary": (
+                f"Planned {len(built_pages)} issue page(s) "
+                f"(total={len(project.pages)}, total_project_slots={total_slots}, slots_per_page={page_slot_counts})"
+            ),
+            "total_project_slots": total_slots,
             "page_slot_counts": page_slot_counts,
             "diff_preview": {
                 "replace_existing": replace_existing,
@@ -5050,7 +5061,8 @@ def _build_system_prompt(
         "1. Story-First: When starting a new story or blank project (empty synopsis and no rendered pages) "
         "and the user has not explicitly demanded immediate rendering, first establish and save the multi-page "
         "story arc via update_project_metadata(synopsis=...), plan_issue_pages, and manage_character_profile(action='upsert') "
-        "before running image renders.\n"
+        "before running image renders. Call plan_issue_pages ONCE with ALL pages (template_id + scene_header only), "
+        "then call write_page_panels once per page to populate prompts and lettering.\n"
         "2. Beat-Driven Layouts: When planning or adding pages, ALWAYS match each page's template_id to its dramatic beat "
         "(or pass 'auto'). Never stamp the same template across consecutive pages in a multi-page issue, and reserve "
         "front_cover_hero/back_cover_dossier for actual covers.\n"

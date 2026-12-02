@@ -2492,7 +2492,11 @@ def test_environment_slot_auto_promotes_when_characters_present_and_preserves_em
 
 def test_showrunner_sfx_normalization_slot_count_metadata_and_prompt_rules(tmp_path: Path) -> None:
     """Fix 2 & Fix 4: normalize SFX parentheticals, report exact template/project slot counts, and update prompt rules."""
-    from panelpress.showrunner import _apply_state_mutation_in_place, _build_system_prompt
+    from panelpress.showrunner import (
+        SHOWRUNNER_TOOLS,
+        _apply_state_mutation_in_place,
+        _build_system_prompt,
+    )
 
     client = _make_client(tmp_path)
     writer = _setup_writer_and_project(client, "sfx-counts", [])
@@ -2587,6 +2591,11 @@ def test_showrunner_sfx_normalization_slot_count_metadata_and_prompt_rules(tmp_p
     assert "zero-character scenery/establishing" in prompt
     assert "pure onomatopoeia only" in prompt
     assert "total_project_slots" in prompt
+    assert "Call plan_issue_pages ONCE with ALL pages (template_id + scene_header only)" in prompt
+
+    plan_tool = next(t for t in SHOWRUNNER_TOOLS if t["function"]["name"] == "plan_issue_pages")
+    plan_item_props = plan_tool["function"]["parameters"]["properties"]["pages"]["items"]["properties"]
+    assert "panels" not in plan_item_props
 
 
 
