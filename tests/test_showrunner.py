@@ -899,8 +899,9 @@ def test_render_slot_all_protected_node_all_pages_and_l5_tiny_mask_422(tmp_path:
     writer = _setup_writer_and_project(client, "render-all-reg", [], autonomy_level=5)
     store = client.app.state.project_store
 
-    # Put per-slot protected node on s2
+    # Put per-slot protected node on s2 (keep project default on blueprint-local)
     proj = store.get_project("render-all-reg")
+    proj.default_image_engine_id = "blueprint-local"
     proj.pages[0].slots["s2"].engine_id = "pnode"
     store.save_project(proj)
 
@@ -2965,6 +2966,222 @@ def test_group_plural_cast_inference_and_prompt_rules() -> None:
     assert "NEVER pick `front_cover_hero`" in prompt
     assert "WARMTH" in prompt
     assert "BIRDS" in prompt
+
+
+def test_showrunner_active_slot_vision_attachment_and_fallback(tmp_path: Path) -> None:
+    """Track C: attach rendered active slot image on step 1 with safe text-only fallback."""
+    client = _make_client(tmp_path)
+    reg = client.app.state.engine_registry
+
+    class _VisionWriter(_ScriptedWriter):
+        adapter_type: ClassVar[str] = "tiiny_ai"
+
+        def __init__(self, steps: list[dict[str, Any]], *, fail_with_images: bool = False) -> None:
+            super().__init__(steps, mode="tiiny_ai")
+            self.fail_with_images = fail_with_images
+
+        def chat(
+            self,
+            engine: EngineConfig,
+            messages: list[dict[str, Any]],
+            *,
+            model: str | None = None,
+            tools: list[dict[str, Any]] | None = None,
+            images: list[Any] | None = None,
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            if self.fail_with_images and images:
+                raise RuntimeError("vision input unsupported by model")
+            idx = len(self.calls)
+            self.calls.append(
+                {
+                    "engine_id": engine.id,
+                    "messages": messages,
+                    "model": model,
+                    "tools": tools,
+                    "images": images,
+                    **kwargs,
+                }
+            )
+            return self.steps[min(idx, len(self.steps) - 1)]
+
+    vision_writer = _VisionWriter(
+        [{"content": "I can see the bears are missing their outfits and Baby Bear looks like a lamb."}],
+        fail_with_images=False,
+    )
+    reg.register_writer_adapter("tiiny_ai", vision_writer)
+    client.post(
+        "/api/engines",
+        json={
+            "id": "vlm-writer",
+            "name": "Tiiny VLM Writer",
+            "role": "writer",
+            "adapter": "tiiny_ai",
+            "endpoint": "http://127.0.0.1:18080",
+            "default_model": "huihui-vlm-35b",
+            "enabled": True,
+        },
+    )
+
+    client.post(
+        "/api/projects",
+        json={
+            "slug": "vision-slot",
+            "title": "Vision Slot Test",
+            "default_writer_engine_id": "vlm-writer",
+        },
+    )
+    client.patch(
+        "/api/projects/vision-slot/pages/1",
+        json={
+            "slots": {
+                "s1": {
+                    "panel_type": "character",
+                    "character_profile_ids": ["goldilocks"],
+                    "reference_images": ["panels/ref_demo.png"],
+                    "chunks": [
+                        "Goldilocks bowing apologetically, sheepish expression",
+                        "blue dress",
+                        "hands clasped",
+                        "cottage room",
+                    ],
+                }
+            }
+        },
+    )
+    # Render s1 with blueprint so a real PNG exists on disk
+    ren_res = client.post(
+        "/api/projects/vision-slot/slots/s1/render?page_number=1",
+        json={"engine_id": "blueprint-local"},
+    )
+    assert ren_res.status_code == 200
+
+    # 1. Multimodal turn attaches JPEG bytes + full Active Slot Detail in system prompt
+    turn_res = client.post(
+        "/api/projects/vision-slot/showrunner/turn",
+        json={
+            "prompt": "Why does Baby Bear look like a lamb here?",
+            "engine_id": "vlm-writer",
+            "active_page_number": 1,
+            "active_slot_id": "s1",
+            "autonomy_level": 4,
+        },
+    )
+    assert turn_res.status_code == 200, turn_res.text
+    payload = turn_res.json()
+    assert payload["vision_attached"] is True
+    assert len(vision_writer.calls) == 1
+    attached_imgs = vision_writer.calls[0]["images"]
+    assert isinstance(attached_imgs, list) and len(attached_imgs) == 1
+    assert isinstance(attached_imgs[0], (bytes, bytearray)) and len(attached_imgs[0]) > 100
+    sys_msg = vision_writer.calls[0]["messages"][0]["content"]
+    assert "Active Slot Detail (P1 · s1, panel_id=p1_s1)" in sys_msg
+    assert "sheepish expression" in sys_msg
+    assert "Attached Active Panel Image: P1 · s1" in sys_msg
+
+    # 2. If vision call fails, Showrunner cleanly falls back to text-only and succeeds
+    fallback_writer = _VisionWriter(
+        [{"content": "Fallback text-only inspection succeeded."}],
+        fail_with_images=True,
+    )
+    reg.register_writer_adapter("tiiny_ai", fallback_writer)
+    fb_res = client.post(
+        "/api/projects/vision-slot/showrunner/turn",
+        json={
+            "prompt": "Fix s1 prompt chunks.",
+            "engine_id": "vlm-writer",
+            "active_page_number": 1,
+            "active_slot_id": "s1",
+            "autonomy_level": 4,
+        },
+    )
+    assert fb_res.status_code == 200, fb_res.text
+    fb_payload = fb_res.json()
+    assert fb_payload["vision_attached"] is False
+    assert fb_payload["content"] == "Fallback text-only inspection succeeded."
+    assert len(fallback_writer.calls) == 1
+    assert fallback_writer.calls[0]["images"] is None
+
+
+def test_showrunner_cast_sheet_paths_and_inspect_references(tmp_path: Path) -> None:
+    """Track D: manage_character_profile supports sheet_paths and inspect_studio_state surfaces refs."""
+    from panelpress.models import CastMember, Page, ProjectState, Slot
+    from panelpress.showrunner import _apply_state_mutation_in_place, _execute_readonly_tool
+
+    client = _make_client(tmp_path)
+    project = ProjectState(
+        slug="cast-inspect",
+        title="Cast Inspect",
+        cast={
+            "papa_bear": CastMember(
+                id="papa_bear",
+                name="Papa Bear",
+                canonical_hair_lock="large brown grizzly bear",
+                default_wardrobe="blue plaid vest",
+            )
+        },
+        pages=[
+            Page(
+                page_number=1,
+                slots={
+                    f"s{i}": Slot(
+                        slot_id=f"s{i}",
+                        panel_id=f"p1_s{i}",
+                        character_profile_ids=["papa_bear"] if i == 1 else [],
+                        reference_images=["panels/p1_s2_ren_good.png"] if i == 1 else [],
+                    )
+                    for i in range(1, 5)
+                },
+            )
+        ],
+    )
+
+    # 1. Valid sheet_paths persisted & deduped
+    res = _apply_state_mutation_in_place(
+        project,
+        "manage_character_profile",
+        {
+            "action": "upsert",
+            "profile_id": "papa_bear",
+            "sheet_paths": ["/panels/p1_s2_ren_good.png", "panels/p1_s2_ren_good.png"],
+        },
+    )
+    assert res["ok"] is True
+    assert project.cast["papa_bear"].sheet_paths == ["panels/p1_s2_ren_good.png"]
+
+    # 2. Traversal rejected
+    import pytest
+
+    with pytest.raises(ValueError, match="escapes project root"):
+        _apply_state_mutation_in_place(
+            project,
+            "manage_character_profile",
+            {
+                "action": "upsert",
+                "profile_id": "papa_bear",
+                "sheet_paths": ["../escape.png"],
+            },
+        )
+
+    # 3. inspect_studio_state exposes slot refs + cast sheet_paths
+    inspected = _execute_readonly_tool(
+        "inspect_studio_state",
+        {},
+        working_project=project,
+        config_manager=client.app.state.config_manager,
+        project_store=client.app.state.project_store,
+        engine_registry=client.app.state.engine_registry,
+        render_service=client.app.state.project_store,  # unused by inspect_studio_state
+    )
+    assert inspected["ok"] is True
+    assert inspected["project"]["cast"]["papa_bear"]["sheet_paths"] == [
+        "panels/p1_s2_ren_good.png"
+    ]
+    s1_info = inspected["project"]["pages"][0]["slots"]["s1"]
+    assert s1_info["character_profile_ids"] == ["papa_bear"]
+    assert s1_info["reference_images"] == ["panels/p1_s2_ren_good.png"]
+
+
 
 
 

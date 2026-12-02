@@ -1353,3 +1353,93 @@ def test_compile_drawthings_prompt_structural_identity_and_anticlone() -> None:
         has_references=False,
     )
     assert "red hooded cloak" in qwen_pos_noref.lower()
+
+
+def test_compile_drawthings_prompt_multi_char_wardrobe_and_qwen_refs() -> None:
+    """Track B: inject identity + missing wardrobes for up to 4 cast members even on Qwen 2.1."""
+    goldilocks_cast = {
+        "goldilocks": {
+            "id": "goldilocks",
+            "name": "Goldilocks",
+            "chunk1_identity": "long wavy golden-blonde hair in two braids",
+            "chunk2_wardrobe": "soft blue peasant dress with white apron, brown boots",
+        },
+        "papa_bear": {
+            "id": "papa_bear",
+            "name": "Papa Bear",
+            "chunk1_identity": "large brown grizzly bear, broad build",
+            "chunk2_wardrobe": "blue plaid vest over bare chest, simple trousers",
+        },
+        "mama_bear": {
+            "id": "mama_bear",
+            "name": "Mama Bear",
+            "chunk1_identity": "medium brown grizzly bear, gentle rounded figure",
+            "chunk2_wardrobe": "green checkered apron over a simple dress, shawl over shoulders",
+        },
+        "baby_bear": {
+            "id": "baby_bear",
+            "name": "Baby Bear",
+            "chunk1_identity": "small compact brown grizzly cub, big round ears",
+            "chunk2_wardrobe": "tiny red striped shirt, tiny brown overalls",
+        },
+    }
+
+    # 1. 4-character Qwen 2.1 scene where prompt only describes Goldilocks's dress still injects all 3 bears' outfits + 4 identities
+    qwen_pos, _ = drawthings_client.compile_drawthings_prompt(
+        positive="Goldilocks wearing a blue peasant dress bowing toward three bears in cozy cottage",
+        negative="",
+        panel_type="character",
+        model_name="qwen_image_2.1_turbo_q8p.ckpt",
+        cast=goldilocks_cast,
+        character_profile_ids=["goldilocks", "papa_bear", "mama_bear", "baby_bear"],
+        has_references=False,
+    )
+    low = qwen_pos.lower()
+    assert "blue plaid vest" in low
+    assert "green checkered apron" in low
+    assert "tiny red striped shirt" in low
+    assert "big round ears" in low  # 4th cast member identity not dropped at [:2]
+    assert "goldilocks wearing soft blue peasant dress" not in low
+
+    # 2. Single-character attire override still suppresses default wardrobe
+    override_pos, _ = drawthings_client.compile_drawthings_prompt(
+        positive="Goldilocks wearing a winter cloak walking in woods",
+        negative="",
+        panel_type="character",
+        model_name="qwen_image_2.1_turbo_q8p.ckpt",
+        cast=goldilocks_cast,
+        character_profile_ids=["goldilocks"],
+        has_references=False,
+    )
+    assert "blue peasant dress" not in override_pos.lower()
+
+    # 3. Explicit nude scene suppresses wardrobe injection
+    nude_pos, _ = drawthings_client.compile_drawthings_prompt(
+        positive="completely nude Goldilocks, Papa Bear, Mama Bear, Baby Bear in steam bathhouse",
+        negative="",
+        panel_type="character",
+        model_name="qwen_image_2.1_turbo_q8p.ckpt",
+        cast=goldilocks_cast,
+        character_profile_ids=["goldilocks", "papa_bear", "mama_bear", "baby_bear"],
+        has_references=False,
+    )
+    assert "blue plaid vest" not in nude_pos.lower()
+    assert "blue peasant dress" not in nude_pos.lower()
+
+    # 4. Multi-char single-ref Qwen prompt uses plural phrasing and preserves missing wardrobes
+    ref_pos, _ = drawthings_client.compile_drawthings_prompt(
+        positive="Goldilocks smiling with the bears in cottage room",
+        negative="",
+        panel_type="character",
+        model_name="qwen_image_2.1_turbo_q8p.ckpt",
+        cast=goldilocks_cast,
+        character_profile_ids=["goldilocks", "papa_bear", "mama_bear", "baby_bear"],
+        has_references=True,
+        reference_labels=["bears_ref"],
+    )
+    ref_low = ref_pos.lower()
+    assert "exact same characters from the reference image" in ref_low
+    assert "blue plaid vest" in ref_low
+    assert "green checkered apron" in ref_low
+    assert "tiny red striped shirt" in ref_low
+

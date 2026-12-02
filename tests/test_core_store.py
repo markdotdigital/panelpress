@@ -999,3 +999,161 @@ def test_empty_slot_render_rejected_422_on_non_blueprint_engine(tmp_path: Path) 
     assert populated_res.status_code == 409
     assert "empty prompt chunks" not in populated_res.json()["detail"].lower()
 
+
+def test_create_project_smart_default_image_engine(tmp_path: Path) -> None:
+    """Track A: POST /api/projects auto-selects enabled draw_things_grpc engine when omitted."""
+    client, _, _, _ = _make_client(tmp_path)
+
+    # 1. With only blueprint-local configured, defaults to blueprint-local
+    r_bp = client.post("/api/projects", json={"slug": "only-bp", "title": "Only BP"})
+    assert r_bp.status_code == 201
+    assert r_bp.json()["project"]["default_image_engine_id"] == "blueprint-local"
+
+    # 2. Add an enabled non-blueprint image engine (e.g. draw_things_grpc)
+    client.post(
+        "/api/engines",
+        json={
+            "id": "mac-drawthings",
+            "name": "Mac Draw Things",
+            "role": "image",
+            "adapter": "draw_things_grpc",
+            "endpoint": "workstation.local:7859",
+            "enabled": True,
+        },
+    )
+
+    r_auto = client.post("/api/projects", json={"slug": "auto-dt", "title": "Auto DT"})
+    assert r_auto.status_code == 201
+    assert r_auto.json()["project"]["default_image_engine_id"] == "mac-drawthings"
+
+    # 3. Explicit default_image_engine_id='blueprint-local' is still respected
+    r_explicit = client.post(
+        "/api/projects",
+        json={
+            "slug": "explicit-bp",
+            "title": "Explicit BP",
+            "default_image_engine_id": "blueprint-local",
+        },
+    )
+    assert r_explicit.status_code == 201
+    assert r_explicit.json()["project"]["default_image_engine_id"] == "blueprint-local"
+
+
+def test_cast_sheet_pin_delete_generate_and_protected_gate(tmp_path: Path) -> None:
+    """Track D: cast sheet pin/delete/generate endpoints obey path safety and ProtectedNodeGate."""
+    client, _, _, _ = _make_client(tmp_path)
+    client.post(
+        "/api/engines",
+        json={
+            "id": "dt-protected",
+            "name": "DT Protected",
+            "role": "image",
+            "adapter": "draw_things_grpc",
+            "endpoint": "workstation.local:7859",
+            "enabled": True,
+            "guard_policy": {
+                "headroom_url": None,
+                "require_human_approval": True,
+            },
+        },
+    )
+    # Bypass headroom unconfigured failure by testing generate=True on blueprint-local AND protected 202 via permissive headroom URL/eval mock
+    client.post(
+        "/api/projects",
+        json={
+            "slug": "cast-sheets",
+            "title": "Cast Sheets",
+            "default_image_engine_id": "blueprint-local",
+        },
+    )
+    from panelpress.models import CastMember, ProjectPatchRequest
+
+    store: ProjectStore = client.app.state.project_store
+    store.patch_project(
+        "cast-sheets",
+        ProjectPatchRequest(
+            cast={
+                "papa_bear": CastMember(
+                    id="papa_bear",
+                    name="Papa Bear",
+                    canonical_hair_lock="large brown grizzly bear",
+                    default_wardrobe="blue plaid vest",
+                )
+            }
+        ),
+    )
+
+    # Render s1 so a valid project panel PNG exists to pin
+    r_bp = client.post(
+        "/api/projects/cast-sheets/slots/s1/render?page_number=1",
+        json={"engine_id": "blueprint-local"},
+    )
+    assert r_bp.status_code == 200
+    img_path = r_bp.json()["render"]["image_path"]
+
+    # 1. Reject traversal
+    bad_pin = client.post(
+        "/api/projects/cast-sheets/cast/papa_bear/sheet",
+        json={"image_path": "../secret.png"},
+    )
+    assert bad_pin.status_code == 400
+
+    # 2. Pin existing panel PNG
+    ok_pin = client.post(
+        "/api/projects/cast-sheets/cast/papa_bear/sheet",
+        json={"image_path": img_path},
+    )
+    assert ok_pin.status_code == 200, ok_pin.text
+    assert ok_pin.json()["sheet_path"] == img_path
+    assert ok_pin.json()["cast_member"]["sheet_paths"] == [img_path]
+
+    # 3. Generate new cast sheet on blueprint-local
+    gen_bp = client.post(
+        "/api/projects/cast-sheets/cast/papa_bear/sheet",
+        json={"generate": True, "engine_id": "blueprint-local"},
+    )
+    assert gen_bp.status_code == 200, gen_bp.text
+    gen_path = gen_bp.json()["sheet_path"]
+    assert gen_path.startswith("cast/papa_bear_sheet_")
+    assert gen_bp.json()["cast_member"]["sheet_paths"] == [gen_path, img_path]
+
+    # 4. Delete pinned sheet
+    del_res = client.delete(
+        f"/api/projects/cast-sheets/cast/papa_bear/sheet?image_path={img_path}"
+    )
+    assert del_res.status_code == 200
+    assert del_res.json()["cast_member"]["sheet_paths"] == [gen_path]
+
+    # 5. Protected Node without approval returns 202 approval_needed when headroom is eligible
+    from panelpress.models import HeadroomEvaluation
+
+    gate = client.app.state.engine_registry.approval_gate
+    orig_eval = gate.evaluate_node_eligibility
+    gate.evaluate_node_eligibility = lambda *a, **kw: HeadroomEvaluation(
+        eligible=True, online=True, headroom_reachable=True
+    )
+    try:
+        from panelpress.adapters.base import EngineProbeResult
+
+        fake_dt = type(
+            "_FakeDt",
+            (),
+            {
+                "adapter_type": "draw_things_grpc",
+                "probe": lambda self, eng: EngineProbeResult(
+                    engine_id=eng.id, adapter=eng.adapter, status="online", online=True
+                ),
+            },
+        )()
+        client.app.state.engine_registry.register_image_adapter("draw_things_grpc", fake_dt)
+        gen_202 = client.post(
+            "/api/projects/cast-sheets/cast/papa_bear/sheet",
+            json={"generate": True, "engine_id": "dt-protected"},
+        )
+        assert gen_202.status_code == 202, gen_202.text
+        assert gen_202.json()["approval_needed"] is True
+    finally:
+        gate.evaluate_node_eligibility = orig_eval
+
+
+

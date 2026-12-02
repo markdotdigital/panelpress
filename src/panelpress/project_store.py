@@ -281,6 +281,11 @@ class ProjectStore:
         page_count: int = 1,
         include_covers: bool = False,
     ) -> ProjectState:
+        resolved_image_engine = (
+            default_image_engine_id.strip()
+            if isinstance(default_image_engine_id, str) and default_image_engine_id.strip()
+            else "blueprint-local"
+        )
         clean_slug = validate_slug(slug) if slug is not None else derive_slug(title)
         with self.get_lock(clean_slug):
             pdir = self.project_dir(clean_slug)
@@ -332,7 +337,7 @@ class ProjectStore:
                 issue_badge=issue_badge,
                 synopsis=synopsis,
                 autonomy_level=autonomy_level,  # type: ignore[arg-type]
-                default_image_engine_id=default_image_engine_id,
+                default_image_engine_id=resolved_image_engine,
                 default_writer_engine_id=default_writer_engine_id,
                 pages=pages,
                 created_at=now,

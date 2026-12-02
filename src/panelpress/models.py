@@ -879,7 +879,7 @@ class ProjectCreateRequest(BaseModel):
     issue_badge: str = "ISSUE #01"
     synopsis: str = ""
     autonomy_level: AutonomyLevel = 2
-    default_image_engine_id: str | None = "blueprint-local"
+    default_image_engine_id: str | None = None
     default_writer_engine_id: str | None = None
     initial_template: str = "escalation_hero_insets"
     page_count: int = Field(default=1, ge=1, le=64)
@@ -1021,6 +1021,7 @@ class ShowrunnerTurnRequest(BaseModel):
     autonomy_level: AutonomyLevel | None = None
     active_page_number: int | None = Field(default=None, ge=1)
     active_slot_id: str | None = None
+    attach_active_slot_image: bool = True
     turn_id: str | None = None
     max_steps: int = 14
     temperature: float = Field(default=0.4, ge=0.0, le=2.0)
@@ -1101,3 +1102,12 @@ class ChatDistillRequest(BaseModel):
     engine_id: str | None = None
     model: str | None = None
     append: bool = True
+
+
+class CastSheetRequest(BaseModel):
+    image_path: str | None = None
+    generate: bool = False
+    engine_id: str | None = None
+    model: str | None = None
+    seed: int | None = None
+

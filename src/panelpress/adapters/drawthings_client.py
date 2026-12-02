@@ -781,6 +781,74 @@ def _normalize_cast_entry(entry: CastMember | dict[str, Any]) -> dict[str, Any]:
     return d
 
 
+_WARDROBE_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "with",
+        "over",
+        "simple",
+        "small",
+        "tiny",
+        "large",
+        "wearing",
+        "from",
+        "into",
+        "soft",
+        "brown",
+        "white",
+        "black",
+        "blue",
+        "green",
+        "red",
+        "yellow",
+        "pink",
+        "bare",
+        "chest",
+    }
+)
+
+
+def _character_has_wardrobe_in_prompt(
+    pos_low: str,
+    char_name: str,
+    wardrobe: str,
+    wardrobe_override_tokens: tuple[str, ...],
+) -> bool:
+    """Return True if `pos_low` already describes attire for `char_name` or `wardrobe`."""
+    w_low = wardrobe.strip().lower()
+    if not w_low:
+        return True
+    if w_low[:28] in pos_low:
+        return True
+
+    distinctive = [
+        tok
+        for tok in re.findall(r"[a-z0-9-]+", w_low)
+        if len(tok) >= 4 and tok not in _WARDROBE_STOPWORDS
+    ]
+    cname_low = char_name.strip().lower()
+    first_tok = cname_low.split()[0] if cname_low else ""
+    name_anchors: list[str] = []
+    if cname_low:
+        name_anchors.append(cname_low)
+    if len(first_tok) >= 3 and first_tok not in name_anchors:
+        name_anchors.append(first_tok)
+
+    for anchor in name_anchors:
+        for m in re.finditer(rf"\b{re.escape(anchor)}\b", pos_low):
+            lo = max(0, m.start() - 60)
+            hi = min(len(pos_low), m.end() + 100)
+            window = pos_low[lo:hi]
+            if any(tok in window for tok in wardrobe_override_tokens):
+                return True
+            if distinctive:
+                hits = sum(
+                    1 for t in distinctive if re.search(rf"\b{re.escape(t)}\b", window)
+                )
+                if hits >= min(2, len(distinctive)):
+                    return True
+    return False
+
+
 def compile_drawthings_prompt(
     *,
     positive: str,
@@ -879,7 +947,8 @@ def compile_drawthings_prompt(
         "nude",
         "topless",
     )
-    if any(tok in pos_low for tok in explicit_nude_tokens):
+    explicit_nude = any(tok in pos_low for tok in explicit_nude_tokens)
+    if explicit_nude:
         standalone_garments = {
             "black camisole",
             "camisole",
@@ -938,15 +1007,35 @@ def compile_drawthings_prompt(
         tok in pos_low for tok in multi_char_tokens
     )
 
-    for pr in matched_presets[:2]:
+    extra_identity_dna: list[str] = list(extra_dna)
+    extra_wardrobe_dna: list[str] = []
+    extra_accessories_dna: list[str] = []
+
+    for pr in matched_presets[:4]:
+        char_name = str(pr.get("name") or pr.get("id") or "").strip()
         c1 = str(pr.get("chunk1_identity") or "").strip()
         if c1 and (not is_qwen21 or not has_references) and c1.lower()[:28] not in pos_low:
-            extra_dna.append(c1)
+            extra_identity_dna.append(
+                f"{char_name}: {c1}" if len(matched_presets) > 1 and char_name else c1
+            )
+
+        c2 = str(pr.get("chunk2_wardrobe") or "").strip()
+        if c2 and not explicit_nude:
+            if len(matched_presets) <= 1:
+                if not panel_specifies_attire and c2.lower()[:28] not in pos_low:
+                    extra_wardrobe_dna.append(c2)
+            elif not _character_has_wardrobe_in_prompt(
+                pos_low, char_name, c2, wardrobe_override_tokens
+            ):
+                extra_wardrobe_dna.append(
+                    f"{char_name} wearing {c2}" if char_name else c2
+                )
+
         if not panel_specifies_attire and not is_qwen21:
-            for ck in ("chunk2_wardrobe", "chunk3_accessories"):
-                val = str(pr.get(ck) or "").strip()
-                if val and val.lower()[:28] not in pos_low:
-                    extra_dna.append(val)
+            c3 = str(pr.get("chunk3_accessories") or "").strip()
+            if c3 and c3.lower()[:28] not in pos_low:
+                extra_accessories_dna.append(c3)
+
         p_neg = str(pr.get("negative_prompt") or "").strip()
         if p_neg:
             extra_negs.append(p_neg)
@@ -985,6 +1074,12 @@ def compile_drawthings_prompt(
                 )
                 extra_negs.append(
                     "split screen, vertical line, vertical divider, grid lines, diptych, border line"
+                )
+            elif len(matched_presets) > 1:
+                parts.append(
+                    "Single full-bleed anime comic panel illustration in a rich atmospheric environment. "
+                    "Depict the exact same characters from the reference image (preserving their identical species, "
+                    "faces, fur/hair, and proportions) in a brand-new pose, camera framing, and scene described below:"
                 )
             else:
                 parts.append(
@@ -1054,8 +1149,10 @@ def compile_drawthings_prompt(
                 )
         if pos_text:
             parts.append(pos_text)
-        if extra_dna and not has_references:
-            parts.append(", ".join(extra_dna))
+        if extra_identity_dna and not has_references:
+            parts.append(", ".join(extra_identity_dna))
+        if extra_wardrobe_dna:
+            parts.append("Character wardrobes: " + "; ".join(extra_wardrobe_dna) + ".")
         setting_tokens = (
             "bedroom",
             "room",
@@ -1135,8 +1232,12 @@ def compile_drawthings_prompt(
             )
         if pos_text:
             parts.append(pos_text)
-        if extra_dna:
-            parts.extend(extra_dna)
+        if extra_identity_dna:
+            parts.extend(extra_identity_dna)
+        if extra_wardrobe_dna:
+            parts.extend(extra_wardrobe_dna)
+        if extra_accessories_dna:
+            parts.extend(extra_accessories_dna)
 
     compiled_pos = " ".join(p for p in parts if p) if is_qwen21 else ", ".join(p for p in parts if p)
 

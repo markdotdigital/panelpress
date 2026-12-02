@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import inspect
+import io
 import json
 import math
 import re
@@ -17,7 +19,7 @@ from PIL import Image, UnidentifiedImageError
 from panelpress.adapters.base import EngineConfig
 from panelpress.adapters.registry import EngineRegistry
 from panelpress.adapters.tiiny import TiinyBusyError
-from panelpress.adapters.writer import strip_llm_thinking
+from panelpress.adapters.writer import VLM_HEURISTIC_TOKENS, strip_llm_thinking
 from panelpress.approval_gate import ApprovalRequiredError, HeadroomIneligibleError
 from panelpress.compositor.export import (
     build_continuity_progression_sheet,
@@ -258,6 +260,14 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                         ),
                     },
                     "lora_strength": {"type": "number"},
+                    "sheet_paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Optional project-relative visual reference image paths (e.g. panels/... or cast/...) "
+                            "for Draw Things Kontext multi-panel identity consistency."
+                        ),
+                    },
                     "target_pages": {"type": "array", "items": {"type": "integer"}},
                     "target_slots": {"type": "array", "items": {"type": "string"}},
                     "replace_chunks": {
@@ -1908,6 +1918,21 @@ def _apply_state_mutation_in_place(
                 data["lora_strength"] = _coerce_strict_float(
                     args["lora_strength"], field_name="lora_strength"
                 )
+            if "sheet_paths" in args and args["sheet_paths"] is not None:
+                raw_sheets = args["sheet_paths"]
+                if not isinstance(raw_sheets, (list, tuple)):
+                    raise ValueError("sheet_paths must be a list of project-relative paths")
+                cleaned_sheets: list[str] = []
+                for item in raw_sheets:
+                    rel = str(item or "").strip().lstrip("/")
+                    if not rel:
+                        continue
+                    rel_parts = Path(rel).parts
+                    if Path(rel).is_absolute() or ".." in rel_parts:
+                        raise ValueError(f"Invalid sheet_paths entry {item!r}: escapes project root")
+                    if rel not in cleaned_sheets:
+                        cleaned_sheets.append(rel)
+                data["sheet_paths"] = cleaned_sheets
 
             member = CastMember.model_validate(data)
             project.cast[pid] = member
@@ -1915,6 +1940,7 @@ def _apply_state_mutation_in_place(
                 "profile_id": pid,
                 "name": member.name,
                 "lora_name": member.lora_name,
+                "sheet_paths": list(member.sheet_paths),
             }
             if lora_ignored_reason:
                 diff_prev["lora_ignored"] = lora_ignored_reason
@@ -2709,6 +2735,8 @@ def _execute_readonly_tool(
                     "approval_state": s.approval_state,
                     "has_render": bool(s.renders),
                     "active_render_id": s.active_render_id,
+                    "character_profile_ids": list(s.character_profile_ids),
+                    "reference_images": list(s.reference_images),
                     "model": s.model,
                     "engine_id": s.engine_id,
                 }
@@ -2720,6 +2748,7 @@ def _execute_readonly_tool(
                         (r for r in s.renders if r.render_id == s.active_render_id),
                         s.renders[-1],
                     )
+                    entry["image_path"] = act_ren.image_path
                     if act_ren.qa_report is not None:
                         entry["qa_score"] = act_ren.qa_report.score
                         entry["qa_passed"] = act_ren.qa_report.passed
@@ -2759,6 +2788,14 @@ def _execute_readonly_tool(
                 "default_image_engine_id": working_project.default_image_engine_id,
                 "default_writer_engine_id": working_project.default_writer_engine_id,
                 "cast_ids": list(working_project.cast.keys()),
+                "cast": {
+                    cid: {
+                        "id": m.id,
+                        "name": m.name,
+                        "sheet_paths": list(m.sheet_paths),
+                    }
+                    for cid, m in working_project.cast.items()
+                },
                 "pages": pages_out,
             },
             "engines": engines_out,
@@ -5238,16 +5275,154 @@ def _build_story_context_block(project: ProjectState) -> str:
     return "\n".join(lines)
 
 
+def _resolve_active_slot(
+    project: ProjectState,
+    active_page: int | None,
+    active_slot: str | None,
+) -> tuple[int, Slot] | None:
+    if not active_slot or not project.pages:
+        return None
+    pnum = active_page if active_page and 1 <= active_page <= len(project.pages) else 1
+    page = project.pages[pnum - 1]
+    slot = page.slots.get(active_slot)
+    if slot is None:
+        slot = next((s for s in page.slots.values() if s.panel_id == active_slot), None)
+    if slot is None:
+        return None
+    return page.page_number, slot
+
+
+def _resolve_active_slot_vision_image(
+    project: ProjectState,
+    project_store: ProjectStore,
+    slug: str,
+    active_page: int | None,
+    active_slot: str | None,
+    *,
+    max_edge: int = 1024,
+) -> tuple[bytes | None, str | None]:
+    """Encode the active slot's latest rendered image as JPEG bytes for multimodal Showrunner inspection."""
+    resolved = _resolve_active_slot(project, active_page, active_slot)
+    if resolved is None:
+        return None, None
+    pnum, slot = resolved
+    if not slot.renders:
+        return None, None
+    act_ren = next(
+        (r for r in slot.renders if r.render_id == slot.active_render_id),
+        slot.renders[-1],
+    )
+    if not act_ren.image_path:
+        return None, None
+    pdir = project_store.project_dir(slug)
+    img_path = resolve_safe_repo_path(act_ren.image_path, pdir)
+    if img_path is None or not img_path.is_file():
+        return None, None
+    try:
+        with Image.open(img_path) as raw_im:
+            rgb = raw_im.convert("RGB")
+            rgb.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=85)
+            return buf.getvalue(), f"P{pnum} · {slot.slot_id} ({act_ren.image_path})"
+    except (UnidentifiedImageError, OSError):
+        return None, None
+
+
+def _writer_accepts_images(writer_adapter: Any) -> bool:
+    chat_fn = getattr(writer_adapter, "chat", None)
+    if chat_fn is None:
+        return False
+    try:
+        sig = inspect.signature(chat_fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.name == "images" or param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
+
+
+def _engine_probably_supports_vision(
+    engine: EngineConfig, model_name: str | None = None
+) -> bool:
+    if engine.adapter == "tiiny_ai":
+        return True
+    if bool((engine.extra or {}).get("vision")):
+        return True
+    mlow = str(model_name or engine.default_model or "").strip().lower()
+    if any(tok in mlow for tok in VLM_HEURISTIC_TOKENS):
+        return True
+    if engine.adapter in {"lm_studio", "ollama", "openai_compat"} and any(
+        tok in mlow for tok in ("gpt-4", "claude", "gemini", "qwen", "ornith", "vl")
+    ):
+        return True
+    return False
+
+
+def _format_active_slot_detail(
+    project: ProjectState,
+    active_page: int | None,
+    active_slot: str | None,
+    *,
+    vision_label: str | None = None,
+) -> str:
+    resolved = _resolve_active_slot(project, active_page, active_slot)
+    if resolved is None:
+        return ""
+    pnum, slot = resolved
+    act_ren = (
+        next(
+            (r for r in slot.renders if r.render_id == slot.active_render_id),
+            slot.renders[-1],
+        )
+        if slot.renders
+        else None
+    )
+    letter_parts = [f'{b.speaker}: "{b.text}"' for b in slot.balloons if b.text.strip()]
+    letter_parts.extend(f"[{c.text}]" for c in slot.captions if c.text.strip())
+    letter_parts.extend(f"*{s.text}*" for s in slot.sfx if s.text.strip())
+
+    lines: list[str] = [
+        f"Active Slot Detail (P{pnum} · {slot.slot_id}, panel_id={slot.panel_id}):",
+        f"- panel_type={slot.panel_type}; shot_scale={slot.shot_scale}; locked={slot.locked}; "
+        f"character_profile_ids={list(slot.character_profile_ids)}; "
+        f"reference_images={list(slot.reference_images)}",
+        f"- chunks: {json.dumps(list(slot.chunks), ensure_ascii=False)}",
+        f"- negative_prompt: {slot.negative_prompt}",
+        f"- lettering: {'; '.join(letter_parts) if letter_parts else 'none'}",
+    ]
+    if act_ren is not None:
+        lines.append(
+            f"- latest_render: image_path={act_ren.image_path}; model={act_ren.model}; seed={act_ren.seed}"
+        )
+        if act_ren.qa_report is not None:
+            qa = act_ren.qa_report
+            lines.append(
+                f"- qa_report: passed={qa.passed}, score={qa.score}, defects={qa.defects}, notes={qa.notes!r}"
+            )
+    if vision_label:
+        lines.append(
+            f"- Attached Active Panel Image: {vision_label} — visually inspect the attached image directly "
+            "to verify species, outfits, anatomy, and framing before editing."
+        )
+    return "\n".join(lines) + "\n"
+
+
 def _build_system_prompt(
     project: ProjectState,
     autonomy: int,
     active_page: int | None,
     active_slot: str | None,
     installed_loras: list[str] | None = None,
+    vision_label: str | None = None,
 ) -> str:
     notes = (project.director_notes or "").strip()
     notes_block = f"\nDirector Notes (persistent creative rules):\n{notes}\n" if notes else ""
     story_block = _build_story_context_block(project)
+    active_slot_block = _format_active_slot_detail(
+        project, active_page, active_slot, vision_label=vision_label
+    )
     layout_catalog = format_template_catalog_for_prompt()
     if installed_loras is None:
         lora_line = "Installed Image LoRAs: (unknown — leave lora_name null unless user provides an exact installed weight file)"
@@ -5259,6 +5434,7 @@ def _build_system_prompt(
         "You are the PanelPress Comic Showrunner.\n"
         f"Project: {project.title!r} (slug={project.slug}, pages={len(project.pages)}, autonomy=L{autonomy}).\n"
         f"Active focus: page={active_page or 1}, slot={active_slot or 'auto'}.\n"
+        f"{active_slot_block}"
         f"{story_block}\n"
         f"{lora_line}\n"
         f"Koma-Wari Layout Guide:\n{layout_catalog}\n"
@@ -5297,7 +5473,12 @@ def _build_system_prompt(
         "Emit pure onomatopoeia only (true sound-effect words like 'WHOOSH', 'CRACK', 'CREAK', 'SLURP', 'THUD', 'CHIRP') "
         "in `sfx[].text`; never emit mood words, emotions, or static nouns like 'WARMTH', 'FEAR', 'SILENCE', or 'BIRDS', "
         "and never append parenthetical descriptors like '(wind)' or '(fire)'. "
-        "Ensure `balloons[].speaker`, `character_profile_ids`, and ending resolution stay consistent with the project synopsis."
+        "Ensure `balloons[].speaker`, `character_profile_ids`, and ending resolution stay consistent with the project synopsis.\n"
+        "8. Visual Defect & Consistency Fixes: When fixing a rendered panel's visual defects (wrong species, "
+        "missing outfits, or inconsistent cast), remove literal trigger words (e.g. 'sheepish'), bind all visible "
+        "`character_profile_ids`, spell out every character's canonical wardrobe explicitly in `chunks`, optionally "
+        "pin a consistent panel or turnaround into `reference_images` or `manage_character_profile(sheet_paths=...)`, "
+        "and stage `render_and_composite(action='render_slot')`."
     )
 
 
@@ -5405,11 +5586,33 @@ def run_showrunner_turn(
     )
     steps_taken = 0
     final_content = ""
+    vision_attached = False
 
     if selected_engine is not None and writer_adapter is not None:
         installed_loras = _get_installed_lora_names(
             config_manager, engine_registry, working_project
         )
+        pending_vision_images: list[bytes] | None = None
+        vision_label: str | None = None
+        if req.attach_active_slot_image:
+            slot_img_bytes, resolved_vlabel = _resolve_active_slot_vision_image(
+                working_project,
+                project_store,
+                clean_slug,
+                req.active_page_number,
+                req.active_slot_id,
+            )
+            if (
+                slot_img_bytes is not None
+                and _writer_accepts_images(writer_adapter)
+                and _engine_probably_supports_vision(
+                    selected_engine, req.model or selected_engine.default_model
+                )
+            ):
+                pending_vision_images = [slot_img_bytes]
+                vision_label = resolved_vlabel
+                vision_attached = True
+
         system_msg = {
             "role": "system",
             "content": _build_system_prompt(
@@ -5418,6 +5621,7 @@ def run_showrunner_turn(
                 req.active_page_number,
                 req.active_slot_id,
                 installed_loras=installed_loras,
+                vision_label=vision_label,
             ),
         }
         base_history: list[dict[str, Any]] = [system_msg]
@@ -5496,14 +5700,32 @@ def run_showrunner_turn(
                 loop_messages = _normalize_ollama_history_messages(loop_messages)
 
             try:
-                reply = writer_adapter.chat(
-                    selected_engine,
-                    loop_messages,
-                    model=req.model,
-                    tools=SHOWRUNNER_TOOLS,
-                    temperature=req.temperature,
-                    max_tokens=req.max_tokens,
-                )
+                chat_kwargs: dict[str, Any] = {
+                    "model": req.model,
+                    "tools": SHOWRUNNER_TOOLS,
+                    "temperature": req.temperature,
+                    "max_tokens": req.max_tokens,
+                }
+                if step_idx == 1 and pending_vision_images:
+                    chat_kwargs["images"] = pending_vision_images
+                try:
+                    reply = writer_adapter.chat(
+                        selected_engine,
+                        loop_messages,
+                        **chat_kwargs,
+                    )
+                except Exception:
+                    if step_idx == 1 and pending_vision_images:
+                        pending_vision_images = None
+                        vision_attached = False
+                        chat_kwargs.pop("images", None)
+                        reply = writer_adapter.chat(
+                            selected_engine,
+                            loop_messages,
+                            **chat_kwargs,
+                        )
+                    else:
+                        raise
             except Exception as exc:
                 if not had_successful_llm_step:
                     mode = "offline_fallback"
@@ -5943,6 +6165,7 @@ def run_showrunner_turn(
             "turn": assistant_turn.model_dump(mode="json"),
             "plan": plan_payload,
             "auto_applied": auto_applied,
+            "vision_attached": vision_attached,
             "mode": mode,
             "model": model_name,
             "steps": steps_taken,

@@ -19,6 +19,7 @@ from panelpress.models import (
     ActionPlan,
     ActionPlanApproveRequest,
     ActionPlanRejectRequest,
+    CastSheetRequest,
     ChatClearRequest,
     ChatDistillRequest,
     ChatThreadCreateRequest,
@@ -95,6 +96,31 @@ def _approval_required_response(exc: ApprovalRequiredError) -> JSONResponse:
     )
 
 
+def _resolve_default_image_engine_id(
+    config_manager: Any, requested_id: str | None
+) -> str:
+    """Resolve explicit or best-available enabled image engine id for new projects."""
+    if isinstance(requested_id, str) and requested_id.strip():
+        return requested_id.strip()
+    if config_manager is not None:
+        try:
+            cfg = config_manager.load()
+            image_engines = [
+                e for e in cfg.engines if e.enabled and e.role in {"image", "both"}
+            ]
+            for e in image_engines:
+                if e.adapter == "draw_things_grpc":
+                    return e.id
+            for e in image_engines:
+                if e.adapter != "blueprint":
+                    return e.id
+            if image_engines:
+                return image_engines[0].id
+        except Exception:
+            pass
+    return "blueprint-local"
+
+
 @router.get("/api/projects")
 def list_projects(request: Request) -> dict[str, Any]:
     store = request.app.state.project_store
@@ -104,6 +130,10 @@ def list_projects(request: Request) -> dict[str, Any]:
 @router.post("/api/projects", status_code=status.HTTP_201_CREATED)
 def create_project(request: Request, body: ProjectCreateRequest) -> dict[str, Any]:
     store = request.app.state.project_store
+    config_manager = getattr(request.app.state, "config_manager", None)
+    resolved_image_engine_id = _resolve_default_image_engine_id(
+        config_manager, body.default_image_engine_id
+    )
     try:
         project = store.create_project(
             slug=body.slug,
@@ -112,7 +142,7 @@ def create_project(request: Request, body: ProjectCreateRequest) -> dict[str, An
             issue_badge=body.issue_badge,
             synopsis=body.synopsis,
             autonomy_level=body.autonomy_level,
-            default_image_engine_id=body.default_image_engine_id,
+            default_image_engine_id=resolved_image_engine_id,
             default_writer_engine_id=body.default_writer_engine_id,
             initial_template=body.initial_template,
             page_count=body.page_count,
@@ -893,3 +923,127 @@ def distill_chat_thread_endpoint(
         "director_notes": saved.director_notes,
         "project": saved.model_dump(mode="json"),
     }
+
+
+@router.post("/api/projects/{slug}/cast/{profile_id}/sheet")
+def pin_or_generate_cast_sheet(
+    request: Request,
+    slug: str,
+    profile_id: str,
+    body: CastSheetRequest,
+) -> Any:
+    store = request.app.state.project_store
+    try:
+        project = store.get_project(slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except ProjectNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    if profile_id not in project.cast:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Cast profile {profile_id!r} not found",
+        )
+
+    if body.generate:
+        render_service = _get_render_service(request)
+        try:
+            return render_service.render_cast_sheet(
+                slug,
+                profile_id,
+                engine_id=body.engine_id,
+                model=body.model,
+                seed=body.seed,
+            )
+        except ApprovalRequiredError as exc:
+            return _approval_required_response(exc)
+        except (HeadroomIneligibleError, RenderCancelledError) as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except EngineUnavailableError as exc:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        except (UnknownEngineError, KeyError, ProjectNotFoundError) as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    raw_path = (body.image_path or "").strip()
+    if not raw_path:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Either image_path or generate=true is required",
+        )
+    pdir = store.project_dir(slug)
+    resolved = resolve_safe_repo_path(raw_path, pdir)
+    if resolved is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="image_path escapes project root",
+        )
+    if not resolved.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Reference image not found: {raw_path}",
+        )
+    rel_path = str(resolved.relative_to(pdir.resolve()))
+    with store.get_lock(slug):
+        fresh = store.get_project(slug)
+        member = fresh.cast.get(profile_id)
+        if member is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Cast profile {profile_id!r} not found",
+            )
+        member.sheet_paths = [
+            rel_path,
+            *[sp for sp in (member.sheet_paths or []) if sp != rel_path],
+        ]
+        saved = store.save_project(fresh)
+        saved_member = saved.cast[profile_id]
+    return {
+        "ok": True,
+        "profile_id": profile_id,
+        "sheet_path": rel_path,
+        "cast_member": saved_member.model_dump(mode="json"),
+        "project": saved.model_dump(mode="json"),
+    }
+
+
+@router.delete("/api/projects/{slug}/cast/{profile_id}/sheet")
+def delete_cast_sheet(
+    request: Request,
+    slug: str,
+    profile_id: str,
+    image_path: str | None = Query(default=None),
+) -> dict[str, Any]:
+    store = request.app.state.project_store
+    try:
+        clean_slug = validate_slug(slug)
+        with store.get_lock(clean_slug):
+            fresh = store.get_project(clean_slug)
+            member = fresh.cast.get(profile_id)
+            if member is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Cast profile {profile_id!r} not found",
+                )
+            if image_path is not None and image_path.strip():
+                target = image_path.strip().lstrip("/")
+                member.sheet_paths = [
+                    sp for sp in (member.sheet_paths or []) if sp.lstrip("/") != target
+                ]
+            else:
+                member.sheet_paths = []
+            saved = store.save_project(fresh)
+            saved_member = saved.cast[profile_id]
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except ProjectNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return {
+        "ok": True,
+        "profile_id": profile_id,
+        "cast_member": saved_member.model_dump(mode="json"),
+        "project": saved.model_dump(mode="json"),
+    }
+

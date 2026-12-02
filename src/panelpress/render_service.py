@@ -35,6 +35,7 @@ from panelpress.approval_gate import (
 )
 from panelpress.config import ConfigManager
 from panelpress.models import (
+    UNIVERSAL_NEGATIVE,
     EngineConfig,
     InpaintRequest,
     Page,
@@ -1371,3 +1372,189 @@ class RenderService:
             "slot": updated_slot.model_dump(mode="json"),
             "render": panel_render.model_dump(mode="json"),
         }
+
+    def render_cast_sheet(
+        self,
+        slug: str,
+        profile_id: str,
+        *,
+        engine_id: str | None = None,
+        model: str | None = None,
+        seed: int | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Generate a 768x768 single-character reference portrait and prepend it to `member.sheet_paths`."""
+        clean_slug = validate_slug(slug)
+        project = self.project_store.get_project(clean_slug)
+        member = project.cast.get(profile_id)
+        if member is None:
+            raise KeyError(f"Cast profile {profile_id!r} not found")
+
+        cast_slot_id = "s1"
+        panel_id = f"cast_{profile_id}"
+        desc_parts = [
+            f"{member.name}, {member.canonical_hair_lock}" if member.canonical_hair_lock else member.name,
+            member.default_wardrobe,
+            member.accessories,
+            "clean character reference portrait, front-facing upper-body to full figure, neutral studio background, crisp anime linework and cel shading",
+        ]
+        chunks: tuple[str, str, str, str] = (
+            desc_parts[0],
+            member.default_wardrobe or "",
+            member.accessories or "",
+            "clean character reference portrait, front-facing upper-body to full figure, neutral studio background",
+        )
+        neg_parts = [
+            UNIVERSAL_NEGATIVE,
+            ", ".join(member.negative_hair_bans),
+            "split screen, multiple views, turnaround, collage, text, watermark",
+        ]
+        raw_neg = ", ".join(p for p in neg_parts if p and p.strip())
+        cast_slot = Slot(
+            slot_id=cast_slot_id,
+            panel_id=panel_id,
+            panel_type="character",
+            shot_scale="medium_shot",
+            chunks=chunks,
+            negative_prompt=raw_neg,
+            character_profile_ids=[member.id],
+        )
+
+        engine, adapter = self._resolve_engine(engine_id, cast_slot, project)
+        chosen_model = model or engine.default_model
+        if is_video_model_name(chosen_model):
+            raise ValueError(
+                f"Video model {chosen_model!r} is rejected for still panel rendering"
+            )
+
+        job_id = f"cast_{uuid4().hex[:8]}"
+        render_id = f"ren_{uuid4().hex[:10]}"
+        pdir = self.project_store.project_dir(clean_slug)
+        out_path = pdir / "cast" / f"{profile_id}_sheet_{render_id}.png"
+        eff_seed = int(seed if seed is not None else 888201)
+
+        self._check_protected_node(
+            engine=engine,
+            adapter=adapter,
+            model_name=chosen_model,
+            panel_id=panel_id,
+            job_id=job_id,
+            slug=clean_slug,
+            slot_id=cast_slot_id,
+            page_number=1,
+        )
+
+        raw_pos = ", ".join(p.strip() for p in desc_parts if p and p.strip())
+        if engine.adapter == "draw_things_grpc":
+            pos_prompt, neg_prompt = compile_drawthings_prompt(
+                positive=raw_pos,
+                negative=raw_neg,
+                panel_type="character",
+                model_name=str(chosen_model or ""),
+                cast=[member],
+                character_profile_ids=[member.id],
+                has_references=False,
+            )
+        else:
+            pos_prompt, neg_prompt = raw_pos, raw_neg
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        eff_loras = (
+            [{"file": member.lora_name, "weight": member.lora_strength, "mode": "all"}]
+            if member.lora_name
+            else []
+        )
+
+        eng_lock = self._get_engine_lock(engine)
+        lock_ctx = (
+            acquire_drawthings_render_lock(
+                engine,
+                panel_id,
+                cancel_event=cancel_event,
+                model=chosen_model,
+            )
+            if engine.adapter == "draw_things_grpc"
+            else eng_lock
+        )
+
+        try:
+            with lock_ctx:
+                self._reverify_protected_node_in_lock(
+                    engine=engine,
+                    model_name=chosen_model,
+                    panel_id=panel_id,
+                    job_id=job_id,
+                    slug=clean_slug,
+                )
+                with self.engine_registry.approval_gate.render_cancel_scope(
+                    engine.id, cancel_event
+                ) as eff_cancel:
+                    adapter_req = AdapterRenderRequest(
+                        job_id=job_id,
+                        project_slug=clean_slug,
+                        page_number=1,
+                        slot_id=cast_slot_id,
+                        panel_id=panel_id,
+                        render_id=render_id,
+                        out_path=out_path,
+                        width=768,
+                        height=768,
+                        chunks=chunks,
+                        prompt=pos_prompt,
+                        negative_prompt=neg_prompt,
+                        panel_type="character",
+                        shot_scale="medium_shot",
+                        seed=eff_seed,
+                        model=chosen_model,
+                        loras=eff_loras,
+                        cancel_event=eff_cancel,
+                    )
+                    try:
+                        with self._track_active_render(
+                            engine_id=engine.id,
+                            job_id=job_id,
+                            slug=clean_slug,
+                            page_number=1,
+                            slot=cast_slot,
+                            model=chosen_model,
+                            kind="render",
+                        ):
+                            result = adapter.render_panel(engine, adapter_req)
+                        self.engine_registry.clear_wedged(engine.id)
+                    except Exception as exc:
+                        wedged = is_drawthings_wedge_error(exc)
+                        is_cancelled = eff_cancel.is_set() or (
+                            "cancelled" in str(exc).lower() or "revoked" in str(exc).lower()
+                        )
+                        if wedged and not is_cancelled:
+                            self.engine_registry.mark_wedged(
+                                engine.id, str(exc), panel_id=panel_id
+                            )
+                        if is_cancelled:
+                            raise RenderCancelledError(str(exc)) from exc
+                        raise
+
+            rel_path = str(result.image_path.resolve().relative_to(pdir.resolve()))
+            with self.project_store.get_lock(clean_slug):
+                fresh = self.project_store.get_project(clean_slug)
+                fresh_member = fresh.cast.get(profile_id)
+                if fresh_member is None:
+                    raise KeyError(f"Cast profile {profile_id!r} not found")
+                fresh_member.sheet_paths = [
+                    rel_path,
+                    *[sp for sp in (fresh_member.sheet_paths or []) if sp != rel_path],
+                ]
+                saved = self.project_store.save_project(fresh)
+                saved_member = saved.cast[profile_id]
+        finally:
+            if engine.guard_policy and engine.guard_policy.require_human_approval:
+                self.engine_registry.approval_gate.consume_panel_approval(engine.id, panel_id)
+
+        return {
+            "ok": True,
+            "profile_id": profile_id,
+            "sheet_path": rel_path,
+            "cast_member": saved_member.model_dump(mode="json"),
+            "project": saved.model_dump(mode="json"),
+        }
+
