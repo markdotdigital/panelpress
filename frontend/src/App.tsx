@@ -50,6 +50,7 @@ export function App() {
   );
   const [studioView, setStudioView] = useState<StudioView>("canvas");
   const [canvasMode, setCanvasMode] = useState<CanvasMode>("view");
+  const [showCanvasBadges, setShowCanvasBadges] = useState(false);
 
   const [dotStatus, setDotStatus] = useState<DotStatus>("offline");
   const [templates, setTemplates] = useState<Record<KomaTemplateId, KomaTemplateMeta>>(
@@ -1238,6 +1239,7 @@ export function App() {
                 isCover={activeTemplateMeta.is_cover}
                 busyAction={busyAction}
                 missingSlotCount={missingSlotCount}
+                showBadges={showCanvasBadges}
                 pdfPath={project.pdf_path}
                 continuityPath={project.continuity_sheet_path}
                 pdfUrl={pdfUrl}
@@ -1252,6 +1254,7 @@ export function App() {
                 onExportPdf={() => void handleExportPdf()}
                 onExportContinuity={() => void handleExportContinuity()}
                 onOpenCoverMeta={() => setCoverModalOpen(true)}
+                onToggleBadges={() => setShowCanvasBadges((v) => !v)}
               />
 
               <RenderStatusBanner
@@ -1288,6 +1291,7 @@ export function App() {
                 engines={engines}
                 defaultImageEngineId={project.default_image_engine_id}
                 cacheBust={cacheBust}
+                showViewBadges={showCanvasBadges}
                 onSelectSlot={(slotId, opts) => {
                   setActiveSlotId(slotId);
                   if (opts?.openSheet) {

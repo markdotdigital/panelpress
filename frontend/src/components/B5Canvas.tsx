@@ -53,6 +53,7 @@ interface B5CanvasProps {
   engines: EngineEntry[];
   defaultImageEngineId: string | null;
   cacheBust: number;
+  showViewBadges?: boolean;
   onSelectSlot: (slotId: string, opts?: { openSheet?: boolean }) => void;
   onSwipePage: (delta: -1 | 1) => void;
   onToggleSlotLock: (pageNumber: number, slotId: string) => Promise<void>;
@@ -92,6 +93,7 @@ export function B5Canvas({
   engines,
   defaultImageEngineId,
   cacheBust,
+  showViewBadges = true,
   onSelectSlot,
   onSwipePage,
   onToggleSlotLock,
@@ -101,6 +103,7 @@ export function B5Canvas({
 }: B5CanvasProps) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const [stageSize, setStageSize] = useState<{ w: number; h: number }>({ w: 360, h: 511 });
+  const [hoveredSlotId, setHoveredSlotId] = useState<string | null>(null);
 
   // View zoom/pan state
   const [zoom, setZoom] = useState(1);
@@ -1298,9 +1301,23 @@ export function B5Canvas({
                   ? prog.stage
                   : "Loading model…"
                 : "";
+              const showSlotBadges =
+                mode !== "view" ||
+                showViewBadges ||
+                hoveredSlotId === meta.slot_id ||
+                Boolean(prog) ||
+                !activeRender ||
+                isLocked ||
+                Boolean(qa && !qaPassed);
 
               return (
-                <g key={`overlay-${meta.slot_id}`}>
+                <g
+                  key={`overlay-${meta.slot_id}`}
+                  onPointerEnter={() => setHoveredSlotId(meta.slot_id)}
+                  onPointerLeave={() =>
+                    setHoveredSlotId((prev) => (prev === meta.slot_id ? null : prev))
+                  }
+                >
                   {/* Live denoising preview frame rendered inside slot even if page is composited */}
                   {prog?.preview_b64_jpeg && (
                     <image
@@ -1356,27 +1373,31 @@ export function B5Canvas({
                     className={prog && !isQueued ? "animate-pulse" : undefined}
                   />
                   {/* Slot tag */}
-                  <rect
-                    x={x0 + 12}
-                    y={y0 + 12}
-                    width={62}
-                    height={36}
-                    rx={8}
-                    fill="rgba(11,12,15,0.8)"
-                    stroke={isSelected ? "#E5484D" : "rgba(255,255,255,0.2)"}
-                    strokeWidth={2}
-                  />
-                  <text
-                    x={x0 + 43}
-                    y={y0 + 36}
-                    textAnchor="middle"
-                    fill="#E6E8EC"
-                    fontSize={20}
-                    fontWeight="700"
-                    fontFamily="monospace"
-                  >
-                    {meta.slot_id.toUpperCase()}
-                  </text>
+                  {showSlotBadges && (
+                    <g>
+                      <rect
+                        x={x0 + 12}
+                        y={y0 + 12}
+                        width={62}
+                        height={36}
+                        rx={8}
+                        fill="rgba(11,12,15,0.8)"
+                        stroke={isSelected ? "#E5484D" : "rgba(255,255,255,0.2)"}
+                        strokeWidth={2}
+                      />
+                      <text
+                        x={x0 + 43}
+                        y={y0 + 36}
+                        textAnchor="middle"
+                        fill="#E6E8EC"
+                        fontSize={20}
+                        fontWeight="700"
+                        fontFamily="monospace"
+                      >
+                        {meta.slot_id.toUpperCase()}
+                      </text>
+                    </g>
+                  )}
 
                   {/* Hanko Lock Stamp Badge */}
                   {isLocked && (
@@ -1403,7 +1424,7 @@ export function B5Canvas({
                   )}
 
                   {/* Subtle VLM QA Score Badge */}
-                  {qa && (
+                  {qa && showSlotBadges && (
                     <g>
                       <rect
                         x={qaX}

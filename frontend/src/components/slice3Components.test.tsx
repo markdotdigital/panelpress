@@ -645,4 +645,138 @@ describe("Slice 3 components SSR rendering", () => {
     expect(toolbarHtml).toContain('data-testid="toolbar-audit-page-btn"');
     expect(toolbarHtml).toContain("Audit Page");
   });
+
+  it("hides SVG corner badges in clean View mode when showViewBadges=false except on failing, empty, or locked slots", () => {
+    const projectClean = makeProject();
+    const cleanHtml = renderToStaticMarkup(
+      <B5Canvas
+        slug={projectClean.slug}
+        page={projectClean.pages[0]}
+        templateMeta={TEMPLATE_META}
+        mode="view"
+        activeSlotId="s1"
+        renderProgress={{}}
+        engines={[]}
+        defaultImageEngineId="blueprint-local"
+        cacheBust={1}
+        showViewBadges={false}
+        onSelectSlot={() => {}}
+        onSwipePage={() => {}}
+        onToggleSlotLock={async () => {}}
+        onCommitLettering={async () => {}}
+        onExitLetterMode={() => {}}
+        onSubmitInpaint={async () => {}}
+      />
+    );
+    // SVG badge elements are omitted on rendered unlocked passing slots
+    expect(cleanHtml).not.toContain(">QA 88</text>");
+    expect(cleanHtml).not.toContain(">S1</text>");
+    // Accessible sr-only metadata badge stays present
+    expect(cleanHtml).toContain('data-testid="qa-badge-s1"');
+
+    // Failing QA slot still displays its SVG badge visibly
+    const projectFail = makeProject();
+    projectFail.pages[0].slots.s1.renders[0].qa_report = makeQaReport({
+      passed: false,
+      score: 45,
+      vlm_mode: "vision_critic",
+      vlm_model: "qwen-vl",
+    });
+    const failHtml = renderToStaticMarkup(
+      <B5Canvas
+        slug={projectFail.slug}
+        page={projectFail.pages[0]}
+        templateMeta={TEMPLATE_META}
+        mode="view"
+        activeSlotId="s1"
+        renderProgress={{}}
+        engines={[]}
+        defaultImageEngineId="blueprint-local"
+        cacheBust={1}
+        showViewBadges={false}
+        onSelectSlot={() => {}}
+        onSwipePage={() => {}}
+        onToggleSlotLock={async () => {}}
+        onCommitLettering={async () => {}}
+        onExitLetterMode={() => {}}
+        onSubmitInpaint={async () => {}}
+      />
+    );
+    expect(failHtml).toContain(">QA 45</text>");
+    expect(failHtml).toContain(">S1</text>");
+
+    // Empty / unrendered slot still shows slot tag
+    const projectEmpty = makeProject();
+    projectEmpty.pages[0].slots.s1.active_render_id = null;
+    projectEmpty.pages[0].slots.s1.renders = [];
+    const emptyHtml = renderToStaticMarkup(
+      <B5Canvas
+        slug={projectEmpty.slug}
+        page={projectEmpty.pages[0]}
+        templateMeta={TEMPLATE_META}
+        mode="view"
+        activeSlotId="s1"
+        renderProgress={{}}
+        engines={[]}
+        defaultImageEngineId="blueprint-local"
+        cacheBust={1}
+        showViewBadges={false}
+        onSelectSlot={() => {}}
+        onSwipePage={() => {}}
+        onToggleSlotLock={async () => {}}
+        onCommitLettering={async () => {}}
+        onExitLetterMode={() => {}}
+        onSubmitInpaint={async () => {}}
+      />
+    );
+    expect(emptyHtml).toContain(">S1</text>");
+
+    // Locked passing slot still shows slot tag, LOCKED, and QA badge
+    const projectLocked = makeProject();
+    projectLocked.pages[0].slots.s1.locked = true;
+    const lockedHtml = renderToStaticMarkup(
+      <B5Canvas
+        slug={projectLocked.slug}
+        page={projectLocked.pages[0]}
+        templateMeta={TEMPLATE_META}
+        mode="view"
+        activeSlotId="s1"
+        renderProgress={{}}
+        engines={[]}
+        defaultImageEngineId="blueprint-local"
+        cacheBust={1}
+        showViewBadges={false}
+        onSelectSlot={() => {}}
+        onSwipePage={() => {}}
+        onToggleSlotLock={async () => {}}
+        onCommitLettering={async () => {}}
+        onExitLetterMode={() => {}}
+        onSubmitInpaint={async () => {}}
+      />
+    );
+    expect(lockedHtml).toContain(">LOCKED</text>");
+    expect(lockedHtml).toContain(">QA 88</text>");
+
+    // CanvasToolbar renders badge toggle button
+    const toolbarHtml = renderToStaticMarkup(
+      <CanvasToolbar
+        isCover={false}
+        busyAction={null}
+        showBadges={false}
+        pdfPath={null}
+        continuityPath={null}
+        pdfUrl="/pdf"
+        continuityUrl="/cont"
+        onComposite={() => {}}
+        onBlueprintPage={() => {}}
+        onRenderPage={() => {}}
+        onExportPdf={() => {}}
+        onExportContinuity={() => {}}
+        onOpenCoverMeta={() => {}}
+        onToggleBadges={() => {}}
+      />
+    );
+    expect(toolbarHtml).toContain('data-testid="toolbar-toggle-badges-btn"');
+    expect(toolbarHtml).toContain("Badges");
+  });
 });

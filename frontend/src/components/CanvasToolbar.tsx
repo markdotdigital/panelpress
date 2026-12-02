@@ -1,5 +1,7 @@
 import {
   BookOpen,
+  Eye,
+  EyeOff,
   FileDown,
   Grid,
   Layers,
@@ -12,6 +14,7 @@ interface CanvasToolbarProps {
   isCover: boolean;
   busyAction: string | null;
   missingSlotCount?: number;
+  showBadges?: boolean;
   pdfPath: string | null;
   continuityPath: string | null;
   pdfUrl: string;
@@ -24,12 +27,14 @@ interface CanvasToolbarProps {
   onExportPdf: () => void;
   onExportContinuity: () => void;
   onOpenCoverMeta: () => void;
+  onToggleBadges?: () => void;
 }
 
 export function CanvasToolbar({
   isCover,
   busyAction,
   missingSlotCount = 0,
+  showBadges = false,
   pdfPath,
   continuityPath,
   pdfUrl,
@@ -42,6 +47,7 @@ export function CanvasToolbar({
   onExportPdf,
   onExportContinuity,
   onOpenCoverMeta,
+  onToggleBadges,
 }: CanvasToolbarProps) {
   return (
     <div className="w-full px-2 py-1 border-b border-white/[0.06] bg-[#0B0C0F]/95 flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0">
@@ -158,6 +164,28 @@ export function CanvasToolbar({
         >
           <BookOpen className="w-3.5 h-3.5 text-[#E5484D]" />
           <span>Cover Meta</span>
+        </button>
+      )}
+
+      {onToggleBadges && (
+        <button
+          type="button"
+          data-testid="toolbar-toggle-badges-btn"
+          aria-pressed={Boolean(showBadges)}
+          onClick={onToggleBadges}
+          title="Toggle persistent slot and QA badges on canvas"
+          className={`min-h-[40px] min-w-[40px] px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 shrink-0 cursor-pointer ${
+            showBadges
+              ? "bg-[#1F232C] border-white/[0.2] text-[#E6E8EC]"
+              : "bg-[#181B22] hover:bg-[#1F232C] border-white/[0.08] text-[#8C93A3]"
+          }`}
+        >
+          {showBadges ? (
+            <Eye className="w-3.5 h-3.5 text-emerald-300" />
+          ) : (
+            <EyeOff className="w-3.5 h-3.5 text-[#8C93A3]" />
+          )}
+          <span>Badges</span>
         </button>
       )}
     </div>
