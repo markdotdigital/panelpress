@@ -146,8 +146,12 @@ _CHAR_SUBJECT_RE = re.compile(
     re.IGNORECASE,
 )
 _NO_HUMANS_NEG_RE = re.compile(r"\bno\s+humans?\b", re.IGNORECASE)
+_EXPLICIT_NO_SUBJECT_RE = re.compile(
+    r"\b(?:no\s+(?:humans?|characters?|people|figures?)|zero\s+characters?)\b",
+    re.IGNORECASE,
+)
 _EXPLICIT_EMPTY_ENV_RE = re.compile(
-    r"\b(?:no\s+humans?|empty|unoccupied)\b",
+    r"\b(?:no\s+(?:humans?|characters?|people|figures?)|zero\s+characters?|empty|unoccupied|deserted|scenery\s+only|landscape\s+only)\b",
     re.IGNORECASE,
 )
 _CHAR_ACTION_OR_FIGURE_RE = re.compile(
@@ -1136,7 +1140,7 @@ def _should_promote_environment_slot(
     """Return `(True, inferred_cast)` when an 'environment' slot actually depicts characters."""
     chunks = [str(c or "") for c in (cur.get("chunks") or ["", "", "", ""])[:4]]
     joined_all = " ".join(chunks)
-    if _NO_HUMANS_NEG_RE.search(joined_all):
+    if _EXPLICIT_NO_SUBJECT_RE.search(joined_all):
         return False, []
 
     inferred_cast: list[str] = []
@@ -2109,6 +2113,12 @@ def _apply_state_mutation_in_place(
         ]
         template_slot_count = len(page.slots)
         total_project_slots = sum(len(p.slots) for p in project.pages)
+        unscripted_pages = [
+            p.page_number
+            for p in project.pages
+            if any(not any(str(c or "").strip() for c in s.chunks) for s in p.slots.values())
+        ]
+        next_unscripted_page = unscripted_pages[0] if unscripted_pages else None
         summary = (
             f"Wrote {len(updated_sids)}/{template_slot_count} panel(s) on page {pnum} "
             f"(project total: {total_project_slots} slots)"
@@ -2118,12 +2128,21 @@ def _apply_state_mutation_in_place(
                 f" WARNING: empty prompt chunks remain in {empty_slots}; "
                 "fill every slot of the active template or switch template before rendering."
             )
+        elif unscripted_pages:
+            summary += (
+                f" Next: script page {next_unscripted_page} "
+                f"(remaining_unscripted_pages={unscripted_pages})."
+            )
+        else:
+            summary += " All pages are scripted — provide your final summary now."
         return {
             "ok": True,
             "summary": summary,
             "empty_slots": empty_slots,
             "template_slot_count": template_slot_count,
             "total_project_slots": total_project_slots,
+            "remaining_unscripted_pages": unscripted_pages,
+            "next_unscripted_page": next_unscripted_page,
             "diff_preview": {"page_number": pnum, "slots": updated_sids},
         }
 
@@ -5067,7 +5086,8 @@ def _build_system_prompt(
         "(or pass 'auto'). Never stamp the same template across consecutive pages in a multi-page issue, and reserve "
         "front_cover_hero/back_cover_dossier for actual covers.\n"
         "3. Always letter comic pages: Whenever writing story panels with write_page_panels, include natural comic "
-        "lettering (balloons, captions, and/or sfx) unless the user explicitly asks for a silent/wordless sequence.\n"
+        "lettering (balloons, captions, and/or sfx) directly inside each slot of write_page_panels in one pass "
+        "(do not make separate per-slot update_panel_slot calls afterward) unless the user explicitly asks for a silent/wordless sequence.\n"
         "4. Coherent visual storytelling & accurate cast scoping: Advance beats cleanly across pages "
         "(establishing -> encounter -> deception -> climax). When calling manage_character_profile(action='apply'), "
         "target ONLY the specific target_pages and target_slots where that character actually appears in frame; "
@@ -5241,11 +5261,20 @@ def run_showrunner_turn(
 
         step_turn_groups: list[list[dict[str, Any]]] = []
         completed_step_summaries: list[list[str]] = []
+        seen_mutation_sigs: set[str] = set()
+        completed_write_pages: set[int] = set()
         last_ro_sig: str | None = None
         ro_dup_streak = 0
         had_successful_llm_step = False
         ended_with_tools = False
         dup_blocked = False
+
+        def _unscripted_pages_in(proj: ProjectState) -> list[int]:
+            return [
+                p.page_number
+                for p in proj.pages
+                if any(not any(str(c or "").strip() for c in s.chunks) for s in p.slots.values())
+            ]
 
         for step_idx in range(1, eff_max_steps + 1):
             loop_messages = list(base_history)
@@ -5406,19 +5435,94 @@ def run_showrunner_turn(
                     else:
                         last_ro_sig = None
                         ro_dup_streak = 0
-                        try:
-                            planned_action, res_payload = _stage_action_from_tool(
-                                canon_name,
-                                call_args,
-                                working_project=working_project,
-                                persisted_project=persisted_project,
-                                config_manager=config_manager,
-                                engine_registry=engine_registry,
+                        mut_sig = _canonical_ro_signature(canon_name, call_args)
+                        idempotent_script_tools = {
+                            "write_page_panels",
+                            "update_panel_slot",
+                            "manage_character_profile",
+                            "update_project_metadata",
+                            "plan_issue_pages",
+                        }
+                        skip_mutation = False
+                        if canon_name in idempotent_script_tools and mut_sig in seen_mutation_sigs:
+                            rem_pages = _unscripted_pages_in(working_project)
+                            next_hint = (
+                                f"Advance immediately to page {rem_pages[0]}."
+                                if rem_pages
+                                else "All pages are scripted — stop calling tools and write your final summary."
                             )
-                            staged_actions.append(planned_action)
-                            staged_kind = planned_action.kind
-                        except Exception as exc:
-                            res_payload = {"ok": False, "error": str(exc)}
+                            res_payload = {
+                                "ok": False,
+                                "error": "duplicate_write_skipped",
+                                "already_applied": True,
+                                "remaining_unscripted_pages": rem_pages,
+                                "next_unscripted_page": rem_pages[0] if rem_pages else None,
+                                "summary": (
+                                    f"duplicate_write_skipped: {canon_name} already applied with identical arguments. "
+                                    f"{next_hint}"
+                                ),
+                            }
+                            skip_mutation = True
+                        elif canon_name == "write_page_panels" and not (
+                            call_args.get("template_id") or call_args.get("koma_template")
+                        ):
+                            try:
+                                wp_pnum = _coerce_page_number(call_args.get("page_number"))
+                            except Exception:
+                                wp_pnum = None
+                            rem_pages = _unscripted_pages_in(working_project)
+                            if (
+                                wp_pnum is not None
+                                and wp_pnum in completed_write_pages
+                                and rem_pages
+                                and wp_pnum not in rem_pages
+                            ):
+                                res_payload = {
+                                    "ok": False,
+                                    "error": "page_already_scripted",
+                                    "already_applied": True,
+                                    "remaining_unscripted_pages": rem_pages,
+                                    "next_unscripted_page": rem_pages[0],
+                                    "summary": (
+                                        f"Page {wp_pnum} is already completely scripted; do not rewrite it while pages {rem_pages} are empty. "
+                                        f"Call write_page_panels(page_number={rem_pages[0]}) next."
+                                    ),
+                                }
+                                skip_mutation = True
+
+                        if not skip_mutation:
+                            try:
+                                planned_action, res_payload = _stage_action_from_tool(
+                                    canon_name,
+                                    call_args,
+                                    working_project=working_project,
+                                    persisted_project=persisted_project,
+                                    config_manager=config_manager,
+                                    engine_registry=engine_registry,
+                                )
+                                staged_actions.append(planned_action)
+                                staged_kind = planned_action.kind
+                                seen_mutation_sigs.add(mut_sig)
+                                if canon_name in {"plan_issue_pages", "manage_page", "reset_workspace"}:
+                                    completed_write_pages.clear()
+                                    seen_mutation_sigs = {
+                                        sig
+                                        for sig in seen_mutation_sigs
+                                        if not sig.startswith(("write_page_panels|", "update_panel_slot|"))
+                                    }
+                                elif (
+                                    canon_name == "write_page_panels"
+                                    and res_payload.get("ok")
+                                    and not res_payload.get("empty_slots")
+                                ):
+                                    try:
+                                        completed_write_pages.add(
+                                            _coerce_page_number(call_args.get("page_number"))
+                                        )
+                                    except Exception:
+                                        pass
+                            except Exception as exc:
+                                res_payload = {"ok": False, "error": str(exc)}
 
                 res_ok = bool(res_payload.get("ok", False))
                 short_summary = str(

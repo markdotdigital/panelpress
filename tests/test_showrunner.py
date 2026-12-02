@@ -2598,6 +2598,155 @@ def test_showrunner_sfx_normalization_slot_count_metadata_and_prompt_rules(tmp_p
     assert "panels" not in plan_item_props
 
 
+def test_no_characters_env_stays_environment_and_duplicate_write_guard_advances_pages(
+    tmp_path: Path,
+) -> None:
+    """Fix B & Fix A: 'no characters visible' stays environment, and duplicate write_page_panels calls are blocked cleanly."""
+    client = _make_client(tmp_path)
+    writer = _setup_writer_and_project(client, "dup-guard", [])
+
+    p1_panels = {
+        f"s{idx}": {
+            "panel_type": "environment",
+            "chunks": [
+                "Deep forest landscape, no characters visible" if idx == 1 else f"forest scene {idx}",
+                "ancient oaks",
+                "golden mist",
+                "woodland clearing",
+            ],
+        }
+        for idx in range(1, 5)
+    }
+    p1_panels_alt = {
+        **p1_panels,
+        "s2": {
+            "panel_type": "environment",
+            "chunks": ["alt forest scene 2", "oaks", "mist", "woods"],
+        },
+    }
+    p2_panels = {
+        f"s{idx}": {
+            "panel_type": "environment",
+            "chunks": [f"cottage exterior {idx}", "thatched roof", "warm glow", "meadow"],
+        }
+        for idx in range(1, 5)
+    }
+
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "tc_plan",
+                    "type": "function",
+                    "function": {
+                        "name": "plan_issue_pages",
+                        "arguments": json.dumps(
+                            {
+                                "replace_existing": True,
+                                "pages": [
+                                    {"template_id": "turning_point_4panel", "scene_header": "PAGE 1"},
+                                    {"template_id": "escalation_hero_insets", "scene_header": "PAGE 2"},
+                                ],
+                            }
+                        ),
+                    },
+                }
+            ]
+        },
+        {
+            "tool_calls": [
+                {
+                    "id": "tc_p1_first",
+                    "type": "function",
+                    "function": {
+                        "name": "write_page_panels",
+                        "arguments": json.dumps({"page_number": 1, "panels": p1_panels}),
+                    },
+                }
+            ]
+        },
+        {
+            "tool_calls": [
+                {
+                    "id": "tc_p1_dup_exact",
+                    "type": "function",
+                    "function": {
+                        "name": "write_page_panels",
+                        "arguments": json.dumps({"page_number": 1, "panels": p1_panels}),
+                    },
+                }
+            ]
+        },
+        {
+            "tool_calls": [
+                {
+                    "id": "tc_p1_dup_diff",
+                    "type": "function",
+                    "function": {
+                        "name": "write_page_panels",
+                        "arguments": json.dumps({"page_number": 1, "panels": p1_panels_alt}),
+                    },
+                }
+            ]
+        },
+        {
+            "tool_calls": [
+                {
+                    "id": "tc_p2",
+                    "type": "function",
+                    "function": {
+                        "name": "write_page_panels",
+                        "arguments": json.dumps({"page_number": 2, "panels": p2_panels}),
+                    },
+                }
+            ]
+        },
+        {"content": "Scripted both pages cleanly."},
+    ]
+
+    res = client.post(
+        "/api/projects/dup-guard/showrunner/turn",
+        json={"prompt": "Write 2 pages", "autonomy_level": 5},
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()
+
+    # Exact duplicate and same-page rewrite while page 2 is empty are blocked without adding PlannedActions
+    trace = data["tool_trace"]
+    assert any("duplicate_write_skipped" in t["summary"] for t in trace if not t["ok"])
+    assert any("already completely scripted" in t["summary"] for t in trace if not t["ok"])
+    p1_actions = [
+        a
+        for pl in data["project"]["action_plans"]
+        for a in pl["actions"]
+        if a["tool_name"] == "write_page_panels" and a["tool_args"].get("page_number") == 1
+    ]
+    assert len(p1_actions) == 1
+
+    # Page 1 slot s1 ('no characters visible') stayed environment with 'no humans'
+    s1 = data["project"]["pages"][0]["slots"]["s1"]
+    assert s1["panel_type"] == "environment"
+    assert "no humans" in s1["chunks"][0].lower()
+
+    # Page 2 got scripted instead of burning out on page 1
+    p2_s1 = data["project"]["pages"][1]["slots"]["s1"]
+    assert "cottage exterior 1" in p2_s1["chunks"][0].lower()
+
+    # Check tool results sent back to writer include remaining_unscripted_pages & next_unscripted_page
+    tool_msgs = [m for call in writer.calls for m in call["messages"] if m.get("role") == "tool"]
+    p1_first_payload = json.loads(
+        next(m["content"] for m in tool_msgs if m.get("tool_call_id") == "tc_p1_first")
+    )
+    assert p1_first_payload["remaining_unscripted_pages"] == [2]
+    assert p1_first_payload["next_unscripted_page"] == 2
+    p1_dup_diff_payload = json.loads(
+        next(m["content"] for m in tool_msgs if m.get("tool_call_id") == "tc_p1_dup_diff")
+    )
+    assert p1_dup_diff_payload["error"] == "page_already_scripted"
+    assert p1_dup_diff_payload["next_unscripted_page"] == 2
+
+
+
 
 
 
