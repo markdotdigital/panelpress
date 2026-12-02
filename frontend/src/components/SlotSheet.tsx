@@ -55,6 +55,8 @@ interface SlotSheetProps {
     DirectorChatPaneProps,
     "activePageNumber" | "activeSlotId" | "embeddedInSlot" | "activeSlotHasRender"
   >;
+  activeTab?: "inspect" | "director";
+  onChangeTab?: (tab: "inspect" | "director") => void;
   onPinCastSheet?: (profileId: string, imagePath: string) => Promise<void>;
   onRemoveCastSheet?: (profileId: string, imagePath: string) => Promise<void>;
   onGenerateCastSheet?: (profileId: string) => Promise<void>;
@@ -103,6 +105,8 @@ export function SlotSheet({
   qaBusy = false,
   project = null,
   directorChatProps,
+  activeTab: controlledTab,
+  onChangeTab,
   onPinCastSheet,
   onRemoveCastSheet,
   onGenerateCastSheet,
@@ -113,7 +117,14 @@ export function SlotSheet({
   onRecenterCrop,
   onRunSlotQa,
 }: SlotSheetProps) {
-  const [activeTab, setActiveTab] = useState<"inspect" | "director">("inspect");
+  const [internalTab, setInternalTab] = useState<"inspect" | "director">(
+    controlledTab ?? "inspect"
+  );
+  const activeTab = controlledTab ?? internalTab;
+  const setActiveTab = (next: "inspect" | "director") => {
+    setInternalTab(next);
+    onChangeTab?.(next);
+  };
   const [refBusyKey, setRefBusyKey] = useState<string | null>(null);
   const [snapExpanded, setSnapExpanded] = useState(false);
   const [previewMode, setPreviewMode] = useState<"full" | "crop">("full");

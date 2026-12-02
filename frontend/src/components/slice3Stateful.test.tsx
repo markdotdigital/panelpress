@@ -431,6 +431,7 @@ class MiniDocument extends MiniNode {
   defaultView: unknown = null;
   activeElement: MiniElement | null = null;
   visibilityState = "visible";
+  title = "";
   oninput: unknown = null;
   onchange: unknown = null;
   onsubmit: unknown = null;
@@ -509,10 +510,21 @@ interface DomHarness {
   container: MiniElement;
   root: Root;
   eventSources: MockEventSourceInstance[];
+  historyLog: Array<{ kind: "push" | "replace"; url: string }>;
+  getUrl: () => string;
+  navigatePopstate: (url: string) => void;
   cleanup: () => Promise<void>;
 }
 
-async function setupDom(): Promise<DomHarness> {
+function splitUrlParts(rawUrl: string): { pathname: string; search: string } {
+  const qIdx = rawUrl.indexOf("?");
+  if (qIdx === -1) {
+    return { pathname: rawUrl || "/", search: "" };
+  }
+  return { pathname: rawUrl.slice(0, qIdx) || "/", search: rawUrl.slice(qIdx) };
+}
+
+async function setupDom(initialUrl = "/"): Promise<DomHarness> {
   const doc = new MiniDocument();
   const container = doc.createElement("div");
   doc.body.appendChild(container);
@@ -520,6 +532,8 @@ async function setupDom(): Promise<DomHarness> {
   const storage = new Map<string, string>();
   const winListeners = new Map<string, Listener[]>();
   const eventSources: MockEventSourceInstance[] = [];
+  const historyLog: Array<{ kind: "push" | "replace"; url: string }> = [];
+  const locationState = splitUrlParts(initialUrl);
 
   class MockEventSource {
     static CLOSED = 2;
@@ -562,6 +576,25 @@ async function setupDom(): Promise<DomHarness> {
     innerWidth: 1280,
     innerHeight: 800,
     document: doc,
+    location: locationState,
+    history: {
+      pushState: (_data: unknown, _title: string, url?: string | URL | null) => {
+        if (typeof url === "string") {
+          const parts = splitUrlParts(url);
+          locationState.pathname = parts.pathname;
+          locationState.search = parts.search;
+          historyLog.push({ kind: "push", url: `${parts.pathname}${parts.search}` });
+        }
+      },
+      replaceState: (_data: unknown, _title: string, url?: string | URL | null) => {
+        if (typeof url === "string") {
+          const parts = splitUrlParts(url);
+          locationState.pathname = parts.pathname;
+          locationState.search = parts.search;
+          historyLog.push({ kind: "replace", url: `${parts.pathname}${parts.search}` });
+        }
+      },
+    },
     Node: MiniNode,
     Element: MiniElement,
     HTMLElement: MiniElement,
@@ -628,6 +661,17 @@ async function setupDom(): Promise<DomHarness> {
     container,
     root,
     eventSources,
+    historyLog,
+    getUrl: () => `${locationState.pathname}${locationState.search}`,
+    navigatePopstate: (url: string) => {
+      const parts = splitUrlParts(url);
+      locationState.pathname = parts.pathname;
+      locationState.search = parts.search;
+      const ev = new MiniEvent("popstate", { bubbles: false });
+      for (const fn of winListeners.get("popstate") ?? []) {
+        fn(ev);
+      }
+    },
     cleanup: async () => {
       await act(async () => {
         root.unmount();
@@ -2529,5 +2573,116 @@ describe("Slice 3 stateful regression tests", () => {
       genBtn.dispatchEvent(new MiniEvent("click", { bubbles: true }));
     });
     expect(generatedIds).toEqual(["papa_bear"]);
+  });
+
+  it("syncs browser URL bar and document.title with project, page, open slot, and popstate navigation", async () => {
+    harness = await setupDom("/projects/demo-comic/p/2?slot=s1&tab=director");
+    const baseProj = makeProject();
+    const page2: Page = {
+      ...baseProj.pages[0],
+      page_number: 2,
+      scene_header: "Scene 2",
+      slots: {
+        s1: { ...baseProj.pages[0].slots.s1, slot_id: "s1", panel_id: "p2_s1" },
+      },
+    };
+    const twoPageProject: ProjectState = {
+      ...baseProj,
+      pages: [baseProj.pages[0], page2],
+    };
+    const engines = makeEngines();
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/health?probe=false") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            version: "0.1.0",
+            schema_version: 1,
+            dot_status: "online",
+            engines: [],
+            koma_templates: { turning_point_4panel: TEMPLATE_META },
+            template_aliases: {},
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (url === "/api/engines") {
+        return new Response(JSON.stringify({ ok: true, engines }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url === "/api/projects") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            projects: [
+              {
+                slug: twoPageProject.slug,
+                title: twoPageProject.title,
+                subtitle: twoPageProject.subtitle,
+                issue_badge: twoPageProject.issue_badge,
+                page_count: 2,
+                autonomy_level: 3,
+                updated_at: twoPageProject.updated_at,
+                created_at: twoPageProject.created_at,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (url === "/api/projects/demo-comic") {
+        return new Response(JSON.stringify({ ok: true, project: twoPageProject }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    globalThis.fetch = mockFetch as unknown as typeof fetch;
+
+    await act(async () => {
+      harness!.root.render(<App />);
+    });
+
+    // 1. Deep-linked directly onto P2 s1 Director tab
+    expect(harness.getUrl()).toBe("/projects/demo-comic/p/2?slot=s1&tab=director");
+    expect(harness.doc.title).toBe("P2 S1 · Demo Comic — PanelPress");
+    expect(harness.container.querySelector('[data-testid="director-vision-badge"]')).toBeTruthy();
+
+    // 2. Flipping to Inspect tab uses replaceState (no spurious Back step)
+    const countBeforeTabFlip = harness.historyLog.length;
+    const inspectTab = harness.container.querySelector('[data-testid="slot-tab-inspect"]')!;
+    await act(async () => {
+      inspectTab.click();
+    });
+    expect(harness.getUrl()).toBe("/projects/demo-comic/p/2?slot=s1");
+    expect(harness.historyLog.slice(countBeforeTabFlip).some((e) => e.kind === "push")).toBe(false);
+    expect(harness.historyLog.at(-1)?.kind).toBe("replace");
+
+    // 3. Switching to Page 1 pushes /projects/demo-comic/p/1?slot=s1
+    const page1Btn = harness.container.querySelector('[data-testid="page-chip-1"]')!;
+    await act(async () => {
+      page1Btn.click();
+    });
+    expect(harness.getUrl()).toBe("/projects/demo-comic/p/1?slot=s1");
+    expect(harness.historyLog.at(-1)?.kind).toBe("push");
+    expect(harness.doc.title).toBe("P1 S1 · Demo Comic — PanelPress");
+
+    // 4. Browser Back via popstate restores Page 2 s1 Director without pushing again
+    const countBeforePop = harness.historyLog.length;
+    await act(async () => {
+      harness!.navigatePopstate("/projects/demo-comic/p/2?slot=s1&tab=director");
+    });
+    expect(harness.getUrl()).toBe("/projects/demo-comic/p/2?slot=s1&tab=director");
+    expect(harness.doc.title).toBe("P2 S1 · Demo Comic — PanelPress");
+    expect(harness.container.querySelector('[data-testid="director-vision-badge"]')).toBeTruthy();
+    expect(harness.historyLog.slice(countBeforePop).some((e) => e.kind === "push")).toBe(false);
   });
 });

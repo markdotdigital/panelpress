@@ -31,6 +31,12 @@ import type {
 } from "./types/api";
 import { isQaPassed } from "./types/api";
 import { buildApprovalAlertFrom202 } from "./utils/slice3";
+import {
+  buildStudioTitle,
+  buildStudioUrl,
+  parseStudioUrl,
+  type SlotSheetTab,
+} from "./utils/urlState";
 import { TopBar } from "./components/TopBar";
 import { ProjectModal } from "./components/ProjectModal";
 import { PageStrip } from "./components/PageStrip";
@@ -64,6 +70,20 @@ export function App() {
   const [activePageNumber, setActivePageNumber] = useState<number>(1);
   const [activeSlotId, setActiveSlotId] = useState<string>("s1");
   const [slotSheetOpen, setSlotSheetOpen] = useState(false);
+  const [slotSheetTab, setSlotSheetTab] = useState<SlotSheetTab>("inspect");
+  const isApplyingPopstateRef = useRef(false);
+  const pendingPopstateSlugRef = useRef<string | null>(null);
+  const lastSyncedRouteRef = useRef<{
+    slug: string;
+    pageNumber: number;
+    slotId: string;
+    slotOpen: boolean;
+    slotTab: SlotSheetTab;
+  } | null>(null);
+  const projectRef = useRef<ProjectState | null>(null);
+  const projectsRef = useRef<ProjectSummary[]>([]);
+  projectRef.current = project;
+  projectsRef.current = projects;
 
   const [projectsModalOpen, setProjectsModalOpen] = useState(false);
   const [enginesDrawerOpen, setEnginesDrawerOpen] = useState(false);
@@ -125,17 +145,57 @@ export function App() {
     return () => window.clearInterval(id);
   }, [refreshEnginesAndHealth]);
 
-  const loadProjectBySlug = useCallback(async (slug: string) => {
-    const loaded = await api.getProject(slug);
-    setProject(loaded);
-    window.localStorage.setItem(ACTIVE_SLUG_KEY, loaded.slug);
-    setActivePageNumber((prev) =>
-      loaded.pages.some((p) => p.page_number === prev)
-        ? prev
-        : loaded.pages[0]?.page_number ?? 1
-    );
-    return loaded;
-  }, []);
+  const loadProjectBySlug = useCallback(
+    async (
+      slug: string,
+      opts?: {
+        preferredPage?: number | null;
+        preferredSlotId?: string | null;
+        openSlotSheet?: boolean;
+        preferredSlotTab?: SlotSheetTab;
+      }
+    ) => {
+      const loaded = await api.getProject(slug);
+      setProject(loaded);
+      if (typeof window !== "undefined" && window.localStorage) {
+        window.localStorage.setItem(ACTIVE_SLUG_KEY, loaded.slug);
+      }
+      const resolvePage = (prev: number) => {
+        if (opts?.preferredPage !== undefined) {
+          if (
+            opts.preferredPage !== null &&
+            loaded.pages.some((p) => p.page_number === opts.preferredPage)
+          ) {
+            return opts.preferredPage;
+          }
+          return loaded.pages[0]?.page_number ?? 1;
+        }
+        return loaded.pages.some((p) => p.page_number === prev)
+          ? prev
+          : loaded.pages[0]?.page_number ?? 1;
+      };
+      if (opts?.preferredSlotId !== undefined || opts?.openSlotSheet !== undefined) {
+        const targetPageNum = resolvePage(loaded.pages[0]?.page_number ?? 1);
+        setActivePageNumber(targetPageNum);
+        const targetPage =
+          loaded.pages.find((p) => p.page_number === targetPageNum) ?? loaded.pages[0] ?? null;
+        const candidateSlotId = opts?.preferredSlotId ?? null;
+        if (candidateSlotId && targetPage?.slots[candidateSlotId]) {
+          setActiveSlotId(candidateSlotId);
+          setSlotSheetOpen(Boolean(opts?.openSlotSheet));
+          setSlotSheetTab(opts?.preferredSlotTab ?? "inspect");
+        } else {
+          setActiveSlotId(Object.keys(targetPage?.slots ?? {})[0] ?? "s1");
+          setSlotSheetOpen(false);
+          setSlotSheetTab("inspect");
+        }
+      } else {
+        setActivePageNumber(resolvePage);
+      }
+      return loaded;
+    },
+    []
+  );
 
   const refreshActiveProject = useCallback(async () => {
     if (!project?.slug) return;
@@ -162,11 +222,39 @@ export function App() {
         setEngines(engList);
         setProjects(projList);
 
-        const savedSlug = window.localStorage.getItem(ACTIVE_SLUG_KEY);
+        const initialUrl =
+          typeof window !== "undefined" && window.location
+            ? parseStudioUrl(window.location.pathname || "/", window.location.search || "")
+            : {
+                slug: null,
+                pageNumber: null,
+                slotId: null,
+                slotTab: "inspect" as SlotSheetTab,
+              };
+        const savedSlug =
+          typeof window !== "undefined" && window.localStorage
+            ? window.localStorage.getItem(ACTIVE_SLUG_KEY)
+            : null;
+        const urlSlugValid = Boolean(
+          initialUrl.slug && projList.some((p) => p.slug === initialUrl.slug)
+        );
         const preferred =
-          projList.find((p) => p.slug === savedSlug)?.slug ?? projList[0]?.slug ?? null;
+          (urlSlugValid ? initialUrl.slug : null) ??
+          projList.find((p) => p.slug === savedSlug)?.slug ??
+          projList[0]?.slug ??
+          null;
         if (preferred) {
-          await loadProjectBySlug(preferred);
+          await loadProjectBySlug(
+            preferred,
+            urlSlugValid
+              ? {
+                  preferredPage: initialUrl.pageNumber ?? 1,
+                  preferredSlotId: initialUrl.slotId,
+                  openSlotSheet: Boolean(initialUrl.slotId),
+                  preferredSlotTab: initialUrl.slotTab,
+                }
+              : undefined
+          );
         }
       } catch (err) {
         if (active) {
@@ -247,6 +335,157 @@ export function App() {
     [pushToast]
   );
 
+  // Sync browser URL bar & document.title from active project / page / open slot
+  useEffect(() => {
+    if (bootLoading || !project || !activePage) return;
+    const resolvedSlotId = activeSlot?.slot_id ?? activeSlotId;
+    if (typeof document !== "undefined") {
+      document.title = buildStudioTitle({
+        projectTitle: project.title,
+        pageNumber: activePage.page_number,
+        slotId: resolvedSlotId,
+        slotOpen: slotSheetOpen,
+      });
+    }
+    if (typeof window === "undefined" || !window.location || !window.history) {
+      return;
+    }
+    const nextUrl = buildStudioUrl({
+      slug: project.slug,
+      pageNumber: activePage.page_number,
+      slotId: slotSheetOpen ? resolvedSlotId : null,
+      slotTab: slotSheetTab,
+    });
+    const currentUrl = `${window.location.pathname || "/"}${window.location.search || ""}`;
+    const routeSnapshot = {
+      slug: project.slug,
+      pageNumber: activePage.page_number,
+      slotId: resolvedSlotId,
+      slotOpen: slotSheetOpen,
+      slotTab: slotSheetTab,
+    };
+
+    if (isApplyingPopstateRef.current) {
+      if (pendingPopstateSlugRef.current && pendingPopstateSlugRef.current !== project.slug) {
+        return;
+      }
+      isApplyingPopstateRef.current = false;
+      pendingPopstateSlugRef.current = null;
+      lastSyncedRouteRef.current = routeSnapshot;
+      if (currentUrl !== nextUrl && typeof window.history.replaceState === "function") {
+        window.history.replaceState(null, "", nextUrl);
+      }
+      return;
+    }
+
+    if (currentUrl === nextUrl) {
+      lastSyncedRouteRef.current = routeSnapshot;
+      return;
+    }
+
+    const prev = lastSyncedRouteRef.current;
+    const onlyTabChanged =
+      prev !== null &&
+      prev.slug === project.slug &&
+      prev.pageNumber === activePage.page_number &&
+      prev.slotOpen === slotSheetOpen &&
+      (!slotSheetOpen || prev.slotId === resolvedSlotId);
+    const shouldReplace = prev === null || onlyTabChanged;
+
+    if (shouldReplace) {
+      if (typeof window.history.replaceState === "function") {
+        window.history.replaceState(null, "", nextUrl);
+      }
+    } else if (typeof window.history.pushState === "function") {
+      window.history.pushState(null, "", nextUrl);
+    }
+    lastSyncedRouteRef.current = routeSnapshot;
+  }, [
+    bootLoading,
+    project?.slug,
+    project?.title,
+    activePage?.page_number,
+    activeSlot?.slot_id,
+    activeSlotId,
+    slotSheetOpen,
+    slotSheetTab,
+  ]);
+
+  // Handle browser Back / Forward navigation
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") {
+      return;
+    }
+    const onPopState = () => {
+      const parsed = parseStudioUrl(window.location?.pathname ?? "/", window.location?.search ?? "");
+      isApplyingPopstateRef.current = true;
+      const curProj = projectRef.current;
+      if (
+        parsed.slug &&
+        parsed.slug !== curProj?.slug &&
+        projectsRef.current.some((p) => p.slug === parsed.slug)
+      ) {
+        pendingPopstateSlugRef.current = parsed.slug;
+        setLastPlanPreview(null);
+        setPlanNotices({});
+        setApprovalAlert(null);
+        setFailedBatch(null);
+        resetShowrunnerStream();
+        void loadProjectBySlug(parsed.slug, {
+          preferredPage: parsed.pageNumber ?? 1,
+          preferredSlotId: parsed.slotId,
+          openSlotSheet: Boolean(parsed.slotId),
+          preferredSlotTab: parsed.slotTab,
+        }).catch((err) => {
+          isApplyingPopstateRef.current = false;
+          pendingPopstateSlugRef.current = null;
+          handleApiError(err, "Failed to open project");
+        });
+        return;
+      }
+      pendingPopstateSlugRef.current = curProj?.slug ?? null;
+      if (!curProj) {
+        isApplyingPopstateRef.current = false;
+        pendingPopstateSlugRef.current = null;
+        return;
+      }
+      const targetPageNum =
+        parsed.pageNumber !== null && curProj.pages.some((p) => p.page_number === parsed.pageNumber)
+          ? parsed.pageNumber
+          : curProj.pages[0]?.page_number ?? 1;
+      const targetPage =
+        curProj.pages.find((p) => p.page_number === targetPageNum) ?? curProj.pages[0] ?? null;
+      const nextOpen = Boolean(parsed.slotId && targetPage?.slots[parsed.slotId]);
+      const nextSlotId = nextOpen && parsed.slotId ? parsed.slotId : activeSlotId;
+      const nextTab: SlotSheetTab = nextOpen ? parsed.slotTab : "inspect";
+
+      const prev = lastSyncedRouteRef.current;
+      const stateUnchanged =
+        prev !== null &&
+        prev.slug === curProj.slug &&
+        prev.pageNumber === targetPageNum &&
+        prev.slotOpen === nextOpen &&
+        (!nextOpen || (prev.slotId === nextSlotId && prev.slotTab === nextTab));
+
+      setActivePageNumber(targetPageNum);
+      if (nextOpen && parsed.slotId) {
+        setActiveSlotId(parsed.slotId);
+        setSlotSheetOpen(true);
+        setSlotSheetTab(parsed.slotTab);
+      } else {
+        setSlotSheetOpen(false);
+        setSlotSheetTab("inspect");
+      }
+
+      if (stateUnchanged) {
+        isApplyingPopstateRef.current = false;
+        pendingPopstateSlugRef.current = null;
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [loadProjectBySlug, handleApiError, resetShowrunnerStream, activeSlotId]);
+
   const clearPlanNotice = useCallback((planId: string) => {
     setPlanNotices((prev) => {
       if (!(planId in prev)) return prev;
@@ -258,8 +497,9 @@ export function App() {
 
   const handleSelectProject = async (slug: string) => {
     try {
-      await loadProjectBySlug(slug);
+      await loadProjectBySlug(slug, { preferredPage: 1 });
       setSlotSheetOpen(false);
+      setSlotSheetTab("inspect");
       setLastPlanPreview(null);
       setPlanNotices({});
       setApprovalAlert(null);
@@ -279,6 +519,7 @@ export function App() {
     setActivePageNumber(1);
     setActiveSlotId(Object.keys(created.pages[0]?.slots ?? {})[0] ?? "s1");
     setSlotSheetOpen(false);
+    setSlotSheetTab("inspect");
     setLastPlanPreview(null);
     setPlanNotices({});
     setApprovalAlert(null);
@@ -1581,10 +1822,15 @@ export function App() {
               }
               project={project}
               directorChatProps={sharedDirectorChatProps}
+              activeTab={slotSheetTab}
+              onChangeTab={setSlotSheetTab}
               onPinCastSheet={handlePinCastSheet}
               onRemoveCastSheet={handleRemoveCastSheet}
               onGenerateCastSheet={handleGenerateCastSheet}
-              onClose={() => setSlotSheetOpen(false)}
+              onClose={() => {
+                setSlotSheetOpen(false);
+                setSlotSheetTab("inspect");
+              }}
               onSaveSlot={handleSaveSlot}
               onToggleLock={handleToggleSlotLock}
               onRenderSlot={handleRenderSlot}
@@ -1631,10 +1877,15 @@ export function App() {
               }
               project={project}
               directorChatProps={sharedDirectorChatProps}
+              activeTab={slotSheetTab}
+              onChangeTab={setSlotSheetTab}
               onPinCastSheet={handlePinCastSheet}
               onRemoveCastSheet={handleRemoveCastSheet}
               onGenerateCastSheet={handleGenerateCastSheet}
-              onClose={() => setSlotSheetOpen(false)}
+              onClose={() => {
+                setSlotSheetOpen(false);
+                setSlotSheetTab("inspect");
+              }}
               onSaveSlot={handleSaveSlot}
               onToggleLock={handleToggleSlotLock}
               onRenderSlot={handleRenderSlot}
