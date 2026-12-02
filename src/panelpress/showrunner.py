@@ -562,6 +562,7 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                         "type": "string",
                         "enum": [
                             "render_slot",
+                            "render_cast_sheet",
                             "composite_page",
                             "export_pdf",
                             "export_continuity",
@@ -569,6 +570,7 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                     },
                     "page_number": {"type": "integer", "minimum": 1},
                     "slot_id": {"type": "string"},
+                    "profile_id": {"type": "string"},
                     "engine_id": {"type": "string"},
                     "model": {"type": "string"},
                     "seed": {"type": "integer"},
@@ -3317,6 +3319,46 @@ def _stage_action_from_tool(
             )
             return pa, {"ok": True, "staged": True, "action_id": action_id, "kind": "edit_layout", "summary": summary}
 
+        if act == "render_cast_sheet":
+            pid = str(args.get("profile_id") or "").strip()
+            if not pid:
+                raise ValueError("profile_id is required for render_cast_sheet")
+            if pid not in working_project.cast:
+                raise ValueError(f"Character profile {pid!r} not found")
+            eid_req = args.get("engine_id")
+            if eid_req:
+                eng = config_manager.get_engine(str(eid_req))
+                if eng is None:
+                    raise UnknownEngineError(f"Unknown engine: {eid_req!r}")
+                if not eng.enabled:
+                    raise EngineUnavailableError(f"Engine {eid_req!r} is disabled")
+                if eng.role not in {"image", "both"}:
+                    raise ValueError(f"Engine {eid_req!r} cannot render images")
+            eff_eid, _, req_prot = _engine_requires_human_approval(
+                eid_req, None, working_project, config_manager
+            )
+            summary = f"Generate cast sheet for {pid} via {eff_eid}"
+            pa = PlannedAction(
+                action_id=action_id,
+                kind="render_empty_or_draft",
+                requires_protected_node=req_prot,
+                summary=summary,
+                diff_preview={
+                    "action": "render_cast_sheet",
+                    "profile_id": pid,
+                    "engine_id": eff_eid,
+                },
+                tool_name=canon_name,
+                tool_args=sanitize_for_json(args),
+            )
+            return pa, {
+                "ok": True,
+                "staged": True,
+                "action_id": action_id,
+                "kind": "render_empty_or_draft",
+                "summary": summary,
+            }
+
         raise ValueError(f"Unsupported render_and_composite action: {act!r}")
 
     if canon_name == "audit_panel_qa":
@@ -4072,6 +4114,25 @@ def _execute_single_action(
                 "continuity_sheet_path": cont_rel,
             }
 
+        if sub == "render_cast_sheet":
+            pid = str(args.get("profile_id") or "").strip()
+            sheet_res = render_service.render_cast_sheet(
+                slug,
+                pid,
+                engine_id=args.get("engine_id"),
+                model=args.get("model"),
+                seed=args.get("seed"),
+            )
+            return {
+                "action_id": act.action_id,
+                "tool_name": tool,
+                "kind": act.kind,
+                "ok": True,
+                "summary": f"Generated cast sheet for {pid}",
+                "profile_id": pid,
+                "sheet_path": sheet_res.get("sheet_path"),
+            }
+
     raise ValueError(f"Cannot execute action {tool!r}")
 
 
@@ -4304,6 +4365,38 @@ def _prevalidate_actions_before_apply(
                     eng, target_slot.panel_id, simulated_consumed_panels, engine_registry
                 )
                 simulated_rendered_slots.add((pnum, target_slot.slot_id))
+            continue
+
+        if (
+            tool == "render_and_composite"
+            and str(args.get("action") or "").lower() == "render_cast_sheet"
+        ):
+            pid = str(args.get("profile_id") or "").strip()
+            if not pid or pid not in sim_project.cast:
+                raise ValueError(f"Character profile {pid!r} not found")
+            panel_id = f"cast_{pid}"
+            temp_slot = Slot(slot_id="s1", panel_id=panel_id)
+            eng, adapter = render_service._resolve_engine(
+                args.get("engine_id"), temp_slot, sim_project
+            )
+            chosen_model = args.get("model") or eng.default_model
+            if _is_video_model(chosen_model):
+                raise ValueError(
+                    f"Video model {chosen_model!r} is rejected for still panel rendering"
+                )
+            render_service._check_protected_node(
+                engine=eng,
+                adapter=adapter,
+                model_name=chosen_model,
+                panel_id=panel_id,
+                job_id=None,
+                slug=slug,
+                slot_id="s1",
+                page_number=1,
+            )
+            _check_simulated_panel_lease(
+                eng, panel_id, simulated_consumed_panels, engine_registry
+            )
             continue
 
         if (
@@ -4871,6 +4964,8 @@ def _rollback_scoped_changes(
                             ].composite_path
                 elif sub == "export_continuity":
                     restored.continuity_sheet_path = pre_apply_backup.continuity_sheet_path
+                elif sub == "render_cast_sheet":
+                    restored.cast = copy.deepcopy(pre_apply_backup.cast)
                 continue
 
             if tool == "audit_panel_qa":
@@ -5477,7 +5572,8 @@ def _build_system_prompt(
         "8. Visual Defect & Consistency Fixes: When fixing a rendered panel's visual defects (wrong species, "
         "missing outfits, or inconsistent cast), remove literal trigger words (e.g. 'sheepish'), bind all visible "
         "`character_profile_ids`, spell out every character's canonical wardrobe explicitly in `chunks`, optionally "
-        "pin a consistent panel or turnaround into `reference_images` or `manage_character_profile(sheet_paths=...)`, "
+        "generate or pin a consistent reference (`render_and_composite(action='render_cast_sheet', profile_id=...)` "
+        "or `manage_character_profile(sheet_paths=...)` or `reference_images`), "
         "and stage `render_and_composite(action='render_slot')`."
     )
 

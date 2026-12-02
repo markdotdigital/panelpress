@@ -3182,6 +3182,102 @@ def test_showrunner_cast_sheet_paths_and_inspect_references(tmp_path: Path) -> N
     assert s1_info["reference_images"] == ["panels/p1_s2_ren_good.png"]
 
 
+def test_showrunner_render_cast_sheet_action_and_protected_gate(tmp_path: Path) -> None:
+    """Track G: render_and_composite(action='render_cast_sheet') works at L4 and pauses on Protected Node."""
+    client = _make_client(tmp_path)
+    writer = _setup_writer_and_project(client, "sr-cast-sheet", [], autonomy_level=4)
+
+    from panelpress.models import CastMember, ProjectPatchRequest
+
+    store = client.app.state.project_store
+    store.patch_project(
+        "sr-cast-sheet",
+        ProjectPatchRequest(
+            cast={
+                "papa_bear": CastMember(
+                    id="papa_bear",
+                    name="Papa Bear",
+                    canonical_hair_lock="large brown grizzly bear",
+                    default_wardrobe="blue plaid vest",
+                )
+            }
+        ),
+    )
+
+    # 1. L4 auto-applies render_cast_sheet on blueprint-local
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "cs1",
+                    "type": "function",
+                    "function": {
+                        "name": "render_and_composite",
+                        "arguments": json.dumps(
+                            {"action": "render_cast_sheet", "profile_id": "papa_bear"}
+                        ),
+                    },
+                }
+            ]
+        },
+        {"content": "Generated cast sheet for Papa Bear."},
+    ]
+    res = client.post(
+        "/api/projects/sr-cast-sheet/showrunner/turn",
+        json={"prompt": "Generate cast sheet for Papa Bear", "autonomy_level": 4},
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["auto_applied"] is True
+    sheets = body["project"]["cast"]["papa_bear"]["sheet_paths"]
+    assert len(sheets) == 1
+    assert sheets[0].startswith("cast/papa_bear_sheet_")
+
+    # 2. Protected Node image engine causes pause with requires_protected_node=True
+    client.post(
+        "/api/engines",
+        json={
+            "id": "dt-prot",
+            "name": "Protected DT",
+            "role": "image",
+            "adapter": "draw_things_grpc",
+            "endpoint": "workstation.local:7859",
+            "guard_policy": {"require_human_approval": True},
+        },
+    )
+    writer.steps = [
+        {
+            "tool_calls": [
+                {
+                    "id": "cs2",
+                    "type": "function",
+                    "function": {
+                        "name": "render_and_composite",
+                        "arguments": json.dumps(
+                            {
+                                "action": "render_cast_sheet",
+                                "profile_id": "papa_bear",
+                                "engine_id": "dt-prot",
+                            }
+                        ),
+                    },
+                }
+            ]
+        },
+        {"content": "Paused for Protected Node."},
+    ]
+    res_prot = client.post(
+        "/api/projects/sr-cast-sheet/showrunner/turn",
+        json={"prompt": "Generate Papa Bear sheet on dt-prot", "autonomy_level": 4},
+    )
+    assert res_prot.status_code == 200, res_prot.text
+    bp = res_prot.json()
+    assert bp["auto_applied"] is False
+    assert bp["plan"]["requires_approval"] is True
+    assert bp["plan"]["actions"][0]["requires_protected_node"] is True
+
+
+
 
 
 
