@@ -11,7 +11,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-COPY pyproject.toml studio.yaml ./
+COPY pyproject.toml studio.yaml README.md LICENSE ./
 COPY fonts/ ./fonts/
 COPY scripts/ ./scripts/
 COPY src/ ./src/
