@@ -3933,6 +3933,150 @@ def test_multi_lora_stacking_cast_inheritance_and_seed_autobump(tmp_path: Path) 
     assert captured_reqs[-1].seed == 888395
 
 
+def test_showrunner_blocks_step_limit_and_forged_receipt_parroting(tmp_path: Path) -> None:
+    from panelpress.models import ActionPlan, ChatTurn, PlannedAction
+
+    client = _make_client(tmp_path)
+    writer = _setup_writer_and_project(client, "sr-parrot", [])
+    store = client.app.state.project_store
+
+    # 1. Forged [System Tool Receipt: ...] + "Reached step limit (" with 0 tools triggers retry nudge
+    #    and succeeds once the retry calls a real tool (write_page_panels).
+    writer.steps = [
+        {
+            "content": (
+                "Reached step limit (14 max steps) while staging actions.\n"
+                "[System Tool Receipt: called 14 tool(s) (write_page_panels); "
+                "staged 12 action(s), plan_status=applied]"
+            )
+        },
+        {
+            "tool_calls": [
+                {
+                    "id": "wp_1",
+                    "type": "function",
+                    "function": {
+                        "name": "write_page_panels",
+                        "arguments": json.dumps(
+                            {
+                                "page_number": 1,
+                                "panels": {
+                                    "s1": {"chunk1_identity": "Three pigs building brick house"},
+                                    "s2": {"chunk1_identity": "Wolf approaches brick doorway"},
+                                    "s3": {"chunk1_identity": "Wolf huffing and puffing"},
+                                    "s4": {"chunk1_identity": "Pigs celebrate safely inside"},
+                                },
+                            }
+                        ),
+                    },
+                }
+            ]
+        },
+        {"content": "Scripted Page 1 panels."},
+    ]
+    r1 = client.post(
+        "/api/projects/sr-parrot/showrunner/turn",
+        json={"prompt": "Draft Page 1", "autonomy_level": 1, "active_page_number": 1, "max_steps": 6},
+    )
+    assert r1.status_code == 200, r1.text
+    b1 = r1.json()
+    assert b1["unverified_mutation_warning"] is None
+    assert len(b1["plan"]["actions"]) == 1
+    assert b1["plan"]["actions"][0]["tool_name"] == "write_page_panels"
+    assert any(
+        m.get("role") == "user"
+        and "SYSTEM VERIFICATION ERROR" in str(m.get("content", ""))
+        and "[System Tool Receipt:" in str(m.get("content", ""))
+        for m in writer.calls[1]["messages"]
+    )
+    assert "[System Tool Receipt:" not in str(writer.calls[1]["messages"][-2]["content"])
+
+    # 2. If retry STILL outputs forged receipt / step-limit prose with 0 tools, warning is stamped
+    #    and no forged receipt is persisted in the saved assistant message.
+    writer.steps = [
+        {
+            "content": (
+                "Reached step limit (14 max steps) while staging actions.\n"
+                "[System Tool Receipt: called 14 tool(s) (render_and_composite); staged 12 action(s), plan_status=applied]"
+            )
+        },
+        {
+            "content": (
+                "Reached step limit (14 max steps) while staging actions.\n"
+                "[System Tool Receipt: called 14 tool(s) (render_and_composite); staged 12 action(s), plan_status=applied]"
+            )
+        },
+    ]
+    r2 = client.post(
+        "/api/projects/sr-parrot/showrunner/turn",
+        json={"prompt": "Make the final page", "autonomy_level": 1, "active_page_number": 1, "max_steps": 6},
+    )
+    assert r2.status_code == 200, r2.text
+    b2 = r2.json()
+    assert b2["unverified_mutation_warning"] == "No changes were staged or applied (Showrunner called 0 tools)."
+    assert "[System Tool Receipt:" not in b2["content"]
+    assert "Reached step limit" not in b2["content"]
+
+    # 3. Polluted thread history: forged receipts are stripped, dead zero-tool parroted pairs are dropped,
+    #    and real step-limit turns are summarized without repeating "Reached step limit (".
+    with store.get_lock("sr-parrot"):
+        proj = store.get_project("sr-parrot")
+        thr = proj.chat_threads[0]
+        real_plan = ActionPlan(
+            plan_id="plan_real_limit",
+            summary="Update P1 s1; Render P1 s1",
+            autonomy_level=5,
+            actions=[
+                PlannedAction(
+                    action_id="act_real_1",
+                    kind="edit_text_prompt",
+                    summary="Update P1 s1",
+                    tool_name="update_panel_slot",
+                    tool_args={"page_number": 1, "slot_id": "s1"},
+                )
+            ],
+            status="applied",
+        )
+        proj.action_plans.append(real_plan)
+        thr.messages.extend(
+            [
+                ChatTurn(role="user", content="Do big step-limit turn"),
+                ChatTurn(
+                    role="assistant",
+                    content="Reached step limit (14 max steps) while staging actions.",
+                    plan_id="plan_real_limit",
+                ),
+                ChatTurn(role="user", content="Dead parroted prompt"),
+                ChatTurn(
+                    role="assistant",
+                    content=(
+                        "Reached step limit (14 max steps) while staging actions.\n"
+                        "[System Tool Receipt: called 14 tool(s) (x); staged 12 action(s), plan_status=applied]"
+                    ),
+                    plan_id="plan_dead_parrot",
+                ),
+            ]
+        )
+        store.save_project(proj)
+
+    calls_before = len(writer.calls)
+    writer.steps = [{"content": "Ready to draft."}]
+    r3 = client.post(
+        "/api/projects/sr-parrot/showrunner/turn",
+        json={"prompt": "Inspect state", "autonomy_level": 1, "max_steps": 4},
+    )
+    assert r3.status_code == 200, r3.text
+    assert len(writer.calls) == calls_before + 1
+    sent_msgs = writer.calls[-1]["messages"]
+    assert not any("Dead parroted prompt" in str(m.get("content", "")) for m in sent_msgs)
+    assert not any("Reached step limit (" in str(m.get("content", "")) for m in sent_msgs)
+    assert any(
+        m.get("role") == "assistant"
+        and "Paused after staging: Update P1 s1; Render P1 s1" in str(m.get("content", ""))
+        for m in sent_msgs
+    )
+
+
 
 
 

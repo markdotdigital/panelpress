@@ -5383,16 +5383,30 @@ def _ensure_cast_sheets_before_renders(
     return ordered
 
 
+_FORGED_SYSTEM_RECEIPT_RE = re.compile(
+    r"(?:\r?\n)*\[System Tool Receipt:[^\]]*\]",
+    re.IGNORECASE,
+)
+
+_STEP_LIMIT_FALLBACK_RE = re.compile(
+    r"\bReached\s+step\s+limit\s*\(",
+    re.IGNORECASE,
+)
+
 _UNEXECUTED_MUTATION_CLAIM_RE = re.compile(
     r"(?:\b(?:i(?:'|’)?ve|i\s+have)\s+(?:staged|updated|rewritten|applied|fixed|bound|pinned|rerolled)\b"
     r"|\bwhat\s+i(?:'|’)?ve\s+staged\b"
     r"|\bstaged\s+(?:a\s+)?(?:reroll|fix|render|update|action|cast\s+sheet)\b"
+    r"|\bstaged\s+\d+\s+actions?\b"
     r"|\bchanges\s+have\s+been\s+applied\b"
     r"|\bapplied\s+the\s+(?:changes|fix|updates?)\b"
     r"|\bpanel\s+now\s+renders\s+correctly\b"
     r"|\brewrote\s+the\s+prompt\b"
     r"|\bbound\s+all\b"
     r"|\bpinned\s+the\b"
+    r"|\[System Tool Receipt:"
+    r"|\bReached\s+step\s+limit\s*\("
+    r"|\bplan_status\s*=\s*(?:applied|proposed|approved)\b"
     r"|✅\s*fixed\b"
     r"|\bfixed\s*[—–-]\s*p\d+)",
     re.IGNORECASE,
@@ -6223,10 +6237,30 @@ def run_showrunner_turn(
                     continue
                 clean_txt, _ = strip_llm_thinking(str(prior_turn.content or ""))
                 clean_txt = clean_txt.strip()
-                if not clean_txt:
-                    continue
                 if prior_turn.role == "assistant":
+                    had_forged_receipt = bool(_FORGED_SYSTEM_RECEIPT_RE.search(clean_txt))
+                    clean_txt = _FORGED_SYSTEM_RECEIPT_RE.sub("", clean_txt).strip()
+                    plan = plans_by_id.get(prior_turn.plan_id) if prior_turn.plan_id else None
+                    ran_tools = bool(prior_turn.tool_trace) or (
+                        plan is not None and len(plan.actions) > 0
+                    )
+                    if not ran_tools and (
+                        had_forged_receipt
+                        or _STEP_LIMIT_FALLBACK_RE.search(clean_txt)
+                        or not clean_txt
+                    ):
+                        if base_history and base_history[-1].get("role") == "user":
+                            base_history.pop()
+                        continue
+                    if ran_tools and _STEP_LIMIT_FALLBACK_RE.search(clean_txt):
+                        clean_txt = (
+                            f"Paused after staging: {plan.summary}"
+                            if plan is not None and plan.summary
+                            else "Paused after running studio tools."
+                        )
                     clean_txt += _format_prior_assistant_receipt(prior_turn, plans_by_id)
+                elif not clean_txt:
+                    continue
                 base_history.append({"role": prior_turn.role, "content": clean_txt})
             last_m = base_history[-1] if base_history else {}
             if not (
@@ -6365,6 +6399,7 @@ def run_showrunner_turn(
                     and not tool_trace
                     and _reply_claims_unexecuted_mutation(clean_reply)
                 )
+                clean_reply = _FORGED_SYSTEM_RECEIPT_RE.sub("", clean_reply).strip()
                 if (
                     claimed_unexecuted_mutation
                     and not mutation_nudge_attempted
@@ -6382,15 +6417,21 @@ def run_showrunner_turn(
                         active_target_label = "the requested panel"
                     step_turn_groups.append(
                         [
-                            {"role": "assistant", "content": clean_reply},
+                            {
+                                "role": "assistant",
+                                "content": clean_reply or "(no tools called)",
+                            },
                             {
                                 "role": "user",
                                 "content": (
                                     "SYSTEM VERIFICATION ERROR: You called 0 tools and staged 0 actions, "
                                     "yet your reply claimed changes were staged or applied. Do NOT narrate "
-                                    "fake edits or recycle prose from earlier panels. If the user wants a "
+                                    "fake edits or recycle prose from earlier panels. Never output "
+                                    "`[System Tool Receipt: ...]` or `'Reached step limit'` — those are "
+                                    "system-only annotations. If the user wants a "
                                     f"change on {active_target_label}, call the actual tools "
-                                    "(e.g. inspect_studio_state, update_panel_slot, render_and_composite) now. "
+                                    "(e.g. inspect_studio_state, write_page_panels, update_cover_typography, "
+                                    "update_panel_slot, render_and_composite) now. "
                                     "Otherwise clearly state that no changes were staged or applied."
                                 ),
                             },
@@ -6398,13 +6439,16 @@ def run_showrunner_turn(
                     )
                     continue
 
-                final_content = clean_reply or "Showrunner turn completed."
                 if claimed_unexecuted_mutation:
                     unverified_mutation_warning = (
                         "No changes were staged or applied (Showrunner called 0 tools)."
                     )
-                    if not final_content.startswith(f"⚠️ {unverified_mutation_warning}"):
-                        final_content = f"⚠️ {unverified_mutation_warning}\n\n{final_content}"
+                    if not clean_reply or _STEP_LIMIT_FALLBACK_RE.search(clean_reply):
+                        final_content = f"⚠️ {unverified_mutation_warning}"
+                    else:
+                        final_content = f"⚠️ {unverified_mutation_warning}\n\n{clean_reply}"
+                else:
+                    final_content = clean_reply or "Showrunner turn completed."
                 sse_bus.publish(
                     clean_slug,
                     "showrunner.token",
@@ -6727,9 +6771,17 @@ def run_showrunner_turn(
                     "click Apply Plan to run them."
                 )
             elif ended_with_tools:
-                final_content = (
-                    f"Reached step limit ({eff_max_steps} max steps) while staging actions."
-                )
+                if staged_actions:
+                    coalesced_preview = _coalesce_staged_actions(staged_actions)
+                    summary_tail = "; ".join(a.summary for a in coalesced_preview[:3])
+                    final_content = (
+                        f"Reached step limit ({eff_max_steps} max steps) after staging "
+                        f"{len(coalesced_preview)} action(s): {summary_tail}."
+                    )
+                else:
+                    final_content = (
+                        f"Reached step limit ({eff_max_steps} max steps) while staging actions."
+                    )
     else:
         final_content = (
             f"[Showrunner offline fallback] No enabled writer engine for '{persisted_project.title}' "
