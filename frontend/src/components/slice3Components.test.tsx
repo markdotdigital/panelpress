@@ -933,6 +933,48 @@ describe("Slice 3 components SSR rendering", () => {
     expect(html).toContain('data-testid="slot-cast-pill-papa_bear"');
     expect(html).toContain('data-testid="pin-panel-to-papa_bear"');
     expect(html).toContain('data-testid="slot-add-ref-panel-select"');
+
+    // Missing sheet indicators when bound cast member has no rendered sheet
+    const missingProj = makeProject({
+      cast: {
+        papa_bear: {
+          ...project.cast.papa_bear,
+          sheet_paths: [],
+        },
+      },
+    });
+    missingProj.pages[0].slots.s1.character_profile_ids = ["papa_bear"];
+    const missingHtml = renderToStaticMarkup(
+      <SlotSheet
+        slug={missingProj.slug}
+        pageNumber={1}
+        slot={missingProj.pages[0].slots.s1}
+        slotRole="Hero Panel"
+        engines={[]}
+        defaultImageEngineId="blueprint-local"
+        progress={undefined}
+        cacheBust={1}
+        isDesktop={true}
+        project={missingProj}
+        directorChatProps={{
+          project: missingProj,
+          engines: [],
+          lastPlanPreview: null,
+          onChangeAutonomy: async () => {},
+          onChangeWriterEngine: async () => {},
+          onSendChat: async () => {},
+        }}
+        onPinCastSheet={async () => {}}
+        onGenerateCastSheet={async () => {}}
+        onClose={() => {}}
+        onSaveSlot={async () => {}}
+        onToggleLock={async () => {}}
+        onRenderSlot={async () => {}}
+        onRecenterCrop={async () => {}}
+      />
+    );
+    expect(missingHtml).toContain('data-testid="slot-cast-nosheet-papa_bear"');
+    expect(missingHtml).toContain('data-testid="slot-missing-sheets-hint"');
   });
 
   it("renders CanvasToolbar Cast button, 1-tap engine selector, and CastBibleModal cards/actions", () => {
@@ -1020,6 +1062,7 @@ describe("Slice 3 components SSR rendering", () => {
         pdfUrl="/pdf"
         continuityUrl="/cont"
         castCount={2}
+        missingCastSheetCount={1}
         imageEngines={engines}
         activeImageEngineId="mac-drawthings"
         onOpenCastBible={() => {}}
@@ -1035,6 +1078,8 @@ describe("Slice 3 components SSR rendering", () => {
     );
     expect(toolbarHtml).toContain('data-testid="toolbar-cast-bible-btn"');
     expect(toolbarHtml).toContain("Cast (2)");
+    expect(toolbarHtml).toContain('data-testid="toolbar-cast-missing-badge"');
+    expect(toolbarHtml).toContain("1 no sheet");
     expect(toolbarHtml).toContain('data-testid="toolbar-image-engine-select"');
 
     const modalHtml = renderToStaticMarkup(

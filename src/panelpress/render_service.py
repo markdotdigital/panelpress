@@ -36,6 +36,7 @@ from panelpress.approval_gate import (
 from panelpress.config import ConfigManager
 from panelpress.models import (
     UNIVERSAL_NEGATIVE,
+    CastMember,
     EngineConfig,
     InpaintRequest,
     Page,
@@ -374,6 +375,146 @@ def validate_and_prepare_inpaint_mask(
     return True, saved_mask_path
 
 
+_SHARED_SCENE_TOKENS = (
+    "together",
+    "both",
+    "standing in front of",
+    "reaching out",
+    "touching",
+    "kissing",
+    "hugging",
+    "holding",
+    "embracing",
+    "beside",
+    "next to",
+    "1girl, 1boy",
+    "2girls",
+    "2boys",
+    "couple",
+)
+
+_GAZE_PHRASE_RE = re.compile(
+    r"\b(?:looking\s+at|staring\s+at|glancing\s+at|watching|thinking\s+(?:of|about)|hearing|listening\s+to|eyes\s+on|facing)\s+[a-z0-9_-]+\b"
+)
+
+
+def _cast_sheet_path(member: CastMember, pdir: Path) -> str | None:
+    """Return the first existing relative cast sheet path on disk for `member`, or None."""
+    for sp in member.sheet_paths or []:
+        if sp:
+            resolved = resolve_safe_repo_path(sp, pdir)
+            if resolved and resolved.is_file():
+                return sp
+    for vlist in (member.variant_sheets or {}).values():
+        for sp in vlist:
+            if sp:
+                resolved = resolve_safe_repo_path(sp, pdir)
+                if resolved and resolved.is_file():
+                    return sp
+    return None
+
+
+def resolve_slot_cast_members(
+    slot: Slot,
+    project: ProjectState,
+    *,
+    has_explicit_refs: bool = False,
+) -> list[CastMember]:
+    """
+    Resolve ordered `CastMember`s depicted in `slot`:
+    - Skips `panel_type == "environment"`.
+    - Matches pinned `character_profile_ids`, then prompt/dialogue mentions (filtering gaze phrases),
+      then single-cast fallback when no explicit reference images are attached.
+    """
+    if slot.panel_type == "environment":
+        return []
+
+    cast_items = list(project.cast.values())
+    if not cast_items:
+        return []
+
+    matched: list[CastMember] = []
+    matched_ids: set[str] = set()
+
+    def _add_member(member: CastMember) -> None:
+        if member.id not in matched_ids:
+            matched_ids.add(member.id)
+            matched.append(member)
+
+    # 1. Pinned character_profile_ids
+    pinned_tokens = {pid.strip().lower() for pid in slot.character_profile_ids if pid}
+    for pid in slot.character_profile_ids:
+        target = pid.strip().lower()
+        for member in cast_items:
+            if member.id.lower() == target or member.name.lower() == target:
+                _add_member(member)
+                break
+
+    # 2. Text & speaker mention scan with gaze-phrase filter
+    dlg_speakers = [
+        str(b.speaker or "")
+        for b in slot.balloons
+        if str(b.speaker or "").strip().lower() != "caption"
+    ]
+    scan_text = " ".join([*(c for c in slot.chunks if c), *dlg_speakers]).lower()
+    has_shared_interaction = any(tok in scan_text for tok in _SHARED_SCENE_TOKENS)
+    gaze_stripped_scan = _GAZE_PHRASE_RE.sub(" ", scan_text)
+    eff_scan_text = scan_text if has_shared_interaction else gaze_stripped_scan
+
+    scan_matches: list[tuple[int, int, CastMember]] = []
+    for idx, member in enumerate(cast_items):
+        if member.id in matched_ids or member.id.lower() in pinned_tokens:
+            continue
+        pname = member.name.strip().lower()
+        pname_clean = re.sub(r"\([^)]*\)", " ", pname).strip()
+        match_pos: int | None = None
+        m_id = re.search(rf"\b{re.escape(member.id.lower())}\b", eff_scan_text)
+        if m_id:
+            match_pos = m_id.start()
+        if match_pos is None and pname_clean:
+            m_pn = re.search(rf"\b{re.escape(pname_clean)}\b", eff_scan_text)
+            if m_pn:
+                match_pos = m_pn.start()
+        if match_pos is None and pname_clean:
+            for tok in re.split(r"[^a-z0-9]+", pname_clean):
+                if len(tok) >= 3:
+                    m_tok = re.search(rf"\b{re.escape(tok)}\b", eff_scan_text)
+                    if m_tok:
+                        match_pos = m_tok.start()
+                        break
+        if match_pos is not None:
+            scan_matches.append((match_pos, idx, member))
+    scan_matches.sort(key=lambda it: (it[0], it[1]))
+    for _, _, member in scan_matches:
+        _add_member(member)
+
+    # 3. Single-cast fallback
+    if not matched and not has_explicit_refs and len(cast_items) == 1:
+        _add_member(cast_items[0])
+
+    return matched
+
+
+def find_missing_cast_sheets_for_slot(
+    slot: Slot,
+    project: ProjectState,
+    pdir: Path,
+) -> list[CastMember]:
+    """Return ordered cast members needed by `slot` that have no valid sheet image on disk."""
+    has_explicit_refs = any(
+        (resolved := resolve_safe_repo_path(raw_ref, pdir)) is not None and resolved.is_file()
+        for raw_ref in (slot.reference_images or [])
+        if raw_ref
+    )
+    return [
+        member
+        for member in resolve_slot_cast_members(
+            slot, project, has_explicit_refs=has_explicit_refs
+        )
+        if _cast_sheet_path(member, pdir) is None
+    ]
+
+
 def resolve_slot_reference_images(
     slot: Slot,
     project: ProjectState,
@@ -405,100 +546,13 @@ def resolve_slot_reference_images(
     if slot.panel_type == "environment":
         return [p for _, p in ordered[:10]], [lbl for lbl, _ in ordered[:10]]
 
-    cast_items = list(project.cast.values())
-
-    def _cast_sheet_path(member: Any) -> str | None:
-        for sp in member.sheet_paths or []:
-            if sp:
-                resolved = resolve_safe_repo_path(sp, pdir)
-                if resolved and resolved.is_file():
-                    return sp
-        for vlist in (member.variant_sheets or {}).values():
-            for sp in vlist:
-                if sp:
-                    resolved = resolve_safe_repo_path(sp, pdir)
-                    if resolved and resolved.is_file():
-                        return sp
-        return None
-
-    # 2. Pinned character_profile_ids
-    pinned_ids = {pid.strip().lower() for pid in slot.character_profile_ids if pid}
-    for pid in slot.character_profile_ids:
-        target = pid.strip().lower()
-        for member in cast_items:
-            if member.id.lower() == target or member.name.lower() == target:
-                sp = _cast_sheet_path(member)
-                if sp:
-                    _add_ref(member.name, sp)
-                break
-
-    # 3. Text & speaker mention scan with gaze-phrase filter
-    dlg_speakers = [
-        str(b.speaker or "")
-        for b in slot.balloons
-        if str(b.speaker or "").strip().lower() != "caption"
-    ]
-    scan_text = " ".join([*(c for c in slot.chunks if c), *dlg_speakers]).lower()
-    shared_scene_tokens = (
-        "together",
-        "both",
-        "standing in front of",
-        "reaching out",
-        "touching",
-        "kissing",
-        "hugging",
-        "holding",
-        "embracing",
-        "beside",
-        "next to",
-        "1girl, 1boy",
-        "2girls",
-        "2boys",
-        "couple",
-    )
-    has_shared_interaction = any(tok in scan_text for tok in shared_scene_tokens)
-    gaze_stripped_scan = re.sub(
-        r"\b(?:looking\s+at|staring\s+at|glancing\s+at|watching|thinking\s+(?:of|about)|hearing|listening\s+to|eyes\s+on|facing)\s+[a-z0-9_-]+\b",
-        " ",
-        scan_text,
-    )
-    eff_scan_text = scan_text if has_shared_interaction else gaze_stripped_scan
-
-    scan_matches: list[tuple[int, int, Any, str]] = []
-    for idx, member in enumerate(cast_items):
-        if member.id.lower() in pinned_ids:
-            continue
-        sp = _cast_sheet_path(member)
-        if not sp:
-            continue
-        pname = member.name.strip().lower()
-        pname_clean = re.sub(r"\([^)]*\)", " ", pname).strip()
-        match_pos: int | None = None
-        m_id = re.search(rf"\b{re.escape(member.id.lower())}\b", eff_scan_text)
-        if m_id:
-            match_pos = m_id.start()
-        if match_pos is None and pname_clean:
-            m_pn = re.search(rf"\b{re.escape(pname_clean)}\b", eff_scan_text)
-            if m_pn:
-                match_pos = m_pn.start()
-        if match_pos is None and pname_clean:
-            for tok in re.split(r"[^a-z0-9]+", pname_clean):
-                if len(tok) >= 3:
-                    m_tok = re.search(rf"\b{re.escape(tok)}\b", eff_scan_text)
-                    if m_tok:
-                        match_pos = m_tok.start()
-                        break
-        if match_pos is not None:
-            scan_matches.append((match_pos, idx, member, sp))
-    scan_matches.sort(key=lambda it: (it[0], it[1]))
-    for _, _, member, sp in scan_matches:
-        _add_ref(member.name, sp)
-
-    # 4. Single-cast fallback
-    if not ordered and len(cast_items) == 1:
-        sp = _cast_sheet_path(cast_items[0])
+    # 2-4. Pinned, mention-matched, and single-cast fallback cast sheets
+    for member in resolve_slot_cast_members(
+        slot, project, has_explicit_refs=bool(ordered)
+    ):
+        sp = _cast_sheet_path(member, pdir)
         if sp:
-            _add_ref(cast_items[0].name, sp)
+            _add_ref(member.name, sp)
 
     capped = ordered[:10]
     return [p for _, p in capped], [lbl for lbl, _ in capped]
@@ -1197,6 +1251,15 @@ class RenderService:
             raise ValueError(
                 f"Video model {chosen_model!r} is rejected for still panel rendering"
             )
+        if (
+            engine.adapter != "blueprint"
+            and req.require_prompt
+            and not any(str(c or "").strip() for c in slot.chunks)
+        ):
+            raise EmptySlotPromptError(
+                f"Slot {slot.slot_id!r} on page {page.page_number} has empty prompt chunks; "
+                "write panel prompt chunks before rendering."
+            )
         job_id = req.job_id or f"job_{uuid4().hex[:8]}"
         render_id = f"ren_{uuid4().hex[:10]}"
         pdir = self.project_store.project_dir(clean_slug)
@@ -1211,6 +1274,51 @@ class RenderService:
             while candidate_seed in used_seeds:
                 candidate_seed += 17
             eff_seed = candidate_seed
+
+        generated_cast_sheets: list[dict[str, Any]] = []
+        if (
+            req.ensure_cast_sheets
+            and engine.adapter != "blueprint"
+            and slot.panel_type != "environment"
+        ):
+            missing_members = find_missing_cast_sheets_for_slot(slot, project, pdir)
+            if missing_members:
+                dedicated = self._find_dedicated_charsheet_engine()
+                fallback_eid = None if dedicated is not None else engine.id
+                for member in missing_members:
+                    self.sse_bus.publish(
+                        clean_slug,
+                        "cast_sheet.auto_generating",
+                        {
+                            "project_slug": clean_slug,
+                            "job_id": job_id,
+                            "slot_id": slot.slot_id,
+                            "panel_id": slot.panel_id,
+                            "page_number": page.page_number,
+                            "profile_id": member.id,
+                            "profile_name": member.name,
+                        },
+                    )
+                    cs_res = self.render_cast_sheet(
+                        clean_slug,
+                        member.id,
+                        engine_id=fallback_eid,
+                        model=None,
+                        cancel_event=cancel_event,
+                    )
+                    generated_cast_sheets.append(
+                        {
+                            "profile_id": member.id,
+                            "profile_name": member.name,
+                            "sheet_path": cs_res.get("sheet_path"),
+                            "engine_id": cs_res.get("engine_id"),
+                            "model": cs_res.get("model"),
+                        }
+                    )
+                project = self.project_store.get_project(clean_slug)
+                page, slot = self.project_store.resolve_slot(
+                    project, slot.slot_id, page_number=page.page_number
+                )
 
         result = self._execute_candidate_render(
             slug=clean_slug,
@@ -1262,6 +1370,7 @@ class RenderService:
             "page_number": page.page_number,
             "slot": updated_slot.model_dump(mode="json"),
             "render": panel_render.model_dump(mode="json"),
+            "generated_cast_sheets": generated_cast_sheets,
         }
 
     def inpaint_slot(
@@ -1743,6 +1852,18 @@ class RenderService:
             width=sheet_width,
             height=sheet_height,
             sheet_path=rel_path,
+        )
+        self.sse_bus.publish(
+            clean_slug,
+            "cast_sheet.generated",
+            {
+                "project_slug": clean_slug,
+                "profile_id": profile_id,
+                "profile_name": saved_member.name,
+                "engine_id": engine.id,
+                "model": chosen_model,
+                "sheet_path": rel_path,
+            },
         )
 
         return {

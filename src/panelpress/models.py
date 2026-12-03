@@ -1036,6 +1036,7 @@ class RenderRequest(BaseModel):
     run_qa: bool = False
     force_raw_knobs: bool = False
     require_prompt: bool = False
+    ensure_cast_sheets: bool = True
 
 
 class InpaintRequest(BaseModel):

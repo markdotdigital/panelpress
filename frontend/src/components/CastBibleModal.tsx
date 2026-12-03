@@ -165,8 +165,7 @@ export function CastBibleModal({
     }
   };
 
-  const handleAddMember = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const createNewMember = async (andGenerateSheet: boolean) => {
     const cleanName = newForm.name.trim();
     if (!cleanName) {
       setError("Character name is required.");
@@ -210,11 +209,24 @@ export function CastBibleModal({
       setDirty(false);
       setNewForm(emptyCastDraft());
       setAddingNew(false);
+      if (andGenerateSheet) {
+        setBusyProfileId(rawId);
+        try {
+          await onGenerateCastSheet(rawId, sheetOpts);
+        } finally {
+          setBusyProfileId(null);
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to add character");
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleAddMember = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await createNewMember(false);
   };
 
   const handleDeleteMember = async (id: string) => {
@@ -421,7 +433,7 @@ export function CastBibleModal({
                   className="min-h-[38px] px-2.5 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
                 />
               </div>
-              <div className="flex justify-end gap-2">
+              <div className="flex justify-end gap-2 flex-wrap">
                 <button
                   type="button"
                   onClick={() => setAddingNew(false)}
@@ -432,10 +444,20 @@ export function CastBibleModal({
                 <button
                   type="submit"
                   data-testid="cast-new-submit"
-                  disabled={saving}
-                  className="min-h-[36px] px-3 rounded-lg bg-[#E5484D] text-white text-xs font-semibold cursor-pointer"
+                  disabled={saving || Boolean(busyProfileId)}
+                  className="min-h-[36px] px-3 rounded-lg bg-[#12141A] hover:bg-[#1F232C] border border-white/[0.12] text-[#E6E8EC] text-xs font-medium cursor-pointer disabled:opacity-45"
                 >
                   Add Character
+                </button>
+                <button
+                  type="button"
+                  data-testid="cast-modal-add-and-gen-btn"
+                  disabled={saving || Boolean(busyProfileId)}
+                  onClick={() => void createNewMember(true)}
+                  className="min-h-[36px] px-3 rounded-lg bg-[#E5484D] hover:bg-[#d63b40] text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Add & Generate Sheet</span>
                 </button>
               </div>
             </form>

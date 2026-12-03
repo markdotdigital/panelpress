@@ -2637,6 +2637,28 @@ describe("Slice 3 stateful regression tests", () => {
       closeLbBtn.dispatchEvent(new MiniEvent("click", { bubbles: true }));
     });
     expect(harness.container.querySelector('[data-testid="cast-sheet-lightbox"]')).toBeFalsy();
+
+    // 5. Add & Generate Sheet saves profile AND immediately triggers sheet generation
+    await act(async () => {
+      addBtn.dispatchEvent(new MiniEvent("click", { bubbles: true }));
+    });
+    const nextNameInput = harness.container.querySelector('[data-testid="cast-new-name"]')!;
+    await act(async () => {
+      setInputValue(nextNameInput, "Mama Bear");
+    });
+    const addAndGenBtn = harness.container.querySelector(
+      '[data-testid="cast-modal-add-and-gen-btn"]'
+    )!;
+    expect(addAndGenBtn).toBeTruthy();
+    await act(async () => {
+      addAndGenBtn.dispatchEvent(new MiniEvent("click", { bubbles: true }));
+    });
+    expect(savedPayloads.length).toBe(2);
+    expect(Object.keys(savedPayloads[1])).toContain("mama_bear");
+    expect(generatedCalls[2]).toEqual({
+      profileId: "mama_bear",
+      opts: { engineId: "mac-drawthings", model: null },
+    });
   });
 
   it("syncs browser URL bar and document.title with project, page, open slot, and popstate navigation", async () => {

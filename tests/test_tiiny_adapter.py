@@ -664,6 +664,8 @@ def test_lmstudio_chat_raises_when_model_load_verification_fails(monkeypatch):
 
 
 def test_tiiny_charsheet_autoselect_in_adapter_and_render_service(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+
     from fastapi.testclient import TestClient
 
     from panelpress.adapters.base import AdapterRenderRequest, AdapterRenderResult
@@ -717,6 +719,14 @@ def test_tiiny_charsheet_autoselect_in_adapter_and_render_service(monkeypatch, t
             "elapsed_sec": 0.1,
         }
 
+    art_mode_models: list[str] = []
+
+    @contextmanager
+    def fake_art_mode(_base_url, target_model, **_kwargs):
+        art_mode_models.append(target_model)
+        yield {"status": "entered", "model_id": target_model}
+
+    monkeypatch.setattr(tiiny, "tiiny_art_mode", fake_art_mode)
     monkeypatch.setattr(tiiny, "generate_tiiny_image", fake_gen_tiiny_image)
     out_cs = tmp_path / "papa_cs.png"
     res = adapter.render_panel(
@@ -737,6 +747,7 @@ def test_tiiny_charsheet_autoselect_in_adapter_and_render_service(monkeypatch, t
         ),
     )
     assert res.model == tiiny.TIINY_CHARSHEET_MODEL
+    assert art_mode_models == [tiiny.TIINY_CHARSHEET_MODEL]
     assert captured_tiiny_calls[0]["model_id"] == tiiny.TIINY_CHARSHEET_MODEL
     assert "CharacterDesignIZT" in str(captured_tiiny_calls[0]["prompt"])
     assert "Papa Bear" in str(captured_tiiny_calls[0]["prompt"])

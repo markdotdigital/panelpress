@@ -80,8 +80,10 @@ from panelpress.render_service import (
     RenderService,
     SlotLockedError,
     UnknownEngineError,
+    _cast_sheet_path,
     is_video_model_name,
     prepare_inpaint_mask_image,
+    resolve_slot_cast_members,
 )
 from panelpress.sse import SSEBus
 from panelpress.telemetry import log_studio_event
@@ -553,8 +555,9 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "render_and_composite",
             "description": (
-                "Stage or run panel rendering, B5 Koma-Wari page composition, "
-                "300 DPI Tankobon PDF export, or continuity sheet export."
+                "Stage or run character sheet generation (render_cast_sheet — run before "
+                "panel renders whenever cast members lack sheets), panel rendering, B5 Koma-Wari "
+                "page composition, 300 DPI Tankobon PDF export, or continuity sheet export."
             ),
             "parameters": {
                 "type": "object",
@@ -1939,6 +1942,9 @@ def _apply_state_mutation_in_place(
 
             member = CastMember.model_validate(data)
             project.cast[pid] = member
+            has_sheet = bool(member.sheet_paths) or any(
+                bool(v) for v in (member.variant_sheets or {}).values()
+            )
             diff_prev: dict[str, Any] = {
                 "profile_id": pid,
                 "name": member.name,
@@ -1947,11 +1953,18 @@ def _apply_state_mutation_in_place(
             }
             if lora_ignored_reason:
                 diff_prev["lora_ignored"] = lora_ignored_reason
-            return {
+            out: dict[str, Any] = {
                 "ok": True,
                 "summary": f"Upserted cast profile {member.name} ({pid})",
                 "diff_preview": diff_prev,
             }
+            if not has_sheet:
+                out["missing_cast_sheet"] = True
+                out["next_step_hint"] = (
+                    f"Stage render_and_composite(action='render_cast_sheet', profile_id={pid!r}) "
+                    f"before rendering panels featuring {member.name}."
+                )
+            return out
 
         if action == "apply":
             if pid not in project.cast:
@@ -2019,11 +2032,21 @@ def _apply_state_mutation_in_place(
                     new_slot, _ = _apply_slot_patch_to_slot(slot, patch_data, project=project)
                     page.slots[sid] = new_slot
                     applied_to.append(f"p{page.page_number}_{sid}")
-            return {
+            has_sheet = bool(member.sheet_paths) or any(
+                bool(v) for v in (member.variant_sheets or {}).values()
+            )
+            out_apply: dict[str, Any] = {
                 "ok": True,
                 "summary": f"Applied cast profile {pid} to {len(applied_to)} slots",
                 "diff_preview": {"profile_id": pid, "applied_slots": applied_to},
             }
+            if not has_sheet:
+                out_apply["missing_cast_sheet"] = True
+                out_apply["next_step_hint"] = (
+                    f"Stage render_and_composite(action='render_cast_sheet', profile_id={pid!r}) "
+                    f"before rendering panels featuring {member.name}."
+                )
+            return out_apply
 
         raise ValueError(f"Unsupported manage_character_profile action: {action!r}")
 
@@ -3651,6 +3674,14 @@ def evaluate_plan(
             req_eid = action.tool_args.get("engine_id")
             if action.tool_name == "audit_panel_qa" and not _is_image_engine(req_eid, config_manager):
                 req_eid = None
+            elif (
+                action.tool_name == "render_and_composite"
+                and str(action.tool_args.get("action") or "").lower() == "render_cast_sheet"
+                and req_eid is None
+                and isinstance(action.diff_preview, dict)
+                and action.diff_preview.get("engine_id")
+            ):
+                req_eid = action.diff_preview.get("engine_id")
 
             if target_slots:
                 for pnum, slot in target_slots:
@@ -4384,10 +4415,18 @@ def _prevalidate_actions_before_apply(
                 raise ValueError(f"Character profile {pid!r} not found")
             panel_id = f"cast_{pid}"
             temp_slot = Slot(slot_id="s1", panel_id=panel_id)
-            eng, adapter = render_service._resolve_engine(
-                args.get("engine_id"), temp_slot, sim_project
-            )
-            chosen_model = args.get("model") or eng.default_model
+            if args.get("engine_id") is None and args.get("model") is None:
+                dedicated = render_service._find_dedicated_charsheet_engine()
+                if dedicated is not None:
+                    eng, adapter, chosen_model = dedicated
+                else:
+                    eng, adapter = render_service._resolve_engine(None, temp_slot, sim_project)
+                    chosen_model = eng.default_model
+            else:
+                eng, adapter = render_service._resolve_engine(
+                    args.get("engine_id"), temp_slot, sim_project
+                )
+                chosen_model = args.get("model") or eng.default_model
             if _is_video_model(chosen_model):
                 raise ValueError(
                     f"Video model {chosen_model!r} is rejected for still panel rendering"
@@ -5176,6 +5215,174 @@ def _coalesce_staged_actions(actions: list[PlannedAction]) -> list[PlannedAction
     return kept
 
 
+def _resolve_cast_sheet_engine_for_plan(
+    args: dict[str, Any],
+    project: ProjectState,
+    config_manager: ConfigManager | None,
+    render_service: RenderService | None,
+    fallback_engine_id: str | None = None,
+) -> tuple[str, EngineConfig | None, bool]:
+    req_eid = args.get("engine_id")
+    if req_eid:
+        return _engine_requires_human_approval(str(req_eid), None, project, config_manager)
+    if args.get("model") is None and render_service is not None:
+        dedicated = render_service._find_dedicated_charsheet_engine()
+        if dedicated is not None:
+            eng = dedicated[0]
+            req_prot = bool(eng.guard_policy and eng.guard_policy.require_human_approval)
+            return eng.id, eng, req_prot
+    return _engine_requires_human_approval(fallback_engine_id, None, project, config_manager)
+
+
+def _ensure_cast_sheets_before_renders(
+    actions: list[PlannedAction],
+    *,
+    working_project: ProjectState,
+    project_dir: Path,
+    config_manager: ConfigManager,
+    render_service: RenderService,
+) -> list[PlannedAction]:
+    """Ensure missing cast character sheets are rendered before non-blueprint panel renders."""
+    if not actions or not working_project.cast:
+        return actions
+
+    has_sheet: set[str] = {
+        cid
+        for cid, member in working_project.cast.items()
+        if _cast_sheet_path(member, project_dir) is not None
+    }
+
+    ordered: list[PlannedAction] = []
+    hoisted_indices: set[int] = set()
+    proj_default_eid = working_project.default_image_engine_id or "blueprint-local"
+
+    for idx, act in enumerate(actions):
+        if idx in hoisted_indices:
+            continue
+        args = act.tool_args or {}
+
+        if act.tool_name == "manage_character_profile":
+            if args.get("sheet_paths"):
+                raw_pid = args.get("profile_id") or args.get("id")
+                if raw_pid:
+                    has_sheet.add(str(raw_pid).strip())
+            ordered.append(act)
+            continue
+
+        if (
+            act.tool_name == "render_and_composite"
+            and str(args.get("action") or "").strip().lower() == "render_cast_sheet"
+        ):
+            pid = str(args.get("profile_id") or "").strip()
+            if pid:
+                has_sheet.add(pid)
+            ordered.append(act)
+            continue
+
+        if (
+            act.tool_name == "render_and_composite"
+            and str(args.get("action") or "").strip().lower() == "render_slot"
+        ):
+            targets = _resolve_render_slot_targets(
+                working_project,
+                args,
+                target_page=act.target_page,
+                target_slot_id=act.target_slot_id,
+                require_match=False,
+            )
+            missing_members: list[CastMember] = []
+            seen_missing: set[str] = set()
+            slot_non_bp_eid: str | None = None
+            req_eid = args.get("engine_id")
+
+            for _pnum, slot in targets:
+                eff_eid, eng, _ = _engine_requires_human_approval(
+                    req_eid, slot, working_project, config_manager
+                )
+                if eng is None or eng.adapter == "blueprint" or eff_eid == "blueprint-local":
+                    continue
+                if slot_non_bp_eid is None:
+                    slot_non_bp_eid = eff_eid
+                if slot.panel_type == "environment":
+                    continue
+                has_explicit = any(
+                    (resolved := resolve_safe_repo_path(r, project_dir)) is not None
+                    and resolved.is_file()
+                    for r in (slot.reference_images or [])
+                    if r
+                )
+                for member in resolve_slot_cast_members(
+                    slot, working_project, has_explicit_refs=has_explicit
+                ):
+                    if member.id not in has_sheet and member.id not in seen_missing:
+                        seen_missing.add(member.id)
+                        missing_members.append(member)
+
+            for member in missing_members:
+                later_sheet_idx: int | None = None
+                blocked_by_cast_edit = False
+                for j in range(idx + 1, len(actions)):
+                    if j in hoisted_indices:
+                        continue
+                    later = actions[j]
+                    largs = later.tool_args or {}
+                    if later.tool_name == "manage_character_profile":
+                        lpid = str(largs.get("profile_id") or largs.get("id") or "").strip()
+                        if lpid == member.id:
+                            blocked_by_cast_edit = True
+                            break
+                    if (
+                        later.tool_name == "render_and_composite"
+                        and str(largs.get("action") or "").strip().lower() == "render_cast_sheet"
+                        and str(largs.get("profile_id") or "").strip() == member.id
+                    ):
+                        later_sheet_idx = j
+                        break
+
+                if later_sheet_idx is not None and not blocked_by_cast_edit:
+                    hoisted_indices.add(later_sheet_idx)
+                    ordered.append(actions[later_sheet_idx])
+                    has_sheet.add(member.id)
+                    continue
+
+                cs_eid, _cs_eng, cs_req_prot = _resolve_cast_sheet_engine_for_plan(
+                    {},
+                    working_project,
+                    config_manager,
+                    render_service,
+                    fallback_engine_id=slot_non_bp_eid,
+                )
+                dedicated = render_service._find_dedicated_charsheet_engine()
+                cs_tool_args: dict[str, Any] = {
+                    "action": "render_cast_sheet",
+                    "profile_id": member.id,
+                }
+                if dedicated is None and slot_non_bp_eid and slot_non_bp_eid != proj_default_eid:
+                    cs_tool_args["engine_id"] = slot_non_bp_eid
+
+                ordered.append(
+                    PlannedAction(
+                        action_id=f"act_{uuid4().hex[:8]}",
+                        kind="render_empty_or_draft",
+                        requires_protected_node=cs_req_prot,
+                        summary=f"Generate cast sheet for {member.id} before rendering (via {cs_eid})",
+                        diff_preview={
+                            "action": "render_cast_sheet",
+                            "profile_id": member.id,
+                            "engine_id": cs_eid,
+                            "auto_prerequisite": True,
+                        },
+                        tool_name="render_and_composite",
+                        tool_args=cs_tool_args,
+                    )
+                )
+                has_sheet.add(member.id)
+
+        ordered.append(act)
+
+    return ordered
+
+
 _UNEXECUTED_MUTATION_CLAIM_RE = re.compile(
     r"(?:\b(?:i(?:'|’)?ve|i\s+have)\s+(?:staged|updated|rewritten|applied|fixed|bound|pinned|rerolled)\b"
     r"|\bwhat\s+i(?:'|’)?ve\s+staged\b"
@@ -5590,9 +5797,17 @@ def _build_story_context_block(project: ProjectState) -> str:
         lines.append("Cast Bible:")
         for cid, m in project.cast.items():
             lora_part = f"; lora={m.lora_name}" if m.lora_name else ""
+            sheet_count = len(m.sheet_paths or []) + sum(
+                len(v) for v in (m.variant_sheets or {}).values()
+            )
+            sheet_part = (
+                f"; sheets={sheet_count}"
+                if sheet_count > 0
+                else "; sheets=MISSING (render_cast_sheet before rendering panels)"
+            )
             lines.append(
                 f"- {cid} ({m.name}): hair={m.canonical_hair_lock or '-'}; "
-                f"wardrobe={m.default_wardrobe or '-'}; acc={m.accessories or '-'}{lora_part}"
+                f"wardrobe={m.default_wardrobe or '-'}; acc={m.accessories or '-'}{lora_part}{sheet_part}"
             )
     else:
         lines.append("Cast Bible: none")
@@ -5788,7 +6003,8 @@ def _build_system_prompt(
         "Directing & Workflow Rules:\n"
         "1. Story-First: When starting a new story or blank project (empty synopsis and no rendered pages) "
         "and the user has not explicitly demanded immediate rendering, first establish and save the multi-page "
-        "story arc via update_project_metadata(synopsis=...), plan_issue_pages, and manage_character_profile(action='upsert') "
+        "story arc via update_project_metadata(synopsis=...), plan_issue_pages, and manage_character_profile(action='upsert'), "
+        "and generate character sheets via render_and_composite(action='render_cast_sheet', profile_id=...) for recurring cast "
         "before running image renders. Call plan_issue_pages ONCE with ALL pages (template_id + scene_header only), "
         "then call write_page_panels once per page to populate prompts and lettering.\n"
         "2. Beat-Driven Layouts: When planning or adding pages, ALWAYS match each page's template_id to its dramatic beat "
@@ -5799,8 +6015,10 @@ def _build_system_prompt(
         "3. Always letter comic pages: Whenever writing story panels with write_page_panels, include natural comic "
         "lettering (balloons, captions, and/or sfx) directly inside each slot of write_page_panels in one pass "
         "(do not make separate per-slot update_panel_slot calls afterward) unless the user explicitly asks for a silent/wordless sequence.\n"
-        "4. Coherent visual storytelling & accurate cast scoping: Advance beats cleanly across pages "
-        "(establishing -> encounter -> deception -> climax). When calling manage_character_profile(action='apply'), "
+        "4. Coherent visual storytelling, character sheets & accurate cast scoping: Comics depend on rendering the same characters "
+        "consistently across time. Whenever cast members have `sheets=MISSING` in the Cast Bible, ALWAYS stage "
+        "`render_and_composite(action='render_cast_sheet', profile_id=...)` BEFORE staging `render_slot` on any page or panel where they appear. "
+        "Advance beats cleanly across pages (establishing -> encounter -> deception -> climax). When calling manage_character_profile(action='apply'), "
         "target ONLY the specific target_pages and target_slots where that character actually appears in frame; "
         "for two-shots, include both characters cleanly. Never invent non-installed lora_name values.\n"
         "5. Character vs Environment negatives: Use panel_type='environment' ONLY for zero-character scenery/establishing "
@@ -5822,8 +6040,8 @@ def _build_system_prompt(
         "Ensure `balloons[].speaker`, `character_profile_ids`, and ending resolution stay consistent with the project synopsis.\n"
         "8. Visual Defect & Consistency Fixes: When fixing a rendered panel's visual defects (wrong species, "
         "missing outfits, or inconsistent cast), remove literal trigger words (e.g. 'sheepish'), bind all visible "
-        "`character_profile_ids`, spell out every character's canonical wardrobe explicitly in `chunks`, optionally "
-        "generate or pin a consistent reference (`render_and_composite(action='render_cast_sheet', profile_id=...)` "
+        "`character_profile_ids`, spell out every character's canonical wardrobe explicitly in `chunks`, ensure every "
+        "visible character has a rendered or pinned character sheet first (`render_and_composite(action='render_cast_sheet', profile_id=...)` "
         "or `manage_character_profile(sheet_paths=...)` or `reference_images`), "
         "and stage `render_and_composite(action='render_slot')`.\n"
         "9. Active-Panel Anchoring & No Re-Staging Loops: When the user asks about 'this panel', 'this shot', "
@@ -6524,6 +6742,13 @@ def run_showrunner_turn(
     # Compile & evaluate ActionPlan
     raw_staged_count = len(staged_actions)
     staged_actions = _coalesce_staged_actions(staged_actions)
+    staged_actions = _ensure_cast_sheets_before_renders(
+        staged_actions,
+        working_project=working_project,
+        project_dir=project_store.project_dir(clean_slug),
+        config_manager=config_manager,
+        render_service=render_service,
+    )
     plan_summary = (
         "; ".join(a.summary for a in staged_actions[:3])
         if staged_actions

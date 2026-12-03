@@ -436,6 +436,7 @@ export interface RenderSlotInput {
   override_locked?: boolean;
   run_qa?: boolean;
   require_prompt?: boolean;
+  ensure_cast_sheets?: boolean;
 }
 
 export async function renderSlot(

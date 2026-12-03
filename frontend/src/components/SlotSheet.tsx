@@ -37,6 +37,7 @@ import type {
 } from "../types/api";
 import { isQaPassed, isVlmAudited } from "../types/api";
 import { fetchEngineModels, projectFileUrl } from "../api/client";
+import { getMissingCastMembersForSlots } from "../utils/castRefs";
 import { clamp } from "../utils/geometry";
 import {
   filterCompatibleLoras,
@@ -1235,15 +1236,54 @@ export function SlotSheet({
                         }`}
                       >
                         <span>{member.name}</span>
-                        {refCount > 0 && (
+                        {refCount > 0 ? (
                           <span className="px-1 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[9px] font-mono">
                             {refCount} ref
+                          </span>
+                        ) : (
+                          <span
+                            data-testid={`slot-cast-nosheet-${member.id}`}
+                            className={`px-1 py-0.5 rounded text-[9px] font-mono ${
+                              bound
+                                ? "bg-amber-500/20 text-amber-300"
+                                : "bg-white/[0.06] text-[#8C93A3]"
+                            }`}
+                          >
+                            no sheet
                           </span>
                         )}
                       </button>
                     );
                   })}
                 </div>
+
+                {draft.panel_type !== "environment" && (() => {
+                  const slotWithDraftCast: Slot = {
+                    ...slot,
+                    panel_type: draft.panel_type,
+                    chunks: draft.chunks,
+                    character_profile_ids: draft.character_profile_ids,
+                    reference_images: draft.reference_images,
+                    balloons: draft.balloons,
+                  };
+                  const missingForSlot = getMissingCastMembersForSlots(
+                    [slotWithDraftCast],
+                    project.cast
+                  );
+                  if (missingForSlot.length === 0) return null;
+                  return (
+                    <div
+                      data-testid="slot-missing-sheets-hint"
+                      className="p-2 rounded-lg bg-amber-500/10 border border-amber-400/35 text-[11px] text-amber-200 leading-snug"
+                    >
+                      Missing character sheet for{" "}
+                      <span className="font-semibold">
+                        {missingForSlot.map((m) => m.name).join(", ")}
+                      </span>{" "}
+                      — will auto-render before this panel on real image engines (or click Gen Sheet now).
+                    </div>
+                  );
+                })()}
 
                 {/* Cast sheet management rows */}
                 {(onPinCastSheet || onGenerateCastSheet) && (
@@ -1313,7 +1353,11 @@ export function SlotSheet({
                                     setRefBusyKey(null);
                                   }
                                 }}
-                                className="min-h-[30px] px-2 rounded bg-[#181B22] border border-white/[0.08] text-[10px] text-[#8C93A3] hover:text-[#E6E8EC] disabled:opacity-45 cursor-pointer"
+                                className={`min-h-[30px] px-2 rounded border text-[10px] disabled:opacity-45 cursor-pointer ${
+                                  sheets.length === 0
+                                    ? "bg-amber-500/15 border-amber-400/50 text-amber-200 hover:bg-amber-500/25 font-medium"
+                                    : "bg-[#181B22] border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC]"
+                                }`}
                               >
                                 {isGenBusy ? "..." : "Gen Sheet"}
                               </button>

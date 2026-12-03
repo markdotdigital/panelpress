@@ -53,6 +53,7 @@ import { CoverMetaModal } from "./components/CoverMetaModal";
 import { CastBibleModal } from "./components/CastBibleModal";
 import { TelemetryDrawer } from "./components/TelemetryDrawer";
 import { DEFAULT_BUNDLED_FONTS, cssFontFamilyFor, ensureFontFacesLoaded } from "./utils/fonts";
+import { countMissingCastSheets, getMissingCastMembersForSlots } from "./utils/castRefs";
 
 const ACTIVE_SLUG_KEY = "panelpress.activeSlug";
 
@@ -752,6 +753,8 @@ export function App() {
       run_qa: opts.runQa ?? false,
       require_prompt:
         resolvedEngineId !== "blueprint-local" && engineMeta?.adapter !== "blueprint",
+      ensure_cast_sheets:
+        resolvedEngineId !== "blueprint-local" && engineMeta?.adapter !== "blueprint",
     };
     setOptimisticRenderProgress(pageNumber, slotId, {
       status: "starting",
@@ -778,6 +781,20 @@ export function App() {
         });
         pushToast("warning", `Approval needed for ${alert.engine_id}`);
         return "approval_needed";
+      }
+      const generatedSheets = Array.isArray(data.generated_cast_sheets)
+        ? (data.generated_cast_sheets as Array<Record<string, unknown>>)
+        : [];
+      if (generatedSheets.length > 0) {
+        const labels = generatedSheets
+          .map((item) => String(item.profile_name ?? item.profile_id ?? "").trim())
+          .filter(Boolean);
+        if (labels.length > 0) {
+          pushToast(
+            "info",
+            `Generated character sheet before rendering: ${labels.join(", ")}`
+          );
+        }
       }
       setCacheBust(Date.now());
       await loadProjectBySlug(project.slug);
@@ -1154,6 +1171,31 @@ export function App() {
     stopBatchRef.current = false;
     setFailedBatch((prev) => (prev?.pageNumber === targetPageNum ? null : prev));
     setBusyAction(engineOverride === "blueprint-local" ? "blueprint" : "render_page");
+
+    if (!isBlueprint) {
+      const missingMembers = getMissingCastMembersForSlots(queuedSlots, project.cast);
+      if (missingMembers.length > 0) {
+        pushToast(
+          "info",
+          `Generating ${missingMembers.length} missing character sheet(s) before Page ${targetPageNum}: ${missingMembers
+            .map((m) => m.name)
+            .join(", ")}…`
+        );
+        for (const member of missingMembers) {
+          if (stopBatchRef.current) {
+            pushToast("info", "Stopped batch during character sheet generation");
+            setBusyAction(null);
+            return;
+          }
+          const ok = await generateCastSheetWithStatus(member.id);
+          if (!ok) {
+            setBusyAction(null);
+            return;
+          }
+        }
+      }
+    }
+
     for (const slot of queuedSlots) {
       setOptimisticRenderProgress(targetPageNum, slot.slot_id, {
         status: "queued",
@@ -1831,6 +1873,7 @@ export function App() {
                 pdfUrl={pdfUrl}
                 continuityUrl={continuityUrl}
                 castCount={Object.keys(project.cast).length}
+                missingCastSheetCount={countMissingCastSheets(project.cast)}
                 imageEngines={engines.filter(
                   (e) => e.enabled && (e.role === "image" || e.role === "both")
                 )}

@@ -18,6 +18,8 @@ SSE_EVENT_TYPES: tuple[str, ...] = (
     "render.preview",
     "render.completed",
     "render.failed",
+    "cast_sheet.auto_generating",
+    "cast_sheet.generated",
     "page.composited",
     "engine.approval_required",
     "engine.status",

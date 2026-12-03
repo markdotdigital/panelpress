@@ -1846,24 +1846,47 @@ class TiinyAdapter:
                         mode="character_sheet",
                         character_name=char_name,
                     )
+                    with tiiny_art_mode(
+                        base_url,
+                        chosen,
+                        npu_cap=engine.npu_cap_pct,
+                        api_key=api_key,
+                        caller=caller,
+                    ):
+                        gen_res = generate_tiiny_image(
+                            base_url=base_url,
+                            prompt=z_prompt,
+                            out_path=req.out_path,
+                            model_id=chosen,
+                            width=req.width,
+                            height=req.height,
+                            priority=req.priority,
+                            npu_cap=engine.npu_cap_pct,
+                            negative_prompt=req.negative_prompt,
+                            seed=req.seed,
+                            ensure_loaded=False,
+                            api_key=api_key,
+                            caller=caller,
+                            cancel_event=cancel_ev,
+                        )
                 else:
                     z_prompt = adapt_chunks_to_zimage_prompt(prompt_src, mode="environment")
-                gen_res = generate_tiiny_image(
-                    base_url=base_url,
-                    prompt=z_prompt,
-                    out_path=req.out_path,
-                    model_id=chosen,
-                    width=req.width,
-                    height=req.height,
-                    priority=req.priority,
-                    npu_cap=engine.npu_cap_pct,
-                    negative_prompt=req.negative_prompt,
-                    seed=req.seed,
-                    ensure_loaded=True,
-                    api_key=api_key,
-                    caller=caller,
-                    cancel_event=cancel_ev,
-                )
+                    gen_res = generate_tiiny_image(
+                        base_url=base_url,
+                        prompt=z_prompt,
+                        out_path=req.out_path,
+                        model_id=chosen,
+                        width=req.width,
+                        height=req.height,
+                        priority=req.priority,
+                        npu_cap=engine.npu_cap_pct,
+                        negative_prompt=req.negative_prompt,
+                        seed=req.seed,
+                        ensure_loaded=True,
+                        api_key=api_key,
+                        caller=caller,
+                        cancel_event=cancel_ev,
+                    )
 
             if emit_event is not None:
                 emit_event(

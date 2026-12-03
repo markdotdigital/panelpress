@@ -3881,24 +3881,32 @@ def test_multi_lora_stacking_cast_inheritance_and_seed_autobump(tmp_path: Path) 
     assert page_res.status_code == 200, page_res.text
     assert page_res.json()["page"]["slots"]["s2"]["loras"] == []
 
-    # First render of s1: multi-LoRA stack + inherited cast LoRA, seed=888201
+    # First render of s1: auto-generates missing Goldilocks cast sheet first, then renders s1
+    # with multi-LoRA stack + inherited cast LoRA, seed=888201, and reference_images populated.
     r1 = client.post(
         "/api/projects/lora-seed-demo/slots/s1/render?page_number=1",
         json={"engine_id": "dt-capture"},
     )
     assert r1.status_code == 200, r1.text
+    r1_body = r1.json()
+    assert len(r1_body["generated_cast_sheets"]) == 1
+    assert r1_body["generated_cast_sheets"][0]["profile_id"] == "goldilocks"
+    assert captured_reqs[-2].panel_id == "cast_goldilocks"
+    assert captured_reqs[-2].seed == 888201
+    assert len(captured_reqs[-1].reference_images) == 1
     assert captured_reqs[-1].seed == 888201
     assert captured_reqs[-1].loras == [
         {"file": "fix_hands_slider_lora_f16.ckpt", "weight": 0.6, "mode": "all"},
         {"file": "goldilocks_char_xl.ckpt", "weight": 0.85, "mode": "all"},
     ]
 
-    # Second unpinned render of s1: seed auto-bumps instead of repeating 888201
+    # Second unpinned render of s1: reuses existing cast sheet and auto-bumps slot seed
     r2 = client.post(
         "/api/projects/lora-seed-demo/slots/s1/render?page_number=1",
         json={"engine_id": "dt-capture"},
     )
     assert r2.status_code == 200, r2.text
+    assert r2.json()["generated_cast_sheets"] == []
     assert captured_reqs[-1].seed == 888218
 
     # Environment slot s2 clears all LoRAs
@@ -3909,20 +3917,20 @@ def test_multi_lora_stacking_cast_inheritance_and_seed_autobump(tmp_path: Path) 
     assert r_env.status_code == 200, r_env.text
     assert captured_reqs[-1].loras == []
 
-    # Cast sheet regeneration auto-bumps seed on subsequent sheets
+    # Cast sheet regeneration auto-bumps seed on subsequent sheets (888201 already used by auto-sheet)
     cs1 = client.post(
         "/api/projects/lora-seed-demo/cast/goldilocks/sheet",
         json={"generate": True, "engine_id": "dt-capture"},
     )
     assert cs1.status_code == 200, cs1.text
-    assert captured_reqs[-1].seed == 888201
+    assert captured_reqs[-1].seed == 888298
 
     cs2 = client.post(
         "/api/projects/lora-seed-demo/cast/goldilocks/sheet",
         json={"generate": True, "engine_id": "dt-capture"},
     )
     assert cs2.status_code == 200, cs2.text
-    assert captured_reqs[-1].seed == 888298
+    assert captured_reqs[-1].seed == 888395
 
 
 

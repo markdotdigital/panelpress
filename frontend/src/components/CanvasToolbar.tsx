@@ -20,6 +20,7 @@ interface CanvasToolbarProps {
   showBadges?: boolean;
   showRawArt?: boolean;
   castCount?: number;
+  missingCastSheetCount?: number;
   imageEngines?: EngineEntry[];
   activeImageEngineId?: string | null;
   activeImageModel?: string | null;
@@ -50,6 +51,7 @@ export function CanvasToolbar({
   showBadges = false,
   showRawArt = false,
   castCount,
+  missingCastSheetCount = 0,
   imageEngines,
   activeImageEngineId,
   activeImageModel,
@@ -179,10 +181,25 @@ export function CanvasToolbar({
           type="button"
           data-testid="toolbar-cast-bible-btn"
           onClick={onOpenCastBible}
-          className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer"
+          title={
+            missingCastSheetCount > 0
+              ? `${missingCastSheetCount} cast member(s) still need rendered character sheets`
+              : "Open Cast Bible"
+          }
+          className={`min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer ${
+            missingCastSheetCount > 0 ? "border-amber-400/50" : "border-white/[0.08]"
+          }`}
         >
           <Users className="w-3.5 h-3.5 text-[#E5484D]" />
           <span>Cast ({castCount ?? 0})</span>
+          {missingCastSheetCount > 0 && (
+            <span
+              data-testid="toolbar-cast-missing-badge"
+              className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[9px] font-mono"
+            >
+              {missingCastSheetCount} no sheet
+            </span>
+          )}
         </button>
       )}
 

@@ -471,6 +471,45 @@ export function useProjectStream(
         handlersRef.current.onProjectRefresh();
       });
 
+      es.addEventListener("cast_sheet.auto_generating", (ev) => {
+        const data = parseAndAccept(ev as MessageEvent);
+        if (!data) return;
+        const slotId = String(data.slot_id ?? "");
+        const profileName = String(data.profile_name ?? data.profile_id ?? "character");
+        if (!slotId) return;
+        const pageNum = parseEventPageNumber(data);
+        const key = renderProgressKey(slotId, pageNum);
+        const panelId =
+          typeof data.panel_id === "string" && data.panel_id.trim()
+            ? data.panel_id.trim()
+            : null;
+        setRenderProgress((prev) => ({
+          ...prev,
+          [key]: {
+            job_id: String(data.job_id ?? prev[key]?.job_id ?? ""),
+            slot_id: slotId,
+            panel_id: panelId ?? prev[key]?.panel_id ?? null,
+            page_number: pageNum ?? prev[key]?.page_number ?? null,
+            step: prev[key]?.step ?? 0,
+            total_steps: prev[key]?.total_steps ?? 0,
+            stage: `Generating character sheet: ${profileName}…`,
+            preview_b64_jpeg: prev[key]?.preview_b64_jpeg,
+            status: "rendering",
+            started_at: prev[key]?.started_at ?? Date.now(),
+            engine_id: prev[key]?.engine_id ?? null,
+            engine_name: prev[key]?.engine_name ?? null,
+            model: prev[key]?.model ?? null,
+          },
+        }));
+      });
+
+      es.addEventListener("cast_sheet.generated", (ev) => {
+        const data = parseAndAccept(ev as MessageEvent);
+        if (!data) return;
+        handlersRef.current.onCompositeBust();
+        handlersRef.current.onProjectRefresh();
+      });
+
       es.addEventListener("engine.approval_required", (ev) => {
         const data = parseAndAccept(ev as MessageEvent);
         if (!data) return;
