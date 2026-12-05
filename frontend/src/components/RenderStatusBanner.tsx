@@ -119,6 +119,17 @@ export function RenderStatusBanner({
               );
               const mins = Math.floor(sec / 60);
               const rem = sec % 60;
+              const isCastSheet =
+                activeRender.kind === "cast_sheet" ||
+                String(activeRender.panel_id || "").startsWith("cast_");
+              if (isCastSheet) {
+                const who =
+                  activeRender.profile_name ||
+                  activeRender.profile_id ||
+                  String(activeRender.panel_id || "").replace(/^cast_/, "") ||
+                  "character";
+                return `${engineName} busy: ${activeRender.project_slug} · Cast Sheet (${who}) (${mins}:${String(rem).padStart(2, "0")})`;
+              }
               return `${engineName} busy: ${activeRender.project_slug} · P${activeRender.page_number} ${activeRender.slot_id.toUpperCase()} (${mins}:${String(rem).padStart(2, "0")})`;
             })
             .join(" | ")}

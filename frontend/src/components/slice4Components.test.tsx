@@ -718,6 +718,41 @@ describe("Slice 4 UI & SSE components", () => {
     expect(bannerHtml).toContain('data-testid="retry-failed-slots-btn"');
     expect(bannerHtml).toContain("Retry Failed (2)");
 
+    const castSheetBannerHtml = renderToStaticMarkup(
+      <RenderStatusBanner
+        activePageNumber={1}
+        renderProgress={{}}
+        batchState={null}
+        busyAction={null}
+        externalBusyEngines={[
+          {
+            engineId: "npu-box",
+            engineName: "Tiiny NPU",
+            activeRender: {
+              job_id: "cast_123",
+              project_slug: "noir-hero-test",
+              page_number: 1,
+              slot_id: "s1",
+              panel_id: "cast_jessica_rabbit",
+              model: "qwen",
+              started_at: 1000,
+              elapsed_sec: 65,
+              kind: "cast_sheet",
+              profile_id: "jessica_rabbit",
+              profile_name: "Jessica Rabbit",
+            },
+          },
+        ]}
+        failedBatch={null}
+        onRetryFailed={() => {}}
+        onDismissFailed={() => {}}
+      />
+    );
+    expect(castSheetBannerHtml).toContain(
+      "Tiiny NPU busy: noir-hero-test · Cast Sheet (Jessica Rabbit) (1:05)"
+    );
+    expect(castSheetBannerHtml).not.toContain("P1 S1");
+
     const toolbarHtml = renderToStaticMarkup(
       <CanvasToolbar
         isCover={false}
@@ -752,5 +787,43 @@ describe("Slice 4 UI & SSE components", () => {
     );
     expect(topBarHtml).toContain('data-testid="engines-busy-badge"');
     expect(topBarHtml).toContain("Busy");
+  });
+
+  it("renders openai_image adapter metadata in EnginesDrawer", () => {
+    const base = makeEngines()[0];
+    const cloudEngine: EngineEntry = {
+      ...base,
+      id: "cloud-image",
+      name: "Cloud Image Worker",
+      role: "image",
+      adapter: "openai_image",
+      endpoint: "https://api.example.com/v1",
+      default_model: "flux-kontext-pro",
+      last_probe: {
+        ...base.last_probe,
+        engine_id: "cloud-image",
+        adapter: "openai_image",
+        url: "https://api.example.com/v1",
+        protocol: "https",
+        active_model: "flux-kontext-pro",
+        models: ["flux-kontext-pro"],
+      },
+    };
+    const html = renderToStaticMarkup(
+      <EnginesDrawer
+        open={true}
+        onClose={() => {}}
+        engines={[...makeEngines(), cloudEngine]}
+        onProbeEngine={async () => {}}
+        onToggleEnabled={async () => {}}
+        onDeleteEngine={async () => {}}
+        onCreateEngine={async () => {}}
+        onApproveEngine={async () => {}}
+        onRevokeApproval={async () => {}}
+      />
+    );
+    expect(html).toContain("cloud-image · openai_image (image)");
+    expect(html).toContain("https://api.example.com/v1");
+    expect(html).toContain("Cloud Image Worker");
   });
 });

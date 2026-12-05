@@ -208,6 +208,7 @@ class EngineRegistry:
             self.register_image_adapter("blueprint", _BuiltinBlueprintProbeAdapter())
 
         from panelpress.adapters.drawthings_client import DrawThingsGrpcAdapter
+        from panelpress.adapters.openai_image import OpenAIImageAdapter
         from panelpress.adapters.tiiny import TiinyAdapter
         from panelpress.adapters.writer import (
             LMStudioAdapter,
@@ -216,6 +217,7 @@ class EngineRegistry:
         )
 
         self.register_image_adapter("draw_things_grpc", DrawThingsGrpcAdapter())
+        self.register_image_adapter("openai_image", OpenAIImageAdapter())
         tiiny_adapter = TiinyAdapter()
         self.register_image_adapter("tiiny_ai", tiiny_adapter)
         self.register_writer_adapter("tiiny_ai", tiiny_adapter)

@@ -1249,6 +1249,7 @@ def adapt_chunks_to_zimage_prompt(
     mode: str = "environment",
     character_name: str = "",
     art_style: str = "crisp full-color anime illustration",
+    sheet_layout: str = "auto",
 ) -> str:
     """
     Convert 4-chunk SDXL/Booru prompts into natural-language prose suited for
@@ -1262,15 +1263,24 @@ def adapt_chunks_to_zimage_prompt(
         else "detailed atmospheric sci-fi laboratory interior with dramatic lighting"
     )
     clean_style = (art_style or "crisp full-color anime illustration").strip()
+    layout_low = str(sheet_layout or "auto").strip().lower()
 
     if mode == "character_sheet":
         subj = (character_name or "the character").strip()
+        if layout_low in ("portrait", "square"):
+            return (
+                f"{clean_style} full-body character reference portrait of {subj}, "
+                f"clean solid pure white studio background. Appearance and outfit: {prose_body}. "
+                f"Single centered head-to-toe front-facing A-pose with feet and shoes clearly visible, "
+                f"flat even studio lighting, no floating heads, no color swatches, no text, no watermarks."
+            )
         return (
             f"CharacterDesignIZT, character reference turnaround sheet of {subj}, {clean_style}, "
-            f"clean solid white background. Appearance and outfit details: {prose_body}. "
-            f"Structured multi-view sheet showing three full-body views (front view, side profile, and back view) "
-            f"alongside a clear headshot and facial close-up, multiple facial expression variants, "
-            f"and a neat flat color palette swatch."
+            f"clean solid pure white studio background. Appearance and outfit: {prose_body}. "
+            f"Strictly 3 consistent full-body views arranged horizontally in a clean row at identical height: "
+            f"(1) front view, (2) 90-degree side profile view, (3) back view, all in a neutral standing A-pose "
+            f"with feet and shoes visible, 100% identical outfit and colors on all 3 views. "
+            f"NO floating heads, NO expression inset grid, NO color palette swatches, no text, no watermarks."
         )
 
     suffix = (
@@ -1377,6 +1387,55 @@ def adapt_chunks_to_qwen_image_prompt(
         f"{clean_style} ({scale_label}) comic panel: {prose_body}. "
         f"Crisp full-color manga comic panel art, clean linework, coherent hands and facial expression, "
         f"no text, no speech bubbles, no watermarks."
+    )
+
+
+def adapt_cast_sheet_to_qwen_prompt(
+    chunks_or_prompt: str | list[str],
+    *,
+    character_name: str = "",
+    art_style: str = "",
+    sheet_layout: str = "portrait",
+    has_reference: bool = False,
+) -> str:
+    """
+    Format Cast Bible fields into clean character-sheet prose for Qwen-Image-2.1
+    without injecting comic-panel or anime-only boilerplate.
+    """
+    clauses, _ = _clean_booru_to_prose_clauses(chunks_or_prompt)
+    prose_body = ", ".join(clauses) if clauses else "distinctive character design"
+    subj = (character_name or "the character").strip()
+    clean_style = str(art_style or "").strip()
+    style_prefix = f"{clean_style}, " if clean_style else ""
+    layout_low = str(sheet_layout or "portrait").strip().lower()
+
+    if has_reference:
+        if layout_low == "turnaround":
+            return (
+                f"Character turnaround reference sheet of {subj}, {style_prefix}"
+                f"clean solid white studio background. Using the exact face, hairstyle, eye color, "
+                f"and proportions from Reference Image 1, show three consistent full-body views "
+                f"(front view, side profile, and back view) side-by-side: {prose_body}. "
+                f"No text, no watermarks."
+            )
+        return (
+            f"Character reference portrait of {subj}, {style_prefix}"
+            f"clean solid white studio background. Using the exact face, hairstyle, eye color, "
+            f"and identity from Reference Image 1, render a refined full-body character sheet pose: "
+            f"{prose_body}. No text, no watermarks."
+        )
+
+    if layout_low == "turnaround":
+        return (
+            f"Character turnaround reference sheet of {subj}, {style_prefix}"
+            f"clean solid white studio background. Structured multi-view sheet showing three consistent "
+            f"full-body views (front view, side profile, and back view) side-by-side: {prose_body}. "
+            f"Coherent hands and facial features, no text, no watermarks."
+        )
+    return (
+        f"Character reference sheet portrait of {subj}, {style_prefix}"
+        f"clean solid white studio background. Single centered head-to-toe front-facing reference pose: "
+        f"{prose_body}. Coherent hands and facial features, no text, no watermarks."
     )
 
 
@@ -1786,12 +1845,28 @@ class TiinyAdapter:
                 else (req.prompt or "")
             )
             if use_qwen_art:
-                qwen_prompt = adapt_chunks_to_qwen_image_prompt(
-                    prompt_src,
-                    reference_labels=list(req.reference_labels),
-                    panel_type=req.panel_type,
-                    shot_scale=req.shot_scale,
-                )
+                if req.raw_prompt_override and (req.prompt or "").strip():
+                    qwen_prompt = str(req.prompt).strip()
+                elif is_cast_sheet_req:
+                    char_name = (
+                        str(req.chunks[0]).split(",")[0].strip()
+                        if req.chunks and str(req.chunks[0]).strip()
+                        else ""
+                    )
+                    qwen_prompt = adapt_cast_sheet_to_qwen_prompt(
+                        prompt_src,
+                        character_name=char_name,
+                        art_style=req.art_style or "",
+                        sheet_layout=req.sheet_layout or "portrait",
+                        has_reference=bool(req.reference_images),
+                    )
+                else:
+                    qwen_prompt = adapt_chunks_to_qwen_image_prompt(
+                        prompt_src,
+                        reference_labels=list(req.reference_labels),
+                        panel_type=req.panel_type,
+                        shot_scale=req.shot_scale,
+                    )
                 with tiiny_art_mode(
                     base_url,
                     chosen,
@@ -1841,10 +1916,16 @@ class TiinyAdapter:
                         if req.chunks and str(req.chunks[0]).strip()
                         else ""
                     )
-                    z_prompt = adapt_chunks_to_zimage_prompt(
-                        prompt_src,
-                        mode="character_sheet",
-                        character_name=char_name,
+                    z_prompt = (
+                        str(req.prompt).strip()
+                        if req.raw_prompt_override and (req.prompt or "").strip()
+                        else adapt_chunks_to_zimage_prompt(
+                            prompt_src,
+                            mode="character_sheet",
+                            character_name=char_name,
+                            art_style=req.art_style or "crisp full-color anime illustration",
+                            sheet_layout=req.sheet_layout or "auto",
+                        )
                     )
                     with tiiny_art_mode(
                         base_url,
@@ -1870,7 +1951,23 @@ class TiinyAdapter:
                             cancel_event=cancel_ev,
                         )
                 else:
-                    z_prompt = adapt_chunks_to_zimage_prompt(prompt_src, mode="environment")
+                    if req.raw_prompt_override and (req.prompt or "").strip():
+                        z_prompt = str(req.prompt).strip()
+                    elif is_cast_sheet_req:
+                        char_name = (
+                            str(req.chunks[0]).split(",")[0].strip()
+                            if req.chunks and str(req.chunks[0]).strip()
+                            else ""
+                        )
+                        z_prompt = adapt_chunks_to_zimage_prompt(
+                            prompt_src,
+                            mode="character_sheet",
+                            character_name=char_name,
+                            art_style=req.art_style or "crisp full-color anime illustration",
+                            sheet_layout=req.sheet_layout or "portrait",
+                        )
+                    else:
+                        z_prompt = adapt_chunks_to_zimage_prompt(prompt_src, mode="environment")
                     gen_res = generate_tiiny_image(
                         base_url=base_url,
                         prompt=z_prompt,

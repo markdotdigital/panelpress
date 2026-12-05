@@ -3220,4 +3220,185 @@ describe("Slice 3 stateful regression tests", () => {
       true
     );
   });
+
+  it("CastBibleModal exposes Accessories, Art Style, Sheet Layout, Pose Lock, sufficiency badges, auto-saves before Gen Sheet & Build 3-View Sheet, and previews compiled prompt", async () => {
+    const harness = await setupDom();
+    const project = makeProject();
+    project.cast = {
+      jessica: {
+        id: "jessica",
+        name: "Jessica Rabbit",
+        canonical_hair_lock: "long wavy red hair",
+        negative_hair_bans: ["blonde hair"],
+        default_wardrobe: "red sequined gown",
+        accessories: "gold clutch purse",
+        lora_name: null,
+        lora_strength: 0.75,
+        art_style: "",
+        sheet_layout: "auto",
+        sheet_pose: "a_pose",
+        sheet_notes: "",
+        sheet_paths: ["cast/jessica/hero.png"],
+        variant_sheets: {},
+      },
+    };
+
+    const savedPayloads: Array<Record<string, unknown>> = [];
+    const generatedCalls: Array<{
+      profileId: string;
+      opts?: {
+        engineId?: string | null;
+        model?: string | null;
+        sheetLayout?: string;
+        posePreset?: string;
+        usePoseControlnet?: boolean | null;
+      };
+    }> = [];
+    const turnaroundCalls: Array<{
+      profileId: string;
+      opts?: {
+        heroImagePath?: string | null;
+        engineId?: string | null;
+        model?: string | null;
+        posePreset?: string;
+        usePoseControlnet?: boolean | null;
+      };
+    }> = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : String(input);
+      const body = url.includes("/sheet/preview")
+        ? {
+            ok: true,
+            profile_id: "jessica",
+            engine_id: "dt-mac",
+            engine_name: "Mac Draw Things",
+            model: "wai_shuffle_noob_f16.ckpt",
+            model_family: "noobai",
+            sufficiency: "recommended",
+            sufficiency_reason: "Strong character-sheet adherence (noobai).",
+            pose_preset: "a_pose",
+            use_pose_controlnet: true,
+            pose_controlnet_file: "controlnet_xinsir_union_promax_sdxl_1.0_f16.ckpt",
+            width: 1344,
+            height: 768,
+            seed: 888201,
+            sheet_layout: "turnaround",
+            art_style: "1980s hand-drawn cel animation, film noir lighting",
+            positive_prompt: "Jessica Rabbit, long wavy red hair, silver vintage mic",
+            negative_prompt: "worst quality, blonde hair",
+            raw_prompt_override: true,
+            reference_image_path: null,
+            source_fields: {},
+            warnings: ["Test warning"],
+          }
+        : { ok: true, models: [] };
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "application/json" }),
+        json: async () => body,
+        text: async () => JSON.stringify(body),
+      } as unknown as Response;
+    }) as typeof fetch;
+
+    await act(async () => {
+      harness.root.render(
+        <CastBibleModal
+          open={true}
+          onClose={() => {}}
+          project={project}
+          engines={makeEngines()}
+          installedLoras={[]}
+          cacheBust={1}
+          onSaveCast={async (nextCast) => {
+            savedPayloads.push(nextCast as Record<string, unknown>);
+          }}
+          onGenerateCastSheet={async (profileId, opts) => {
+            generatedCalls.push({ profileId, opts });
+          }}
+          onBuildTurnaroundSheet={async (profileId, opts) => {
+            turnaroundCalls.push({ profileId, opts });
+          }}
+          onGenerateMissingSheets={async () => {}}
+          onRemoveCastSheet={async () => {}}
+        />
+      );
+    });
+
+    const accBox = harness.container.querySelector('[data-testid="cast-accessories-jessica"]')!;
+    const layoutSelect = harness.container.querySelector('[data-testid="cast-layout-select-jessica"]')!;
+    const poseSelect = harness.container.querySelector('[data-testid="cast-pose-select-jessica"]')!;
+    const artStyleInput = harness.container.querySelector('[data-testid="cast-art-style-jessica"]')!;
+    expect(accBox).toBeTruthy();
+    expect(accBox._value).toBe("gold clutch purse");
+    expect(layoutSelect).toBeTruthy();
+    expect(poseSelect).toBeTruthy();
+    expect(artStyleInput).toBeTruthy();
+
+    await act(async () => {
+      setInputValue(accBox, "silver vintage mic");
+      setInputValue(layoutSelect, "turnaround");
+      setInputValue(poseSelect, "relaxed_standing");
+      setInputValue(artStyleInput, "1980s hand-drawn cel animation, film noir lighting");
+    });
+
+    const inspectBtn = harness.container.querySelector(
+      '[data-testid="cast-inspect-prompt-jessica"]'
+    )!;
+    await act(async () => {
+      inspectBtn.dispatchEvent(new MiniEvent("click", { bubbles: true }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const previewBox = harness.container.querySelector(
+      '[data-testid="cast-prompt-preview-jessica"]'
+    );
+    expect(previewBox?.textContent).toContain("1344×768");
+    expect(previewBox?.textContent).toContain("silver vintage mic");
+    expect(previewBox?.textContent).toContain("Test warning");
+    const suffBadge = harness.container.querySelector(
+      '[data-testid="cast-sufficiency-badge-jessica"]'
+    );
+    expect(suffBadge?.textContent).toContain("noobai");
+    expect(suffBadge?.textContent).toContain("recommended");
+    const poseCnBadge = harness.container.querySelector(
+      '[data-testid="cast-pose-cn-badge-jessica"]'
+    );
+    expect(poseCnBadge?.textContent).toContain("controlnet_xinsir_union_promax_sdxl_1.0_f16.ckpt");
+
+    const genBtn = harness.container.querySelector('[data-testid="cast-modal-gen-jessica"]')!;
+    await act(async () => {
+      genBtn.dispatchEvent(new MiniEvent("click", { bubbles: true }));
+    });
+
+    expect(savedPayloads.length).toBe(1);
+    const savedJessica = savedPayloads[0].jessica as {
+      accessories?: string;
+      sheet_layout?: string;
+      sheet_pose?: string;
+    };
+    expect(savedJessica.accessories).toBe("silver vintage mic");
+    expect(savedJessica.sheet_layout).toBe("turnaround");
+    expect(savedJessica.sheet_pose).toBe("relaxed_standing");
+    expect(generatedCalls.length).toBe(1);
+    expect(generatedCalls[0].profileId).toBe("jessica");
+
+    const turnaroundBtn = harness.container.querySelector(
+      '[data-testid="cast-modal-turnaround-jessica"]'
+    )!;
+    expect(turnaroundBtn).toBeTruthy();
+    await act(async () => {
+      setInputValue(poseSelect, "relaxed_standing");
+    });
+    await act(async () => {
+      turnaroundBtn.dispatchEvent(new MiniEvent("click", { bubbles: true }));
+    });
+    expect(turnaroundCalls.length).toBe(1);
+    expect(turnaroundCalls[0].profileId).toBe("jessica");
+    expect(turnaroundCalls[0].opts?.posePreset).toBe("relaxed_standing");
+    expect(turnaroundCalls[0].opts?.heroImagePath).toBe("cast/jessica/hero.png");
+  });
 });

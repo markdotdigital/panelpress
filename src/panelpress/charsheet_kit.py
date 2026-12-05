@@ -1,0 +1,733 @@
+"""Capability-driven character sheet classifier, prompt crafter, OpenPose guide, and 3-view stitcher."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageDraw, ImageOps
+
+from panelpress.models import UNIVERSAL_NEGATIVE
+
+_MONOCHROME_STYLE_TOKENS: tuple[str, ...] = (
+    "monochrome",
+    "black and white",
+    "b&w",
+    "grayscale",
+    "greyscale",
+    "manga ink",
+    "screentone",
+    "ink wash",
+)
+
+_COLOR_WORD_RE = re.compile(
+    r"\b(?:red|blue|green|purple|violet|pink|blonde|blond|gold|golden|silver|yellow|orange|crimson|emerald|scarlet|magenta|teal|cyan|ruby|indigo)\b",
+    re.IGNORECASE,
+)
+
+_FEMALE_RE = re.compile(
+    r"\b(?:1girl|girl|woman|female|lady|queen|princess|maiden|mother|daughter|sister|wife)\b",
+    re.IGNORECASE,
+)
+_MALE_RE = re.compile(
+    r"\b(?:1boy|boy|man|male|gentleman|king|prince|father|son|brother|husband)\b",
+    re.IGNORECASE,
+)
+_NON_HUMAN_RE = re.compile(
+    r"\b(?:wolf|creature|monster|animal|dog|cat|fox|bear|dragon|beast|robot|mech|bird|owl|crow|horse|deer|stag|werewolf|no humans)\b",
+    re.IGNORECASE,
+)
+
+# Standard COCO-18 OpenPose limb connections (0-indexed) and RGB colors.
+# Keypoint order:
+# 0:Nose, 1:Neck, 2:RShoulder, 3:RElbow, 4:RWrist, 5:LShoulder, 6:LElbow, 7:LWrist,
+# 8:RHip, 9:RKnee, 10:RAnkle, 11:LHip, 12:LKnee, 13:LAnkle, 14:REye, 15:LEye, 16:REar, 17:LEar
+_OPENPOSE_LIMBS: tuple[tuple[int, int, tuple[int, int, int]], ...] = (
+    (1, 2, (255, 0, 0)),
+    (1, 5, (255, 85, 0)),
+    (2, 3, (255, 170, 0)),
+    (3, 4, (255, 255, 0)),
+    (5, 6, (170, 255, 0)),
+    (6, 7, (85, 255, 0)),
+    (1, 8, (0, 255, 0)),
+    (8, 9, (0, 255, 85)),
+    (9, 10, (0, 255, 170)),
+    (1, 11, (0, 255, 255)),
+    (11, 12, (0, 170, 255)),
+    (12, 13, (0, 85, 255)),
+    (1, 0, (0, 0, 255)),
+    (0, 14, (85, 0, 255)),
+    (14, 16, (170, 0, 255)),
+    (0, 15, (255, 0, 255)),
+    (15, 17, (255, 0, 170)),
+)
+
+_OPENPOSE_KP_COLORS: tuple[tuple[int, int, int], ...] = (
+    (255, 0, 85),
+    (255, 0, 0),
+    (255, 85, 0),
+    (255, 170, 0),
+    (255, 255, 0),
+    (170, 255, 0),
+    (85, 255, 0),
+    (0, 255, 0),
+    (0, 255, 85),
+    (0, 255, 170),
+    (0, 255, 255),
+    (0, 170, 255),
+    (0, 85, 255),
+    (0, 0, 255),
+    (85, 0, 255),
+    (170, 0, 255),
+    (255, 0, 255),
+    (255, 0, 170),
+)
+
+
+def _find_pose_controlnet(
+    probe_inventory: dict[str, Any] | None,
+    model_version: str = "",
+) -> str | None:
+    if not isinstance(probe_inventory, dict):
+        return None
+    cns = probe_inventory.get("control_nets") or []
+    if not isinstance(cns, list):
+        return None
+    ver_low = model_version.strip().lower()
+    best_match: str | None = None
+    for cn in cns:
+        if not isinstance(cn, dict):
+            continue
+        c_file = str(cn.get("file") or "").strip()
+        c_name = str(cn.get("name") or "").strip()
+        c_type = str(cn.get("type") or "").strip().lower()
+        c_mod = str(cn.get("modifier") or "").strip().lower()
+        c_ver = str(cn.get("version") or "").strip().lower()
+        if ver_low and c_ver and c_ver != ver_low:
+            continue
+        blob = f"{c_file} {c_name} {c_type} {c_mod}".lower()
+        if c_type in ("controlnetunion", "pose", "openpose") or any(
+            tok in blob for tok in ("openpose", "union_promax", "union-promax", "pose")
+        ):
+            if "openpose" in blob or c_type in ("pose", "openpose"):
+                return c_file
+            if best_match is None and c_file:
+                best_match = c_file
+    return best_match
+
+
+def _has_ipadapter_controlnet(
+    probe_inventory: dict[str, Any] | None,
+    model_version: str = "",
+) -> bool:
+    if not isinstance(probe_inventory, dict):
+        return False
+    cns = probe_inventory.get("control_nets") or []
+    if not isinstance(cns, list):
+        return False
+    ver_low = model_version.strip().lower()
+    for cn in cns:
+        if not isinstance(cn, dict):
+            continue
+        c_type = str(cn.get("type") or "").strip().lower()
+        c_mod = str(cn.get("modifier") or "").strip().lower()
+        c_ver = str(cn.get("version") or "").strip().lower()
+        if ver_low and c_ver and c_ver != ver_low:
+            continue
+        if c_mod in ("shuffle", "ipadapter") or "ipadapter" in c_type:
+            return True
+    return False
+
+
+def classify_charsheet_model(
+    model_name: str | None,
+    adapter: str,
+    probe_inventory: dict[str, Any] | None = None,
+    probe_models: list[str] | None = None,
+) -> dict[str, Any]:
+    """
+    Classify an image checkpoint + engine into a character-sheet model family,
+    capabilities, and sufficiency rating without hardcoded host assumptions.
+    """
+    raw = str(model_name or "").strip()
+    low = raw.lower()
+    adp = str(adapter or "").strip().lower()
+
+    model_version = ""
+    if isinstance(probe_inventory, dict):
+        for m in probe_inventory.get("models") or []:
+            if isinstance(m, dict) and str(m.get("file") or "").strip().lower() == low:
+                model_version = str(m.get("version") or "").strip()
+                break
+
+    if adp == "blueprint" or "blueprint" in low:
+        family = "blueprint"
+    elif "characterdesignsheet" in low:
+        family = "zimage_charsheet"
+    elif any(tok in low for tok in ("noob", "wai_shuffle", "wai_")):
+        family = "noobai"
+    elif any(tok in low for tok in ("illustrious", "nova_anime", "hassaku", "pony")):
+        family = "illustrious"
+    elif "qwen_image" in low or "qwen-image" in low:
+        family = "qwen_image"
+    elif any(tok in low for tok in ("kontext", "flux_2", "flux-2", "flux_3", "flux-3", "klein")):
+        family = "flux_kontext"
+    elif any(tok in low for tok in ("flux", "chroma", "hidream", "shuttle", "rayflux")):
+        family = "flux_base"
+    elif "z_image" in low or "z-image" in low:
+        family = "zimage"
+    elif any(
+        tok in low
+        for tok in (
+            "sdxl",
+            "juggernaut",
+            "realvis",
+            "dreamshaper",
+            "proteus",
+            "playground",
+            "colorfulxl",
+            "pixelwave",
+            "icatcher",
+            "kolors",
+            "animagine",
+        )
+    ):
+        family = "sdxl_general"
+    elif adp == "openai_image" and raw:
+        family = "cloud_image"
+    else:
+        family = "unknown"
+
+    is_turbo = any(tok in low for tok in ("turbo", "schnell", "lightning", "characterdesignsheet"))
+    has_sdxl_ipa = adp == "draw_things_grpc" and _has_ipadapter_controlnet(
+        probe_inventory, model_version
+    )
+    supports_reference = family in ("qwen_image", "flux_kontext", "cloud_image") or has_sdxl_ipa
+
+    pose_controlnet_file: str | None = None
+    if adp == "draw_things_grpc" and family in ("noobai", "illustrious", "sdxl_general"):
+        pose_controlnet_file = _find_pose_controlnet(
+            probe_inventory, model_version or "sdxl_base_v0.9"
+        )
+    supports_pose_controlnet = bool(pose_controlnet_file)
+
+    available_models = [str(m).strip() for m in (probe_models or []) if str(m).strip()]
+    if family in ("qwen_image", "flux_kontext", "noobai", "illustrious") or (
+        family == "flux_base" and "chroma" in low
+    ):
+        sufficiency = "recommended"
+        sufficiency_reason = f"Strong character-sheet adherence ({family})."
+    elif family in ("sdxl_general", "flux_base", "zimage", "cloud_image"):
+        sufficiency = "usable"
+        sufficiency_reason = f"Usable for single hero sheets ({family}); multi-view works best via 2-stage stitching."
+    elif family == "zimage_charsheet":
+        sufficiency = "limited"
+        sufficiency_reason = (
+            "6B distilled turnaround model (~CFG 1.0): fast turnarounds, but can drift outfits/colors across views."
+        )
+    else:
+        sufficiency = "insufficient"
+        if family == "blueprint":
+            sufficiency_reason = (
+                "Blueprint Layout Engine only draws diagnostic grids — connect Draw Things, Tiiny NPU, "
+                "or an OpenAI-compatible Cloud Image engine (e.g. RunPod) to render real character sheets."
+            )
+        elif available_models:
+            sufficiency_reason = (
+                f"Model {raw or '(unset)'} is not recognized as a reliable character-sheet model. "
+                "Select a NoobAI/Illustrious SDXL, Qwen-Image, FLUX, or Z-Image model, or override to proceed anyway."
+            )
+        else:
+            sufficiency_reason = (
+                "No recognized character-sheet image model was detected on this engine. "
+                "Install/select Qwen-Image, FLUX Kontext/Klein, NoobAI/Illustrious SDXL, or enable override to test anyway."
+            )
+
+    return {
+        "family": family,
+        "is_turbo": is_turbo,
+        "supports_reference": supports_reference,
+        "supports_pose_controlnet": supports_pose_controlnet,
+        "pose_controlnet_file": pose_controlnet_file,
+        "sufficiency": sufficiency,
+        "sufficiency_reason": sufficiency_reason,
+    }
+
+
+def detect_charsheet_warnings(
+    *,
+    capabilities: dict[str, Any],
+    adapter: str,
+    model_name: str | None,
+    art_style: str = "",
+    canonical_hair_lock: str = "",
+    default_wardrobe: str = "",
+    accessories: str = "",
+    sheet_layout: str = "auto",
+    has_reference: bool = False,
+) -> list[str]:
+    """Return actionable steering warnings for the current Cast Bible + model configuration."""
+    warnings: list[str] = []
+    family = str(capabilities.get("family") or "unknown")
+    sufficiency = str(capabilities.get("sufficiency") or "usable")
+    reason = str(capabilities.get("sufficiency_reason") or "").strip()
+
+    if sufficiency == "insufficient" and reason:
+        warnings.append(f"Insufficient model for character sheets: {reason}")
+
+    style_low = str(art_style or "").strip().lower()
+    if style_low and any(tok in style_low for tok in _MONOCHROME_STYLE_TOKENS):
+        trait_blob = " ".join(
+            p for p in (canonical_hair_lock, default_wardrobe, accessories) if p
+        )
+        color_hits = sorted({m.group(0).lower() for m in _COLOR_WORD_RE.finditer(trait_blob)})
+        if color_hits:
+            warnings.append(
+                f"Style conflict: Art Style asks for monochrome ({art_style}), while Identity/Wardrobe "
+                f"lists explicit colors ({', '.join(color_hits[:5])}). This causes selective-color / chalk-white skin artifacts."
+            )
+
+    if capabilities.get("is_turbo"):
+        warnings.append(
+            "Turbo / 8-step model (~CFG 1.0): Negative Bans have minimal effect. "
+            "Use a CFG-steerable model (NoobAI/Illustrious SDXL, non-turbo Qwen 2.1, or Chroma) for strict negative steering."
+        )
+
+    if family == "zimage_charsheet" and sheet_layout in ("auto", "turnaround"):
+        warnings.append(
+            "Z-Image-Turbo-CharacterDesignSheet can drift outfit colors across views; for complex outfits, "
+            "lock a Hero Portrait first and use 'Build 3-View Sheet' on a reference-capable model."
+        )
+
+    if str(adapter or "").strip().lower() == "tiiny_ai" and "qwen" in str(model_name or "").lower():
+        warnings.append(
+            "Uses Tiiny Art Mode (~52% NPU, temporarily swaps writer LLM; expect ~2–3 min per render)."
+        )
+
+    if has_reference and not capabilities.get("supports_reference"):
+        warnings.append(
+            "Selected model does not consume reference images; switch to Qwen Image 2.1, FLUX Kontext/Klein, "
+            "or a reference-capable Cloud Image endpoint to steer from an existing sheet."
+        )
+
+    return warnings
+
+
+def _infer_danbooru_subject_tag(canonical_hair_lock: str, name: str) -> str:
+    blob = f"{name} {canonical_hair_lock}".strip()
+    if _NON_HUMAN_RE.search(blob) and not _FEMALE_RE.search(blob) and not _MALE_RE.search(blob):
+        return "solo"
+    if _MALE_RE.search(blob) and not _FEMALE_RE.search(blob):
+        return "1boy, solo"
+    return "1girl, solo"
+
+
+def _join_nonempty(*parts: str, sep: str = ", ") -> str:
+    return sep.join(p.strip() for p in parts if p and p.strip())
+
+
+def craft_charsheet_prompts(
+    *,
+    name: str,
+    canonical_hair_lock: str = "",
+    default_wardrobe: str = "",
+    accessories: str = "",
+    negative_hair_bans: list[str] | tuple[str, ...] = (),
+    art_style: str = "",
+    sheet_notes: str = "",
+    family: str = "qwen_image",
+    sheet_layout: str = "auto",
+    pose_preset: str = "a_pose",
+    view_angle: str = "sheet",
+    has_reference: bool = False,
+) -> tuple[str, str]:
+    """
+    Craft model-family-native positive and negative prompts for character sheets
+    (Danbooru tag hierarchy for NoobAI/Illustrious vs structured layout prose for Qwen/FLUX/Cloud).
+    """
+    clean_name = (name or "the character").strip()
+    hair_lock = (canonical_hair_lock or "").strip()
+    wardrobe = (default_wardrobe or "").strip()
+    acc = (accessories or "").strip()
+    style = (art_style or "").strip()
+    notes = (sheet_notes or "").strip()
+    layout = (sheet_layout or "auto").strip().lower()
+    pose = (pose_preset or "a_pose").strip().lower()
+    angle = (view_angle or "sheet").strip().lower()
+    bans = ", ".join(str(b).strip() for b in (negative_hair_bans or []) if str(b).strip())
+
+    # 1. Danbooru-tag-native SDXL checkpoints (NoobAI / Illustrious)
+    if family in ("noobai", "illustrious"):
+        quality = (
+            "very awa, masterpiece, best quality, newest, absurdres"
+            if family == "noobai"
+            else "masterpiece, best quality, very aesthetic, absurdres, newest"
+        )
+        subj_tag = _infer_danbooru_subject_tag(hair_lock, clean_name)
+        if pose == "relaxed_standing":
+            pose_tags = (
+                "full body, standing, relaxed pose, arms at sides, feet visible, shoes visible, "
+                "head to toe, even studio lighting"
+            )
+        elif pose == "dynamic":
+            pose_tags = "full body, standing, expressive pose, feet visible, even studio lighting"
+        else:
+            pose_tags = (
+                "full body, standing, straight-on, neutral pose, a-pose, arms slightly away from sides, "
+                "feet visible, shoes visible, head to toe, flat studio lighting"
+            )
+
+        if angle == "side":
+            view_tags = "side view, profile, facing left, simple background, white background"
+        elif angle == "back":
+            view_tags = "from behind, back view, rear view, simple background, white background"
+        elif layout == "turnaround":
+            view_tags = (
+                "character sheet, reference sheet, model sheet, turnaround, multiple views, 3views, "
+                "front view, side view, back view, same character, identical outfit, "
+                "consistent proportions, simple background, white background"
+            )
+        else:
+            view_tags = (
+                "character reference, front view, facing viewer, looking at viewer, "
+                "simple background, white background"
+            )
+
+        pos = _join_nonempty(
+            quality,
+            subj_tag,
+            clean_name,
+            hair_lock,
+            wardrobe,
+            acc,
+            style,
+            notes,
+            pose_tags,
+            view_tags,
+        )
+
+        neg_extras = [
+            UNIVERSAL_NEGATIVE,
+            bans,
+            "cowboy shot, upper body, bust, close-up, cropped legs, cut off feet, kneeling, sitting, lying",
+            "dramatic shadows, dark background, text, watermark, signature",
+        ]
+        if pose in ("a_pose", "relaxed_standing"):
+            neg_extras.append("dynamic pose, arm behind head, hand on hip, leaning")
+        if layout == "turnaround" and angle == "sheet":
+            neg_extras.append(
+                "different outfits, outfit change, mismatched clothing, floating heads, "
+                "expression sheet, headshot grid, color palette, color swatches, 2girls, multiple characters"
+            )
+        else:
+            neg_extras.append("split screen, multiple views, turnaround, collage")
+        neg = _join_nonempty(*neg_extras)
+        return pos, neg
+
+    # 2. Dedicated CharacterDesignIZT (Z-Image-Turbo-CharacterDesignSheet)
+    details = _join_nonempty(hair_lock, wardrobe, acc, notes) or "distinctive character design"
+    clean_style = style or "crisp full-color anime illustration"
+    if pose == "relaxed_standing":
+        pose_prose = "neutral relaxed standing posture with arms at sides and feet/shoes clearly visible"
+    elif pose == "dynamic":
+        pose_prose = "full-body standing character pose with feet/shoes visible"
+    else:
+        pose_prose = (
+            "neutral standing A-pose with arms slightly away from the hips and feet/shoes clearly visible"
+        )
+
+    if family == "zimage_charsheet":
+        if layout in ("portrait", "square") and angle == "sheet":
+            pos = (
+                f"CharacterDesignIZT, full-body character reference portrait of {clean_name}, {clean_style}, "
+                f"clean solid pure white studio background. Appearance and outfit: {details}. "
+                f"Single centered head-to-toe front view in a {pose_prose}, flat even studio lighting, "
+                f"no floating heads, no color swatches, no text, no watermarks."
+            )
+            neg = _join_nonempty(
+                UNIVERSAL_NEGATIVE,
+                bans,
+                "cropped legs, cowboy shot, upper body, split screen, multiple views, turnaround, collage, text, watermark",
+            )
+        else:
+            pos = (
+                f"CharacterDesignIZT, character reference turnaround sheet of {clean_name}, {clean_style}, "
+                f"clean solid pure white studio background. Appearance and outfit: {details}. "
+                f"Strictly 3 consistent full-body views arranged horizontally in a clean row at identical height: "
+                f"(1) front view, (2) 90-degree side profile view, (3) back view, all in a {pose_prose}, "
+                f"100% identical outfit, colors, hair, and proportions across all 3 views. "
+                f"NO floating heads, NO expression inset grid, NO color palette swatches, NO outfit variations, no text, no watermarks."
+            )
+            neg = _join_nonempty(
+                UNIVERSAL_NEGATIVE,
+                bans,
+                "floating heads, expression sheet, headshot grid, color palette, color swatches, "
+                "outfit change, different outfits, cropped legs, text, watermark, blurry",
+            )
+        return pos, neg
+
+    # 3. Natural-language prose models (Qwen 2.1, FLUX Kontext/Klein, Z-Image Base, Cloud Image, SDXL General)
+    style_clause = f"Style: {style}." if style else ""
+
+    if has_reference and angle == "side":
+        pos = (
+            f"Character turnaround view of {clean_name} based on Reference Image 1, clean solid pure white studio background. "
+            f"Render a single centered full-body 90-degree side profile view facing left, head-to-toe with feet and shoes clearly visible, "
+            f"in a {pose_prose}. Maintain 100% identical face, hair, outfit, accessories, colors, proportions, height, and art style "
+            f"from Reference Image 1. Details: {details}. {style_clause} "
+            f"Flat even studio lighting, no cropped limbs, no extra views, no text, no watermarks."
+        ).strip()
+    elif has_reference and angle == "back":
+        pos = (
+            f"Character turnaround view of {clean_name} based on Reference Image 1, clean solid pure white studio background. "
+            f"Render a single centered full-body 180-degree rear back view facing straight away from the camera, head-to-toe with feet and shoes clearly visible, "
+            f"in a {pose_prose}. Maintain 100% identical hair length and back silhouette, outfit back, gloves, accessories, colors, proportions, height, and art style "
+            f"from Reference Image 1. Details: {details}. {style_clause} "
+            f"Flat even studio lighting, no cropped limbs, no extra views, no text, no watermarks."
+        ).strip()
+    elif has_reference and layout == "turnaround":
+        pos = (
+            f"Character turnaround reference sheet of the exact same character {clean_name} from Reference Image 1, "
+            f"clean solid pure white studio background. {style_clause} "
+            f"Display strictly 3 full-body views arranged horizontally in a single clean row at identical height: "
+            f"1) front view, 2) 90-degree side profile view, 3) back view, all in a {pose_prose}. "
+            f"Keep 100% identical face, hairstyle, outfit, accessories, colors, and proportions across all 3 views. "
+            f"Details: {details}. NO floating heads, NO expression grid, NO color swatches, no text, no watermarks."
+        ).strip()
+    elif has_reference:
+        pos = (
+            f"Full-body character reference portrait of the exact same character {clean_name} from Reference Image 1, "
+            f"clean solid pure white studio background. {style_clause} "
+            f"Single centered head-to-toe front view in a {pose_prose}, preserving identical face, hair, outfit, and style "
+            f"from Reference Image 1. Details: {details}. Flat even studio lighting, no text, no watermarks."
+        ).strip()
+    elif layout == "turnaround":
+        pos = (
+            f"Professional character turnaround model sheet of {clean_name}, clean solid pure white studio background. "
+            f"{style_clause} Appearance and outfit: {details}. "
+            f"Display strictly 3 full-body views arranged horizontally in a clean row at identical height: "
+            f"1) front view, 2) 90-degree side profile view, 3) back view, all in a {pose_prose} with generous margin above head and below shoes. "
+            f"100% identical face, hair, outfit, accessories, colors, and proportions across every view. "
+            f"Flat even studio lighting, NO floating heads, NO expression insets, NO color swatches, no text, no watermarks."
+        ).strip()
+    else:
+        pos = (
+            f"Full-body character reference sheet portrait of {clean_name}, clean solid pure white studio background. "
+            f"{style_clause} Appearance and outfit: {details}. "
+            f"Single centered head-to-toe front view facing straight toward the camera in a {pose_prose}, "
+            f"with full legs, feet, and shoes completely visible inside the frame and clean white margin above the head and below the feet. "
+            f"Flat even studio lighting, no cropped limbs, no dark shadows, no text, no watermarks."
+        ).strip()
+
+    neg_parts = [
+        UNIVERSAL_NEGATIVE,
+        bans,
+        "cropped legs, cut off feet, upper body only, close-up, cowboy shot, kneeling, sitting, dark background, heavy shadows, text, watermark, signature",
+    ]
+    if pose in ("a_pose", "relaxed_standing"):
+        neg_parts.append("dynamic pose, arm behind head, hand on hip, pinup pose")
+    if layout == "turnaround" and angle == "sheet":
+        neg_parts.append(
+            "different outfits, outfit change, floating heads, expression sheet, headshot grid, color palette, color swatches"
+        )
+    else:
+        neg_parts.append("split screen, multiple views, turnaround, collage")
+    return pos, _join_nonempty(*neg_parts)
+
+
+def _draw_pose_skeleton(
+    draw: ImageDraw.ImageDraw,
+    pts: dict[int, tuple[float, float]],
+    *,
+    width: int,
+    height: int,
+    limb_w: int,
+    kp_r: int,
+) -> None:
+    px = {k: (x * width, y * height) for k, (x, y) in pts.items()}
+    for a, b, color in _OPENPOSE_LIMBS:
+        if a in px and b in px:
+            draw.line([px[a], px[b]], fill=color, width=limb_w)
+    for idx, (x, y) in px.items():
+        color = _OPENPOSE_KP_COLORS[idx % len(_OPENPOSE_KP_COLORS)]
+        draw.ellipse([x - kp_r, y - kp_r, x + kp_r, y + kp_r], fill=color)
+
+
+def _front_or_back_keypoints(
+    cx: float,
+    *,
+    scale_x: float,
+    pose_preset: str,
+    include_face: bool,
+) -> dict[int, tuple[float, float]]:
+    arm_spread = 0.085 * scale_x if pose_preset == "a_pose" else 0.048 * scale_x
+    wrist_spread = 0.125 * scale_x if pose_preset == "a_pose" else 0.062 * scale_x
+    sh_w = 0.072 * scale_x
+    hip_w = 0.045 * scale_x
+
+    pts: dict[int, tuple[float, float]] = {
+        1: (cx, 0.21),
+        2: (cx - sh_w, 0.23),
+        3: (cx - sh_w - arm_spread * 0.55, 0.36),
+        4: (cx - sh_w - wrist_spread, 0.49),
+        5: (cx + sh_w, 0.23),
+        6: (cx + sh_w + arm_spread * 0.55, 0.36),
+        7: (cx + sh_w + wrist_spread, 0.49),
+        8: (cx - hip_w, 0.50),
+        9: (cx - hip_w * 0.95, 0.69),
+        10: (cx - hip_w * 0.95, 0.88),
+        11: (cx + hip_w, 0.50),
+        12: (cx + hip_w * 0.95, 0.69),
+        13: (cx + hip_w * 0.95, 0.88),
+    }
+    if include_face:
+        pts.update(
+            {
+                0: (cx, 0.145),
+                14: (cx - 0.016 * scale_x, 0.132),
+                15: (cx + 0.016 * scale_x, 0.132),
+                16: (cx - 0.032 * scale_x, 0.142),
+                17: (cx + 0.032 * scale_x, 0.142),
+            }
+        )
+    else:
+        pts.update(
+            {
+                16: (cx - 0.032 * scale_x, 0.142),
+                17: (cx + 0.032 * scale_x, 0.142),
+            }
+        )
+    return pts
+
+
+def _side_profile_keypoints(cx: float, *, scale_x: float) -> dict[int, tuple[float, float]]:
+    return {
+        0: (cx - 0.028 * scale_x, 0.145),
+        14: (cx - 0.022 * scale_x, 0.132),
+        16: (cx + 0.005 * scale_x, 0.142),
+        1: (cx, 0.21),
+        2: (cx, 0.23),
+        3: (cx + 0.008 * scale_x, 0.36),
+        4: (cx - 0.012 * scale_x, 0.49),
+        5: (cx + 0.004 * scale_x, 0.23),
+        6: (cx + 0.012 * scale_x, 0.36),
+        7: (cx - 0.008 * scale_x, 0.49),
+        8: (cx, 0.50),
+        9: (cx - 0.004 * scale_x, 0.69),
+        10: (cx, 0.88),
+        11: (cx + 0.006 * scale_x, 0.50),
+        12: (cx + 0.002 * scale_x, 0.69),
+        13: (cx + 0.006 * scale_x, 0.88),
+    }
+
+
+def render_openpose_sheet_guide(
+    out_path: Path,
+    *,
+    width: int,
+    height: int,
+    layout: str = "portrait",
+    pose_preset: str = "a_pose",
+) -> Path:
+    """
+    Generate a deterministic COCO-18 OpenPose skeleton image for ControlNet Pose conditioning
+    (either a single centered full-body pose or 3 equal-height Front / Side / Back skeletons).
+    """
+    im = Image.new("RGB", (width, height), (0, 0, 0))
+    draw = ImageDraw.Draw(im)
+    limb_w = max(4, min(width, height) // 130)
+    kp_r = max(4, limb_w + 1)
+
+    layout_low = str(layout or "portrait").strip().lower()
+    pose_low = str(pose_preset or "a_pose").strip().lower()
+
+    if layout_low == "turnaround":
+        _draw_pose_skeleton(
+            draw,
+            _front_or_back_keypoints(0.18, scale_x=0.68, pose_preset=pose_low, include_face=True),
+            width=width,
+            height=height,
+            limb_w=limb_w,
+            kp_r=kp_r,
+        )
+        _draw_pose_skeleton(
+            draw,
+            _side_profile_keypoints(0.50, scale_x=0.72),
+            width=width,
+            height=height,
+            limb_w=limb_w,
+            kp_r=kp_r,
+        )
+        _draw_pose_skeleton(
+            draw,
+            _front_or_back_keypoints(0.82, scale_x=0.68, pose_preset=pose_low, include_face=False),
+            width=width,
+            height=height,
+            limb_w=limb_w,
+            kp_r=kp_r,
+        )
+    else:
+        aspect_scale = max(0.65, min(1.35, float(height) / float(max(1, width))))
+        _draw_pose_skeleton(
+            draw,
+            _front_or_back_keypoints(
+                0.50,
+                scale_x=aspect_scale,
+                pose_preset=pose_low,
+                include_face=True,
+            ),
+            width=width,
+            height=height,
+            limb_w=limb_w,
+            kp_r=kp_r,
+        )
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    im.save(out_path, format="PNG")
+    return out_path
+
+
+def stitch_turnaround_sheet(
+    front_path: Path,
+    side_path: Path,
+    back_path: Path,
+    out_path: Path,
+    *,
+    character_name: str = "",
+    canvas_size: tuple[int, int] = (1920, 1024),
+) -> Path:
+    """
+    Deterministically stitch Front, Side, and Back character views into a single
+    clean white-studio 3-view turnaround sheet (`1920x1024` 64px-aligned RGB PNG).
+    """
+    cw, ch = int(canvas_size[0]), int(canvas_size[1])
+    sheet = Image.new("RGB", (cw, ch), (255, 255, 255))
+    draw = ImageDraw.Draw(sheet)
+
+    top_margin = 44 if character_name.strip() else 24
+    bottom_margin = 44
+    slot_w = cw // 3
+    pad_x = 16
+    target_w = max(64, slot_w - pad_x * 2)
+    target_h = max(64, ch - top_margin - bottom_margin)
+
+    if character_name.strip():
+        draw.text((24, 14), f"{character_name.strip().upper()}  —  MODEL TURNAROUND", fill=(45, 50, 60))
+
+    labels = ("FRONT", "SIDE", "BACK")
+    for idx, (view_path, label) in enumerate(zip((front_path, side_path, back_path), labels, strict=True)):
+        col_x0 = idx * slot_w
+        if idx > 0:
+            draw.line([(col_x0, top_margin), (col_x0, ch - bottom_margin)], fill=(230, 232, 236), width=2)
+        with Image.open(view_path) as raw_im:
+            rgb = raw_im.convert("RGB")
+            fitted = ImageOps.contain(rgb, (target_w, target_h), method=Image.Resampling.LANCZOS)
+        paste_x = col_x0 + (slot_w - fitted.width) // 2
+        paste_y = top_margin + (target_h - fitted.height) // 2
+        sheet.paste(fitted, (paste_x, paste_y))
+        draw.text((col_x0 + slot_w // 2 - 18, ch - 28), label, fill=(90, 96, 110))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(out_path, format="PNG")
+    return out_path

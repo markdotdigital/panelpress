@@ -29,14 +29,26 @@ from panelpress.adapters.drawthings_client import (
 )
 from panelpress.adapters.drawthings_grpc import is_video_model_spec
 from panelpress.adapters.registry import EngineRegistry
+from panelpress.adapters.tiiny import (
+    TIINY_QWEN_IMAGE_MODEL,
+    TIINY_ZIMAGE_MODEL,
+)
 from panelpress.approval_gate import (
     ApprovalRequiredError,
     HeadroomIneligibleError,
 )
+from panelpress.charsheet_kit import (
+    classify_charsheet_model,
+    craft_charsheet_prompts,
+    detect_charsheet_warnings,
+    render_openpose_sheet_guide,
+    stitch_turnaround_sheet,
+)
 from panelpress.config import ConfigManager
 from panelpress.models import (
-    UNIVERSAL_NEGATIVE,
     CastMember,
+    CastSheetLayout,
+    CastSheetPosePreset,
     EngineConfig,
     InpaintRequest,
     Page,
@@ -598,22 +610,25 @@ class RenderService:
         page_number: int,
         slot: Slot,
         model: str | None,
-        kind: Literal["render", "inpaint"],
+        kind: Literal["render", "inpaint", "cast_sheet"],
+        profile_id: str | None = None,
+        profile_name: str | None = None,
     ) -> Iterator[None]:
         """Track the active render/inpaint on `engine_id` for cross-tab busy reporting."""
-        self.engine_registry.set_active_render(
-            engine_id,
-            {
-                "job_id": job_id,
-                "project_slug": slug,
-                "page_number": page_number,
-                "slot_id": slot.slot_id,
-                "panel_id": slot.panel_id,
-                "model": model,
-                "started_at": time.time(),
-                "kind": kind,
-            },
-        )
+        payload: dict[str, Any] = {
+            "job_id": job_id,
+            "project_slug": slug,
+            "page_number": page_number,
+            "slot_id": slot.slot_id,
+            "panel_id": slot.panel_id,
+            "model": model,
+            "started_at": time.time(),
+            "kind": kind,
+        }
+        if profile_id or kind == "cast_sheet":
+            payload["profile_id"] = profile_id
+            payload["profile_name"] = profile_name
+        self.engine_registry.set_active_render(engine_id, payload)
         try:
             yield
         finally:
@@ -1612,7 +1627,15 @@ class RenderService:
                 return eng, adp, str(cs_model)
         return None
 
-    def render_cast_sheet(
+    @staticmethod
+    def _is_tiiny_image_model_name(model_name: str | None) -> bool:
+        low = str(model_name or "").strip().lower()
+        return any(
+            tok in low
+            for tok in ("characterdesignsheet", "z-image", "z_image", "qwen-image", "qwen_image")
+        )
+
+    def build_cast_sheet_spec(
         self,
         slug: str,
         profile_id: str,
@@ -1620,14 +1643,53 @@ class RenderService:
         engine_id: str | None = None,
         model: str | None = None,
         seed: int | None = None,
-        cancel_event: threading.Event | None = None,
+        sheet_layout: CastSheetLayout | None = None,
+        pose_preset: CastSheetPosePreset | None = None,
+        use_pose_controlnet: bool | None = None,
+        art_style: str | None = None,
+        sheet_notes: str | None = None,
+        custom_prompt: str | None = None,
+        custom_negative: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        reference_image_path: str | None = None,
+        member_override: dict[str, Any] | None = None,
+        view_angle: str = "sheet",
     ) -> dict[str, Any]:
-        """Generate a character sheet (auto-preferring dedicated turnaround models) and prepend it to `member.sheet_paths`."""
+        """
+        Resolve the exact engine, model, capabilities, geometry, seed, Pose ControlNet,
+        and model-native prompts for a character sheet without running inference.
+        """
         clean_slug = validate_slug(slug)
         project = self.project_store.get_project(clean_slug)
-        member = project.cast.get(profile_id)
-        if member is None:
+        base_member = project.cast.get(profile_id)
+        if base_member is None:
             raise KeyError(f"Cast profile {profile_id!r} not found")
+
+        if member_override:
+            merged = base_member.model_dump()
+            for k, v in member_override.items():
+                if k != "id" and k in CastMember.model_fields and v is not None:
+                    merged[k] = v
+            member = CastMember.model_validate(merged)
+        else:
+            member = base_member
+
+        pdir = self.project_store.project_dir(clean_slug)
+        ref_paths: list[Path] = []
+        ref_labels: list[str] = []
+        rel_ref_path: str | None = None
+        if reference_image_path and reference_image_path.strip():
+            resolved_ref = resolve_safe_repo_path(reference_image_path.strip(), pdir)
+            if resolved_ref is None:
+                raise PermissionError("reference_image_path escapes project root")
+            if not resolved_ref.is_file():
+                raise FileNotFoundError(
+                    f"Reference image not found: {reference_image_path}"
+                )
+            rel_ref_path = str(resolved_ref.resolve().relative_to(pdir.resolve()))
+            ref_paths = [resolved_ref]
+            ref_labels = [member.name]
 
         cast_slot_id = "s1"
         panel_id = f"cast_{profile_id}"
@@ -1652,7 +1714,7 @@ class RenderService:
 
         if engine_id is None and model is None:
             dedicated = self._find_dedicated_charsheet_engine()
-            if dedicated is not None:
+            if dedicated is not None and not ref_paths:
                 engine, adapter, chosen_model = dedicated
             else:
                 engine, adapter = self._resolve_engine(None, cast_slot_stub, project)
@@ -1660,69 +1722,320 @@ class RenderService:
         else:
             engine, adapter = self._resolve_engine(engine_id, cast_slot_stub, project)
             chosen_model = model or engine.default_model
-            if chosen_model is None and hasattr(adapter, "resolve_charsheet_model"):
+
+        if engine.adapter == "tiiny_ai" and (
+            not chosen_model or not self._is_tiiny_image_model_name(chosen_model)
+        ):
+            chosen_model = None
+            if ref_paths:
+                chosen_model = TIINY_QWEN_IMAGE_MODEL
+            elif hasattr(adapter, "resolve_charsheet_model"):
                 try:
                     chosen_model = adapter.resolve_charsheet_model(engine)
                 except Exception:
                     chosen_model = None
+            if chosen_model is None:
+                chosen_model = TIINY_ZIMAGE_MODEL
 
         if is_video_model_name(chosen_model):
             raise ValueError(
                 f"Video model {chosen_model!r} is rejected for still panel rendering"
             )
 
-        is_dedicated_charsheet = bool(
-            chosen_model and "characterdesignsheet" in chosen_model.lower()
+        probe_res = self.engine_registry.cached_probe(engine)
+        probe_inventory = probe_res.inventory if probe_res else None
+        probe_models = list(probe_res.models or []) if probe_res else []
+        if not chosen_model and engine.adapter == "openai_image" and probe_models:
+            chosen_model = probe_models[0]
+
+        capabilities = classify_charsheet_model(
+            chosen_model,
+            engine.adapter,
+            probe_inventory=probe_inventory,
+            probe_models=probe_models,
         )
-        if is_dedicated_charsheet:
+        family = str(capabilities["family"])
+
+        effective_layout: CastSheetLayout = (
+            sheet_layout or member.sheet_layout or "auto"
+        )
+        effective_pose: CastSheetPosePreset = (
+            pose_preset or member.sheet_pose or "a_pose"
+        )
+        effective_art_style = (
+            art_style if art_style is not None else member.art_style
+        ).strip()
+        effective_notes = (
+            sheet_notes if sheet_notes is not None else member.sheet_notes
+        ).strip()
+
+        is_dedicated_charsheet = family == "zimage_charsheet"
+        is_turnaround = effective_layout == "turnaround" or (
+            effective_layout == "auto" and is_dedicated_charsheet
+        )
+
+        if width is not None and height is not None:
+            sheet_width, sheet_height = int(width), int(height)
+        elif effective_layout == "turnaround":
+            sheet_width, sheet_height = 1344, 768
+        elif effective_layout == "portrait":
+            sheet_width, sheet_height = 832, 1216
+        elif effective_layout == "square":
             sheet_width, sheet_height = 1024, 1024
-            desc_parts = [
-                lead_desc,
-                member.default_wardrobe,
-                member.accessories,
-            ]
-            chunks: tuple[str, str, str, str] = (
-                lead_desc,
-                member.default_wardrobe or "",
-                member.accessories or "",
-                "clean solid white studio background",
-            )
-            neg_parts = [
-                UNIVERSAL_NEGATIVE,
-                ", ".join(member.negative_hair_bans),
-                "text, watermark, blurry",
-            ]
-        else:
+        elif is_dedicated_charsheet:
+            sheet_width, sheet_height = 1024, 1024
+        elif engine.adapter == "blueprint":
             sheet_width, sheet_height = 768, 768
-            desc_parts = [
-                lead_desc,
-                member.default_wardrobe,
-                member.accessories,
-                "clean character reference portrait, front-facing upper-body to full figure, neutral studio background, crisp anime linework and cel shading",
-            ]
-            chunks = (
-                lead_desc,
-                member.default_wardrobe or "",
-                member.accessories or "",
-                "clean character reference portrait, front-facing upper-body to full figure, neutral studio background",
-            )
-            neg_parts = [
-                UNIVERSAL_NEGATIVE,
-                ", ".join(member.negative_hair_bans),
-                "split screen, multiple views, turnaround, collage, text, watermark",
-            ]
-        raw_neg = ", ".join(p for p in neg_parts if p and p.strip())
-        cast_slot = cast_slot_stub.model_copy(
-            update={"chunks": chunks, "negative_prompt": raw_neg}
+        else:
+            sheet_width, sheet_height = 832, 1216
+
+        crafted_pos, crafted_neg = craft_charsheet_prompts(
+            name=member.name,
+            canonical_hair_lock=member.canonical_hair_lock,
+            default_wardrobe=member.default_wardrobe,
+            accessories=member.accessories,
+            negative_hair_bans=member.negative_hair_bans,
+            art_style=effective_art_style,
+            sheet_notes=effective_notes,
+            family=family,
+            sheet_layout="turnaround" if is_turnaround else effective_layout,
+            pose_preset=effective_pose,
+            view_angle=view_angle,
+            has_reference=bool(ref_paths),
         )
+        if custom_negative is not None and custom_negative.strip():
+            crafted_neg = custom_negative.strip()
+
+        has_custom_prompt = bool(custom_prompt is not None and custom_prompt.strip())
+        pos_prompt = str(custom_prompt).strip() if has_custom_prompt else crafted_pos
+        neg_prompt = crafted_neg
+        # Send crafted prompts verbatim through adapters so Inspect Prompt matches runtime 100%
+        raw_prompt_override = True
+
+        acc_notes_chunk = ", ".join(
+            p for p in (member.accessories, effective_notes) if p and p.strip()
+        )
+        chunks: tuple[str, str, str, str] = (
+            lead_desc,
+            member.default_wardrobe or "",
+            acc_notes_chunk,
+            ", ".join(p for p in (effective_art_style, "clean solid pure white studio background") if p),
+        )
+
+        pose_controlnet_file = capabilities.get("pose_controlnet_file")
+        pose_controlnet_active = bool(
+            capabilities.get("supports_pose_controlnet")
+            and pose_controlnet_file
+            and use_pose_controlnet is not False
+            and effective_pose != "dynamic"
+            and not ref_paths
+            and view_angle == "sheet"
+        )
+
+        next_seed_idx = max(
+            len(member.sheet_paths or []),
+            int(member.sheet_generation_count or 0),
+        )
+        eff_seed = int(seed if seed is not None else (888201 + 97 * next_seed_idx))
+
+        warnings = detect_charsheet_warnings(
+            capabilities=capabilities,
+            adapter=engine.adapter,
+            model_name=chosen_model,
+            art_style=effective_art_style,
+            canonical_hair_lock=member.canonical_hair_lock,
+            default_wardrobe=member.default_wardrobe,
+            accessories=member.accessories,
+            sheet_layout="turnaround" if is_turnaround else effective_layout,
+            has_reference=bool(ref_paths),
+        )
+
+        cast_slot = cast_slot_stub.model_copy(
+            update={"chunks": chunks, "negative_prompt": neg_prompt}
+        )
+
+        return {
+            "clean_slug": clean_slug,
+            "project": project,
+            "member": member,
+            "pdir": pdir,
+            "engine": engine,
+            "adapter": adapter,
+            "engine_id": engine.id,
+            "engine_name": engine.name,
+            "model": chosen_model,
+            "model_family": family,
+            "sufficiency": capabilities["sufficiency"],
+            "sufficiency_reason": capabilities["sufficiency_reason"],
+            "supports_reference": capabilities["supports_reference"],
+            "supports_pose_controlnet": capabilities["supports_pose_controlnet"],
+            "pose_controlnet_file": pose_controlnet_file if pose_controlnet_active else None,
+            "use_pose_controlnet": pose_controlnet_active,
+            "width": sheet_width,
+            "height": sheet_height,
+            "seed": eff_seed,
+            "sheet_layout": effective_layout,
+            "pose_preset": effective_pose,
+            "art_style": effective_art_style,
+            "sheet_notes": effective_notes,
+            "chunks": chunks,
+            "cast_slot": cast_slot,
+            "panel_id": panel_id,
+            "cast_slot_id": cast_slot_id,
+            "positive_prompt": pos_prompt,
+            "negative_prompt": neg_prompt,
+            "raw_prompt_override": raw_prompt_override,
+            "reference_images": ref_paths,
+            "reference_labels": ref_labels,
+            "reference_image_path": rel_ref_path,
+            "source_fields": {
+                "name": member.name,
+                "canonical_hair_lock": member.canonical_hair_lock,
+                "default_wardrobe": member.default_wardrobe,
+                "accessories": member.accessories,
+                "art_style": effective_art_style,
+                "sheet_layout": effective_layout,
+                "sheet_pose": effective_pose,
+                "sheet_notes": effective_notes,
+                "negative_hair_bans": list(member.negative_hair_bans),
+                "lora_name": member.lora_name,
+                "lora_strength": member.lora_strength,
+                "reference_image_path": rel_ref_path,
+            },
+            "warnings": warnings,
+        }
+
+    def preview_cast_sheet(
+        self,
+        slug: str,
+        profile_id: str,
+        *,
+        engine_id: str | None = None,
+        model: str | None = None,
+        seed: int | None = None,
+        sheet_layout: CastSheetLayout | None = None,
+        pose_preset: CastSheetPosePreset | None = None,
+        use_pose_controlnet: bool | None = None,
+        art_style: str | None = None,
+        sheet_notes: str | None = None,
+        custom_prompt: str | None = None,
+        custom_negative: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        reference_image_path: str | None = None,
+        member_override: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Return the exact compiled prompt, capabilities, dimensions, seed, and warnings for Cast Bible preview."""
+        spec = self.build_cast_sheet_spec(
+            slug,
+            profile_id,
+            engine_id=engine_id,
+            model=model,
+            seed=seed,
+            sheet_layout=sheet_layout,
+            pose_preset=pose_preset,
+            use_pose_controlnet=use_pose_controlnet,
+            art_style=art_style,
+            sheet_notes=sheet_notes,
+            custom_prompt=custom_prompt,
+            custom_negative=custom_negative,
+            width=width,
+            height=height,
+            reference_image_path=reference_image_path,
+            member_override=member_override,
+        )
+        return {
+            "ok": True,
+            "profile_id": profile_id,
+            "engine_id": spec["engine_id"],
+            "engine_name": spec["engine_name"],
+            "model": spec["model"],
+            "model_family": spec["model_family"],
+            "sufficiency": spec["sufficiency"],
+            "sufficiency_reason": spec["sufficiency_reason"],
+            "supports_reference": spec["supports_reference"],
+            "supports_pose_controlnet": spec["supports_pose_controlnet"],
+            "pose_controlnet_file": spec["pose_controlnet_file"],
+            "use_pose_controlnet": spec["use_pose_controlnet"],
+            "width": spec["width"],
+            "height": spec["height"],
+            "seed": spec["seed"],
+            "sheet_layout": spec["sheet_layout"],
+            "pose_preset": spec["pose_preset"],
+            "art_style": spec["art_style"],
+            "positive_prompt": spec["positive_prompt"],
+            "negative_prompt": spec["negative_prompt"],
+            "raw_prompt_override": spec["raw_prompt_override"],
+            "reference_image_path": spec["reference_image_path"],
+            "source_fields": spec["source_fields"],
+            "warnings": spec["warnings"],
+        }
+
+    def render_cast_sheet(
+        self,
+        slug: str,
+        profile_id: str,
+        *,
+        engine_id: str | None = None,
+        model: str | None = None,
+        seed: int | None = None,
+        sheet_layout: CastSheetLayout | None = None,
+        pose_preset: CastSheetPosePreset | None = None,
+        use_pose_controlnet: bool | None = None,
+        art_style: str | None = None,
+        sheet_notes: str | None = None,
+        custom_prompt: str | None = None,
+        custom_negative: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        reference_image_path: str | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Generate a character sheet (auto-preferring dedicated turnaround models) and prepend it to `member.sheet_paths`."""
+        spec = self.build_cast_sheet_spec(
+            slug,
+            profile_id,
+            engine_id=engine_id,
+            model=model,
+            seed=seed,
+            sheet_layout=sheet_layout,
+            pose_preset=pose_preset,
+            use_pose_controlnet=use_pose_controlnet,
+            art_style=art_style,
+            sheet_notes=sheet_notes,
+            custom_prompt=custom_prompt,
+            custom_negative=custom_negative,
+            width=width,
+            height=height,
+            reference_image_path=reference_image_path,
+        )
+        clean_slug: str = spec["clean_slug"]
+        member: CastMember = spec["member"]
+        pdir: Path = spec["pdir"]
+        engine: EngineConfig = spec["engine"]
+        adapter = spec["adapter"]
+        chosen_model: str | None = spec["model"]
+        sheet_width: int = spec["width"]
+        sheet_height: int = spec["height"]
+        eff_seed: int = spec["seed"]
+        chunks: tuple[str, str, str, str] = spec["chunks"]
+        cast_slot: Slot = spec["cast_slot"]
+        cast_slot_id: str = spec["cast_slot_id"]
+        panel_id: str = spec["panel_id"]
+        pos_prompt: str = spec["positive_prompt"]
+        neg_prompt: str = spec["negative_prompt"]
+        raw_prompt_override: bool = spec["raw_prompt_override"]
+        effective_layout: CastSheetLayout = spec["sheet_layout"]
+        effective_pose: CastSheetPosePreset = spec["pose_preset"]
+        effective_art_style: str = spec["art_style"]
+        ref_paths: list[Path] = spec["reference_images"]
+        ref_labels: list[str] = spec["reference_labels"]
+        pose_cn_file: str | None = spec["pose_controlnet_file"]
+        use_pose_cn: bool = bool(spec["use_pose_controlnet"] and pose_cn_file)
 
         job_id = f"cast_{uuid4().hex[:8]}"
         render_id = f"ren_{uuid4().hex[:10]}"
-        pdir = self.project_store.project_dir(clean_slug)
         out_path = pdir / "cast" / f"{profile_id}_sheet_{render_id}.png"
-        eff_seed = int(
-            seed if seed is not None else (888201 + 97 * len(member.sheet_paths or []))
-        )
 
         self._check_protected_node(
             engine=engine,
@@ -1735,21 +2048,17 @@ class RenderService:
             page_number=1,
         )
 
-        raw_pos = ", ".join(p.strip() for p in desc_parts if p and p.strip())
-        if engine.adapter == "draw_things_grpc":
-            pos_prompt, neg_prompt = compile_drawthings_prompt(
-                positive=raw_pos,
-                negative=raw_neg,
-                panel_type="character",
-                model_name=str(chosen_model or ""),
-                cast=[member],
-                character_profile_ids=[member.id],
-                has_references=False,
-            )
-        else:
-            pos_prompt, neg_prompt = raw_pos, raw_neg
-
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        pose_guide_path: Path | None = None
+        if use_pose_cn and pose_cn_file:
+            pose_guide_path = render_openpose_sheet_guide(
+                pdir / "cast" / f"{profile_id}_pose_{render_id}.png",
+                width=sheet_width,
+                height=sheet_height,
+                layout="turnaround" if effective_layout == "turnaround" else "portrait",
+                pose_preset=effective_pose,
+            )
+
         eff_loras = (
             [{"file": member.lora_name, "weight": member.lora_strength, "mode": "all"}]
             if member.lora_name
@@ -1798,6 +2107,14 @@ class RenderService:
                         seed=eff_seed,
                         model=chosen_model,
                         loras=eff_loras,
+                        reference_images=ref_paths,
+                        reference_labels=ref_labels,
+                        art_style=effective_art_style or None,
+                        sheet_layout=effective_layout,
+                        raw_prompt_override=raw_prompt_override,
+                        pose_image_path=pose_guide_path,
+                        pose_controlnet_file=pose_cn_file if use_pose_cn else None,
+                        pose_preset=effective_pose,
                         cancel_event=eff_cancel,
                     )
                     try:
@@ -1808,7 +2125,9 @@ class RenderService:
                             page_number=1,
                             slot=cast_slot,
                             model=chosen_model,
-                            kind="render",
+                            kind="cast_sheet",
+                            profile_id=profile_id,
+                            profile_name=member.name,
                         ):
                             result = adapter.render_panel(engine, adapter_req)
                         self.engine_registry.clear_wedged(engine.id)
@@ -1831,10 +2150,15 @@ class RenderService:
                 fresh_member = fresh.cast.get(profile_id)
                 if fresh_member is None:
                     raise KeyError(f"Cast profile {profile_id!r} not found")
+                prior_count = max(
+                    len(fresh_member.sheet_paths or []),
+                    int(fresh_member.sheet_generation_count or 0),
+                )
                 fresh_member.sheet_paths = [
                     rel_path,
                     *[sp for sp in (fresh_member.sheet_paths or []) if sp != rel_path],
                 ]
+                fresh_member.sheet_generation_count = prior_count + 1
                 saved = self.project_store.save_project(fresh)
                 saved_member = saved.cast[profile_id]
         finally:
@@ -1871,7 +2195,353 @@ class RenderService:
             "profile_id": profile_id,
             "engine_id": engine.id,
             "model": chosen_model,
+            "model_family": spec["model_family"],
+            "sufficiency": spec["sufficiency"],
+            "sufficiency_reason": spec["sufficiency_reason"],
+            "pose_preset": effective_pose,
+            "pose_controlnet_used": pose_cn_file if use_pose_cn else None,
+            "warnings": spec["warnings"],
+            "width": sheet_width,
+            "height": sheet_height,
+            "seed": eff_seed,
+            "sheet_layout": effective_layout,
+            "art_style": effective_art_style,
+            "positive_prompt": pos_prompt,
+            "negative_prompt": neg_prompt,
             "sheet_path": rel_path,
+            "cast_member": saved_member.model_dump(mode="json"),
+            "project": saved.model_dump(mode="json"),
+        }
+
+    def _find_reference_capable_engine(
+        self,
+        project: ProjectState,
+    ) -> tuple[EngineConfig, Any, str | None] | None:
+        """Scan enabled engines dynamically for the best reference-capable image model (no hardcoded host IDs)."""
+        candidates: list[tuple[int, EngineConfig, Any, str | None]] = []
+        for eng in self.config_manager.load().engines:
+            if not eng.enabled or eng.role not in {"image", "both"}:
+                continue
+            adp = self.engine_registry.get_image_adapter(eng.adapter)
+            if adp is None:
+                continue
+            probe = self.engine_registry.cached_probe(eng)
+            if eng.adapter != "blueprint" and not probe.online:
+                try:
+                    probe = self.engine_registry.probe_engine(eng)
+                except Exception:
+                    pass
+            if not probe.online:
+                continue
+            inv = probe.inventory if probe else None
+            models = list(probe.models or [])
+            if eng.default_model and eng.default_model not in models:
+                models.append(eng.default_model)
+            for m_name in models or [None]:
+                caps = classify_charsheet_model(m_name, eng.adapter, probe_inventory=inv, probe_models=models)
+                if not caps.get("supports_reference"):
+                    continue
+                fam = str(caps.get("family"))
+                if fam == "qwen_image" and eng.adapter == "draw_things_grpc":
+                    score = 100
+                elif fam == "flux_kontext":
+                    score = 95
+                elif fam == "qwen_image":
+                    score = 90
+                elif fam == "cloud_image":
+                    score = 80
+                else:
+                    score = 60
+                if eng.id == project.default_image_engine_id:
+                    score += 5
+                candidates.append((score, eng, adp, m_name))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        _, best_eng, best_adp, best_model = candidates[0]
+        return best_eng, best_adp, best_model
+
+    def render_stitched_turnaround(
+        self,
+        slug: str,
+        profile_id: str,
+        *,
+        hero_image_path: str | None = None,
+        engine_id: str | None = None,
+        model: str | None = None,
+        art_style: str | None = None,
+        sheet_notes: str | None = None,
+        pose_preset: CastSheetPosePreset | None = None,
+        seed: int | None = None,
+        allow_insufficient_override: bool = False,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """
+        Build a consistent 3-view (Front | Side | Back) turnaround sheet from a locked Hero Front image
+        by generating 90-degree Side and 180-degree Back views via reference conditioning and stitching them.
+        """
+        clean_slug = validate_slug(slug)
+        project = self.project_store.get_project(clean_slug)
+        member = project.cast.get(profile_id)
+        if member is None:
+            raise KeyError(f"Cast profile {profile_id!r} not found")
+
+        pdir = self.project_store.project_dir(clean_slug)
+        raw_hero = (hero_image_path or "").strip() or (
+            member.sheet_paths[0] if member.sheet_paths else ""
+        )
+        if not raw_hero:
+            raise ValueError(
+                "Generate or pin at least one Hero Front character sheet before building a 3-view turnaround."
+            )
+        resolved_hero = resolve_safe_repo_path(raw_hero, pdir)
+        if resolved_hero is None:
+            raise PermissionError("hero_image_path escapes project root")
+        if not resolved_hero.is_file():
+            raise FileNotFoundError(f"Hero image not found: {raw_hero}")
+        hero_rel = str(resolved_hero.resolve().relative_to(pdir.resolve()))
+
+        chosen_engine_id = engine_id
+        chosen_model = model
+        if chosen_engine_id is None and chosen_model is None:
+            ref_pick = self._find_reference_capable_engine(project)
+            if ref_pick is not None:
+                picked_eng, _, picked_model = ref_pick
+                chosen_engine_id = picked_eng.id
+                chosen_model = picked_model
+            elif not allow_insufficient_override:
+                raise ValueError(
+                    "No online reference-capable image model detected (such as Qwen Image 2.1, FLUX Kontext/Klein, "
+                    "or a Cloud Image endpoint). Connect one or enable 'Allow override' to attempt anyway."
+                )
+
+        side_spec = self.build_cast_sheet_spec(
+            clean_slug,
+            profile_id,
+            engine_id=chosen_engine_id,
+            model=chosen_model,
+            seed=seed,
+            sheet_layout="portrait",
+            pose_preset=pose_preset,
+            art_style=art_style,
+            sheet_notes=sheet_notes,
+            reference_image_path=hero_rel,
+            view_angle="side",
+        )
+        if not side_spec["supports_reference"] and not allow_insufficient_override:
+            raise ValueError(
+                f"Selected model ({side_spec['model'] or side_spec['engine_name']}) does not support reference "
+                "conditioning for consistent Side/Back turnaround views. Switch to Qwen Image 2.1, FLUX Kontext/Klein, "
+                "or a Cloud Image endpoint (or enable override)."
+            )
+
+        back_seed = int(side_spec["seed"]) + 11
+        back_spec = self.build_cast_sheet_spec(
+            clean_slug,
+            profile_id,
+            engine_id=side_spec["engine_id"],
+            model=side_spec["model"],
+            seed=back_seed,
+            sheet_layout="portrait",
+            pose_preset=pose_preset,
+            art_style=art_style,
+            sheet_notes=sheet_notes,
+            reference_image_path=hero_rel,
+            view_angle="back",
+        )
+
+        engine: EngineConfig = side_spec["engine"]
+        adapter = side_spec["adapter"]
+        eff_model: str | None = side_spec["model"]
+        panel_id = side_spec["panel_id"]
+        job_id = f"turn_{uuid4().hex[:8]}"
+
+        self._check_protected_node(
+            engine=engine,
+            adapter=adapter,
+            model_name=eff_model,
+            panel_id=panel_id,
+            job_id=job_id,
+            slug=clean_slug,
+            slot_id=side_spec["cast_slot_id"],
+            page_number=1,
+        )
+
+        eff_loras = (
+            [{"file": member.lora_name, "weight": member.lora_strength, "mode": "all"}]
+            if member.lora_name
+            else []
+        )
+        eng_lock = self._get_engine_lock(engine)
+        lock_ctx = (
+            acquire_drawthings_render_lock(
+                engine,
+                panel_id,
+                cancel_event=cancel_event,
+                model=eff_model,
+            )
+            if engine.adapter == "draw_things_grpc"
+            else eng_lock
+        )
+
+        side_rid = f"ren_{uuid4().hex[:10]}"
+        back_rid = f"ren_{uuid4().hex[:10]}"
+        stitched_rid = f"ren_{uuid4().hex[:10]}"
+        side_path = pdir / "cast" / f"{profile_id}_side_{side_rid}.png"
+        back_path = pdir / "cast" / f"{profile_id}_back_{back_rid}.png"
+        stitched_path = pdir / "cast" / f"{profile_id}_turnaround_{stitched_rid}.png"
+        side_path.parent.mkdir(parents=True, exist_ok=True)
+
+        try:
+            with lock_ctx:
+                self._reverify_protected_node_in_lock(
+                    engine=engine,
+                    model_name=eff_model,
+                    panel_id=panel_id,
+                    job_id=job_id,
+                    slug=clean_slug,
+                )
+                with self.engine_registry.approval_gate.render_cancel_scope(
+                    engine.id, cancel_event
+                ) as eff_cancel:
+                    with self._track_active_render(
+                        engine_id=engine.id,
+                        job_id=job_id,
+                        slug=clean_slug,
+                        page_number=1,
+                        slot=side_spec["cast_slot"],
+                        model=eff_model,
+                        kind="cast_sheet",
+                        profile_id=profile_id,
+                        profile_name=f"{member.name} (3-View Turnaround)",
+                    ):
+                        side_req = AdapterRenderRequest(
+                            job_id=job_id,
+                            project_slug=clean_slug,
+                            page_number=1,
+                            slot_id=side_spec["cast_slot_id"],
+                            panel_id=panel_id,
+                            render_id=side_rid,
+                            out_path=side_path,
+                            width=side_spec["width"],
+                            height=side_spec["height"],
+                            chunks=side_spec["chunks"],
+                            prompt=side_spec["positive_prompt"],
+                            negative_prompt=side_spec["negative_prompt"],
+                            panel_type="character",
+                            shot_scale="medium_shot",
+                            seed=side_spec["seed"],
+                            model=eff_model,
+                            loras=eff_loras,
+                            reference_images=side_spec["reference_images"],
+                            reference_labels=side_spec["reference_labels"],
+                            art_style=side_spec["art_style"] or None,
+                            sheet_layout="portrait",
+                            raw_prompt_override=True,
+                            cancel_event=eff_cancel,
+                        )
+                        side_res = adapter.render_panel(engine, side_req)
+
+                        back_req = AdapterRenderRequest(
+                            job_id=job_id,
+                            project_slug=clean_slug,
+                            page_number=1,
+                            slot_id=back_spec["cast_slot_id"],
+                            panel_id=panel_id,
+                            render_id=back_rid,
+                            out_path=back_path,
+                            width=back_spec["width"],
+                            height=back_spec["height"],
+                            chunks=back_spec["chunks"],
+                            prompt=back_spec["positive_prompt"],
+                            negative_prompt=back_spec["negative_prompt"],
+                            panel_type="character",
+                            shot_scale="medium_shot",
+                            seed=back_spec["seed"],
+                            model=eff_model,
+                            loras=eff_loras,
+                            reference_images=back_spec["reference_images"],
+                            reference_labels=back_spec["reference_labels"],
+                            art_style=back_spec["art_style"] or None,
+                            sheet_layout="portrait",
+                            raw_prompt_override=True,
+                            cancel_event=eff_cancel,
+                        )
+                        back_res = adapter.render_panel(engine, back_req)
+                    self.engine_registry.clear_wedged(engine.id)
+        finally:
+            if engine.guard_policy and engine.guard_policy.require_human_approval:
+                self.engine_registry.approval_gate.consume_panel_approval(engine.id, panel_id)
+
+        stitch_turnaround_sheet(
+            resolved_hero,
+            side_res.image_path,
+            back_res.image_path,
+            stitched_path,
+            character_name=member.name,
+            canvas_size=(1920, 1024),
+        )
+
+        stitched_rel = str(stitched_path.resolve().relative_to(pdir.resolve()))
+        side_rel = str(side_res.image_path.resolve().relative_to(pdir.resolve()))
+        back_rel = str(back_res.image_path.resolve().relative_to(pdir.resolve()))
+
+        with self.project_store.get_lock(clean_slug):
+            fresh = self.project_store.get_project(clean_slug)
+            fresh_member = fresh.cast.get(profile_id)
+            if fresh_member is None:
+                raise KeyError(f"Cast profile {profile_id!r} not found")
+            prior_count = max(
+                len(fresh_member.sheet_paths or []),
+                int(fresh_member.sheet_generation_count or 0),
+            )
+            fresh_member.sheet_paths = [
+                stitched_rel,
+                *[sp for sp in (fresh_member.sheet_paths or []) if sp != stitched_rel],
+            ]
+            fresh_member.variant_sheets = {
+                **(fresh_member.variant_sheets or {}),
+                "turnaround_views": [hero_rel, side_rel, back_rel],
+            }
+            fresh_member.sheet_generation_count = prior_count + 1
+            saved = self.project_store.save_project(fresh)
+            saved_member = saved.cast[profile_id]
+
+        log_studio_event(
+            "cast_sheet.generated",
+            projects_dir=self.project_store.projects_dir,
+            enabled=bool(saved.telemetry_enabled),
+            slug=clean_slug,
+            profile_id=profile_id,
+            engine_id=engine.id,
+            model=eff_model,
+            width=1920,
+            height=1024,
+            sheet_path=stitched_rel,
+        )
+        self.sse_bus.publish(
+            clean_slug,
+            "cast_sheet.generated",
+            {
+                "project_slug": clean_slug,
+                "profile_id": profile_id,
+                "profile_name": saved_member.name,
+                "engine_id": engine.id,
+                "model": eff_model,
+                "sheet_path": stitched_rel,
+            },
+        )
+
+        return {
+            "ok": True,
+            "profile_id": profile_id,
+            "engine_id": engine.id,
+            "model": eff_model,
+            "sheet_path": stitched_rel,
+            "views": [hero_rel, side_rel, back_rel],
+            "width": 1920,
+            "height": 1024,
+            "warnings": side_spec["warnings"],
             "cast_member": saved_member.model_dump(mode="json"),
             "project": saved.model_dump(mode="json"),
         }

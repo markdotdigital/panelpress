@@ -108,6 +108,12 @@ class AdapterRenderRequest(BaseModel):
     crop_center: tuple[float, float] = (0.5, 0.35)
     priority: Literal["interactive", "background"] = "interactive"
     force_raw_knobs: bool = False
+    art_style: str | None = None
+    sheet_layout: str | None = None
+    raw_prompt_override: bool = False
+    pose_image_path: Path | None = None
+    pose_controlnet_file: str | None = None
+    pose_preset: str | None = None
     cancel_event: threading.Event | None = None
 
     @field_validator("width", "height")

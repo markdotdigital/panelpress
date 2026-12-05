@@ -91,6 +91,12 @@ const ADAPTER_META: Record<
     roles: ["image", "writer", "both"],
     placeholder: "http://npu-box.local:8080",
   },
+  openai_image: {
+    label: "Cloud / OpenAI-Compat Image (RunPod, vLLM, etc.)",
+    defaultRole: "image",
+    roles: ["image"],
+    placeholder: "https://api.example.com/v1",
+  },
   lm_studio: {
     label: "LM Studio",
     defaultRole: "writer",

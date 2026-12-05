@@ -35,6 +35,8 @@ KomaTemplateId = Literal[
 ]
 
 PanelType = Literal["character", "environment"]
+CastSheetLayout = Literal["auto", "portrait", "square", "turnaround"]
+CastSheetPosePreset = Literal["a_pose", "relaxed_standing", "dynamic"]
 ShotScale = Literal[
     "wide_shot",
     "medium_shot",
@@ -51,6 +53,7 @@ AdapterType = Literal[
     "blueprint",
     "draw_things_grpc",
     "tiiny_ai",
+    "openai_image",
     "lm_studio",
     "ollama",
     "openai_compat",
@@ -516,6 +519,11 @@ class CastMember(BaseModel):
     accessories: str = ""
     lora_name: str | None = None
     lora_strength: float = Field(default=0.75, ge=0.0, le=2.0)
+    art_style: str = ""
+    sheet_layout: CastSheetLayout = "auto"
+    sheet_pose: CastSheetPosePreset = "a_pose"
+    sheet_notes: str = ""
+    sheet_generation_count: int = Field(default=0, ge=0)
     sheet_paths: list[str] = Field(default_factory=list)
     variant_sheets: dict[str, list[str]] = Field(default_factory=dict)
 
@@ -788,7 +796,7 @@ class EngineConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_adapter_constraints(self) -> EngineConfig:
-        if self.adapter in {"blueprint", "draw_things_grpc"} and self.role != "image":
+        if self.adapter in {"blueprint", "draw_things_grpc", "openai_image"} and self.role != "image":
             raise ValueError(f"Adapter {self.adapter!r} requires role='image'")
         if self.adapter in {"lm_studio", "ollama", "openai_compat"} and self.role != "writer":
             raise ValueError(f"Adapter {self.adapter!r} requires role='writer'")
@@ -1207,4 +1215,34 @@ class CastSheetRequest(BaseModel):
     engine_id: str | None = None
     model: str | None = None
     seed: int | None = None
+    sheet_layout: CastSheetLayout | None = None
+    pose_preset: CastSheetPosePreset | None = None
+    use_pose_controlnet: bool | None = None
+    allow_insufficient_override: bool = False
+    art_style: str | None = None
+    sheet_notes: str | None = None
+    custom_prompt: str | None = None
+    custom_negative: str | None = None
+    width: int | None = Field(default=None, ge=512, le=1536)
+    height: int | None = Field(default=None, ge=512, le=1536)
+    reference_image_path: str | None = None
+    member_override: dict[str, Any] | None = None
+
+    @field_validator("width", "height")
+    @classmethod
+    def _check_opt_dims(cls, v: int | None) -> int | None:
+        if v is None:
+            return None
+        return _validate_64px_dim(v)
+
+
+class CastTurnaroundRequest(BaseModel):
+    hero_image_path: str | None = None
+    engine_id: str | None = None
+    model: str | None = None
+    art_style: str | None = None
+    sheet_notes: str | None = None
+    pose_preset: CastSheetPosePreset | None = None
+    seed: int | None = None
+    allow_insufficient_override: bool = False
 

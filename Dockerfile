@@ -16,7 +16,7 @@ COPY fonts/ ./fonts/
 COPY scripts/ ./scripts/
 COPY src/ ./src/
 
-RUN pip install --no-cache-dir . \
+RUN pip install --no-cache-dir "fastapi==0.165.0" "opentelemetry-api==1.45.2" . \
     && mkdir -p /app/projects /app/config
 
 EXPOSE 8090

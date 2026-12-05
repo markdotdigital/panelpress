@@ -1448,6 +1448,15 @@ export function App() {
             await handleGenerateCastSheet(retryCastSheet.profileId, {
               engineId: retryCastSheet.engineId,
               model: retryCastSheet.model,
+              sheetLayout: retryCastSheet.sheetLayout ?? undefined,
+              posePreset: retryCastSheet.posePreset ?? undefined,
+              usePoseControlnet: retryCastSheet.usePoseControlnet ?? undefined,
+              artStyle: retryCastSheet.artStyle ?? undefined,
+              sheetNotes: retryCastSheet.sheetNotes ?? undefined,
+              customPrompt: retryCastSheet.customPrompt ?? undefined,
+              customNegative: retryCastSheet.customNegative ?? undefined,
+              seed: retryCastSheet.seed ?? undefined,
+              referenceImagePath: retryCastSheet.referenceImagePath ?? undefined,
             });
           }
         } catch {
@@ -1489,23 +1498,58 @@ export function App() {
 
   const generateCastSheetWithStatus = async (
     profileId: string,
-    opts?: { engineId?: string | null; model?: string | null }
+    opts?: {
+      engineId?: string | null;
+      model?: string | null;
+      sheetLayout?: api.CastSheetPayload["sheet_layout"];
+      posePreset?: "a_pose" | "relaxed_standing" | "dynamic";
+      usePoseControlnet?: boolean | null;
+      artStyle?: string | null;
+      sheetNotes?: string | null;
+      customPrompt?: string | null;
+      customNegative?: string | null;
+      seed?: number | null;
+      referenceImagePath?: string | null;
+    }
   ): Promise<boolean> => {
     if (!project) return false;
     const requestedEngineId =
       opts?.engineId && opts.engineId.trim().length > 0 ? opts.engineId.trim() : null;
     const requestedModel =
       opts?.model && opts.model.trim().length > 0 ? opts.model.trim() : null;
-    const payload: {
-      generate: boolean;
-      engine_id?: string | null;
-      model?: string | null;
-    } = { generate: true };
+    const payload: api.CastSheetPayload = { generate: true };
     if (requestedEngineId) {
       payload.engine_id = requestedEngineId;
     }
     if (requestedModel) {
       payload.model = requestedModel;
+    }
+    if (opts?.sheetLayout) {
+      payload.sheet_layout = opts.sheetLayout;
+    }
+    if (opts?.posePreset) {
+      payload.pose_preset = opts.posePreset;
+    }
+    if (opts?.usePoseControlnet !== undefined && opts.usePoseControlnet !== null) {
+      payload.use_pose_controlnet = opts.usePoseControlnet;
+    }
+    if (opts?.artStyle !== undefined && opts.artStyle !== null) {
+      payload.art_style = opts.artStyle;
+    }
+    if (opts?.sheetNotes !== undefined && opts.sheetNotes !== null) {
+      payload.sheet_notes = opts.sheetNotes;
+    }
+    if (opts?.customPrompt && opts.customPrompt.trim().length > 0) {
+      payload.custom_prompt = opts.customPrompt.trim();
+    }
+    if (opts?.customNegative && opts.customNegative.trim().length > 0) {
+      payload.custom_negative = opts.customNegative.trim();
+    }
+    if (opts?.seed !== undefined && opts.seed !== null) {
+      payload.seed = opts.seed;
+    }
+    if (opts?.referenceImagePath && opts.referenceImagePath.trim().length > 0) {
+      payload.reference_image_path = opts.referenceImagePath.trim();
     }
     try {
       const { status, data } = await api.pinOrGenerateCastSheet(project.slug, profileId, payload);
@@ -1519,6 +1563,15 @@ export function App() {
             profileId,
             engineId: requestedEngineId,
             model: requestedModel,
+            sheetLayout: (opts?.sheetLayout as "auto" | "portrait" | "square" | "turnaround" | undefined) ?? null,
+            posePreset: opts?.posePreset ?? null,
+            usePoseControlnet: opts?.usePoseControlnet ?? null,
+            artStyle: opts?.artStyle ?? null,
+            sheetNotes: opts?.sheetNotes ?? null,
+            customPrompt: opts?.customPrompt ?? null,
+            customNegative: opts?.customNegative ?? null,
+            seed: opts?.seed ?? null,
+            referenceImagePath: opts?.referenceImagePath ?? null,
           },
         });
         pushToast("warning", `Approval needed for ${alert.engine_id}`);
@@ -1538,9 +1591,60 @@ export function App() {
 
   const handleGenerateCastSheet = async (
     profileId: string,
-    opts?: { engineId?: string | null; model?: string | null }
+    opts?: {
+      engineId?: string | null;
+      model?: string | null;
+      sheetLayout?: "auto" | "portrait" | "square" | "turnaround";
+      posePreset?: "a_pose" | "relaxed_standing" | "dynamic";
+      usePoseControlnet?: boolean | null;
+      artStyle?: string | null;
+      sheetNotes?: string | null;
+      customPrompt?: string | null;
+      customNegative?: string | null;
+      seed?: number | null;
+      referenceImagePath?: string | null;
+    }
   ): Promise<void> => {
     await generateCastSheetWithStatus(profileId, opts);
+  };
+
+  const handleBuildCastTurnaround = async (
+    profileId: string,
+    opts?: {
+      heroImagePath?: string | null;
+      engineId?: string | null;
+      model?: string | null;
+      posePreset?: "a_pose" | "relaxed_standing" | "dynamic";
+      seed?: number | null;
+      allowInsufficientOverride?: boolean;
+    }
+  ): Promise<void> => {
+    if (!project) return;
+    try {
+      const { status, data } = await api.buildCastTurnaroundSheet(project.slug, profileId, {
+        hero_image_path: opts?.heroImagePath ?? null,
+        engine_id: opts?.engineId ?? null,
+        model: opts?.model ?? null,
+        pose_preset: opts?.posePreset ?? null,
+        seed: opts?.seed ?? null,
+        allow_insufficient_override: Boolean(opts?.allowInsufficientOverride),
+      });
+      if (isApprovalRequiredResponse(status, data)) {
+        const fallbackEngineId =
+          opts?.engineId ?? project.default_image_engine_id ?? "protected-node";
+        const alert = buildApprovalAlertFrom202(data, fallbackEngineId);
+        setApprovalAlert(alert);
+        pushToast("warning", `Approval needed for ${alert.engine_id}`);
+        void refreshEnginesAndHealth();
+        return;
+      }
+      setProject(data.project);
+      setCacheBust(Date.now());
+      const modelLabel = data.model ? ` (${data.model.split("/").pop()})` : "";
+      pushToast("success", `Built 3-view turnaround sheet for ${profileId}${modelLabel}`);
+    } catch (err) {
+      handleApiError(err, "Failed to build 3-view turnaround sheet");
+    }
   };
 
   const handleSaveCast = async (nextCast: Record<string, CastMember>) => {
@@ -1557,6 +1661,13 @@ export function App() {
   const handleGenerateMissingCastSheets = async (opts?: {
     engineId?: string | null;
     model?: string | null;
+    sheetLayout?: "auto" | "portrait" | "square" | "turnaround";
+    artStyle?: string | null;
+    sheetNotes?: string | null;
+    customPrompt?: string | null;
+    customNegative?: string | null;
+    seed?: number | null;
+    referenceImagePath?: string | null;
   }) => {
     if (!project) return;
     const missingIds = Object.entries(project.cast)
@@ -2119,6 +2230,7 @@ export function App() {
           onGenerateCastSheet={async (profileId, opts) => {
             await handleGenerateCastSheet(profileId, opts);
           }}
+          onBuildTurnaroundSheet={handleBuildCastTurnaround}
           onGenerateMissingSheets={handleGenerateMissingCastSheets}
           onRemoveCastSheet={handleRemoveCastSheet}
         />

@@ -645,14 +645,17 @@ def normalize_drawthings_knobs(
     """Enforce the 5 Draw Things model-family knob guards unless `force_raw_knobs=True`."""
     m_low = str(model or "").lower()
     is_qwen21 = bool("qwen_image_2.1" in m_low or "qwen-image-2.1" in m_low)
-    is_zimage_turbo = bool("z_image" in m_low or "z-image" in m_low)
+    is_qwen21_turbo = is_qwen21 and ("turbo" in m_low or "lightning" in m_low)
+    is_zimage_any = bool("z_image" in m_low or "z-image" in m_low)
+    is_zimage_turbo = is_zimage_any and ("turbo" in m_low or "lightning" in m_low)
+    is_zimage_base = is_zimage_any and not is_zimage_turbo
     has_lightning = any(
         "lightning" in str((lora.get("file") if isinstance(lora, dict) else "") or "").lower()
         for lora in (loras or [])
     )
     is_vpred_sdxl = (
         not is_qwen21
-        and not is_zimage_turbo
+        and not is_zimage_any
         and not has_lightning
         and ("wai_shuffle_noob" in m_low or "v_pred" in m_low or "vpred" in m_low)
     )
@@ -662,18 +665,38 @@ def normalize_drawthings_knobs(
         if is_qwen21
         else (
             "Euler A Trailing"
-            if (is_zimage_turbo or is_vpred_sdxl)
+            if (is_zimage_any or is_vpred_sdxl)
             else ("Euler A" if has_lightning else "DPM++ 2M AYS")
         )
     )
     default_steps = (
         8
-        if (is_qwen21 or is_zimage_turbo or has_lightning)
-        else (28 if is_vpred_sdxl else (24 if is_inpaint else (22 if panel_type == "environment" else 26)))
+        if (is_qwen21_turbo or is_zimage_turbo or has_lightning)
+        else (
+            28
+            if (is_vpred_sdxl or is_zimage_base)
+            else (
+                24
+                if is_qwen21
+                else (24 if is_inpaint else (22 if panel_type == "environment" else 26))
+            )
+        )
     )
-    default_cfg = 1.0 if (is_qwen21 or is_zimage_turbo) else (2.0 if has_lightning else 5.5)
-    default_shift = 6.5 if is_qwen21 else (3.0 if is_zimage_turbo else 1.0)
-    default_clip = 1 if (is_qwen21 or is_zimage_turbo) else 2
+    default_cfg = (
+        1.0
+        if (is_qwen21_turbo or is_zimage_turbo)
+        else (
+            4.0
+            if is_qwen21
+            else (3.5 if is_zimage_base else (2.0 if has_lightning else 5.5))
+        )
+    )
+    default_shift = (
+        6.5
+        if is_qwen21_turbo
+        else (3.0 if (is_qwen21 or is_zimage_any) else 1.0)
+    )
+    default_clip = 1 if (is_qwen21 or is_zimage_any) else 2
 
     eff_sampler = str(sampler or default_sampler).strip()
     eff_steps = int(steps if steps is not None else default_steps)
@@ -688,14 +711,22 @@ def normalize_drawthings_knobs(
 
     if not force_raw_knobs:
         if is_qwen21:
-            if eff_steps > 12:
-                eff_steps = 8
-            if eff_cfg > 2.5:
-                eff_cfg = 1.0
+            if is_qwen21_turbo:
+                if eff_steps > 12:
+                    eff_steps = 8
+                if eff_cfg > 2.5:
+                    eff_cfg = 1.0
+                if eff_shift <= 2.0:
+                    eff_shift = 6.5
+            else:
+                if eff_steps < 12:
+                    eff_steps = 24
+                if eff_cfg < 1.5:
+                    eff_cfg = 4.0
+                if eff_shift <= 2.0:
+                    eff_shift = 3.0
             if eff_sampler in ("DPM++ 2M AYS", "DPM++ 2M Karras", ""):
                 eff_sampler = "DDIM Trailing"
-            if eff_shift <= 2.0:
-                eff_shift = 6.5
             if eff_clip == 2:
                 eff_clip = 1
             eff_rds = False
@@ -706,6 +737,20 @@ def normalize_drawthings_knobs(
                 eff_steps = 8
             if eff_cfg > 2.5:
                 eff_cfg = 1.0
+            if eff_sampler in ("DPM++ 2M AYS", "DPM++ 2M Karras", "DDIM Trailing", ""):
+                eff_sampler = "Euler A Trailing"
+            if eff_shift <= 1.2 or eff_shift > 5.0:
+                eff_shift = 3.0
+            if eff_clip == 2:
+                eff_clip = 1
+            eff_rds = True
+            eff_hires = False
+            eff_upscaler = None
+        elif is_zimage_base:
+            if eff_steps < 12:
+                eff_steps = 28
+            if eff_cfg < 1.5:
+                eff_cfg = 3.5
             if eff_sampler in ("DPM++ 2M AYS", "DPM++ 2M Karras", "DDIM Trailing", ""):
                 eff_sampler = "Euler A Trailing"
             if eff_shift <= 1.2 or eff_shift > 5.0:
@@ -751,7 +796,9 @@ def normalize_drawthings_knobs(
         "upscaler": eff_upscaler,
         "resolution_dependent_shift": eff_rds,
         "is_qwen21": is_qwen21,
+        "is_qwen21_turbo": is_qwen21_turbo,
         "is_zimage_turbo": is_zimage_turbo,
+        "is_zimage_base": is_zimage_base,
         "has_lightning": has_lightning,
         "is_vpred_sdxl": is_vpred_sdxl,
     }
@@ -860,6 +907,9 @@ def compile_drawthings_prompt(
     dialogue_speakers: list[str] | None = None,
     has_references: bool = False,
     reference_labels: list[str] | None = None,
+    is_cast_sheet: bool = False,
+    sheet_layout: str = "auto",
+    art_style: str = "",
 ) -> tuple[str, str]:
     """
     Compile Draw Things positive & negative prompts with canonical character DNA locks,
@@ -913,25 +963,31 @@ def compile_drawthings_prompt(
     )
 
     pos_low = pos_text.lower()
+    style_low = str(art_style or "").strip().lower()
     photoreal_requested = any(
-        t in pos_low for t in ("photoreal", "photograph", "live action", "real photo")
+        t in pos_low or t in style_low
+        for t in ("photoreal", "photograph", "live action", "real photo")
+    )
+    style_allows_realistic = photoreal_requested or any(
+        t in style_low for t in ("realistic", "3d", "painterly", "western", "cel")
     )
     extra_dna: list[str] = []
     extra_negs: list[str] = []
 
     if is_illustrious or (is_qwen21 and not photoreal_requested):
-        cleaned_clauses: list[str] = []
-        for raw_clause in pos_text.split(","):
-            c_strip = raw_clause.strip()
-            if not c_strip:
-                continue
-            if c_strip.lower() in ("realistic anatomy", "realistic skin", "photorealistic", "realistic"):
-                continue
-            cleaned_clauses.append(c_strip)
-        pos_text = ", ".join(cleaned_clauses)
-        pos_low = pos_text.lower()
-        if not photoreal_requested:
-            extra_negs.append("photorealistic, 3d, realistic")
+        if not (is_cast_sheet and style_allows_realistic):
+            cleaned_clauses: list[str] = []
+            for raw_clause in pos_text.split(","):
+                c_strip = raw_clause.strip()
+                if not c_strip:
+                    continue
+                if c_strip.lower() in ("realistic anatomy", "realistic skin", "photorealistic", "realistic"):
+                    continue
+                cleaned_clauses.append(c_strip)
+            pos_text = ", ".join(cleaned_clauses)
+            pos_low = pos_text.lower()
+            if not photoreal_requested and not (is_cast_sheet and style_low):
+                extra_negs.append("photorealistic, 3d, realistic")
 
     explicit_nude_tokens = (
         "completely nude",
@@ -1043,7 +1099,27 @@ def compile_drawthings_prompt(
     quality_prefix = "masterpiece, best quality, absurdres"
     parts: list[str] = []
     if is_qwen21:
-        if has_references:
+        if is_cast_sheet:
+            clean_style = str(art_style or "").strip()
+            style_clause = f" ({clean_style})" if clean_style else ""
+            if has_references:
+                if str(sheet_layout or "").strip().lower() == "turnaround":
+                    parts.append(
+                        f"Clean character turnaround reference sheet{style_clause} on a solid neutral white studio background. "
+                        "Using the exact character identity, face, hairstyle, eye color, and outfit from the reference image, "
+                        "render three consistent full-body views (front view, side profile, and back view) side-by-side:"
+                    )
+                else:
+                    parts.append(
+                        f"Clean character reference sheet portrait{style_clause} on a solid neutral white studio background. "
+                        "Using the exact character identity, face, hairstyle, and eye color from the reference image, "
+                        "render the refined character design:"
+                    )
+            else:
+                parts.append(
+                    f"Clean character reference sheet{style_clause} on a solid neutral white studio background:"
+                )
+        elif has_references:
             clean_ref_labels = [
                 str(lbl).strip() for lbl in (reference_labels or []) if str(lbl).strip()
             ][:4]
@@ -1176,7 +1252,7 @@ def compile_drawthings_prompt(
             "desk",
             "couch",
         )
-        if not any(tok in pos_low for tok in setting_tokens):
+        if not is_cast_sheet and not any(tok in pos_low for tok in setting_tokens):
             env_hint = ""
             if matched_presets:
                 env_hint = str(matched_presets[0].get("chunk4_environment") or "").strip()
@@ -1200,6 +1276,7 @@ def compile_drawthings_prompt(
         crowd_re = re.compile(
             r"\b(?:crowd|group|army|pack|audience|classmates|horde|villagers|soldiers|mob|many people|several people)\b"
         )
+        is_turnaround_sheet = is_cast_sheet and str(sheet_layout or "").strip().lower() == "turnaround"
         if not is_multi_char:
             subj_source = (
                 " ".join(str(pr.get("chunk1_identity") or "") for pr in matched_presets).strip().lower()
@@ -1219,13 +1296,14 @@ def compile_drawthings_prompt(
                 solo_tag = "1boy, solo"
             else:
                 solo_tag = "1girl, solo"
-            if solo_tag.split(",")[0] not in pos_low and "solo" not in pos_low:
+            if not is_turnaround_sheet and solo_tag.split(",")[0] not in pos_low and "solo" not in pos_low:
                 parts.append(solo_tag)
-            extra_negs.append(
-                "multiple girls, multiple boys, 2girls, 3girls, clone, duplicate, split screen, "
-                "comic strip, multiple views, character sheet, turnaround, reference sheet, collage"
-            )
-        elif not crowd_re.search(pos_low):
+            if not is_turnaround_sheet:
+                extra_negs.append(
+                    "multiple girls, multiple boys, 2girls, 3girls, clone, duplicate, split screen, "
+                    "comic strip, multiple views, character sheet, turnaround, reference sheet, collage"
+                )
+        elif not crowd_re.search(pos_low) and not is_turnaround_sheet:
             extra_negs.append(
                 "crowd, clones, duplicate faces, extra people, split screen, "
                 "comic strip, multiple views, character sheet, turnaround, reference sheet, collage"
@@ -1496,6 +1574,8 @@ def generate_on_drawthings(
     upscaler: str | None = None,
     face_restoration: str | None = None,
     reference_images: list[Path | str] | None = None,
+    pose_image_path: Path | str | None = None,
+    pose_controlnet_file: str | None = None,
     resolution_dependent_shift: bool | None = None,
     tiled_decoding: bool | None = None,
     signpost_cb: Any = None,
@@ -1537,6 +1617,8 @@ def generate_on_drawthings(
                 upscaler=upscaler,
                 face_restoration=face_restoration,
                 reference_images=reference_images,
+                pose_image_path=pose_image_path,
+                pose_controlnet_file=pose_controlnet_file,
                 resolution_dependent_shift=resolution_dependent_shift,
                 tiled_decoding=tiled_decoding,
                 signpost_cb=signpost_cb,
@@ -1836,7 +1918,8 @@ class DrawThingsGrpcAdapter(ImageEngineAdapter):
         eff_upscaler = knobs["upscaler"]
 
         ref_paths = [Path(p) for p in req.reference_images if p and Path(p).is_file()]
-        if is_qwen21 and ref_paths:
+        is_cast_sheet_req = str(req.panel_id or "").startswith("cast_")
+        if is_qwen21 and ref_paths and not is_cast_sheet_req:
             shot_low = str(req.shot_scale or "").strip().lower()
             pos_low = str(req.prompt or "").lower()
             attire_change_tokens = (
@@ -1972,6 +2055,8 @@ class DrawThingsGrpcAdapter(ImageEngineAdapter):
                     hires_fix=bool(knobs["hires_fix"]),
                     upscaler=eff_upscaler,
                     reference_images=ref_paths or None,
+                    pose_image_path=req.pose_image_path,
+                    pose_controlnet_file=req.pose_controlnet_file,
                     resolution_dependent_shift=bool(knobs["resolution_dependent_shift"]),
                     tiled_decoding=True,
                     signpost_cb=_sp_cb,

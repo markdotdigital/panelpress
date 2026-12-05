@@ -26,6 +26,7 @@ export type AdapterType =
   | "blueprint"
   | "draw_things_grpc"
   | "tiiny_ai"
+  | "openai_image"
   | "lm_studio"
   | "ollama"
   | "openai_compat";
@@ -208,6 +209,9 @@ export interface Page {
   snapshots: PageSnapshot[];
 }
 
+export type CastSheetLayout = "auto" | "portrait" | "square" | "turnaround";
+export type CastSheetPosePreset = "a_pose" | "relaxed_standing" | "dynamic";
+
 export interface CastMember {
   id: string;
   name: string;
@@ -217,6 +221,11 @@ export interface CastMember {
   accessories: string;
   lora_name: string | null;
   lora_strength: number;
+  art_style?: string;
+  sheet_layout?: CastSheetLayout;
+  sheet_pose?: CastSheetPosePreset;
+  sheet_notes?: string;
+  sheet_generation_count?: number;
   sheet_paths: string[];
   variant_sheets: Record<string, string[]>;
 }
@@ -438,7 +447,9 @@ export interface ActiveEngineRender {
   model: string | null;
   started_at: number;
   elapsed_sec?: number;
-  kind: "render" | "inpaint" | string;
+  kind: "render" | "inpaint" | "cast_sheet" | string;
+  profile_id?: string | null;
+  profile_name?: string | null;
 }
 
 export interface EngineEntry {
@@ -697,6 +708,15 @@ export interface ApprovalAlert {
     profileId: string;
     engineId: string | null;
     model?: string | null;
+    sheetLayout?: CastSheetLayout | null;
+    posePreset?: CastSheetPosePreset | null;
+    usePoseControlnet?: boolean | null;
+    artStyle?: string | null;
+    sheetNotes?: string | null;
+    customPrompt?: string | null;
+    customNegative?: string | null;
+    seed?: number | null;
+    referenceImagePath?: string | null;
   };
 }
 

@@ -2080,6 +2080,8 @@ def generate_on_drawthings_grpc(
     upscaler: str | None = None,
     face_restoration: str | None = None,
     reference_images: list[Path | str] | None = None,
+    pose_image_path: Path | str | None = None,
+    pose_controlnet_file: str | None = None,
     resolution_dependent_shift: bool | None = None,
     tiled_decoding: bool | None = None,
     override: dict[str, Any] | None = None,
@@ -2223,6 +2225,50 @@ def generate_on_drawthings_grpc(
                 ]
                 if shuffle_tensors:
                     hints.append(("shuffle", shuffle_tensors))
+
+    if pose_image_path is not None and str(pose_image_path).strip():
+        pose_p = Path(pose_image_path)
+        if pose_p.is_file():
+            pose_cn = str(pose_controlnet_file or "").strip()
+            if not pose_cn:
+                for cn in inv.get("control_nets") or []:
+                    if not isinstance(cn, dict):
+                        continue
+                    c_file = str(cn.get("file") or "").strip()
+                    c_type = str(cn.get("type") or "").strip().lower()
+                    c_ver = str(cn.get("version") or "").strip().lower()
+                    blob = f"{c_file} {cn.get('name', '')} {c_type}".lower()
+                    if chosen_ver and c_ver and c_ver != chosen_ver:
+                        continue
+                    if c_type in ("controlnetunion", "pose", "openpose") or any(
+                        tok in blob for tok in ("openpose", "union_promax", "union-promax", "pose")
+                    ):
+                        pose_cn = c_file
+                        if "openpose" in blob or c_type in ("pose", "openpose"):
+                            break
+            if pose_cn:
+                has_pose_ctrl = any(
+                    str(c.get("input_override") or "").strip().lower() == "pose"
+                    or str(c.get("file") or "").strip().lower() == pose_cn.lower()
+                    for c in effective_controls
+                )
+                if not has_pose_ctrl:
+                    effective_controls.append(
+                        {
+                            "file": pose_cn,
+                            "weight": 0.8,
+                            "guidance_start": 0.0,
+                            "guidance_end": 0.85,
+                            "no_prompt": False,
+                            "global_average_pooling": False,
+                            "down_sampling_rate": 1.0,
+                            "control_mode": "balanced",
+                            "input_override": "pose",
+                        }
+                    )
+                hints.append(
+                    ("pose", [(encode_image_to_ccv_tensor(pose_p, width=width, height=height), 1.0)])
+                )
 
     eff_res_dep_shift = (
         (False if is_kontext_ref else True)

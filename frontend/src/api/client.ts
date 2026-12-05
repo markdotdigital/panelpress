@@ -775,21 +775,116 @@ export interface CastSheetResponse {
   profile_id: string;
   engine_id?: string | null;
   model?: string | null;
+  model_family?: string;
+  sufficiency?: "recommended" | "usable" | "limited" | "insufficient" | string;
+  sufficiency_reason?: string;
+  pose_preset?: string;
+  pose_controlnet_used?: string | null;
+  warnings?: string[];
+  width?: number;
+  height?: number;
+  seed?: number;
+  sheet_layout?: string;
+  art_style?: string;
+  positive_prompt?: string;
+  negative_prompt?: string;
   sheet_path?: string;
+  views?: string[];
   cast_member: CastMember;
   project: ProjectState;
+}
+
+export interface CastSheetPreviewResponse {
+  ok: boolean;
+  profile_id: string;
+  engine_id: string;
+  engine_name: string;
+  model: string | null;
+  model_family?: string;
+  sufficiency?: "recommended" | "usable" | "limited" | "insufficient" | string;
+  sufficiency_reason?: string;
+  supports_reference?: boolean;
+  supports_pose_controlnet?: boolean;
+  pose_controlnet_file?: string | null;
+  use_pose_controlnet?: boolean;
+  width: number;
+  height: number;
+  seed: number;
+  sheet_layout: string;
+  pose_preset?: string;
+  art_style: string;
+  positive_prompt: string;
+  negative_prompt: string;
+  raw_prompt_override: boolean;
+  reference_image_path: string | null;
+  source_fields: Record<string, unknown>;
+  warnings: string[];
+}
+
+export interface CastSheetPayload {
+  image_path?: string;
+  generate?: boolean;
+  engine_id?: string | null;
+  model?: string | null;
+  seed?: number | null;
+  sheet_layout?: string | null;
+  pose_preset?: string | null;
+  use_pose_controlnet?: boolean | null;
+  allow_insufficient_override?: boolean;
+  art_style?: string | null;
+  sheet_notes?: string | null;
+  custom_prompt?: string | null;
+  custom_negative?: string | null;
+  width?: number | null;
+  height?: number | null;
+  reference_image_path?: string | null;
+  member_override?: Partial<CastMember> | null;
+}
+
+export interface CastTurnaroundPayload {
+  hero_image_path?: string | null;
+  engine_id?: string | null;
+  model?: string | null;
+  art_style?: string | null;
+  sheet_notes?: string | null;
+  pose_preset?: string | null;
+  seed?: number | null;
+  allow_insufficient_override?: boolean;
+}
+
+export async function previewCastSheet(
+  slug: string,
+  profileId: string,
+  payload: CastSheetPayload
+): Promise<CastSheetPreviewResponse> {
+  const { data } = await requestJson<CastSheetPreviewResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/cast/${encodeURIComponent(profileId)}/sheet/preview`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+  return data;
+}
+
+export async function buildCastTurnaroundSheet(
+  slug: string,
+  profileId: string,
+  payload: CastTurnaroundPayload
+): Promise<{ status: number; data: CastSheetResponse | ApprovalRequiredPayload }> {
+  return requestJson<CastSheetResponse | ApprovalRequiredPayload>(
+    `/api/projects/${encodeURIComponent(slug)}/cast/${encodeURIComponent(profileId)}/sheet/turnaround`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
 }
 
 export async function pinOrGenerateCastSheet(
   slug: string,
   profileId: string,
-  payload: {
-    image_path?: string;
-    generate?: boolean;
-    engine_id?: string | null;
-    model?: string | null;
-    seed?: number | null;
-  }
+  payload: CastSheetPayload
 ): Promise<{ status: number; data: CastSheetResponse | ApprovalRequiredPayload }> {
   return requestJson<CastSheetResponse | ApprovalRequiredPayload>(
     `/api/projects/${encodeURIComponent(slug)}/cast/${encodeURIComponent(profileId)}/sheet`,

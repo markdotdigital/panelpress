@@ -52,6 +52,15 @@ engines:
   #   api_key_env: TIINY_API_KEY
   #   npu_cap_pct: 88
   #
+  # Example Cloud / RunPod OpenAI-Compatible Image Engine
+  # - id: cloud-image
+  #   name: Cloud Image (RunPod / OpenAI-Compat)
+  #   role: image
+  #   adapter: openai_image
+  #   endpoint: "https://api.example.com/v1"
+  #   api_key_env: CLOUD_IMAGE_API_KEY
+  #   default_model: "Qwen/Qwen-Image-2.1"
+  #
   # Example Local LM Studio Writer Brain
   # - id: local-lmstudio
   #   name: LM Studio Writer

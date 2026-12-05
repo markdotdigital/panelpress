@@ -20,6 +20,7 @@ from panelpress.models import (
     ActionPlanApproveRequest,
     ActionPlanRejectRequest,
     CastSheetRequest,
+    CastTurnaroundRequest,
     ChatClearRequest,
     ChatDistillRequest,
     ChatThreadCreateRequest,
@@ -947,6 +948,74 @@ def distill_chat_thread_endpoint(
     }
 
 
+@router.post("/api/projects/{slug}/cast/{profile_id}/sheet/preview")
+def preview_cast_sheet_prompt(
+    request: Request,
+    slug: str,
+    profile_id: str,
+    body: CastSheetRequest,
+) -> Any:
+    render_service = _get_render_service(request)
+    try:
+        return render_service.preview_cast_sheet(
+            slug,
+            profile_id,
+            engine_id=body.engine_id,
+            model=body.model,
+            seed=body.seed,
+            sheet_layout=body.sheet_layout,
+            pose_preset=body.pose_preset,
+            use_pose_controlnet=body.use_pose_controlnet,
+            art_style=body.art_style,
+            sheet_notes=body.sheet_notes,
+            custom_prompt=body.custom_prompt,
+            custom_negative=body.custom_negative,
+            width=body.width,
+            height=body.height,
+            reference_image_path=body.reference_image_path,
+            member_override=body.member_override,
+        )
+    except EngineUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    except (UnknownEngineError, KeyError, ProjectNotFoundError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except (ValueError, PermissionError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.post("/api/projects/{slug}/cast/{profile_id}/sheet/turnaround")
+def build_stitched_cast_turnaround(
+    request: Request,
+    slug: str,
+    profile_id: str,
+    body: CastTurnaroundRequest,
+) -> Any:
+    render_service = _get_render_service(request)
+    try:
+        return render_service.render_stitched_turnaround(
+            slug,
+            profile_id,
+            hero_image_path=body.hero_image_path,
+            engine_id=body.engine_id,
+            model=body.model,
+            art_style=body.art_style,
+            sheet_notes=body.sheet_notes,
+            pose_preset=body.pose_preset,
+            seed=body.seed,
+            allow_insufficient_override=body.allow_insufficient_override,
+        )
+    except ApprovalRequiredError as exc:
+        return _approval_required_response(exc)
+    except (HeadroomIneligibleError, RenderCancelledError) as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except EngineUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    except (UnknownEngineError, KeyError, ProjectNotFoundError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except (ValueError, PermissionError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
 @router.post("/api/projects/{slug}/cast/{profile_id}/sheet")
 def pin_or_generate_cast_sheet(
     request: Request,
@@ -977,6 +1046,16 @@ def pin_or_generate_cast_sheet(
                 engine_id=body.engine_id,
                 model=body.model,
                 seed=body.seed,
+                sheet_layout=body.sheet_layout,
+                pose_preset=body.pose_preset,
+                use_pose_controlnet=body.use_pose_controlnet,
+                art_style=body.art_style,
+                sheet_notes=body.sheet_notes,
+                custom_prompt=body.custom_prompt,
+                custom_negative=body.custom_negative,
+                width=body.width,
+                height=body.height,
+                reference_image_path=body.reference_image_path,
             )
         except ApprovalRequiredError as exc:
             return _approval_required_response(exc)
@@ -984,9 +1063,9 @@ def pin_or_generate_cast_sheet(
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
         except EngineUnavailableError as exc:
             raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
-        except (UnknownEngineError, KeyError, ProjectNotFoundError) as exc:
+        except (UnknownEngineError, KeyError, ProjectNotFoundError, FileNotFoundError) as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-        except ValueError as exc:
+        except (ValueError, PermissionError) as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     raw_path = (body.image_path or "").strip()

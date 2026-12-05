@@ -1,17 +1,84 @@
 import { useEffect, useState } from "react";
-import { Plus, Save, Sparkles, Trash2, Users, X } from "lucide-react";
+import { Eye, Plus, RefreshCw, Save, Sparkles, Trash2, Users, X } from "lucide-react";
 import type {
   CastMember,
+  CastSheetLayout,
+  CastSheetPosePreset,
   EngineEntry,
   EngineModelEntry,
   ProjectState,
 } from "../types/api";
-import { fetchEngineModels, projectFileUrl } from "../api/client";
+import {
+  type CastSheetPreviewResponse,
+  fetchEngineModels,
+  previewCastSheet,
+  projectFileUrl,
+} from "../api/client";
 import { filterCompatibleLoras, filterImageCheckpoints } from "../utils/slice3";
 
 export interface CastSheetGenerationOpts {
   engineId?: string | null;
   model?: string | null;
+  sheetLayout?: CastSheetLayout;
+  posePreset?: CastSheetPosePreset;
+  usePoseControlnet?: boolean | null;
+  artStyle?: string | null;
+  sheetNotes?: string | null;
+  customPrompt?: string | null;
+  customNegative?: string | null;
+  seed?: number | null;
+  referenceImagePath?: string | null;
+}
+
+export interface CastTurnaroundOpts {
+  heroImagePath?: string | null;
+  engineId?: string | null;
+  model?: string | null;
+  posePreset?: CastSheetPosePreset;
+  seed?: number | null;
+  allowInsufficientOverride?: boolean;
+}
+
+const ART_STYLE_PRESETS: Array<{ label: string; value: string }> = [
+  { label: "Auto", value: "" },
+  { label: "1980s Cel Noir", value: "1980s hand-drawn cel animation, film noir lighting" },
+  { label: "Modern Anime Cel", value: "crisp modern anime cel shading, clean linework" },
+  { label: "Manga Ink", value: "monochrome manga ink screentone illustration" },
+  { label: "Western Comic", value: "bold western comic book ink and vibrant color" },
+  { label: "Painterly", value: "rich painterly digital concept art" },
+];
+
+const SHEET_LAYOUT_OPTIONS: Array<{ value: CastSheetLayout; label: string }> = [
+  { value: "auto", label: "Auto (1024×1024 turnaround or 832×1216 portrait)" },
+  { value: "portrait", label: "Hero Portrait (832×1216)" },
+  { value: "square", label: "Square Portrait (1024×1024)" },
+  { value: "turnaround", label: "3-View Turnaround (1344×768)" },
+];
+
+const POSE_PRESET_OPTIONS: Array<{ value: CastSheetPosePreset; label: string }> = [
+  { value: "a_pose", label: "Neutral A-Pose (Recommended)" },
+  { value: "relaxed_standing", label: "Relaxed Standing" },
+  { value: "dynamic", label: "Dynamic Pose" },
+];
+
+function sufficiencyBadgeStyle(sufficiency?: string): string {
+  switch (sufficiency) {
+    case "recommended":
+      return "bg-emerald-500/15 border-emerald-500/40 text-emerald-200";
+    case "usable":
+      return "bg-sky-500/15 border-sky-500/40 text-sky-200";
+    case "limited":
+      return "bg-amber-500/15 border-amber-400/40 text-amber-200";
+    default:
+      return "bg-[#E5484D]/15 border-[#E5484D]/50 text-[#E6E8EC]";
+  }
+}
+
+function isImageModelId(modelName: string | null | undefined): boolean {
+  if (!modelName) return false;
+  return /z[-_]?image|qwen[-_]?image|characterdesignsheet|flux|sdxl|nova|wai|chroma|blueprint/i.test(
+    modelName
+  );
 }
 
 interface CastBibleModalProps {
@@ -26,6 +93,10 @@ interface CastBibleModalProps {
     profileId: string,
     opts?: CastSheetGenerationOpts
   ) => Promise<void>;
+  onBuildTurnaroundSheet?: (
+    profileId: string,
+    opts?: CastTurnaroundOpts
+  ) => Promise<void>;
   onGenerateMissingSheets?: (opts?: CastSheetGenerationOpts) => Promise<void>;
   onRemoveCastSheet: (profileId: string, imagePath: string) => Promise<void>;
 }
@@ -37,6 +108,9 @@ function emptyCastDraft(): {
   default_wardrobe: string;
   accessories: string;
   negative_hair_bans: string;
+  art_style: string;
+  sheet_layout: CastSheetLayout;
+  sheet_notes: string;
 } {
   return {
     id: "",
@@ -45,6 +119,9 @@ function emptyCastDraft(): {
     default_wardrobe: "",
     accessories: "",
     negative_hair_bans: "",
+    art_style: "",
+    sheet_layout: "auto",
+    sheet_notes: "",
   };
 }
 
@@ -57,6 +134,7 @@ export function CastBibleModal({
   cacheBust,
   onSaveCast,
   onGenerateCastSheet,
+  onBuildTurnaroundSheet,
   onGenerateMissingSheets,
   onRemoveCastSheet,
 }: CastBibleModalProps) {
@@ -72,12 +150,24 @@ export function CastBibleModal({
   const [error, setError] = useState<string | null>(null);
   const [selectedEngineId, setSelectedEngineId] = useState<string>("");
   const [selectedModel, setSelectedModel] = useState<string>("");
+  const [usePoseControlnet, setUsePoseControlnet] = useState<boolean>(true);
+  const [allowInsufficientOverride, setAllowInsufficientOverride] = useState<boolean>(false);
+  const [turnaroundBusyProfileId, setTurnaroundBusyProfileId] = useState<string | null>(null);
   const [engineModels, setEngineModels] = useState<EngineModelEntry[]>([]);
   const [lightboxSheet, setLightboxSheet] = useState<{
     url: string;
     name: string;
     path: string;
   } | null>(null);
+  const [refSheetByProfile, setRefSheetByProfile] = useState<Record<string, string>>({});
+  const [seedByProfile, setSeedByProfile] = useState<Record<string, string>>({});
+  const [inspectOpenByProfile, setInspectOpenByProfile] = useState<Record<string, boolean>>({});
+  const [previewByProfile, setPreviewByProfile] = useState<Record<string, CastSheetPreviewResponse>>({});
+  const [previewBusyProfileId, setPreviewBusyProfileId] = useState<string | null>(null);
+  const [previewErrorByProfile, setPreviewErrorByProfile] = useState<Record<string, string>>({});
+  const [overrideEnabledByProfile, setOverrideEnabledByProfile] = useState<Record<string, boolean>>({});
+  const [customPromptByProfile, setCustomPromptByProfile] = useState<Record<string, string>>({});
+  const [customNegByProfile, setCustomNegByProfile] = useState<Record<string, string>>({});
 
   useEffect(() => {
     if (!open || !selectedEngineId) {
@@ -135,6 +225,85 @@ export function CastBibleModal({
   const sheetOpts: CastSheetGenerationOpts = {
     engineId: selectedEngineId || null,
     model: selectedModel || null,
+  };
+
+  const buildSheetOptsForProfile = (profileId: string): CastSheetGenerationOpts => {
+    const opts: CastSheetGenerationOpts = {
+      engineId: selectedEngineId || null,
+      model: selectedModel || null,
+    };
+    if (!usePoseControlnet) {
+      opts.usePoseControlnet = false;
+    }
+    const refPath = (refSheetByProfile[profileId] ?? "").trim();
+    if (refPath) {
+      opts.referenceImagePath = refPath;
+    }
+    const rawSeed = (seedByProfile[profileId] ?? "").trim();
+    if (rawSeed) {
+      const parsedSeed = Number(rawSeed);
+      if (Number.isFinite(parsedSeed)) {
+        opts.seed = Math.trunc(parsedSeed);
+      }
+    }
+    if (overrideEnabledByProfile[profileId]) {
+      const cp = (customPromptByProfile[profileId] ?? "").trim();
+      const cn = (customNegByProfile[profileId] ?? "").trim();
+      if (cp) opts.customPrompt = cp;
+      if (cn) opts.customNegative = cn;
+    }
+    return opts;
+  };
+
+  const loadPromptPreview = async (member: CastMember) => {
+    setPreviewBusyProfileId(member.id);
+    setPreviewErrorByProfile((prev) => ({ ...prev, [member.id]: "" }));
+    const rawSeed = (seedByProfile[member.id] ?? "").trim();
+    const parsedSeed = rawSeed && Number.isFinite(Number(rawSeed)) ? Math.trunc(Number(rawSeed)) : null;
+    try {
+      const res = await previewCastSheet(project.slug, member.id, {
+        engine_id: selectedEngineId || null,
+        model: selectedModel || null,
+        seed: parsedSeed,
+        use_pose_controlnet: usePoseControlnet,
+        reference_image_path: (refSheetByProfile[member.id] ?? "").trim() || null,
+        custom_prompt: overrideEnabledByProfile[member.id]
+          ? (customPromptByProfile[member.id] ?? "").trim() || null
+          : null,
+        custom_negative: overrideEnabledByProfile[member.id]
+          ? (customNegByProfile[member.id] ?? "").trim() || null
+          : null,
+        member_override: {
+          name: member.name,
+          canonical_hair_lock: member.canonical_hair_lock,
+          default_wardrobe: member.default_wardrobe,
+          accessories: member.accessories,
+          negative_hair_bans: member.negative_hair_bans,
+          art_style: member.art_style ?? "",
+          sheet_layout: member.sheet_layout ?? "auto",
+          sheet_pose: member.sheet_pose ?? "a_pose",
+          sheet_notes: member.sheet_notes ?? "",
+          lora_name: member.lora_name,
+          lora_strength: member.lora_strength,
+        },
+      });
+      setPreviewByProfile((prev) => ({ ...prev, [member.id]: res }));
+      setCustomPromptByProfile((prev) => ({
+        ...prev,
+        [member.id]: prev[member.id] || res.positive_prompt,
+      }));
+      setCustomNegByProfile((prev) => ({
+        ...prev,
+        [member.id]: prev[member.id] || res.negative_prompt,
+      }));
+    } catch (err) {
+      setPreviewErrorByProfile((prev) => ({
+        ...prev,
+        [member.id]: err instanceof Error ? err.message : "Failed to preview prompt",
+      }));
+    } finally {
+      setPreviewBusyProfileId(null);
+    }
   };
 
   const updateMemberField = (
@@ -197,6 +366,9 @@ export function CastBibleModal({
         .filter(Boolean),
       lora_name: null,
       lora_strength: 0.75,
+      art_style: newForm.art_style.trim(),
+      sheet_layout: newForm.sheet_layout,
+      sheet_notes: newForm.sheet_notes.trim(),
       sheet_paths: [],
       variant_sheets: {},
     };
@@ -270,7 +442,12 @@ export function CastBibleModal({
                 disabled={batchBusy || Boolean(busyProfileId)}
                 onClick={async () => {
                   setBatchBusy(true);
+                  setError(null);
                   try {
+                    if (dirty) {
+                      await onSaveCast(draftCast);
+                      setDirty(false);
+                    }
                     await onGenerateMissingSheets(sheetOpts);
                   } finally {
                     setBatchBusy(false);
@@ -335,34 +512,68 @@ export function CastBibleModal({
                   setSelectedEngineId(e.target.value);
                   setSelectedModel("");
                 }}
-                className="min-h-[34px] flex-1 min-w-[190px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                className="h-9 py-1.5 leading-normal flex-1 min-w-[190px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
               >
                 <option value="">
                   Auto (Dedicated Character Sheet model if available)
                 </option>
-                {imageEngines.map((eng) => (
-                  <option key={eng.id} value={eng.id}>
-                    {eng.name}
-                    {eng.default_model ? ` · ${eng.default_model}` : ""}
-                  </option>
-                ))}
+                {imageEngines.map((eng) => {
+                  const showDefault =
+                    eng.default_model &&
+                    (eng.role === "image" || isImageModelId(eng.default_model));
+                  return (
+                    <option key={eng.id} value={eng.id}>
+                      {eng.name}
+                      {showDefault ? ` · ${eng.default_model}` : ""}
+                    </option>
+                  );
+                })}
               </select>
               {selectedEngineId && (
-                <select
-                  aria-label="Sheet Model"
-                  data-testid="cast-sheet-model-select"
-                  value={selectedModel}
-                  onChange={(e) => setSelectedModel(e.target.value)}
-                  className="min-h-[34px] flex-1 min-w-[180px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
-                >
-                  <option value="">Auto / Engine Default</option>
-                  {filteredModels.map((m) => (
-                    <option key={m.file} value={m.file}>
-                      {m.name || m.file}
-                    </option>
-                  ))}
-                </select>
+                <div className="flex items-center gap-2 flex-1 min-w-[220px]">
+                  <label
+                    htmlFor="cast-sheet-model-select"
+                    className="text-[11px] font-medium text-[#8C93A3] shrink-0"
+                  >
+                    Sheet Model
+                  </label>
+                  <select
+                    id="cast-sheet-model-select"
+                    aria-label="Sheet Model"
+                    data-testid="cast-sheet-model-select"
+                    value={selectedModel}
+                    onChange={(e) => setSelectedModel(e.target.value)}
+                    className="h-9 py-1.5 leading-normal flex-1 min-w-[160px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                  >
+                    <option value="">Auto / Engine Default</option>
+                    {filteredModels.map((m) => (
+                      <option key={m.file} value={m.file}>
+                        {m.name || m.file}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               )}
+              <div className="w-full flex items-center justify-between gap-3 pt-1 border-t border-white/[0.06] flex-wrap text-[11px] text-[#8C93A3]">
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    data-testid="cast-pose-controlnet-toggle"
+                    checked={usePoseControlnet}
+                    onChange={(e) => setUsePoseControlnet(e.target.checked)}
+                  />
+                  <span>OpenPose ControlNet (auto when engine supports Pose)</span>
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    data-testid="cast-insufficient-override-toggle"
+                    checked={allowInsufficientOverride}
+                    onChange={(e) => setAllowInsufficientOverride(e.target.checked)}
+                  />
+                  <span>Allow turnaround override on weak/unknown models</span>
+                </label>
+              </div>
             </div>
           )}
 
@@ -471,7 +682,10 @@ export function CastBibleModal({
             members.map((member) => {
               const liveMember = project.cast[member.id] ?? member;
               const sheets = liveMember.sheet_paths ?? [];
-              const isBusy = busyProfileId === member.id || batchBusy;
+              const isBusy =
+                busyProfileId === member.id ||
+                turnaroundBusyProfileId === member.id ||
+                batchBusy;
               return (
                 <div
                   key={member.id}
@@ -487,15 +701,41 @@ export function CastBibleModal({
                         {member.name}
                       </span>
                     </div>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <button
+                        type="button"
+                        data-testid={`cast-inspect-prompt-${member.id}`}
+                        onClick={() => {
+                          const nextOpen = !inspectOpenByProfile[member.id];
+                          setInspectOpenByProfile((prev) => ({
+                            ...prev,
+                            [member.id]: nextOpen,
+                          }));
+                          if (nextOpen) {
+                            void loadPromptPreview(member);
+                          }
+                        }}
+                        className="min-h-[34px] px-2.5 rounded-lg bg-[#12141A] hover:bg-[#1F232C] border border-white/[0.10] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1 cursor-pointer"
+                      >
+                        <Eye className="w-3 h-3 text-[#8C93A3]" />
+                        <span>{inspectOpenByProfile[member.id] ? "Hide Prompt" : "Inspect Prompt"}</span>
+                      </button>
                       <button
                         type="button"
                         data-testid={`cast-modal-gen-${member.id}`}
                         disabled={isBusy}
                         onClick={async () => {
                           setBusyProfileId(member.id);
+                          setError(null);
                           try {
-                            await onGenerateCastSheet(member.id, sheetOpts);
+                            if (dirty) {
+                              await onSaveCast(draftCast);
+                              setDirty(false);
+                            }
+                            await onGenerateCastSheet(
+                              member.id,
+                              buildSheetOptsForProfile(member.id)
+                            );
                           } finally {
                             setBusyProfileId(null);
                           }
@@ -505,6 +745,47 @@ export function CastBibleModal({
                         <Sparkles className="w-3 h-3 text-[#E5484D]" />
                         <span>{busyProfileId === member.id ? "Generating..." : "Gen Sheet"}</span>
                       </button>
+                      {onBuildTurnaroundSheet && sheets.length > 0 && (
+                        <button
+                          type="button"
+                          data-testid={`cast-modal-turnaround-${member.id}`}
+                          disabled={isBusy}
+                          title="Generate Side & Back views from Hero sheet and stitch a 1920×1024 3-view turnaround"
+                          onClick={async () => {
+                            setTurnaroundBusyProfileId(member.id);
+                            setError(null);
+                            try {
+                              if (dirty) {
+                                await onSaveCast(draftCast);
+                                setDirty(false);
+                              }
+                              const rawSeed = (seedByProfile[member.id] ?? "").trim();
+                              const parsedSeed =
+                                rawSeed && Number.isFinite(Number(rawSeed))
+                                  ? Math.trunc(Number(rawSeed))
+                                  : null;
+                              await onBuildTurnaroundSheet(member.id, {
+                                heroImagePath: (refSheetByProfile[member.id] ?? "").trim() || sheets[0],
+                                engineId: selectedEngineId || null,
+                                model: selectedModel || null,
+                                posePreset: member.sheet_pose ?? "a_pose",
+                                seed: parsedSeed,
+                                allowInsufficientOverride,
+                              });
+                            } finally {
+                              setTurnaroundBusyProfileId(null);
+                            }
+                          }}
+                          className="min-h-[34px] px-2.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/40 text-[11px] font-semibold text-emerald-200 flex items-center gap-1 cursor-pointer disabled:opacity-45"
+                        >
+                          <Sparkles className="w-3 h-3 text-emerald-300" />
+                          <span>
+                            {turnaroundBusyProfileId === member.id
+                              ? "Building 3-View..."
+                              : "Build 3-View Sheet"}
+                          </span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         aria-label={`Delete ${member.name}`}
@@ -574,10 +855,98 @@ export function CastBibleModal({
                     </div>
                     <div>
                       <label className="block text-[10px] text-[#8C93A3] mb-0.5">
+                        Sheet Layout
+                      </label>
+                      <select
+                        data-testid={`cast-layout-select-${member.id}`}
+                        aria-label={`Sheet Layout for ${member.name}`}
+                        value={member.sheet_layout ?? "auto"}
+                        onChange={(e) =>
+                          updateMemberField(member.id, {
+                            sheet_layout: e.target.value as CastSheetLayout,
+                          })
+                        }
+                        className="w-full h-9 py-1.5 leading-normal px-2 rounded bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                      >
+                        {SHEET_LAYOUT_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-[#8C93A3] mb-0.5">
+                        Pose Lock
+                      </label>
+                      <select
+                        data-testid={`cast-pose-select-${member.id}`}
+                        aria-label={`Pose Lock for ${member.name}`}
+                        value={member.sheet_pose ?? "a_pose"}
+                        onChange={(e) =>
+                          updateMemberField(member.id, {
+                            sheet_pose: e.target.value as CastSheetPosePreset,
+                          })
+                        }
+                        className="w-full h-9 py-1.5 leading-normal px-2 rounded bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                      >
+                        {POSE_PRESET_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-[#8C93A3] mb-0.5">
+                        Identity / Hair Lock
+                      </label>
+                      <textarea
+                        rows={2}
+                        data-testid={`cast-identity-${member.id}`}
+                        value={member.canonical_hair_lock}
+                        onChange={(e) =>
+                          updateMemberField(member.id, { canonical_hair_lock: e.target.value })
+                        }
+                        className="w-full px-2 py-1.5 rounded bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC] resize-y"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-[#8C93A3] mb-0.5">
+                        Default Wardrobe
+                      </label>
+                      <textarea
+                        rows={2}
+                        data-testid={`cast-wardrobe-${member.id}`}
+                        value={member.default_wardrobe}
+                        onChange={(e) =>
+                          updateMemberField(member.id, { default_wardrobe: e.target.value })
+                        }
+                        className="w-full px-2 py-1.5 rounded bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC] resize-y"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-[#8C93A3] mb-0.5">
+                        Accessories (Included in Sheets)
+                      </label>
+                      <textarea
+                        rows={2}
+                        data-testid={`cast-accessories-${member.id}`}
+                        placeholder="Props, jewelry, signature items (or leave empty)"
+                        value={member.accessories}
+                        onChange={(e) =>
+                          updateMemberField(member.id, { accessories: e.target.value })
+                        }
+                        className="w-full px-2 py-1.5 rounded bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC] resize-y"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-[#8C93A3] mb-0.5">
                         Negative Bans
                       </label>
-                      <input
-                        type="text"
+                      <textarea
+                        rows={2}
+                        data-testid={`cast-negative-bans-${member.id}`}
                         value={(member.negative_hair_bans ?? []).join(", ")}
                         onChange={(e) =>
                           updateMemberField(member.id, {
@@ -587,33 +956,60 @@ export function CastBibleModal({
                               .filter(Boolean),
                           })
                         }
-                        className="w-full min-h-[36px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                        className="w-full px-2 py-1.5 rounded bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC] resize-y"
                       />
                     </div>
-                    <div>
-                      <label className="block text-[10px] text-[#8C93A3] mb-0.5">
-                        Identity / Hair Lock
-                      </label>
+                    <div className="sm:col-span-2">
+                      <div className="flex items-center justify-between gap-2 mb-1 flex-wrap">
+                        <label className="block text-[10px] text-[#8C93A3]">
+                          Art Style Lock
+                        </label>
+                        <div className="flex items-center gap-1 flex-wrap">
+                          {ART_STYLE_PRESETS.map((preset) => {
+                            const active = (member.art_style ?? "") === preset.value;
+                            return (
+                              <button
+                                key={preset.label}
+                                type="button"
+                                onClick={() =>
+                                  updateMemberField(member.id, { art_style: preset.value })
+                                }
+                                className={`px-1.5 py-0.5 rounded text-[10px] border cursor-pointer ${
+                                  active
+                                    ? "bg-[#E5484D]/20 border-[#E5484D]/60 text-[#E6E8EC]"
+                                    : "bg-[#12141A] border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC]"
+                                }`}
+                              >
+                                {preset.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
                       <input
                         type="text"
-                        value={member.canonical_hair_lock}
+                        data-testid={`cast-art-style-${member.id}`}
+                        placeholder="Leave blank for engine default, or e.g. 1980s hand-drawn cel animation"
+                        value={member.art_style ?? ""}
                         onChange={(e) =>
-                          updateMemberField(member.id, { canonical_hair_lock: e.target.value })
+                          updateMemberField(member.id, { art_style: e.target.value })
                         }
-                        className="w-full min-h-[36px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                        className="w-full min-h-[34px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
                       />
                     </div>
-                    <div>
+                    <div className="sm:col-span-2">
                       <label className="block text-[10px] text-[#8C93A3] mb-0.5">
-                        Default Wardrobe
+                        Sheet Steering Notes (Pose / Framing / Lighting — Sheet Only)
                       </label>
-                      <input
-                        type="text"
-                        value={member.default_wardrobe}
+                      <textarea
+                        rows={2}
+                        data-testid={`cast-sheet-notes-${member.id}`}
+                        placeholder="Optional pose, expression, or framing direction used only for sheet generation"
+                        value={member.sheet_notes ?? ""}
                         onChange={(e) =>
-                          updateMemberField(member.id, { default_wardrobe: e.target.value })
+                          updateMemberField(member.id, { sheet_notes: e.target.value })
                         }
-                        className="w-full min-h-[36px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                        className="w-full px-2 py-1.5 rounded bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC] resize-y"
                       />
                     </div>
                     <div>
@@ -627,7 +1023,7 @@ export function CastBibleModal({
                         onChange={(e) =>
                           updateMemberField(member.id, { lora_name: e.target.value || null })
                         }
-                        className="w-full min-h-[36px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                        className="w-full h-9 py-1.5 leading-normal px-2 rounded bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
                       >
                         <option value="">None</option>
                         {member.lora_name &&
@@ -663,7 +1059,214 @@ export function CastBibleModal({
                         className="w-full min-h-[36px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-xs font-mono text-[#E6E8EC] disabled:opacity-45"
                       />
                     </div>
+                    {sheets.length > 0 && (
+                      <div>
+                        <label className="block text-[10px] text-[#8C93A3] mb-0.5">
+                          Refine / Turnaround From Sheet
+                        </label>
+                        <select
+                          data-testid={`cast-ref-sheet-${member.id}`}
+                          value={refSheetByProfile[member.id] ?? ""}
+                          onChange={(e) =>
+                            setRefSheetByProfile((prev) => ({
+                              ...prev,
+                              [member.id]: e.target.value,
+                            }))
+                          }
+                          className="w-full h-9 py-1.5 leading-normal px-2 rounded bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                        >
+                          <option value="">None (Fresh text-to-sheet)</option>
+                          {sheets.map((sp, idx) => (
+                            <option key={sp} value={sp}>
+                              Sheet #{idx + 1}: {sp.split("/").pop()}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                    <div>
+                      <label className="block text-[10px] text-[#8C93A3] mb-0.5">
+                        Seed Override (blank = auto-bump)
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="number"
+                          data-testid={`cast-seed-input-${member.id}`}
+                          placeholder="Auto"
+                          value={seedByProfile[member.id] ?? ""}
+                          onChange={(e) =>
+                            setSeedByProfile((prev) => ({
+                              ...prev,
+                              [member.id]: e.target.value,
+                            }))
+                          }
+                          className="w-full min-h-[36px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-xs font-mono text-[#E6E8EC]"
+                        />
+                        <button
+                          type="button"
+                          title="Pick random seed"
+                          onClick={() =>
+                            setSeedByProfile((prev) => ({
+                              ...prev,
+                              [member.id]: String(Math.floor(100000 + Math.random() * 899999)),
+                            }))
+                          }
+                          className="min-h-[36px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-[10px] text-[#8C93A3] hover:text-[#E6E8EC] cursor-pointer shrink-0"
+                        >
+                          Rand
+                        </button>
+                      </div>
+                    </div>
                   </div>
+
+                  {inspectOpenByProfile[member.id] && (
+                    <div
+                      data-testid={`cast-prompt-preview-${member.id}`}
+                      className="p-2.5 rounded-lg bg-[#12141A] border border-white/[0.10] space-y-2 text-[11px]"
+                    >
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="font-semibold text-[#E6E8EC]">
+                          Compiled Sheet Prompt Preview
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <label className="flex items-center gap-1 text-[10px] text-[#8C93A3] cursor-pointer">
+                            <input
+                              type="checkbox"
+                              data-testid={`cast-override-toggle-${member.id}`}
+                              checked={Boolean(overrideEnabledByProfile[member.id])}
+                              onChange={(e) =>
+                                setOverrideEnabledByProfile((prev) => ({
+                                  ...prev,
+                                  [member.id]: e.target.checked,
+                                }))
+                              }
+                            />
+                            <span>Override Prompt</span>
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => void loadPromptPreview(member)}
+                            disabled={previewBusyProfileId === member.id}
+                            className="px-2 py-0.5 rounded bg-[#181B22] border border-white/[0.08] text-[10px] text-[#8C93A3] hover:text-[#E6E8EC] flex items-center gap-1 cursor-pointer"
+                          >
+                            <RefreshCw className="w-2.5 h-2.5" />
+                            <span>{previewBusyProfileId === member.id ? "Refreshing..." : "Refresh"}</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {previewErrorByProfile[member.id] && (
+                        <div className="text-[11px] text-[#E5484D]">
+                          {previewErrorByProfile[member.id]}
+                        </div>
+                      )}
+
+                      {previewByProfile[member.id] && (
+                        <>
+                          <div className="flex flex-wrap gap-1.5 text-[10px] font-mono text-[#8C93A3]">
+                            <span className="px-1.5 py-0.5 rounded bg-[#181B22] border border-white/[0.06]">
+                              {previewByProfile[member.id].engine_name} ·{" "}
+                              {previewByProfile[member.id].model || "default"}
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded bg-[#181B22] border border-white/[0.06]">
+                              {previewByProfile[member.id].width}×{previewByProfile[member.id].height}
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded bg-[#181B22] border border-white/[0.06]">
+                              Seed {previewByProfile[member.id].seed}
+                            </span>
+                            {previewByProfile[member.id].sufficiency && (
+                              <span
+                                data-testid={`cast-sufficiency-badge-${member.id}`}
+                                className={`px-1.5 py-0.5 rounded border ${sufficiencyBadgeStyle(
+                                  previewByProfile[member.id].sufficiency
+                                )}`}
+                              >
+                                {previewByProfile[member.id].model_family} ·{" "}
+                                {previewByProfile[member.id].sufficiency}
+                              </span>
+                            )}
+                            {previewByProfile[member.id].pose_controlnet_file && (
+                              <span
+                                data-testid={`cast-pose-cn-badge-${member.id}`}
+                                className="px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/35 text-emerald-200"
+                              >
+                                Pose ControlNet: {previewByProfile[member.id].pose_controlnet_file}
+                              </span>
+                            )}
+                          </div>
+
+                          {previewByProfile[member.id].warnings.map((w) => (
+                            <div
+                              key={w}
+                              className="px-2 py-1 rounded bg-amber-500/10 border border-amber-400/40 text-[10px] text-amber-200"
+                            >
+                              {w}
+                            </div>
+                          ))}
+
+                          {overrideEnabledByProfile[member.id] ? (
+                            <div className="space-y-1.5">
+                              <div>
+                                <label className="block text-[10px] text-[#8C93A3] mb-0.5">
+                                  Custom Positive Prompt (sent verbatim)
+                                </label>
+                                <textarea
+                                  rows={3}
+                                  data-testid={`cast-custom-prompt-${member.id}`}
+                                  value={
+                                    customPromptByProfile[member.id] ??
+                                    previewByProfile[member.id].positive_prompt
+                                  }
+                                  onChange={(e) =>
+                                    setCustomPromptByProfile((prev) => ({
+                                      ...prev,
+                                      [member.id]: e.target.value,
+                                    }))
+                                  }
+                                  className="w-full px-2 py-1 rounded bg-[#0B0C0F] border border-[#E5484D]/40 text-[11px] font-mono text-[#E6E8EC] resize-y"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] text-[#8C93A3] mb-0.5">
+                                  Custom Negative Prompt
+                                </label>
+                                <textarea
+                                  rows={2}
+                                  data-testid={`cast-custom-negative-${member.id}`}
+                                  value={
+                                    customNegByProfile[member.id] ??
+                                    previewByProfile[member.id].negative_prompt
+                                  }
+                                  onChange={(e) =>
+                                    setCustomNegByProfile((prev) => ({
+                                      ...prev,
+                                      [member.id]: e.target.value,
+                                    }))
+                                  }
+                                  className="w-full px-2 py-1 rounded bg-[#0B0C0F] border border-white/[0.10] text-[11px] font-mono text-[#E6E8EC] resize-y"
+                                />
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="space-y-1">
+                              <div>
+                                <span className="text-[10px] text-[#8C93A3]">Positive:</span>
+                                <pre className="mt-0.5 p-1.5 rounded bg-[#0B0C0F] border border-white/[0.06] text-[10px] font-mono text-[#E6E8EC] whitespace-pre-wrap break-words">
+                                  {previewByProfile[member.id].positive_prompt}
+                                </pre>
+                              </div>
+                              <div>
+                                <span className="text-[10px] text-[#8C93A3]">Negative:</span>
+                                <pre className="mt-0.5 p-1.5 rounded bg-[#0B0C0F] border border-white/[0.06] text-[10px] font-mono text-[#8C93A3] whitespace-pre-wrap break-words">
+                                  {previewByProfile[member.id].negative_prompt}
+                                </pre>
+                              </div>
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })
