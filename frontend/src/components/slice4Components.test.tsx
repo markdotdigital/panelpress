@@ -825,5 +825,31 @@ describe("Slice 4 UI & SSE components", () => {
     expect(html).toContain("cloud-image · openai_image (image)");
     expect(html).toContain("https://api.example.com/v1");
     expect(html).toContain("Cloud Image Worker");
+
+    const wedgedEngine: EngineEntry = {
+      ...base,
+      last_probe: {
+        ...base.last_probe,
+        status: "wedged",
+        wedged: true,
+        error: "Engine stalled",
+      },
+    };
+    const wedgedHtml = renderToStaticMarkup(
+      <EnginesDrawer
+        open={true}
+        onClose={() => {}}
+        engines={[wedgedEngine]}
+        onProbeEngine={async () => {}}
+        onResetWedged={async () => {}}
+        onToggleEnabled={async () => {}}
+        onDeleteEngine={async () => {}}
+        onCreateEngine={async () => {}}
+        onApproveEngine={async () => {}}
+        onRevokeApproval={async () => {}}
+      />
+    );
+    expect(wedgedHtml).toContain('data-testid="reset-wedged-dt-workstation"');
+    expect(wedgedHtml).toContain("Clear Wedged &amp; Probe");
   });
 });

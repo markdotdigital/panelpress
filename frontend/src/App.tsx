@@ -1889,7 +1889,11 @@ export function App() {
       {approvalAlert && (
         <div
           data-testid="approval-alert-banner"
-          className="px-3 py-2 bg-[#E5484D]/15 border-b border-[#E5484D]/50 flex items-center justify-between gap-2 text-xs shrink-0 z-30 flex-wrap"
+          className={
+            castModalOpen || projectsModalOpen || enginesDrawerOpen
+              ? "fixed top-3 left-1/2 -translate-x-1/2 w-[min(96vw,780px)] z-[60] rounded-xl px-3 py-2 bg-[#181B22] border border-[#E5484D]/60 shadow-2xl flex items-center justify-between gap-2 text-xs flex-wrap"
+              : "px-3 py-2 bg-[#E5484D]/15 border-b border-[#E5484D]/50 flex items-center justify-between gap-2 text-xs shrink-0 z-30 flex-wrap"
+          }
         >
           <div className="flex items-center gap-2 min-w-0">
             <ShieldAlert className="w-4 h-4 text-[#E5484D] shrink-0" />
@@ -2268,6 +2272,14 @@ export function App() {
         onProbeEngine={async (id) => {
           await api.probeEngine(id);
           await refreshEnginesAndHealth();
+        }}
+        onResetWedged={async (id) => {
+          const probe = await api.resetEngineWedged(id);
+          await refreshEnginesAndHealth();
+          pushToast(
+            probe.status === "online" ? "success" : "info",
+            `${id} wedged state cleared (${probe.status})`
+          );
         }}
         onToggleEnabled={async (id, enabled) => {
           await api.patchEngine(id, { enabled });

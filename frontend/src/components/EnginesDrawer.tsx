@@ -32,6 +32,7 @@ interface EnginesDrawerProps {
   engines: EngineEntry[];
   modelDownloads?: Record<string, EngineModelDownloadEvent>;
   onProbeEngine: (engineId: string) => Promise<void>;
+  onResetWedged?: (engineId: string) => Promise<void>;
   onToggleEnabled: (engineId: string, enabled: boolean) => Promise<void>;
   onDeleteEngine: (engineId: string) => Promise<void>;
   onCreateEngine: (input: CreateEngineInput) => Promise<void>;
@@ -144,6 +145,7 @@ export function EnginesDrawer({
   engines,
   modelDownloads = {},
   onProbeEngine,
+  onResetWedged,
   onToggleEnabled,
   onDeleteEngine,
   onCreateEngine,
@@ -1251,9 +1253,42 @@ export function EnginesDrawer({
                       })()}
                     </div>
 
-                    {probe.error && (
-                      <div className="text-[11px] text-[#E5484D] bg-[#E5484D]/10 border border-[#E5484D]/30 rounded-lg px-2.5 py-1.5">
-                        {probe.error}
+                    {(probe.error || probe.wedged || probe.status === "wedged") && (
+                      <div className="text-[11px] text-[#E5484D] bg-[#E5484D]/10 border border-[#E5484D]/30 rounded-lg px-2.5 py-1.5 space-y-2">
+                        <div>
+                          {probe.error || "Engine marked stalled / wedged after an incomplete render."}
+                        </div>
+                        {(probe.wedged || probe.status === "wedged") && (
+                          <button
+                            type="button"
+                            disabled={probingId === eng.id}
+                            data-testid={`reset-wedged-${eng.id}`}
+                            onClick={async () => {
+                              setProbingId(eng.id);
+                              setError(null);
+                              try {
+                                if (onResetWedged) {
+                                  await onResetWedged(eng.id);
+                                } else {
+                                  await api.resetEngineWedged(eng.id);
+                                  await onProbeEngine(eng.id);
+                                }
+                              } catch (err) {
+                                setError(
+                                  err instanceof Error ? err.message : "Failed to clear wedged state"
+                                );
+                              } finally {
+                                setProbingId(null);
+                              }
+                            }}
+                            className="min-h-[32px] px-2.5 rounded-lg bg-[#12141A] hover:bg-[#1F232C] border border-[#E5484D]/45 text-[11px] font-semibold text-[#E6E8EC] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                          >
+                            <RefreshCw
+                              className={`w-3 h-3 ${probingId === eng.id ? "animate-spin" : ""}`}
+                            />
+                            <span>Clear Wedged &amp; Probe</span>
+                          </button>
+                        )}
                       </div>
                     )}
 

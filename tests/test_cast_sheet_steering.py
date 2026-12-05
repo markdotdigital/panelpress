@@ -435,6 +435,8 @@ def test_charsheet_kit_classifier_warnings_prompts_and_openpose(tmp_path: Path) 
     assert "1girl, solo" in noob_pos
     assert "a-pose" in noob_pos
     assert "blonde hair" in noob_neg
+    assert "simple background" not in noob_neg.lower()
+    assert "transparent background" not in noob_neg.lower()
 
     qwen_pos, _ = charsheet_kit.craft_charsheet_prompts(
         name="Jessica Rabbit",

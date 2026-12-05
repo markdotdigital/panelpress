@@ -327,6 +327,13 @@ def _join_nonempty(*parts: str, sep: str = ", ") -> str:
     return sep.join(p.strip() for p in parts if p and p.strip())
 
 
+def _sheet_negative_base() -> str:
+    """Strip background-banning tags so studio white/simple background requests never contradict negative tags."""
+    drop = {"simple background", "transparent background"}
+    tokens = [t.strip() for t in UNIVERSAL_NEGATIVE.split(",") if t.strip()]
+    return ", ".join(t for t in tokens if t.lower() not in drop)
+
+
 def craft_charsheet_prompts(
     *,
     name: str,
@@ -408,7 +415,7 @@ def craft_charsheet_prompts(
         )
 
         neg_extras = [
-            UNIVERSAL_NEGATIVE,
+            _sheet_negative_base(),
             bans,
             "cowboy shot, upper body, bust, close-up, cropped legs, cut off feet, kneeling, sitting, lying",
             "dramatic shadows, dark background, text, watermark, signature",
@@ -446,7 +453,7 @@ def craft_charsheet_prompts(
                 f"no floating heads, no color swatches, no text, no watermarks."
             )
             neg = _join_nonempty(
-                UNIVERSAL_NEGATIVE,
+                _sheet_negative_base(),
                 bans,
                 "cropped legs, cowboy shot, upper body, split screen, multiple views, turnaround, collage, text, watermark",
             )
@@ -460,7 +467,7 @@ def craft_charsheet_prompts(
                 f"NO floating heads, NO expression inset grid, NO color palette swatches, NO outfit variations, no text, no watermarks."
             )
             neg = _join_nonempty(
-                UNIVERSAL_NEGATIVE,
+                _sheet_negative_base(),
                 bans,
                 "floating heads, expression sheet, headshot grid, color palette, color swatches, "
                 "outfit change, different outfits, cropped legs, text, watermark, blurry",
@@ -521,7 +528,7 @@ def craft_charsheet_prompts(
         ).strip()
 
     neg_parts = [
-        UNIVERSAL_NEGATIVE,
+        _sheet_negative_base(),
         bans,
         "cropped legs, cut off feet, upper body only, close-up, cowboy shot, kneeling, sitting, dark background, heavy shadows, text, watermark, signature",
     ]

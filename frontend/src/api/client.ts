@@ -205,6 +205,14 @@ export async function probeEngine(engineId: string): Promise<EngineProbeResult> 
   return data.probe;
 }
 
+export async function resetEngineWedged(engineId: string): Promise<EngineProbeResult> {
+  const { data } = await requestJson<{ ok: boolean; probe: EngineProbeResult }>(
+    `/api/engines/${encodeURIComponent(engineId)}/reset-wedged`,
+    { method: "POST" }
+  );
+  return data.probe;
+}
+
 export async function grantEngineApproval(
   engineId: string,
   opts: {
