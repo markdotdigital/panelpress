@@ -1,4 +1,4 @@
-"""OpenAI-compatible Image API adapter for RunPod pods, vLLM/Diffusers proxies, and cloud image endpoints."""
+"""OpenAI-compatible Image API adapter for native OpenAI, RunPod pods, vLLM-Omni, and cloud image endpoints."""
 
 from __future__ import annotations
 
@@ -8,7 +8,9 @@ import json
 import os
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -50,7 +52,31 @@ def _auth_headers(engine: EngineConfig, *, json_body: bool = True) -> dict[str, 
     return headers
 
 
-def _encode_image_data_uri(path: Path, max_dim: int = 1280) -> str:
+def _is_native_openai(base_url: str, model: str) -> bool:
+    base_low = str(base_url or "").lower()
+    model_low = str(model or "").strip().lower()
+    return "api.openai.com" in base_low or model_low.startswith(("gpt-image-", "dall-e-"))
+
+
+def _snap_openai_size(width: int, height: int, model: str) -> str:
+    model_low = str(model or "").strip().lower()
+    if model_low.startswith("dall-e-3"):
+        if width > height * 1.15:
+            return "1792x1024"
+        if height > width * 1.15:
+            return "1024x1792"
+        return "1024x1024"
+    if model_low.startswith("dall-e-2"):
+        return "1024x1024"
+    # gpt-image-* (and default native OpenAI)
+    if width > height * 1.15:
+        return "1536x1024"
+    if height > width * 1.15:
+        return "1024x1536"
+    return "1024x1024"
+
+
+def _encode_image_png_bytes(path: Path, max_dim: int = 1280) -> bytes:
     with Image.open(path) as im:
         rgb = im.convert("RGB")
         w, h = rgb.size
@@ -62,7 +88,27 @@ def _encode_image_data_uri(path: Path, max_dim: int = 1280) -> str:
             )
         buf = io.BytesIO()
         rgb.save(buf, format="PNG")
-        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        return buf.getvalue()
+
+
+def _encode_mask_png_bytes(path: Path, max_dim: int = 1280) -> bytes:
+    with Image.open(path) as im:
+        rgba = im.convert("RGBA")
+        w, h = rgba.size
+        if max(w, h) > max_dim:
+            scale = max_dim / float(max(w, h))
+            rgba = rgba.resize(
+                (max(64, int(round(w * scale))), max(64, int(round(h * scale)))),
+                Image.Resampling.LANCZOS,
+            )
+        buf = io.BytesIO()
+        rgba.save(buf, format="PNG")
+        return buf.getvalue()
+
+
+def _encode_image_data_uri(path: Path, max_dim: int = 1280) -> str:
+    png_bytes = _encode_image_png_bytes(path, max_dim=max_dim)
+    b64 = base64.b64encode(png_bytes).decode("ascii")
     return f"data:image/png;base64,{b64}"
 
 
@@ -84,6 +130,53 @@ def _http_json(
     return parsed
 
 
+def _http_multipart_json(
+    url: str,
+    *,
+    headers: dict[str, str],
+    fields: dict[str, str],
+    files: list[tuple[str, str, bytes, str]],
+    timeout: float = 240.0,
+) -> dict[str, Any]:
+    boundary = uuid.uuid4().hex
+    parts: list[bytes] = []
+
+    for name, val in fields.items():
+        if val is None or val == "":
+            continue
+        parts.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{val}\r\n"
+            ).encode()
+        )
+
+    for field_name, filename, data_bytes, mime_type in files:
+        parts.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'
+                f"Content-Type: {mime_type}\r\n\r\n"
+            ).encode()
+            + data_bytes
+            + b"\r\n"
+        )
+
+    parts.append(f"--{boundary}--\r\n".encode())
+    body = b"".join(parts)
+
+    req_headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
+    req_headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+    req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"Expected JSON object from {url}, got {type(parsed).__name__}")
+    return parsed
+
+
 def _save_decoded_image(
     data: dict[str, Any],
     *,
@@ -92,6 +185,7 @@ def _save_decoded_image(
     height: int,
     headers: dict[str, str],
     timeout: float,
+    base_url: str = "",
 ) -> None:
     items = data.get("data")
     if not isinstance(items, list) or not items or not isinstance(items[0], dict):
@@ -101,10 +195,13 @@ def _save_decoded_image(
     if item0.get("b64_json"):
         raw_bytes = base64.b64decode(str(item0["b64_json"]))
     elif item0.get("url"):
-        img_req = urllib.request.Request(
-            str(item0["url"]),
-            headers={k: v for k, v in headers.items() if k.lower() != "content-type"},
-        )
+        img_url = str(item0["url"])
+        base_host = urllib.parse.urlparse(base_url).netloc.lower() if base_url else ""
+        img_host = urllib.parse.urlparse(img_url).netloc.lower()
+        dl_headers: dict[str, str] = {}
+        if base_host and img_host == base_host:
+            dl_headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
+        img_req = urllib.request.Request(img_url, headers=dl_headers)
         with urllib.request.urlopen(img_req, timeout=timeout) as resp:
             raw_bytes = resp.read()
     if not raw_bytes:
@@ -119,7 +216,7 @@ def _save_decoded_image(
 
 
 class OpenAIImageAdapter:
-    """Open-source cloud / RunPod / vLLM-Omni OpenAI-compatible image endpoint adapter."""
+    """Open-source cloud / native OpenAI / RunPod Pod / vLLM-Omni image endpoint adapter."""
 
     adapter_type: ClassVar[str] = "openai_image"
 
@@ -198,11 +295,13 @@ class OpenAIImageAdapter:
         req: AdapterRenderRequest,
         emit_event: EventEmitter | None = None,
     ) -> AdapterRenderResult:
+        if req.cancel_event is not None and req.cancel_event.is_set():
+            raise RuntimeError("Render cancelled")
+
         t0 = time.time()
         base = _api_base(engine.endpoint)
-        gen_url = _v1_url(base, "images/generations")
-        headers = _auth_headers(engine, json_body=True)
         chosen_model = str(req.model or engine.default_model or "").strip()
+        native_openai = _is_native_openai(base, chosen_model)
 
         if emit_event is not None:
             emit_event(
@@ -219,29 +318,71 @@ class OpenAIImageAdapter:
                 },
             )
 
-        payload: dict[str, Any] = {
-            "prompt": req.prompt or ", ".join(c for c in req.chunks if c and c.strip()),
-            "size": f"{req.width}x{req.height}",
-            "n": 1,
-            "response_format": "b64_json",
-        }
-        if chosen_model:
-            payload["model"] = chosen_model
-        if req.negative_prompt and req.negative_prompt.strip():
-            payload["negative_prompt"] = req.negative_prompt.strip()
-        if req.seed is not None:
-            payload["seed"] = int(req.seed)
-
-        encoded_refs = [
-            _encode_image_data_uri(Path(rp))
+        prompt_text = req.prompt or ", ".join(c for c in req.chunks if c and c.strip())
+        ref_paths = [
+            Path(rp)
             for rp in (req.reference_images or [])[:4]
             if rp and Path(rp).is_file()
         ]
-        if encoded_refs:
-            payload["images"] = encoded_refs
 
+        headers = _auth_headers(engine, json_body=True)
         try:
-            data = _http_json("POST", gen_url, headers=headers, payload=payload, timeout=240.0)
+            if native_openai:
+                eff_size = _snap_openai_size(req.width, req.height, chosen_model)
+                if ref_paths and not chosen_model.lower().startswith("dall-e-"):
+                    edits_url = _v1_url(base, "images/edits")
+                    field_key = "image[]" if len(ref_paths) > 1 else "image"
+                    file_parts = [
+                        (field_key, f"ref_{i}.png", _encode_image_png_bytes(rp), "image/png")
+                        for i, rp in enumerate(ref_paths)
+                    ]
+                    fields: dict[str, str] = {
+                        "prompt": prompt_text,
+                        "size": eff_size,
+                        "n": "1",
+                    }
+                    if chosen_model:
+                        fields["model"] = chosen_model
+                    data = _http_multipart_json(
+                        edits_url,
+                        headers=headers,
+                        fields=fields,
+                        files=file_parts,
+                        timeout=240.0,
+                    )
+                else:
+                    gen_url = _v1_url(base, "images/generations")
+                    payload: dict[str, Any] = {
+                        "prompt": prompt_text,
+                        "size": eff_size,
+                        "n": 1,
+                    }
+                    if chosen_model:
+                        payload["model"] = chosen_model
+                    if not chosen_model.lower().startswith("gpt-image-"):
+                        payload["response_format"] = "b64_json"
+                    data = _http_json(
+                        "POST", gen_url, headers=headers, payload=payload, timeout=240.0
+                    )
+            else:
+                gen_url = _v1_url(base, "images/generations")
+                payload = {
+                    "prompt": prompt_text,
+                    "size": f"{req.width}x{req.height}",
+                    "n": 1,
+                    "response_format": "b64_json",
+                }
+                if chosen_model:
+                    payload["model"] = chosen_model
+                if req.negative_prompt and req.negative_prompt.strip():
+                    payload["negative_prompt"] = req.negative_prompt.strip()
+                if req.seed is not None:
+                    payload["seed"] = int(req.seed)
+                if ref_paths:
+                    payload["images"] = [_encode_image_data_uri(rp) for rp in ref_paths]
+                data = _http_json(
+                    "POST", gen_url, headers=headers, payload=payload, timeout=240.0
+                )
         except urllib.error.HTTPError as http_err:
             detail = http_err.read().decode("utf-8", errors="replace").strip()
             http_err.close()
@@ -256,6 +397,7 @@ class OpenAIImageAdapter:
             height=req.height,
             headers=headers,
             timeout=120.0,
+            base_url=base,
         )
 
         if emit_event is not None:
@@ -286,7 +428,7 @@ class OpenAIImageAdapter:
             cfg_scale=req.cfg_scale,
             is_inpaint=False,
             elapsed_sec=round(time.time() - t0, 2),
-            metadata={"reference_count": len(encoded_refs)},
+            metadata={"reference_count": len(ref_paths), "native_openai": native_openai},
         )
 
     def inpaint_panel(
@@ -295,33 +437,64 @@ class OpenAIImageAdapter:
         req: AdapterInpaintRequest,
         emit_event: EventEmitter | None = None,
     ) -> AdapterRenderResult:
+        if req.cancel_event is not None and req.cancel_event.is_set():
+            raise RuntimeError("Render cancelled")
+
         t0 = time.time()
         base = _api_base(engine.endpoint)
-        gen_url = _v1_url(base, "images/generations")
-        headers = _auth_headers(engine, json_body=True)
         chosen_model = str(req.model or engine.default_model or "").strip()
-
-        init_uri = _encode_image_data_uri(req.init_image_path)
-        payload: dict[str, Any] = {
-            "prompt": req.prompt or ", ".join(c for c in req.chunks if c and c.strip()),
-            "size": f"{req.width}x{req.height}",
-            "n": 1,
-            "response_format": "b64_json",
-            "init_image": init_uri,
-            "images": [init_uri],
-            "strength": float(req.strength),
-        }
-        if chosen_model:
-            payload["model"] = chosen_model
-        if req.negative_prompt and req.negative_prompt.strip():
-            payload["negative_prompt"] = req.negative_prompt.strip()
-        if req.seed is not None:
-            payload["seed"] = int(req.seed)
-        if req.is_masked and req.mask_path is not None and req.mask_path.is_file():
-            payload["mask"] = _encode_image_data_uri(req.mask_path)
+        native_openai = _is_native_openai(base, chosen_model)
+        headers = _auth_headers(engine, json_body=True)
+        prompt_text = req.prompt or ", ".join(c for c in req.chunks if c and c.strip())
 
         try:
-            data = _http_json("POST", gen_url, headers=headers, payload=payload, timeout=240.0)
+            if native_openai:
+                edits_url = _v1_url(base, "images/edits")
+                eff_size = _snap_openai_size(req.width, req.height, chosen_model)
+                file_parts: list[tuple[str, str, bytes, str]] = [
+                    ("image", "init.png", _encode_image_png_bytes(req.init_image_path), "image/png")
+                ]
+                if req.is_masked and req.mask_path is not None and req.mask_path.is_file():
+                    file_parts.append(
+                        ("mask", "mask.png", _encode_mask_png_bytes(req.mask_path), "image/png")
+                    )
+                fields: dict[str, str] = {
+                    "prompt": prompt_text,
+                    "size": eff_size,
+                    "n": "1",
+                }
+                if chosen_model:
+                    fields["model"] = chosen_model
+                data = _http_multipart_json(
+                    edits_url,
+                    headers=headers,
+                    fields=fields,
+                    files=file_parts,
+                    timeout=240.0,
+                )
+            else:
+                gen_url = _v1_url(base, "images/generations")
+                init_uri = _encode_image_data_uri(req.init_image_path)
+                payload: dict[str, Any] = {
+                    "prompt": prompt_text,
+                    "size": f"{req.width}x{req.height}",
+                    "n": 1,
+                    "response_format": "b64_json",
+                    "init_image": init_uri,
+                    "images": [init_uri],
+                    "strength": float(req.strength),
+                }
+                if chosen_model:
+                    payload["model"] = chosen_model
+                if req.negative_prompt and req.negative_prompt.strip():
+                    payload["negative_prompt"] = req.negative_prompt.strip()
+                if req.seed is not None:
+                    payload["seed"] = int(req.seed)
+                if req.is_masked and req.mask_path is not None and req.mask_path.is_file():
+                    payload["mask"] = _encode_image_data_uri(req.mask_path)
+                data = _http_json(
+                    "POST", gen_url, headers=headers, payload=payload, timeout=240.0
+                )
         except urllib.error.HTTPError as http_err:
             detail = http_err.read().decode("utf-8", errors="replace").strip()
             http_err.close()
@@ -336,6 +509,7 @@ class OpenAIImageAdapter:
             height=req.height,
             headers=headers,
             timeout=120.0,
+            base_url=base,
         )
 
         if emit_event is not None:
@@ -367,3 +541,7 @@ class OpenAIImageAdapter:
             is_inpaint=True,
             elapsed_sec=round(time.time() - t0, 2),
         )
+
+    def cancel(self, engine_id: str, job_id: str | None = None) -> int:
+        del engine_id, job_id
+        return 0

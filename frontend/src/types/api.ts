@@ -27,6 +27,7 @@ export type AdapterType =
   | "draw_things_grpc"
   | "tiiny_ai"
   | "openai_image"
+  | "runpod_serverless"
   | "lm_studio"
   | "ollama"
   | "openai_compat";

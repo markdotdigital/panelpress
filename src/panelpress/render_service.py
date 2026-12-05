@@ -1761,7 +1761,7 @@ class RenderService:
         probe_res = self.engine_registry.cached_probe(engine)
         probe_inventory = probe_res.inventory if probe_res else None
         probe_models = list(probe_res.models or []) if probe_res else []
-        if not chosen_model and engine.adapter == "openai_image" and probe_models:
+        if not chosen_model and engine.adapter in ("openai_image", "runpod_serverless") and probe_models:
             chosen_model = probe_models[0]
 
         capabilities = classify_charsheet_model(
@@ -2252,7 +2252,7 @@ class RenderService:
             probe = self.engine_registry.cached_probe(eng)
             if eng.adapter != "blueprint" and not probe.online:
                 try:
-                    probe = self.engine_registry.probe_engine(eng)
+                    probe = self.engine_registry.probe(eng)
                 except Exception:
                     pass
             if not probe.online:

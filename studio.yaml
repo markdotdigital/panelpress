@@ -52,6 +52,15 @@ engines:
   #   api_key_env: TIINY_API_KEY
   #   npu_cap_pct: 88
   #
+  # Example RunPod Serverless Image Engine ($0 idle, Pay-per-Image)
+  # - id: runpod-serverless
+  #   name: RunPod Serverless
+  #   role: image
+  #   adapter: runpod_serverless
+  #   endpoint: "https://api.runpod.ai/v2"
+  #   api_key_env: RUNPOD_API_KEY
+  #   default_model: "qwen-image-t2i"
+  #
   # Example Cloud / RunPod OpenAI-Compatible Image Engine
   # - id: cloud-image
   #   name: Cloud Image (RunPod / OpenAI-Compat)

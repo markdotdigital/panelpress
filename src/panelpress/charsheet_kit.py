@@ -196,7 +196,7 @@ def classify_charsheet_model(
         )
     ):
         family = "sdxl_general"
-    elif adp == "openai_image" and raw:
+    elif adp in ("openai_image", "runpod_serverless") and raw:
         family = "cloud_image"
     else:
         family = "unknown"

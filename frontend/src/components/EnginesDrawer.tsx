@@ -93,10 +93,16 @@ const ADAPTER_META: Record<
     placeholder: "http://npu-box.local:8080",
   },
   openai_image: {
-    label: "Cloud / OpenAI-Compat Image (RunPod, vLLM, etc.)",
+    label: "Cloud / OpenAI-Compat Image (OpenAI, RunPod Pod, vLLM)",
     defaultRole: "image",
     roles: ["image"],
     placeholder: "https://api.example.com/v1",
+  },
+  runpod_serverless: {
+    label: "RunPod Serverless (Pay-per-Image, $0 Idle)",
+    defaultRole: "image",
+    roles: ["image"],
+    placeholder: "https://api.runpod.ai/v2",
   },
   lm_studio: {
     label: "LM Studio",
@@ -123,6 +129,32 @@ const ADAPTER_META: Record<
     placeholder: "(built-in zero-GPU test card)",
   },
 };
+
+export function resolveAdapterSelectionDefaults(
+  next: AdapterType,
+  current: { endpoint: string; apiKeyEnv: string; defaultModel: string }
+): { role: EngineRole; endpoint: string; apiKeyEnv: string; defaultModel: string } {
+  const meta = ADAPTER_META[next];
+  let endpoint = current.endpoint;
+  let apiKeyEnv = current.apiKeyEnv;
+  let defaultModel = current.defaultModel;
+
+  if (next === "runpod_serverless") {
+    if (!endpoint.trim()) endpoint = "https://api.runpod.ai/v2";
+    if (!apiKeyEnv.trim()) apiKeyEnv = "RUNPOD_API_KEY";
+    if (!defaultModel.trim()) defaultModel = "qwen-image-t2i";
+  } else {
+    if (endpoint.trim() === "https://api.runpod.ai/v2") endpoint = "";
+    if (apiKeyEnv.trim() === "RUNPOD_API_KEY") apiKeyEnv = "";
+    if (defaultModel.trim() === "qwen-image-t2i") defaultModel = "";
+  }
+  return {
+    role: meta.defaultRole,
+    endpoint,
+    apiKeyEnv,
+    defaultModel,
+  };
+}
 
 function statusBadgeClasses(status: string): string {
   switch (status) {
@@ -208,12 +240,15 @@ export function EnginesDrawer({
 
   const handleAdapterChange = (next: AdapterType) => {
     setAdapter(next);
-    const meta = ADAPTER_META[next];
-    if (!meta.roles.includes(role)) {
-      setRole(meta.defaultRole);
-    } else {
-      setRole(meta.defaultRole);
-    }
+    const resolved = resolveAdapterSelectionDefaults(next, {
+      endpoint,
+      apiKeyEnv,
+      defaultModel,
+    });
+    setRole(resolved.role);
+    setEndpoint(resolved.endpoint);
+    setApiKeyEnv(resolved.apiKeyEnv);
+    setDefaultModel(resolved.defaultModel);
   };
 
   const handleCreate = async (e: React.FormEvent) => {
@@ -402,6 +437,20 @@ export function EnginesDrawer({
                     className="w-full min-h-[40px] px-3 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs font-mono text-[#E6E8EC]"
                   />
                 </div>
+              )}
+
+              {adapter === "runpod_serverless" && (
+                <p
+                  data-testid="runpod-serverless-hint"
+                  className="text-[11px] leading-snug text-[#8C93A3] px-1"
+                >
+                  Use <code className="text-[#E6E8EC]">https://api.runpod.ai/v2</code> for public
+                  models (<code className="text-[#E6E8EC]">qwen-image-t2i</code>,{" "}
+                  <code className="text-[#E6E8EC]">qwen-image-edit</code>,{" "}
+                  <code className="text-[#E6E8EC]">black-forest-labs-flux-1-kontext-dev</code>) or{" "}
+                  <code className="text-[#E6E8EC]">https://api.runpod.ai/v2/&lt;endpoint-id&gt;</code>{" "}
+                  with <code className="text-[#E6E8EC]">RUNPOD_API_KEY</code>.
+                </p>
               )}
 
               <div className="grid grid-cols-2 gap-2.5">

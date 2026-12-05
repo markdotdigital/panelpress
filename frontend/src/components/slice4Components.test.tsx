@@ -4,7 +4,7 @@ import { reduceModelDownloadEvent } from "../hooks/useProjectStream";
 import { B5Canvas } from "./B5Canvas";
 import { CanvasToolbar } from "./CanvasToolbar";
 import { DirectorChatPane } from "./DirectorChatPane";
-import { EnginesDrawer } from "./EnginesDrawer";
+import { EnginesDrawer, resolveAdapterSelectionDefaults } from "./EnginesDrawer";
 import { RenderStatusBanner } from "./RenderStatusBanner";
 import { TopBar } from "./TopBar";
 import type {
@@ -851,5 +851,64 @@ describe("Slice 4 UI & SSE components", () => {
     );
     expect(wedgedHtml).toContain('data-testid="reset-wedged-dt-workstation"');
     expect(wedgedHtml).toContain("Clear Wedged &amp; Probe");
+  });
+
+  it("renders runpod_serverless engine metadata and resolves RunPod defaults cleanly", () => {
+    const base = makeEngines()[0];
+    const runpodEngine: EngineEntry = {
+      ...base,
+      id: "runpod-serverless",
+      name: "RunPod Serverless",
+      role: "image",
+      adapter: "runpod_serverless",
+      endpoint: "https://api.runpod.ai/v2",
+      api_key_env: "RUNPOD_API_KEY",
+      default_model: "qwen-image-t2i",
+      last_probe: {
+        ...base.last_probe,
+        engine_id: "runpod-serverless",
+        adapter: "runpod_serverless",
+        url: "https://api.runpod.ai/v2",
+        protocol: "http",
+        active_model: "qwen-image-t2i",
+        models: ["qwen-image-t2i", "qwen-image-edit"],
+      },
+    };
+    const html = renderToStaticMarkup(
+      <EnginesDrawer
+        open={true}
+        onClose={() => {}}
+        engines={[runpodEngine]}
+        onProbeEngine={async () => {}}
+        onToggleEnabled={async () => {}}
+        onDeleteEngine={async () => {}}
+        onCreateEngine={async () => {}}
+        onApproveEngine={async () => {}}
+        onRevokeApproval={async () => {}}
+      />
+    );
+    expect(html).toContain("runpod-serverless · runpod_serverless (image)");
+    expect(html).toContain("https://api.runpod.ai/v2");
+    expect(html).toContain("RunPod Serverless");
+
+    const prefilled = resolveAdapterSelectionDefaults("runpod_serverless", {
+      endpoint: "",
+      apiKeyEnv: "",
+      defaultModel: "",
+    });
+    expect(prefilled).toEqual({
+      role: "image",
+      endpoint: "https://api.runpod.ai/v2",
+      apiKeyEnv: "RUNPOD_API_KEY",
+      defaultModel: "qwen-image-t2i",
+    });
+
+    const cleared = resolveAdapterSelectionDefaults("draw_things_grpc", prefilled);
+    expect(cleared).toEqual({
+      role: "image",
+      endpoint: "",
+      apiKeyEnv: "",
+      defaultModel: "",
+    });
   });
 });

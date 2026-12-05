@@ -54,6 +54,7 @@ AdapterType = Literal[
     "draw_things_grpc",
     "tiiny_ai",
     "openai_image",
+    "runpod_serverless",
     "lm_studio",
     "ollama",
     "openai_compat",
@@ -796,7 +797,10 @@ class EngineConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_adapter_constraints(self) -> EngineConfig:
-        if self.adapter in {"blueprint", "draw_things_grpc", "openai_image"} and self.role != "image":
+        if (
+            self.adapter in {"blueprint", "draw_things_grpc", "openai_image", "runpod_serverless"}
+            and self.role != "image"
+        ):
             raise ValueError(f"Adapter {self.adapter!r} requires role='image'")
         if self.adapter in {"lm_studio", "ollama", "openai_compat"} and self.role != "writer":
             raise ValueError(f"Adapter {self.adapter!r} requires role='writer'")
