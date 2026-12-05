@@ -52,7 +52,7 @@ engines:
   #   api_key_env: TIINY_API_KEY
   #   npu_cap_pct: 88
   #
-  # Example RunPod Serverless Image Engine ($0 idle, Pay-per-Image)
+  # Example RunPod Serverless Image Engine ($0 idle, Pay-per-Image, Time-Based Spend Lease)
   # - id: runpod-serverless
   #   name: RunPod Serverless
   #   role: image
@@ -60,6 +60,17 @@ engines:
   #   endpoint: "https://api.runpod.ai/v2"
   #   api_key_env: RUNPOD_API_KEY
   #   default_model: "qwen-image-t2i"
+  #   guard_policy:
+  #     require_human_approval: true
+  #     require_ac: false
+  #     require_lid_open: false
+  #     min_free_gb: 0.0
+  #     safety_margin_gb: 0.0
+  #     max_lease_minutes: 240
+  #   # Optional: attach a RunPod GPU Pod ID to auto-resume on lease grant and stop on revoke/expiry
+  #   # extra:
+  #   #   runpod_pod_id: "your-pod-id"
+  #   #   runpod_terminate_on_revoke: false
   #
   # Example Cloud / RunPod OpenAI-Compatible Image Engine
   # - id: cloud-image

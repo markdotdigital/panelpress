@@ -14,7 +14,7 @@ import uuid
 from pathlib import Path
 from typing import Any, ClassVar
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from panelpress.adapters.base import (
     AdapterInpaintRequest,
@@ -186,6 +186,7 @@ def _save_decoded_image(
     headers: dict[str, str],
     timeout: float,
     base_url: str = "",
+    crop_center: tuple[float, float] = (0.5, 0.35),
 ) -> None:
     items = data.get("data")
     if not isinstance(items, list) or not items or not isinstance(items[0], dict):
@@ -210,8 +211,17 @@ def _save_decoded_image(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with Image.open(io.BytesIO(raw_bytes)) as im:
         rgb = im.convert("RGB")
-        if rgb.size != (width, height):
-            rgb = rgb.resize((width, height), Image.Resampling.LANCZOS)
+        iw, ih = rgb.size
+        if (iw, ih) != (width, height):
+            if ih and abs((iw / ih) - (width / height)) > 0.015:
+                rgb = ImageOps.fit(
+                    rgb,
+                    (width, height),
+                    method=Image.Resampling.LANCZOS,
+                    centering=crop_center,
+                )
+            else:
+                rgb = rgb.resize((width, height), Image.Resampling.LANCZOS)
         rgb.save(out_path, format="PNG")
 
 
@@ -398,6 +408,7 @@ class OpenAIImageAdapter:
             headers=headers,
             timeout=120.0,
             base_url=base,
+            crop_center=req.crop_center,
         )
 
         if emit_event is not None:
@@ -510,6 +521,7 @@ class OpenAIImageAdapter:
             headers=headers,
             timeout=120.0,
             base_url=base,
+            crop_center=req.crop_center,
         )
 
         if emit_event is not None:

@@ -224,12 +224,14 @@ def test_runpod_serverless_render_autoroute_polling_and_cancel(
     assert out_a.is_file()
     with Image.open(out_a) as im_a:
         assert im_a.size == (832, 1216)
-    assert res_a.model == "qwen-image-edit"
-    assert res_a.metadata["routed_model"] == "qwen-image-edit"
-    assert seen_calls[0]["url"] == "https://api.runpod.ai/v2/qwen-image-edit/runsync"
+    assert res_a.model == "qwen-image-edit-2511"
+    assert res_a.metadata["routed_model"] == "qwen-image-edit-2511"
+    assert seen_calls[0]["url"] == "https://api.runpod.ai/v2/qwen-image-edit-2511/runsync"
     sent_inp = seen_calls[0]["body"]["input"]
-    assert sent_inp["size"] == "832*1216"
-    assert str(sent_inp["image"]).startswith("data:image/png;base64,")
+    assert sent_inp["size"] == "1024*1280"
+    assert isinstance(sent_inp["images"], list) and len(sent_inp["images"]) == 1
+    assert str(sent_inp["images"][0]).startswith("data:image/png;base64,")
+    assert "image" not in sent_inp
 
     # Part B: IN_QUEUE -> /status/{id} -> external CDN download WITHOUT Authorization leak
     poll_calls: list[dict[str, Any]] = []
@@ -362,7 +364,11 @@ def test_runpod_serverless_charsheet_turnaround_end_to_end(
 
     monkeypatch.setattr("urllib.request.urlopen", _fake_runpod)
 
-    app = create_app(config_path=cfg_path, projects_dir=tmp_path / "projects")
+    app = create_app(
+        config_path=cfg_path,
+        local_config_path=tmp_path / "studio.local.yaml",
+        projects_dir=tmp_path / "projects",
+    )
     with TestClient(app) as client:
         c_resp = client.post(
             "/api/projects",
@@ -407,7 +413,7 @@ def test_runpod_serverless_charsheet_turnaround_end_to_end(
         with Image.open(turn_path) as st_im:
             assert st_im.size == (1920, 1024)
 
-        # Explicitly selecting qwen-image-t2i for turnaround auto-routes to qwen-image-edit
+        # Explicitly selecting qwen-image-t2i for turnaround auto-routes to qwen-image-edit-2511
         turn_qwen_resp = client.post(
             f"/api/projects/cloud-noir/cast/{profile_id}/sheet/turnaround",
             json={
@@ -420,7 +426,7 @@ def test_runpod_serverless_charsheet_turnaround_end_to_end(
 
     assert "https://api.runpod.ai/v2/qwen-image-t2i/runsync" in dispatched_urls
     assert dispatched_urls.count("https://api.runpod.ai/v2/black-forest-labs-flux-1-kontext-dev/runsync") == 2
-    assert dispatched_urls.count("https://api.runpod.ai/v2/qwen-image-edit/runsync") == 2
+    assert dispatched_urls.count("https://api.runpod.ai/v2/qwen-image-edit-2511/runsync") == 2
 
 
 def test_openai_image_hardened_native_openai_and_inpaint(
@@ -592,3 +598,263 @@ def test_openai_image_hardened_native_openai_and_inpaint(
         ),
     )
     assert out_compat.is_file()
+
+
+def test_cloud_adapters_preserve_aspect_ratio_no_circle_stretch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from PIL import ImageDraw
+
+    from panelpress.adapters.runpod_serverless import _snap_qwen_edit_2511_size
+
+    assert _snap_qwen_edit_2511_size(1024, 640) == "1536*1080"
+    assert _snap_qwen_edit_2511_size(832, 1216) == "1024*1280"
+    assert _snap_qwen_edit_2511_size(1024, 960) == "1024*1024"
+
+    # Upstream returns 832x1216 portrait containing an exact circle of radius 120.
+    src_im = Image.new("RGB", (832, 1216), (0, 0, 0))
+    draw = ImageDraw.Draw(src_im)
+    draw.ellipse([416 - 120, 608 - 120, 416 + 120, 608 + 120], fill=(255, 255, 255))
+    buf = io.BytesIO()
+    src_im.save(buf, format="PNG")
+    circle_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    ref_file = tmp_path / "hero.png"
+    ref_file.write_bytes(_png_bytes((200, 50, 50), size=(832, 1216)))
+
+    def _assert_circle_undistorted(out_file: Path) -> None:
+        with Image.open(out_file) as im:
+            assert im.size == (1024, 640)
+            bbox = im.convert("L").point(lambda p: 255 if p > 128 else 0).getbbox()
+            assert bbox is not None
+            bw = bbox[2] - bbox[0]
+            bh = bbox[3] - bbox[1]
+            assert 0.92 <= (bw / float(bh)) <= 1.08, f"Expected circular ratio, got {bw}x{bh}"
+
+    # 1. RunPodServerlessAdapter routes 1024x640 -> qwen-image-edit-2511 (1536*1080) & ImageOps.fit
+    rp_sizes: list[str] = []
+
+    def _fake_rp(req: Any, timeout: float = 0) -> _FakeHttpResp:
+        del timeout
+        body = json.loads(req.data.decode("utf-8"))
+        rp_sizes.append(str(body["input"]["size"]))
+        return _FakeHttpResp(
+            json.dumps({"id": "rp_circle", "status": "COMPLETED", "output": {"image": circle_b64}}).encode("utf-8")
+        )
+
+    monkeypatch.setenv("TEST_RUNPOD_KEY", "rp_test_secret_value")
+    monkeypatch.setattr("urllib.request.urlopen", _fake_rp)
+    rp_eng = EngineConfig(
+        id="rp-hub",
+        name="RunPod Hub",
+        role="image",
+        adapter="runpod_serverless",
+        endpoint="https://api.runpod.ai/v2",
+        api_key_env="TEST_RUNPOD_KEY",
+        default_model="qwen-image-t2i",
+    )
+    rp_out = tmp_path / "rp_landscape.png"
+    RunPodServerlessAdapter().render_panel(
+        rp_eng,
+        AdapterRenderRequest(
+            job_id="rc1",
+            project_slug="demo",
+            page_number=1,
+            slot_id="s1",
+            panel_id="p1",
+            render_id="ren_rc1",
+            out_path=rp_out,
+            width=1024,
+            height=640,
+            crop_center=(0.5, 0.5),
+            chunks=("Hero", "", "", ""),
+            prompt="Wide shot",
+            model="qwen-image-t2i",
+            reference_images=[ref_file],
+        ),
+    )
+    assert rp_sizes == ["1536*1080"]
+    _assert_circle_undistorted(rp_out)
+
+    # 2. OpenAIImageAdapter preserves circle geometry when upstream returns 832x1216 for 1024x640
+    def _fake_oa(req: Any, timeout: float = 0) -> _FakeHttpResp:
+        del req, timeout
+        return _FakeHttpResp(json.dumps({"data": [{"b64_json": circle_b64}]}).encode("utf-8"))
+
+    monkeypatch.setenv("OPENAI_TEST_KEY", "sk-openai-test")
+    monkeypatch.setattr("urllib.request.urlopen", _fake_oa)
+    oa_eng = EngineConfig(
+        id="oa-img",
+        name="OpenAI Image",
+        role="image",
+        adapter="openai_image",
+        endpoint="https://api.openai.com/v1",
+        api_key_env="OPENAI_TEST_KEY",
+        default_model="gpt-image-1",
+    )
+    oa_out = tmp_path / "oa_landscape.png"
+    OpenAIImageAdapter().render_panel(
+        oa_eng,
+        AdapterRenderRequest(
+            job_id="rc2",
+            project_slug="demo",
+            page_number=1,
+            slot_id="s1",
+            panel_id="p1",
+            render_id="ren_rc2",
+            out_path=oa_out,
+            width=1024,
+            height=640,
+            crop_center=(0.5, 0.5),
+            chunks=("Hero", "", "", ""),
+            prompt="Wide shot",
+        ),
+    )
+    _assert_circle_undistorted(oa_out)
+
+
+def test_runpod_cloud_spend_lease_and_pod_lifecycle(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg_path = tmp_path / "studio.yaml"
+    cfg_path.write_text(
+        "version: 1\n"
+        "engines:\n"
+        "  - id: runpod-serverless\n"
+        "    name: RunPod Serverless\n"
+        "    role: image\n"
+        "    adapter: runpod_serverless\n"
+        '    endpoint: "https://api.runpod.ai/v2"\n'
+        "    api_key_env: TEST_RUNPOD_KEY\n"
+        '    default_model: "qwen-image-t2i"\n'
+        "    enabled: true\n"
+        "    guard_policy:\n"
+        "      require_human_approval: true\n"
+        "      require_ac: false\n"
+        "      require_lid_open: false\n"
+        "      min_free_gb: 0.0\n"
+        "      safety_margin_gb: 0.0\n"
+        "      max_lease_minutes: 240\n"
+        "  - id: runpod-pod\n"
+        "    name: RunPod Dedicated Pod\n"
+        "    role: image\n"
+        "    adapter: runpod_serverless\n"
+        '    endpoint: "https://api.runpod.ai/v2/custom-pod-ep"\n'
+        "    api_key_env: TEST_RUNPOD_KEY\n"
+        "    enabled: true\n"
+        "    extra:\n"
+        '      runpod_pod_id: "pod_abc123"\n'
+        "    guard_policy:\n"
+        "      require_human_approval: true\n"
+        "      require_ac: false\n"
+        "      require_lid_open: false\n"
+        "      min_free_gb: 0.0\n"
+        "      safety_margin_gb: 0.0\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TEST_RUNPOD_KEY", "rp_test_secret_value")
+
+    out_png = base64.b64encode(_png_bytes((120, 40, 180), size=(1024, 640))).decode("ascii")
+    gql_mutations: list[str] = []
+
+    def _fake_cloud(req: Any, timeout: float = 0) -> _FakeHttpResp:
+        del timeout
+        if req.full_url == "https://api.runpod.io/graphql":
+            payload = json.loads(req.data.decode("utf-8"))
+            q = str(payload.get("query") or "")
+            if "podResume" in q:
+                gql_mutations.append("podResume")
+                return _FakeHttpResp(
+                    json.dumps({"data": {"podResume": {"id": "pod_abc123", "desiredStatus": "RUNNING"}}}).encode("utf-8")
+                )
+            if "podStop" in q:
+                gql_mutations.append("podStop")
+                return _FakeHttpResp(
+                    json.dumps({"data": {"podStop": {"id": "pod_abc123", "desiredStatus": "EXITED"}}}).encode("utf-8")
+                )
+            if "podTerminate" in q:
+                gql_mutations.append("podTerminate")
+                return _FakeHttpResp(json.dumps({"data": {"podTerminate": None}}).encode("utf-8"))
+            return _FakeHttpResp(json.dumps({"data": {"myself": {"id": "usr_1"}}}).encode("utf-8"))
+        if req.full_url.endswith("/health"):
+            return _FakeHttpResp(json.dumps({"workers": {"ready": 1}}).encode("utf-8"))
+        return _FakeHttpResp(
+            json.dumps({"id": "rp_lease_1", "status": "COMPLETED", "output": {"image": out_png}}).encode("utf-8")
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_cloud)
+
+    app = create_app(
+        config_path=cfg_path,
+        local_config_path=tmp_path / "studio.local.yaml",
+        projects_dir=tmp_path / "projects",
+    )
+    with TestClient(app) as client:
+        # 1. Serverless probe passes cloud eligibility and reports approval_needed
+        p_resp = client.post("/api/engines/runpod-serverless/probe")
+        assert p_resp.status_code == 200
+        p_data = p_resp.json()["probe"]
+        assert p_data["status"] == "approval_needed"
+        assert p_data["headroom"]["eligible"] is True
+        assert p_data["headroom"]["power_source"] == "cloud"
+
+        # 2. Project slot render blocks with HTTP 202 before human approval
+        client.post(
+            "/api/projects",
+            json={"title": "Lease Demo", "slug": "lease-demo", "default_image_engine_id": "runpod-serverless"},
+        )
+        client.patch(
+            "/api/projects/lease-demo/pages/1",
+            json={"slots": {"s1": {"panel_type": "environment", "chunks": ["Rainy street", "", "", ""]}}},
+        )
+        r_blocked = client.post("/api/projects/lease-demo/slots/s1/render?page_number=1", json={})
+        assert r_blocked.status_code == 202
+        assert r_blocked.json()["approval_needed"] is True
+
+        # 3. Agent caller rejected with HTTP 403
+        r_agent = client.post(
+            "/api/engines/runpod-serverless/approval",
+            headers={"X-Agent-Caller": "true"},
+            json={"scope": "window", "duration_minutes": 60},
+        )
+        assert r_agent.status_code == 403
+
+        # 4. Human time-based lease grant unlocks rendering
+        r_grant = client.post(
+            "/api/engines/runpod-serverless/approval",
+            json={"scope": "window", "duration_minutes": 60, "human_confirmed": True},
+        )
+        assert r_grant.status_code == 200
+        assert r_grant.json()["approval"]["approved"] is True
+        r_ok = client.post("/api/projects/lease-demo/slots/s1/render?page_number=1", json={})
+        assert r_ok.status_code == 200
+
+        # 5. Revoke locks serverless engine back down cleanly
+        r_rev = client.delete("/api/engines/runpod-serverless/approval")
+        assert r_rev.status_code == 200
+        assert r_rev.json()["approval"]["approved"] is False
+        r_relocked = client.post("/api/projects/lease-demo/slots/s1/render?page_number=1", json={})
+        assert r_relocked.status_code == 202
+
+        # 6. Dedicated RunPod GPU Pod resumes on lease grant and stops on revoke
+        pod_grant = client.post(
+            "/api/engines/runpod-pod/approval",
+            json={"scope": "window", "duration_minutes": 30, "human_confirmed": True},
+        )
+        assert pod_grant.status_code == 200
+        assert pod_grant.json()["lifecycle"]["action"] == "podResume"
+
+        pod_revoke = client.delete("/api/engines/runpod-pod/approval")
+        assert pod_revoke.status_code == 200
+        assert pod_revoke.json()["lifecycle"]["action"] == "podStop"
+
+        # 7. Termination mode invokes podTerminate on revoke
+        client.patch(
+            "/api/engines/runpod-pod",
+            json={"extra": {"runpod_pod_id": "pod_abc123", "runpod_terminate_on_revoke": True}},
+        )
+        pod_term = client.delete("/api/engines/runpod-pod/approval")
+        assert pod_term.status_code == 200
+        assert pod_term.json()["lifecycle"]["action"] == "podTerminate"
+
+    assert gql_mutations == ["podResume", "podStop", "podTerminate"]

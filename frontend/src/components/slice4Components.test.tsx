@@ -910,5 +910,54 @@ describe("Slice 4 UI & SSE components", () => {
       apiKeyEnv: "",
       defaultModel: "",
     });
+
+    const guardedRunpod: EngineEntry = {
+      ...runpodEngine,
+      guard_policy: {
+        headroom_url: null,
+        min_free_gb: 0,
+        safety_margin_gb: 0,
+        require_ac: false,
+        require_lid_open: false,
+        reject_large_llm_gb: 4.0,
+        require_human_approval: true,
+        max_lease_minutes: 240,
+      },
+      last_probe: {
+        ...runpodEngine.last_probe,
+        status: "approval_needed",
+      },
+      approval: {
+        approved: false,
+        scope: "none",
+        panel_id: null,
+        job_id: null,
+        expires_at: null,
+        granted_at: null,
+        granted_by: null,
+        revoked_at: null,
+        revoked_reason: "",
+        seconds_remaining: null,
+        cancelled_streams: null,
+      },
+    };
+    const guardedHtml = renderToStaticMarkup(
+      <EnginesDrawer
+        open={true}
+        onClose={() => {}}
+        engines={[guardedRunpod]}
+        onProbeEngine={async () => {}}
+        onToggleEnabled={async () => {}}
+        onDeleteEngine={async () => {}}
+        onCreateEngine={async () => {}}
+        onApproveEngine={async () => {}}
+        onRevokeApproval={async () => {}}
+      />
+    );
+    expect(guardedHtml).toContain("Cloud Spend Lease ($0 Idle)");
+    expect(guardedHtml).toContain("Panel 30m");
+    expect(guardedHtml).toContain("Batch 240m");
+    expect(guardedHtml).toContain("Window 60m");
+    expect(guardedHtml).toContain("Revoke");
   });
 });

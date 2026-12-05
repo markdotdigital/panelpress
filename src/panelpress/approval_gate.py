@@ -10,7 +10,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from panelpress.adapters.base import EngineProbeResult
@@ -228,6 +228,7 @@ class ProtectedNodeGate:
         self._states: dict[str, dict[str, Any]] = {}
         self._revoke_events: dict[str, threading.Event] = {}
         self._active_cancel_events: dict[str, set[threading.Event]] = {}
+        self._expiry_timers: dict[str, threading.Timer] = {}
 
     def _default_state_dict(self) -> dict[str, Any]:
         return {
@@ -422,6 +423,7 @@ class ProtectedNodeGate:
             )
 
         with self._lock:
+            self._cancel_expiry_timer_unlocked(engine_id)
             rev_ev = self._revoke_events.setdefault(engine_id, threading.Event())
             rev_ev.clear()
 
@@ -462,6 +464,41 @@ class ProtectedNodeGate:
             self._cond.notify_all()
             return self._to_approval_state_unlocked(engine_id)
 
+    def _cancel_expiry_timer_unlocked(self, engine_id: str) -> None:
+        old = self._expiry_timers.pop(engine_id, None)
+        if old is not None:
+            old.cancel()
+
+    def schedule_expiry_callback(
+        self,
+        engine_id: str,
+        expires_at: float | None,
+        callback: Callable[[], None],
+    ) -> None:
+        """Schedule a daemon timer to invoke `callback` when an approval lease expires."""
+        with self._lock:
+            self._cancel_expiry_timer_unlocked(engine_id)
+            if expires_at is None:
+                return
+            delay = max(0.05, float(expires_at) - time.time())
+
+            def _run() -> None:
+                with self._lock:
+                    self._expire_if_needed_unlocked(engine_id)
+                    still_approved = bool((self._states.get(engine_id) or {}).get("approved"))
+                    if not still_approved:
+                        self._expiry_timers.pop(engine_id, None)
+                if not still_approved:
+                    try:
+                        callback()
+                    except Exception:
+                        pass
+
+            timer = threading.Timer(delay, _run)
+            timer.daemon = True
+            self._expiry_timers[engine_id] = timer
+            timer.start()
+
     def revoke_approval(
         self,
         engine_id: str,
@@ -470,6 +507,7 @@ class ProtectedNodeGate:
         registry: Any = None,
     ) -> ApprovalState:
         with self._lock:
+            self._cancel_expiry_timer_unlocked(engine_id)
             rev_ev = self._revoke_events.setdefault(engine_id, threading.Event())
             rev_ev.set()
             for child_ev in list(self._active_cancel_events.get(engine_id) or ()):
@@ -487,7 +525,13 @@ class ProtectedNodeGate:
 
         cancelled_streams = 0
         if registry is not None:
-            for adapter_name in ("draw_things_grpc", "tiiny_ai", "blueprint"):
+            for adapter_name in (
+                "draw_things_grpc",
+                "tiiny_ai",
+                "runpod_serverless",
+                "openai_image",
+                "blueprint",
+            ):
                 adapter = registry.get_image_adapter(adapter_name)
                 if adapter is not None:
                     try:
@@ -550,6 +594,7 @@ class ProtectedNodeGate:
         stop_watch = threading.Event()
 
         with self._lock:
+            self._cancel_expiry_timer_unlocked(engine_id)
             rev_ev = self._revoke_events.setdefault(engine_id, threading.Event())
             children = self._active_cancel_events.setdefault(engine_id, set())
             children.add(eff)
@@ -643,6 +688,35 @@ class ProtectedNodeGate:
                 url=url,
                 model=target_model,
                 approval=None,
+            )
+
+        is_cloud_lease_only = (
+            engine.adapter in {"runpod_serverless", "openai_image"}
+            and not (policy.headroom_url or "").strip()
+        )
+        if is_cloud_lease_only:
+            w_state = dict(wedged_state or {})
+            is_wedged = bool(w_state.get("wedged"))
+            wedged_reason = str(w_state.get("reason") or "")
+            reasons: list[str] = []
+            if is_wedged:
+                reasons.append(f"Engine stalled ({wedged_reason or 'wedged'})")
+            if not api_online:
+                reasons.append(f"Engine offline ({url or engine.endpoint or engine.id})")
+            return HeadroomEvaluation(
+                eligible=len(reasons) == 0,
+                reasons=reasons,
+                reason=reasons[0] if reasons else "Ready (Cloud spend lease)",
+                online=api_online,
+                protocol=protocol,
+                url=url,
+                model=target_model,
+                wedged=is_wedged,
+                wedged_reason=wedged_reason,
+                headroom_reachable=True,
+                headroom_url=None,
+                power_source="cloud",
+                approval=self.get_approval_state(engine),
             )
 
         eff_headroom = (

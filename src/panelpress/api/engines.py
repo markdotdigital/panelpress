@@ -209,6 +209,22 @@ def reset_engine_wedged(request: Request, engine_id: str) -> dict[str, Any]:
     }
 
 
+def _run_pod_lifecycle(adapter: Any, eng: EngineConfig, action: str) -> dict[str, Any] | None:
+    """Invoke optional RunPod Pod start/stop lifecycle hooks without failing approval mutations."""
+    pod_id = str((eng.extra or {}).get("runpod_pod_id") or "").strip()
+    if not pod_id or adapter is None:
+        return None
+    fn_name = "bring_up_pod" if action == "up" else "bring_down_pod"
+    fn = getattr(adapter, fn_name, None)
+    if fn is None:
+        return None
+    try:
+        res = fn(eng)
+        return dict(res) if isinstance(res, dict) else {"action": fn_name, "pod_id": pod_id}
+    except Exception as exc:
+        return {"mode": "runpod_pod", "action": f"{fn_name}_error", "pod_id": pod_id, "error": str(exc)}
+
+
 @router.post("/api/engines/{engine_id}/approval")
 def manage_engine_approval(
     request: Request,
@@ -245,12 +261,16 @@ def manage_engine_approval(
     except AgentBoundaryError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
 
+    adapter = registry.get_image_adapter(eng.adapter)
+    lifecycle: dict[str, Any] | None = None
+
     if body.action == "revoke":
         app_state = gate.revoke_approval(
             eng.id,
             reason=body.reason or "Revoked by user",
             registry=registry,
         )
+        lifecycle = _run_pod_lifecycle(adapter, eng, "down")
         cached = registry.cached_probe(eng)
         new_status = (
             "wedged"
@@ -292,6 +312,13 @@ def manage_engine_approval(
             ) from exc
 
         cached = registry.cached_probe(eng)
+        lifecycle = _run_pod_lifecycle(adapter, eng, "up")
+        if (eng.extra or {}).get("runpod_pod_id") and adapter is not None and hasattr(adapter, "bring_down_pod"):
+            gate.schedule_expiry_callback(
+                eng.id,
+                app_state.expires_at,
+                lambda e=eng, a=adapter: a.bring_down_pod(e),
+            )
         if cached.status == "unknown":
             probe_res = registry.probe(eng)
             new_status = probe_res.status
@@ -330,12 +357,15 @@ def manage_engine_approval(
             "summary": f"{eng.name} approval {body.action} ({new_status})",
         },
     )
-    return {
+    out_payload: dict[str, Any] = {
         "ok": True,
         "engine_id": eng.id,
         "approval": app_state.model_dump(mode="json"),
         "headroom": eval_res.model_dump(mode="json") if eval_res else None,
     }
+    if lifecycle is not None:
+        out_payload["lifecycle"] = lifecycle
+    return out_payload
 
 
 @router.delete("/api/engines/{engine_id}/approval")
@@ -372,6 +402,8 @@ def revoke_engine_approval(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
 
     app_state = gate.revoke_approval(eng.id, reason=reason, registry=registry)
+    adapter = registry.get_image_adapter(eng.adapter)
+    lifecycle = _run_pod_lifecycle(adapter, eng, "down")
     cached = registry.cached_probe(eng)
     eval_res = (
         gate.evaluate_node_eligibility(
@@ -419,11 +451,14 @@ def revoke_engine_approval(
             "summary": f"{eng.name} approval revoked ({reason})",
         },
     )
-    return {
+    out_payload: dict[str, Any] = {
         "ok": True,
         "engine_id": eng.id,
         "approval": app_state.model_dump(mode="json"),
     }
+    if lifecycle is not None:
+        out_payload["lifecycle"] = lifecycle
+    return out_payload
 
 
 @router.get("/api/engines/{engine_id}/models")

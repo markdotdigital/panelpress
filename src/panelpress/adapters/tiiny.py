@@ -18,7 +18,7 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from panelpress.adapters.base import (
     AdapterInpaintRequest,
@@ -1478,6 +1478,7 @@ def generate_tiiny_image(
     api_key: str | None = None,
     caller: str | None = None,
     cancel_event: threading.Event | None = None,
+    crop_center: tuple[float, float] = (0.5, 0.35),
 ) -> dict[str, Any]:
     """
     Generate an image on Tiiny (`POST /v1/images/generations`, `n=1`) with NPU budget guard,
@@ -1615,8 +1616,17 @@ def generate_tiiny_image(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with Image.open(io.BytesIO(raw_bytes)) as im:
         rgb = im.convert("RGB")
-        if rgb.size != (width, height):
-            rgb = rgb.resize((width, height), Image.Resampling.LANCZOS)
+        iw, ih = rgb.size
+        if (iw, ih) != (width, height):
+            if ih and abs((iw / ih) - (width / height)) > 0.015:
+                rgb = ImageOps.fit(
+                    rgb,
+                    (width, height),
+                    method=Image.Resampling.LANCZOS,
+                    centering=crop_center,
+                )
+            else:
+                rgb = rgb.resize((width, height), Image.Resampling.LANCZOS)
         rgb.save(out_path, "PNG")
 
     with Image.open(out_path) as saved_im:
@@ -1905,6 +1915,7 @@ class TiinyAdapter:
                         api_key=api_key,
                         caller=caller,
                         cancel_event=cancel_ev,
+                        crop_center=req.crop_center,
                     )
             else:
                 is_charsheet_model = "characterdesignsheet" in chosen.lower() or (
@@ -1949,6 +1960,7 @@ class TiinyAdapter:
                             api_key=api_key,
                             caller=caller,
                             cancel_event=cancel_ev,
+                            crop_center=req.crop_center,
                         )
                 else:
                     if req.raw_prompt_override and (req.prompt or "").strip():
@@ -1983,6 +1995,7 @@ class TiinyAdapter:
                         api_key=api_key,
                         caller=caller,
                         cancel_event=cancel_ev,
+                        crop_center=req.crop_center,
                     )
 
             if emit_event is not None:

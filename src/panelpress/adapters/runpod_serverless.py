@@ -1,4 +1,4 @@
-"""Clean-room RunPod Serverless adapter supporting Public Hub models and custom Serverless endpoints."""
+"""Clean-room RunPod Serverless adapter supporting Public Hub models, custom Serverless workers, and Pod lifecycle hooks."""
 
 from __future__ import annotations
 
@@ -6,8 +6,10 @@ import base64
 import binascii
 import io
 import json
+import math
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -15,7 +17,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, ClassVar
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from panelpress.adapters.base import (
     AdapterInpaintRequest,
@@ -30,15 +32,34 @@ RUNPOD_PUBLIC_HUB_URL = "https://api.runpod.ai/v2"
 RUNPOD_GRAPHQL_URL = "https://api.runpod.io/graphql"
 RUNPOD_PUBLIC_IMAGE_MODELS: tuple[str, ...] = (
     "qwen-image-t2i",
+    "qwen-image-edit-2511",
     "qwen-image-edit",
     "black-forest-labs-flux-1-kontext-dev",
     "black-forest-labs-flux-1-dev",
     "black-forest-labs-flux-1-schnell",
 )
 
+_QWEN_EDIT_2511_SIZES: tuple[tuple[int, int], ...] = (
+    (1536, 1080),
+    (1280, 1024),
+    (1024, 1024),
+    (1024, 1280),
+    (1280, 1536),
+)
+
 _ACTION_SUFFIX_RE = re.compile(r"/(?:run|runsync|health|status)$", re.IGNORECASE)
 _V2_ENDPOINT_RE = re.compile(r"^(.*?/v2)/([^/]+)$")
 _V2_HUB_RE = re.compile(r"^(.*?/v2)$")
+
+
+def _snap_qwen_edit_2511_size(width: int, height: int) -> str:
+    """Select the supported `qwen-image-edit-2511` resolution closest in aspect ratio."""
+    target_ratio = max(1, int(width)) / float(max(1, int(height)))
+    best_w, best_h = max(
+        _QWEN_EDIT_2511_SIZES,
+        key=lambda wh: (-abs(math.log((wh[0] / float(wh[1])) / target_ratio)), wh[0] * wh[1]),
+    )
+    return f"{best_w}*{best_h}"
 
 
 def _parse_runpod_endpoint(endpoint: str | None) -> tuple[str, str | None]:
@@ -171,20 +192,35 @@ def _save_image_bytes(
     out_path: Path,
     width: int,
     height: int,
+    crop_center: tuple[float, float] = (0.5, 0.35),
 ) -> None:
-    """Decode raw image bytes and save as exact `(width, height)` RGB PNG."""
+    """Decode raw image bytes and save as exact `(width, height)` RGB PNG without stretching."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with Image.open(io.BytesIO(raw_bytes)) as im:
         rgb = im.convert("RGB")
-        if rgb.size != (width, height):
-            rgb = rgb.resize((width, height), Image.Resampling.LANCZOS)
+        iw, ih = rgb.size
+        if (iw, ih) != (width, height):
+            if ih and abs((iw / ih) - (width / height)) > 0.015:
+                rgb = ImageOps.fit(
+                    rgb,
+                    (width, height),
+                    method=Image.Resampling.LANCZOS,
+                    centering=crop_center,
+                )
+            else:
+                rgb = rgb.resize((width, height), Image.Resampling.LANCZOS)
         rgb.save(out_path, format="PNG")
 
 
 class RunPodServerlessAdapter:
-    """Adapter for RunPod Serverless Public Hub endpoints and custom Serverless worker endpoints."""
+    """Adapter for RunPod Serverless Public Hub endpoints, custom workers, and optional GPU Pods."""
 
     adapter_type: ClassVar[str] = "runpod_serverless"
+
+    def __init__(self) -> None:
+        self._active_lock = threading.Lock()
+        self._active_cancels: dict[str, set[threading.Event]] = {}
+        self._active_jobs: dict[str, set[tuple[str, str, str]]] = {}
 
     @staticmethod
     def _is_custom_endpoint(endpoint_id: str | None) -> bool:
@@ -330,6 +366,65 @@ class RunPodServerlessAdapter:
                 error=str(exc),
             )
 
+    def bring_up_pod(self, engine: EngineConfig) -> dict[str, Any]:
+        """Resume an optional RunPod GPU Pod (`extra.runpod_pod_id`) when a lease starts."""
+        pod_id = str((engine.extra or {}).get("runpod_pod_id") or "").strip()
+        if not pod_id:
+            return {"mode": "serverless_zero_idle", "action": "none"}
+
+        env_name, token = _resolve_api_key(engine)
+        if not token:
+            raise RuntimeError(f"Missing {env_name} environment variable for RunPod Pod lifecycle")
+
+        raw_gpus = (engine.extra or {}).get("runpod_gpu_count")
+        gpu_count = max(1, int(raw_gpus)) if raw_gpus is not None else 1
+        headers = self._build_headers(token)
+        gql = _http_json(
+            "POST",
+            RUNPOD_GRAPHQL_URL,
+            headers=headers,
+            payload={
+                "query": "mutation ($input: PodResumeInput!) { podResume(input: $input) { id desiredStatus } }",
+                "variables": {"input": {"podId": pod_id, "gpuCount": gpu_count}},
+            },
+            timeout=15.0,
+        )
+        if gql.get("errors"):
+            raise RuntimeError(f"RunPod podResume error: {str(gql['errors'])[:240]}")
+        res = (gql.get("data") or {}).get("podResume") if isinstance(gql.get("data"), dict) else None
+        return {"mode": "runpod_pod", "action": "podResume", "pod_id": pod_id, "result": res}
+
+    def bring_down_pod(self, engine: EngineConfig, *, terminate: bool = False) -> dict[str, Any]:
+        """Stop or terminate an optional RunPod GPU Pod (`extra.runpod_pod_id`) when a lease ends."""
+        pod_id = str((engine.extra or {}).get("runpod_pod_id") or "").strip()
+        if not pod_id:
+            return {"mode": "serverless_zero_idle", "action": "none"}
+
+        env_name, token = _resolve_api_key(engine)
+        if not token:
+            raise RuntimeError(f"Missing {env_name} environment variable for RunPod Pod lifecycle")
+
+        do_terminate = bool(terminate or (engine.extra or {}).get("runpod_terminate_on_revoke"))
+        headers = self._build_headers(token)
+        if do_terminate:
+            query = "mutation ($input: PodTerminateInput!) { podTerminate(input: $input) }"
+            action = "podTerminate"
+        else:
+            query = "mutation ($input: PodStopInput!) { podStop(input: $input) { id desiredStatus } }"
+            action = "podStop"
+
+        gql = _http_json(
+            "POST",
+            RUNPOD_GRAPHQL_URL,
+            headers=headers,
+            payload={"query": query, "variables": {"input": {"podId": pod_id}}},
+            timeout=15.0,
+        )
+        if gql.get("errors"):
+            raise RuntimeError(f"RunPod {action} error: {str(gql['errors'])[:240]}")
+        res = (gql.get("data") or {}).get(action) if isinstance(gql.get("data"), dict) else None
+        return {"mode": "runpod_pod", "action": action, "pod_id": pod_id, "result": res}
+
     def _resolve_dispatch(
         self,
         engine: EngineConfig,
@@ -348,10 +443,51 @@ class RunPodServerlessAdapter:
 
         slug = str(req_model or engine.default_model or endpoint_id or "qwen-image-t2i").strip()
         if has_references and slug == "qwen-image-t2i":
-            slug = "qwen-image-edit"
+            slug = "qwen-image-edit-2511"
         dispatch_base = f"{base}/{slug}"
         is_public_endpoint = slug in RUNPOD_PUBLIC_IMAGE_MODELS
         return dispatch_base, slug, is_public_endpoint
+
+    def _build_input_payload(
+        self,
+        *,
+        prompt_text: str,
+        req: AdapterRenderRequest,
+        effective_model: str,
+        is_public: bool,
+        refs: list[str],
+        extra_fields: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        is_edit_2511 = effective_model == "qwen-image-edit-2511"
+        size_val = (
+            _snap_qwen_edit_2511_size(req.width, req.height)
+            if is_edit_2511
+            else f"{req.width}*{req.height}"
+        )
+        inp: dict[str, Any] = {
+            "prompt": prompt_text,
+            "size": size_val,
+            "output_format": "png",
+        }
+        if req.negative_prompt and req.negative_prompt.strip():
+            inp["negative_prompt"] = req.negative_prompt.strip()
+        if req.seed is not None:
+            inp["seed"] = int(req.seed)
+        if refs:
+            if is_edit_2511:
+                inp["images"] = refs
+            else:
+                inp["image"] = refs[0]
+                if len(refs) > 1:
+                    inp["images"] = refs
+        if not is_public:
+            inp["width"] = int(req.width)
+            inp["height"] = int(req.height)
+            inp["steps"] = int(req.steps)
+            inp["cfg_scale"] = float(req.cfg_scale)
+        if extra_fields:
+            inp.update(extra_fields)
+        return inp
 
     def _cancel_remote_job(
         self,
@@ -372,109 +508,141 @@ class RunPodServerlessAdapter:
 
     def _run_job(
         self,
+        engine_id: str,
         dispatch_base: str,
         inp: dict[str, Any],
-        headers: dict[str, str],
+        token: str,
         *,
         req: AdapterRenderRequest,
         emit_event: EventEmitter | None = None,
         poll_interval: float = 1.5,
         timeout_total: float = 300.0,
     ) -> dict[str, Any]:
+        eff_cancel = threading.Event()
         if req.cancel_event is not None and req.cancel_event.is_set():
-            raise RuntimeError("Render cancelled")
+            eff_cancel.set()
 
-        if emit_event is not None:
-            emit_event(
-                "render.signpost",
-                {
-                    "job_id": req.job_id,
-                    "slot_id": req.slot_id,
-                    "panel_id": req.panel_id,
-                    "page_number": req.page_number,
-                    "step": 0,
-                    "total_steps": req.steps,
-                    "pct": 15,
-                    "stage": "dispatching",
-                },
+        def _is_cancelled() -> bool:
+            return eff_cancel.is_set() or (
+                req.cancel_event is not None and req.cancel_event.is_set()
             )
 
-        runsync_url = f"{dispatch_base}/runsync"
+        headers = self._build_headers(token)
+        registered_job: tuple[str, str, str] | None = None
+
+        with self._active_lock:
+            self._active_cancels.setdefault(engine_id, set()).add(eff_cancel)
+
         try:
-            data = _http_json(
-                "POST",
-                runsync_url,
-                headers=headers,
-                payload={"input": inp},
-                timeout=120.0,
-            )
-        except urllib.error.HTTPError as http_err:
-            detail = http_err.read().decode("utf-8", errors="replace").strip()
-            http_err.close()
-            raise RuntimeError(f"RunPod HTTP {http_err.code}: {detail[:260]}") from http_err
+            if _is_cancelled():
+                raise RuntimeError("Render cancelled")
 
-        status = str(data.get("status") or "").upper()
-        if status == "COMPLETED" or (not status and data.get("output") is not None):
-            return data
-        if status in ("FAILED", "CANCELLED", "TIMED_OUT"):
-            raise RuntimeError(f"RunPod job {status}: {data.get('error') or str(data)[:240]}")
+            if emit_event is not None:
+                emit_event(
+                    "render.signpost",
+                    {
+                        "job_id": req.job_id,
+                        "slot_id": req.slot_id,
+                        "panel_id": req.panel_id,
+                        "page_number": req.page_number,
+                        "step": 0,
+                        "total_steps": req.steps,
+                        "pct": 15,
+                        "stage": "dispatching",
+                    },
+                )
 
-        job_id = str(data.get("id") or "").strip()
-        if status in ("IN_QUEUE", "IN_PROGRESS") and job_id:
-            status_url = f"{dispatch_base}/status/{job_id}"
-            deadline = time.time() + timeout_total
-            pct = 25
-            while True:
-                if req.cancel_event is not None and req.cancel_event.is_set():
-                    self._cancel_remote_job(dispatch_base, job_id, headers)
-                    raise RuntimeError("Render cancelled")
-                if time.time() >= deadline:
-                    self._cancel_remote_job(dispatch_base, job_id, headers)
-                    raise RuntimeError(
-                        f"RunPod job {job_id} timed out after {int(timeout_total)}s"
-                    )
+            runsync_url = f"{dispatch_base}/runsync"
+            try:
+                data = _http_json(
+                    "POST",
+                    runsync_url,
+                    headers=headers,
+                    payload={"input": inp},
+                    timeout=120.0,
+                )
+            except urllib.error.HTTPError as http_err:
+                detail = http_err.read().decode("utf-8", errors="replace").strip()
+                http_err.close()
+                raise RuntimeError(f"RunPod HTTP {http_err.code}: {detail[:260]}") from http_err
 
-                # Wait in short slices so cancel_event aborts promptly.
-                slice_end = time.time() + poll_interval
-                while time.time() < slice_end:
-                    if req.cancel_event is not None and req.cancel_event.is_set():
+            status = str(data.get("status") or "").upper()
+            if status == "COMPLETED" or (not status and data.get("output") is not None):
+                return data
+            if status in ("FAILED", "CANCELLED", "TIMED_OUT"):
+                raise RuntimeError(f"RunPod job {status}: {data.get('error') or str(data)[:240]}")
+
+            job_id = str(data.get("id") or "").strip()
+            if status in ("IN_QUEUE", "IN_PROGRESS") and job_id:
+                registered_job = (dispatch_base, job_id, token)
+                with self._active_lock:
+                    self._active_jobs.setdefault(engine_id, set()).add(registered_job)
+
+                status_url = f"{dispatch_base}/status/{job_id}"
+                deadline = time.time() + timeout_total
+                pct = 25
+                while True:
+                    if _is_cancelled():
                         self._cancel_remote_job(dispatch_base, job_id, headers)
                         raise RuntimeError("Render cancelled")
-                    time.sleep(min(0.2, max(0.0, slice_end - time.time())))
+                    if time.time() >= deadline:
+                        self._cancel_remote_job(dispatch_base, job_id, headers)
+                        raise RuntimeError(
+                            f"RunPod job {job_id} timed out after {int(timeout_total)}s"
+                        )
 
-                try:
-                    data = _http_json("GET", status_url, headers=headers, timeout=30.0)
-                except urllib.error.HTTPError as http_err:
-                    detail = http_err.read().decode("utf-8", errors="replace").strip()
-                    http_err.close()
-                    raise RuntimeError(
-                        f"RunPod status HTTP {http_err.code}: {detail[:260]}"
-                    ) from http_err
+                    # Wait in short slices so cancel_event or approval revocation aborts immediately.
+                    slice_end = time.time() + poll_interval
+                    while time.time() < slice_end:
+                        if _is_cancelled():
+                            self._cancel_remote_job(dispatch_base, job_id, headers)
+                            raise RuntimeError("Render cancelled")
+                        time.sleep(min(0.2, max(0.0, slice_end - time.time())))
 
-                status = str(data.get("status") or "").upper()
-                if status == "COMPLETED" or (not status and data.get("output") is not None):
-                    return data
-                if status in ("FAILED", "CANCELLED", "TIMED_OUT"):
-                    raise RuntimeError(
-                        f"RunPod job {status}: {data.get('error') or str(data)[:240]}"
-                    )
-                pct = min(85, pct + 10)
-                if emit_event is not None:
-                    emit_event(
-                        "render.signpost",
-                        {
-                            "job_id": req.job_id,
-                            "slot_id": req.slot_id,
-                            "panel_id": req.panel_id,
-                            "page_number": req.page_number,
-                            "step": max(1, int(round(req.steps * (pct / 100.0)))),
-                            "total_steps": req.steps,
-                            "pct": pct,
-                            "stage": status.lower() or "in_progress",
-                        },
-                    )
+                    try:
+                        data = _http_json("GET", status_url, headers=headers, timeout=30.0)
+                    except urllib.error.HTTPError as http_err:
+                        detail = http_err.read().decode("utf-8", errors="replace").strip()
+                        http_err.close()
+                        raise RuntimeError(
+                            f"RunPod status HTTP {http_err.code}: {detail[:260]}"
+                        ) from http_err
 
-        raise RuntimeError(f"RunPod job did not complete (status={status or 'unknown'}): {str(data)[:240]}")
+                    status = str(data.get("status") or "").upper()
+                    if status == "COMPLETED" or (not status and data.get("output") is not None):
+                        return data
+                    if status in ("FAILED", "CANCELLED", "TIMED_OUT"):
+                        raise RuntimeError(
+                            f"RunPod job {status}: {data.get('error') or str(data)[:240]}"
+                        )
+                    pct = min(85, pct + 10)
+                    if emit_event is not None:
+                        emit_event(
+                            "render.signpost",
+                            {
+                                "job_id": req.job_id,
+                                "slot_id": req.slot_id,
+                                "panel_id": req.panel_id,
+                                "page_number": req.page_number,
+                                "step": max(1, int(round(req.steps * (pct / 100.0)))),
+                                "total_steps": req.steps,
+                                "pct": pct,
+                                "stage": status.lower() or "in_progress",
+                            },
+                        )
+
+            raise RuntimeError(
+                f"RunPod job did not complete (status={status or 'unknown'}): {str(data)[:240]}"
+            )
+        finally:
+            with self._active_lock:
+                cset = self._active_cancels.get(engine_id)
+                if cset is not None:
+                    cset.discard(eff_cancel)
+                if registered_job is not None:
+                    jset = self._active_jobs.get(engine_id)
+                    if jset is not None:
+                        jset.discard(registered_job)
 
     def render_panel(
         self,
@@ -497,32 +665,20 @@ class RunPodServerlessAdapter:
             req.model,
             has_references=bool(encoded_refs),
         )
-        headers = self._build_headers(token)
-
         prompt_text = req.prompt or ", ".join(c for c in req.chunks if c and c.strip())
-        inp: dict[str, Any] = {
-            "prompt": prompt_text,
-            "size": f"{req.width}*{req.height}",
-            "output_format": "png",
-        }
-        if req.negative_prompt and req.negative_prompt.strip():
-            inp["negative_prompt"] = req.negative_prompt.strip()
-        if req.seed is not None:
-            inp["seed"] = int(req.seed)
-        if encoded_refs:
-            inp["image"] = encoded_refs[0]
-            if len(encoded_refs) > 1:
-                inp["images"] = encoded_refs
-        if not is_public:
-            inp["width"] = int(req.width)
-            inp["height"] = int(req.height)
-            inp["steps"] = int(req.steps)
-            inp["cfg_scale"] = float(req.cfg_scale)
+        inp = self._build_input_payload(
+            prompt_text=prompt_text,
+            req=req,
+            effective_model=effective_model,
+            is_public=is_public,
+            refs=encoded_refs,
+        )
 
         data = self._run_job(
+            engine.id,
             dispatch_base,
             inp,
-            headers,
+            token,
             req=req,
             emit_event=emit_event,
         )
@@ -532,6 +688,7 @@ class RunPodServerlessAdapter:
             out_path=req.out_path,
             width=req.width,
             height=req.height,
+            crop_center=req.crop_center,
         )
 
         if emit_event is not None:
@@ -586,32 +743,27 @@ class RunPodServerlessAdapter:
             req.model,
             has_references=True,
         )
-        headers = self._build_headers(token)
-
         prompt_text = req.prompt or ", ".join(c for c in req.chunks if c and c.strip())
-        inp: dict[str, Any] = {
-            "prompt": prompt_text,
-            "size": f"{req.width}*{req.height}",
-            "output_format": "png",
-            "image": init_uri,
-        }
-        if req.negative_prompt and req.negative_prompt.strip():
-            inp["negative_prompt"] = req.negative_prompt.strip()
-        if req.seed is not None:
-            inp["seed"] = int(req.seed)
+        extra: dict[str, Any] = {}
         if req.is_masked and req.mask_path is not None and req.mask_path.is_file():
-            inp["mask"] = _encode_image_data_uri(req.mask_path)
+            extra["mask"] = _encode_image_data_uri(req.mask_path)
         if not is_public:
-            inp["width"] = int(req.width)
-            inp["height"] = int(req.height)
-            inp["steps"] = int(req.steps)
-            inp["cfg_scale"] = float(req.cfg_scale)
-            inp["strength"] = float(req.strength)
+            extra["strength"] = float(req.strength)
+
+        inp = self._build_input_payload(
+            prompt_text=prompt_text,
+            req=req,
+            effective_model=effective_model,
+            is_public=is_public,
+            refs=[init_uri],
+            extra_fields=extra,
+        )
 
         data = self._run_job(
+            engine.id,
             dispatch_base,
             inp,
-            headers,
+            token,
             req=req,
             emit_event=emit_event,
         )
@@ -621,6 +773,7 @@ class RunPodServerlessAdapter:
             out_path=req.out_path,
             width=req.width,
             height=req.height,
+            crop_center=req.crop_center,
         )
 
         if emit_event is not None:
@@ -659,5 +812,18 @@ class RunPodServerlessAdapter:
         )
 
     def cancel(self, engine_id: str, job_id: str | None = None) -> int:
-        del engine_id, job_id
-        return 0
+        with self._active_lock:
+            cancels = list(self._active_cancels.get(engine_id) or ())
+            jobs = list(self._active_jobs.get(engine_id) or ())
+
+        for ev in cancels:
+            ev.set()
+
+        cancelled_remote = 0
+        for dispatch_base, remote_job_id, token in jobs:
+            if job_id is not None and remote_job_id != job_id:
+                continue
+            self._cancel_remote_job(dispatch_base, remote_job_id, self._build_headers(token))
+            cancelled_remote += 1
+
+        return max(len(cancels), cancelled_remote)

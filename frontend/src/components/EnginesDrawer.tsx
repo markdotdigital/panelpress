@@ -249,6 +249,21 @@ export function EnginesDrawer({
     setEndpoint(resolved.endpoint);
     setApiKeyEnv(resolved.apiKeyEnv);
     setDefaultModel(resolved.defaultModel);
+    if (next === "runpod_serverless") {
+      setShowGuard(true);
+      setRequireApproval(true);
+      setRequireAc(false);
+      setRequireLidOpen(false);
+      setMinFreeGb(0);
+      setSafetyMarginGb(0);
+      setMaxLeaseMinutes(240);
+    } else if (next === "draw_things_grpc") {
+      setRequireAc(true);
+      setRequireLidOpen(true);
+      setMinFreeGb(6.0);
+      setSafetyMarginGb(6.0);
+      setMaxLeaseMinutes(1440);
+    }
   };
 
   const handleCreate = async (e: React.FormEvent) => {
@@ -446,7 +461,7 @@ export function EnginesDrawer({
                 >
                   Use <code className="text-[#E6E8EC]">https://api.runpod.ai/v2</code> for public
                   models (<code className="text-[#E6E8EC]">qwen-image-t2i</code>,{" "}
-                  <code className="text-[#E6E8EC]">qwen-image-edit</code>,{" "}
+                  <code className="text-[#E6E8EC]">qwen-image-edit-2511</code>,{" "}
                   <code className="text-[#E6E8EC]">black-forest-labs-flux-1-kontext-dev</code>) or{" "}
                   <code className="text-[#E6E8EC]">https://api.runpod.ai/v2/&lt;endpoint-id&gt;</code>{" "}
                   with <code className="text-[#E6E8EC]">RUNPOD_API_KEY</code>.
@@ -1341,8 +1356,8 @@ export function EnginesDrawer({
                       </div>
                     )}
 
-                    {/* Headroom Telemetry */}
-                    {headroom && (
+                    {/* Headroom Telemetry (for local hardware nodes or cloud errors) */}
+                    {headroom && !(headroom.power_source === "cloud" && headroom.reasons.length === 0) && (
                       <div className="p-2.5 rounded-lg bg-[#12141A] border border-white/[0.06] text-[11px] text-[#8C93A3] space-y-1.5">
                         <div className="flex items-center justify-between gap-2">
                           <span>Headroom</span>
@@ -1441,13 +1456,17 @@ export function EnginesDrawer({
                       </div>
                     )}
 
-                    {/* Protected Node 1-Tap Approval Controls */}
+                    {/* Protected Node / Cloud Spend 1-Tap Approval Controls */}
                     {isProtected && (
                       <div className="p-2.5 rounded-lg bg-[#0B0C0F] border border-white/[0.08] space-y-2">
                         <div className="flex items-center justify-between text-[11px]">
                           <div className="flex items-center gap-1.5 font-semibold text-[#E6E8EC]">
                             <ShieldCheck className="w-3.5 h-3.5 text-[#E5484D]" />
-                            <span>Protected Node Lease</span>
+                            <span>
+                              {eng.adapter === "runpod_serverless" || eng.adapter === "openai_image"
+                                ? "Cloud Spend Lease ($0 Idle)"
+                                : "Protected Node Lease"}
+                            </span>
                           </div>
                           {approval?.approved ? (
                             <span className="text-emerald-300 font-mono">
