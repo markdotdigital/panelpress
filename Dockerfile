@@ -11,12 +11,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-COPY pyproject.toml studio.yaml README.md LICENSE ./
+COPY pyproject.toml ./
+
+RUN python -c "import subprocess, sys, tomllib; deps = tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']; subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', 'hatchling>=1.25.0', 'fastapi==0.165.0', 'opentelemetry-api==1.45.2', *deps])"
+
+COPY studio.yaml README.md LICENSE ./
 COPY fonts/ ./fonts/
 COPY scripts/ ./scripts/
 COPY src/ ./src/
 
-RUN pip install --no-cache-dir "fastapi==0.165.0" "opentelemetry-api==1.45.2" . \
+RUN pip install --no-cache-dir --no-build-isolation --no-deps . \
     && mkdir -p /app/projects /app/config
 
 EXPOSE 8090
