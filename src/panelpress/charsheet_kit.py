@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+import cv2
+import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
 from panelpress.models import UNIVERSAL_NEGATIVE
@@ -695,6 +697,40 @@ def render_openpose_sheet_guide(
     return out_path
 
 
+def _normalize_studio_white_border(
+    rgb: Image.Image,
+    *,
+    threshold: int = 240,
+    max_chroma: int = 16,
+) -> Image.Image:
+    """Flood-normalize border-connected near-white background pixels to pure #ffffff."""
+    arr = np.array(rgb.convert("RGB"), dtype=np.uint8, copy=True)
+    if arr.size == 0:
+        return rgb
+    c_min = arr.min(axis=2)
+    c_max = arr.max(axis=2)
+    near_white = ((c_min >= threshold) & ((c_max - c_min) <= max_chroma)).astype(np.uint8)
+    num_labels, labels = cv2.connectedComponents(near_white, connectivity=4)
+    if num_labels <= 1:
+        return rgb
+    border_labels = np.unique(
+        np.concatenate(
+            [
+                labels[0, :],
+                labels[-1, :],
+                labels[:, 0],
+                labels[:, -1],
+            ]
+        )
+    )
+    border_labels = border_labels[border_labels > 0]
+    if border_labels.size == 0:
+        return rgb
+    mask = np.isin(labels, border_labels)
+    arr[mask] = 255
+    return Image.fromarray(arr, mode="RGB")
+
+
 def stitch_turnaround_sheet(
     front_path: Path,
     side_path: Path,
@@ -720,7 +756,7 @@ def stitch_turnaround_sheet(
     target_h = max(64, ch - top_margin - bottom_margin)
 
     if character_name.strip():
-        draw.text((24, 14), f"{character_name.strip().upper()}  —  MODEL TURNAROUND", fill=(45, 50, 60))
+        draw.text((24, 14), f"{character_name.strip().upper()}  -  MODEL TURNAROUND", fill=(45, 50, 60))
 
     labels = ("FRONT", "SIDE", "BACK")
     for idx, (view_path, label) in enumerate(zip((front_path, side_path, back_path), labels, strict=True)):
@@ -728,7 +764,7 @@ def stitch_turnaround_sheet(
         if idx > 0:
             draw.line([(col_x0, top_margin), (col_x0, ch - bottom_margin)], fill=(230, 232, 236), width=2)
         with Image.open(view_path) as raw_im:
-            rgb = raw_im.convert("RGB")
+            rgb = _normalize_studio_white_border(raw_im.convert("RGB"))
             fitted = ImageOps.contain(rgb, (target_w, target_h), method=Image.Resampling.LANCZOS)
         paste_x = col_x0 + (slot_w - fitted.width) // 2
         paste_y = top_margin + (target_h - fitted.height) // 2

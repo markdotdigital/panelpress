@@ -825,8 +825,12 @@ def encode_image_to_ccv_tensor(
     *,
     width: int | None = None,
     height: int | None = None,
+    zero_one: bool = False,
 ) -> bytes:
-    """Convert an RGB image (or path) into a 68-byte CCV header + float16 [-1, 1] tensor."""
+    """
+    Convert an RGB image (or path) into a 68-byte CCV header + float16 tensor.
+    Uses [-1.0, 1.0] by default, or [0.0, 1.0] when `zero_one=True` (e.g. Draw Things Pose hints).
+    """
     if isinstance(image_or_path, (str, Path)):
         with Image.open(image_or_path) as im:
             rgb = im.convert("RGB")
@@ -842,7 +846,10 @@ def encode_image_to_ccv_tensor(
     h, w, c = arr.shape
     if w % 64 != 0 or h % 64 != 0:
         raise ValueError(f"CCV image tensor dimensions must be 64px aligned, got {w}x{h}")
-    fp16 = ((arr.astype(np.float32) / 127.5) - 1.0).astype("<f2")
+    if zero_one:
+        fp16 = (arr.astype(np.float32) / 255.0).astype("<f2")
+    else:
+        fp16 = ((arr.astype(np.float32) / 127.5) - 1.0).astype("<f2")
     header = build_ccv_tensor_header(w, h, c, is_mask=False)
     return header + fp16.tobytes()
 
@@ -2256,9 +2263,9 @@ def generate_on_drawthings_grpc(
                     effective_controls.append(
                         {
                             "file": pose_cn,
-                            "weight": 0.8,
+                            "weight": 0.65,
                             "guidance_start": 0.0,
-                            "guidance_end": 0.85,
+                            "guidance_end": 0.80,
                             "no_prompt": False,
                             "global_average_pooling": False,
                             "down_sampling_rate": 1.0,
@@ -2267,7 +2274,17 @@ def generate_on_drawthings_grpc(
                         }
                     )
                 hints.append(
-                    ("pose", [(encode_image_to_ccv_tensor(pose_p, width=width, height=height), 1.0)])
+                    (
+                        "pose",
+                        [
+                            (
+                                encode_image_to_ccv_tensor(
+                                    pose_p, width=width, height=height, zero_one=True
+                                ),
+                                1.0,
+                            )
+                        ],
+                    )
                 )
 
     eff_res_dep_shift = (

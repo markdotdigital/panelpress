@@ -1443,3 +1443,23 @@ def test_compile_drawthings_prompt_multi_char_wardrobe_and_qwen_refs() -> None:
     assert "green checkered apron" in ref_low
     assert "tiny red striped shirt" in ref_low
 
+
+def test_encode_image_to_ccv_tensor_supports_zero_one_pose_range() -> None:
+    import numpy as np
+    from PIL import Image
+
+    from panelpress.adapters.drawthings_grpc import encode_image_to_ccv_tensor
+
+    im = Image.new("RGB", (64, 64), (0, 0, 0))
+    im.putpixel((0, 0), (255, 255, 255))
+
+    neg_one = np.frombuffer(encode_image_to_ccv_tensor(im)[68:], dtype="<f2").reshape(64, 64, 3)
+    assert float(neg_one[1, 1, 0]) == -1.0
+    assert float(neg_one[0, 0, 0]) == 1.0
+
+    zero_one = np.frombuffer(
+        encode_image_to_ccv_tensor(im, zero_one=True)[68:], dtype="<f2"
+    ).reshape(64, 64, 3)
+    assert float(zero_one[1, 1, 0]) == 0.0
+    assert float(zero_one[0, 0, 0]) == 1.0
+

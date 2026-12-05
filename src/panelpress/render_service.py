@@ -1225,6 +1225,14 @@ class RenderService:
                         self.engine_registry.mark_wedged(
                             engine.id, str(exc), panel_id=slot.panel_id
                         )
+                        self.sse_bus.publish_all(
+                            "engine.status",
+                            {
+                                "engine_id": engine.id,
+                                "status": "wedged",
+                                "summary": str(exc)[:200],
+                            },
+                        )
                     self.sse_bus.publish(
                         slug,
                         "render.failed",
@@ -1570,6 +1578,14 @@ class RenderService:
                     if wedged and not is_cancelled:
                         self.engine_registry.mark_wedged(
                             engine.id, str(exc), panel_id=slot.panel_id
+                        )
+                        self.sse_bus.publish_all(
+                            "engine.status",
+                            {
+                                "engine_id": engine.id,
+                                "status": "wedged",
+                                "summary": str(exc)[:200],
+                            },
                         )
                     self.sse_bus.publish(
                         clean_slug,
@@ -2139,6 +2155,14 @@ class RenderService:
                         if wedged and not is_cancelled:
                             self.engine_registry.mark_wedged(
                                 engine.id, str(exc), panel_id=panel_id
+                            )
+                            self.sse_bus.publish_all(
+                                "engine.status",
+                                {
+                                    "engine_id": engine.id,
+                                    "status": "wedged",
+                                    "summary": str(exc)[:200],
+                                },
                             )
                         if is_cancelled:
                             raise RenderCancelledError(str(exc)) from exc

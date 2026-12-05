@@ -645,3 +645,35 @@ def test_stitched_3view_turnaround_endpoint_and_override(tmp_path: Path) -> None
     with Image.open(stitched_file) as im:
         assert im.size == (1920, 1024)
     assert body["cast_member"]["variant_sheets"].get("turnaround_views") == body["views"]
+
+
+def test_stitch_turnaround_sheet_normalizes_offwhite_studio_borders(tmp_path: Path) -> None:
+    from PIL import ImageDraw
+
+    from panelpress.charsheet_kit import stitch_turnaround_sheet
+
+    views = []
+    for name in ("front.png", "side.png", "back.png"):
+        im = Image.new("RGB", (320, 480), (246, 246, 246))
+        draw = ImageDraw.Draw(im)
+        draw.rectangle([90, 90, 230, 390], fill=(190, 30, 30))
+        # Interior off-white highlight enclosed inside figure must stay intact
+        draw.rectangle([140, 140, 170, 170], fill=(247, 247, 247))
+        p = tmp_path / name
+        im.save(p)
+        views.append(p)
+
+    out_p = tmp_path / "stitched.png"
+    stitch_turnaround_sheet(
+        views[0], views[1], views[2], out_p, character_name="Jessica Rabbit", canvas_size=(1920, 1024)
+    )
+    with Image.open(out_p) as res:
+        assert res.size == (1920, 1024)
+        # Edge inside the middle ("SIDE") column must be pure #ffffff, not (246,246,246)
+        assert res.getpixel((700, 120)) == (255, 255, 255)
+        # Center of Side figure should retain crimson color (not blown out)
+        side_center = res.getpixel((960, 420))
+        assert side_center[0] > 150 and side_center[1] < 80
+        # Enclosed off-white highlight inside figure stays ~247, not erased by flood-fill
+        inner_hi = res.getpixel((955, 360))
+        assert inner_hi[0] >= 240 and inner_hi != (255, 255, 255)

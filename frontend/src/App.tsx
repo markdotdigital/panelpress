@@ -1585,6 +1585,9 @@ export function App() {
       return true;
     } catch (err) {
       handleApiError(err, "Failed to generate character sheet");
+      if (err instanceof ApiError && (err.status === 409 || err.status >= 500)) {
+        void refreshEnginesAndHealth();
+      }
       return false;
     }
   };
@@ -1644,6 +1647,9 @@ export function App() {
       pushToast("success", `Built 3-view turnaround sheet for ${profileId}${modelLabel}`);
     } catch (err) {
       handleApiError(err, "Failed to build 3-view turnaround sheet");
+      if (err instanceof ApiError && (err.status === 409 || err.status >= 500)) {
+        void refreshEnginesAndHealth();
+      }
     }
   };
 
