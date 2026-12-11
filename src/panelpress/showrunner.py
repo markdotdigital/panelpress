@@ -3401,6 +3401,18 @@ def _stage_action_from_tool(
             return pa, {"ok": True, "staged": True, "action_id": action_id, "kind": kind, "summary": summary}
 
         if act == "composite_page":
+            if bool(args.get("all_pages")):
+                summary = f"Composite all {len(working_project.pages)} B5 pages"
+                pa = PlannedAction(
+                    action_id=action_id,
+                    kind="edit_layout",
+                    target_page=None,
+                    summary=summary,
+                    diff_preview={"action": "composite_page", "all_pages": True},
+                    tool_name=canon_name,
+                    tool_args=sanitize_for_json(args),
+                )
+                return pa, {"ok": True, "staged": True, "action_id": action_id, "kind": "edit_layout", "summary": summary}
             pnum = _coerce_page_number(args.get("page_number"))
             if pnum < 1 or pnum > len(working_project.pages):
                 raise SlotNotFoundError(f"Page {pnum} not found")
@@ -4263,6 +4275,24 @@ def _execute_single_action(
             }
 
         if sub == "composite_page":
+            if bool(args.get("all_pages")):
+                proj_cur = project_store.get_project(slug)
+                comp_paths: list[str] = []
+                for pg in proj_cur.pages:
+                    comp_paths.append(
+                        _composite_single_page(
+                            slug, pg.page_number, project_store=project_store, sse_bus=sse_bus
+                        )
+                    )
+                return {
+                    "action_id": act.action_id,
+                    "tool_name": tool,
+                    "kind": act.kind,
+                    "ok": True,
+                    "summary": f"Composited all {len(comp_paths)} page(s)",
+                    "composite_paths": comp_paths,
+                    "composite_path": comp_paths[-1] if comp_paths else None,
+                }
             pnum = _coerce_page_number(args.get("page_number"))
             comp_rel = _composite_single_page(slug, pnum, project_store=project_store, sse_bus=sse_bus)
             return {
@@ -5188,11 +5218,17 @@ def _rollback_scoped_changes(
                             _restore_slot(pnum, s.slot_id)
                 elif sub == "composite_page":
                     if not has_structural_pages:
-                        pnum = _coerce_page_number(args.get("page_number"))
-                        if 1 <= pnum <= len(pre_apply_backup.pages) and 1 <= pnum <= len(restored.pages):
-                            restored.pages[pnum - 1].composite_path = pre_apply_backup.pages[
-                                pnum - 1
-                            ].composite_path
+                        if bool(args.get("all_pages")):
+                            for idx in range(min(len(pre_apply_backup.pages), len(restored.pages))):
+                                restored.pages[idx].composite_path = pre_apply_backup.pages[
+                                    idx
+                                ].composite_path
+                        else:
+                            pnum = _coerce_page_number(args.get("page_number"))
+                            if 1 <= pnum <= len(pre_apply_backup.pages) and 1 <= pnum <= len(restored.pages):
+                                restored.pages[pnum - 1].composite_path = pre_apply_backup.pages[
+                                    pnum - 1
+                                ].composite_path
                 elif sub == "export_pdf":
                     restored.pdf_path = pre_apply_backup.pdf_path
                     if not has_structural_pages:
@@ -5248,9 +5284,12 @@ def _maybe_auto_composite_rendered_pages(
                 if raw_pnum is not None:
                     rendered_pages.add(_coerce_page_number(raw_pnum))
         elif sub == "composite_page":
-            raw_pnum = args.get("page_number") if args.get("page_number") is not None else act.target_page
-            if raw_pnum is not None:
-                explicit_comp_pages.add(_coerce_page_number(raw_pnum))
+            if bool(args.get("all_pages")):
+                export_all_pages = True
+            else:
+                raw_pnum = args.get("page_number") if args.get("page_number") is not None else act.target_page
+                if raw_pnum is not None:
+                    explicit_comp_pages.add(_coerce_page_number(raw_pnum))
         elif sub == "export_pdf":
             export_all_pages = True
 
@@ -5319,6 +5358,8 @@ def _render_qa_dedup_key(act: PlannedAction) -> tuple[Any, ...] | None:
                 str((act.tool_args or {}).get("profile_id") or "").strip(),
             )
         if sub == "composite_page":
+            if bool((act.tool_args or {}).get("all_pages")):
+                return ("composite_page_all_pages",)
             return ("composite_page", act.target_page)
         return None
     if act.tool_name == "audit_panel_qa" and act.kind == "vlm_auto_reroll":
@@ -5358,6 +5399,8 @@ def _candidate_render_qa_key(
                 pid = str(args.get("profile_id") or "").strip()
                 return (sub, pid) if pid else None
             if sub == "composite_page":
+                if bool(args.get("all_pages")):
+                    return ("composite_page_all_pages",)
                 pnum = _coerce_page_number(args.get("page_number"))
                 return ("composite_page", pnum)
     except Exception:

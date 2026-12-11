@@ -2872,6 +2872,95 @@ def test_showrunner_routes_caption_and_narrator_speaker_balloons_to_captions() -
     assert [c.text for c in s2.captions] == ["At the stroke of midnight..."]
 
 
+def test_showrunner_composite_page_honors_all_pages_true(tmp_path: Path) -> None:
+    """render_and_composite(action='composite_page', all_pages=True) composites EVERY page of a multi-page issue."""
+    cfg_path = tmp_path / "studio.yaml"
+    cfg_path.write_text(
+        "engines:\n"
+        "  - id: w1\n"
+        "    name: Fake Writer\n"
+        "    role: writer\n"
+        "    adapter: lm_studio\n"
+        "    endpoint: http://127.0.0.1:1234\n"
+        "    default_model: fake-writer\n"
+        "    enabled: true\n",
+        encoding="utf-8",
+    )
+    app = create_app(
+        config_path=cfg_path,
+        local_config_path=tmp_path / "studio.local.yaml",
+        projects_dir=tmp_path / "projects",
+    )
+    calls = {"n": 0}
+
+    class _CompAllWriter:
+        def probe(self, eng: EngineConfig):
+            return EngineProbeResult(
+                engine_id=eng.id, adapter=eng.adapter, status="online", online=True, models=["fake-writer"]
+            )
+
+        def chat(self, *_a, **_kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {
+                    "model": "fake-writer",
+                    "content": "",
+                    "raw_content": "",
+                    "mode": "lm_studio",
+                    "tool_calls": [
+                        {
+                            "id": "tc_comp_all",
+                            "type": "function",
+                            "function": {
+                                "name": "render_and_composite",
+                                "arguments": json.dumps({"action": "composite_page", "all_pages": True}),
+                            },
+                        }
+                    ],
+                }
+            return {
+                "model": "fake-writer",
+                "content": "Both pages composited.",
+                "raw_content": "Both pages composited.",
+                "mode": "lm_studio",
+                "tool_calls": [],
+            }
+
+    with TestClient(app) as client:
+        app.state.engine_registry.register_writer_adapter("lm_studio", _CompAllWriter())
+        assert (
+            client.post(
+                "/api/projects",
+                json={
+                    "slug": "comp-all-pages",
+                    "title": "Two Page",
+                    "default_writer_engine_id": "w1",
+                    "autonomy_level": 5,
+                },
+            ).status_code
+            == 201
+        )
+        assert (
+            client.post(
+                "/api/projects/comp-all-pages/pages/2",
+                json={"template_id": "climax_resolution_spread"},
+            ).status_code
+            in (200, 201)
+        )
+        r = client.post(
+            "/api/projects/comp-all-pages/showrunner/turn",
+            json={"prompt": "composite both pages", "engine_id": "w1", "autonomy_level": 5},
+        )
+        assert r.status_code == 200, r.text
+        proj = r.json()["project"]
+        assert proj["pages"][0]["composite_path"] == "pages/page_001.png"
+        assert proj["pages"][1]["composite_path"] == "pages/page_002.png"
+        pdir = tmp_path / "projects" / "comp-all-pages"
+        assert (pdir / "pages" / "page_001.png").is_file()
+        assert (pdir / "pages" / "page_002.png").is_file()
+
+
+
 
 
 
