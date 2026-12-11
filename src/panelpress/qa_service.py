@@ -335,7 +335,8 @@ def build_vlm_critic_messages(
         "character's species, face, hairstyle, hair color, signature wardrobe colors, and asymmetric features (e.g. left-only cybernetic arm, scars, goggles) "
         "match their cast sheet (set true for environment panels or when no reference sheet is supplied).\n\n"
         "Required JSON schema:\n"
-        '{"pass": bool, "score": int, "finger_anatomy_ok": bool, "facial_coherence_ok": bool, '
+        '{"pass": bool, "score": int, "subject_count": int, "twin_clone_detected": bool, '
+        '"finger_anatomy_ok": bool, "facial_coherence_ok": bool, '
         '"prompt_adherence_ok": bool, "identity_match_ok": bool, '
         '"face_bbox": [x0, y0, x1, y1] | null, "defects": [str], '
         '"reroll_recommended": bool, "notes": str}'
@@ -700,6 +701,7 @@ def audit_panel_image(
                     facial_coherence_ok = _coerce_vlm_bool(parsed_vlm.get("facial_coherence_ok"), True)
                     prompt_adherence_ok = _coerce_vlm_bool(parsed_vlm.get("prompt_adherence_ok"), True)
                     identity_match_ok = _coerce_vlm_bool(parsed_vlm.get("identity_match_ok"), True)
+                    twin_clone_detected = _coerce_vlm_bool(parsed_vlm.get("twin_clone_detected"), False)
 
                     raw_vlm_defects = parsed_vlm.get("defects")
                     if isinstance(raw_vlm_defects, list):
@@ -707,6 +709,11 @@ def audit_panel_image(
                             s = str(item or "").strip()
                             if s and s not in defects:
                                 defects.append(s)
+
+                    if twin_clone_detected:
+                        prompt_adherence_ok = False
+                        if "duplicate_character_clone_detected" not in defects:
+                            defects.append("duplicate_character_clone_detected")
 
                     # Catch VLM self-contradictions (e.g., citing split-screen or cloned characters while returning pass=true)
                     if prompt_adherence_ok and any(

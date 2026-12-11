@@ -1889,7 +1889,9 @@ class RenderService:
         if width is not None and height is not None:
             sheet_width, sheet_height = int(width), int(height)
         elif effective_layout == "turnaround":
-            sheet_width, sheet_height = 1344, 768
+            # Z-Image-Turbo-CharacterDesignSheet clones 4-5 figures when stretched to 1344x768;
+            # keep it at its native 1024x1024 geometry where it reliably yields 3 clean views.
+            sheet_width, sheet_height = (1024, 1024) if is_dedicated_charsheet else (1344, 768)
         elif effective_layout == "portrait":
             sheet_width, sheet_height = 832, 1216
         elif effective_layout == "square":

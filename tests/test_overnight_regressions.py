@@ -1227,3 +1227,130 @@ def test_tiiny_qwen_reference_timeout_falls_back_to_zimage_and_uses_character_mo
     assert "comic panel illustration" in str(calls[1]["prompt"]).lower()
     assert "background art" not in str(calls[1]["prompt"]).lower()
     assert res.model == tiiny.TIINY_ZIMAGE_MODEL
+
+
+def test_zimage_charsheet_turnaround_stays_1024x1024_and_tiiny_crops_5view_ref_sheets(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Z-Image charsheet stays 1024x1024 even on turnaround layout; Tiiny crops defective 5-view sheets before Qwen."""
+    import contextlib
+
+    from panelpress.adapters.base import AdapterRenderRequest
+
+    # 1. Z-Image-Turbo-CharacterDesignSheet turnaround preview stays 1024x1024 (prevents 4-5 clone stretching)
+    cfg_path = tmp_path / "studio.yaml"
+    cfg_path.write_text(
+        "engines:\n"
+        "  - id: piper-tiiny\n"
+        "    name: Piper Tiiny\n"
+        "    role: both\n"
+        "    adapter: tiiny_ai\n"
+        "    endpoint: http://127.0.0.1:18843\n"
+        "    enabled: true\n",
+        encoding="utf-8",
+    )
+    app = create_app(
+        config_path=cfg_path,
+        local_config_path=tmp_path / "studio.local.yaml",
+        projects_dir=tmp_path / "projects",
+    )
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                "/api/projects",
+                json={"slug": "zimg-dim", "title": "ZImg Dim", "default_image_engine_id": "piper-tiiny"},
+            ).status_code
+            == 201
+        )
+        assert (
+            client.patch(
+                "/api/projects/zimg-dim",
+                json={
+                    "cast": {
+                        "deck": {
+                            "id": "deck",
+                            "name": "Detective Deck",
+                            "canonical_hair_lock": "tired detective with scruffy beard",
+                            "default_wardrobe": "dark trenchcoat",
+                            "sheet_layout": "turnaround",
+                        }
+                    }
+                },
+            ).status_code
+            == 200
+        )
+        prev = client.post(
+            "/api/projects/zimg-dim/cast/deck/sheet/preview",
+            json={
+                "engine_id": "piper-tiiny",
+                "model": tiiny.TIINY_CHARSHEET_MODEL,
+                "sheet_layout": "turnaround",
+            },
+        )
+        assert prev.status_code == 200, prev.text
+        assert prev.json()["width"] == 1024
+        assert prev.json()["height"] == 1024
+
+    # 2. Defective 5-view 1344x768 sheet passed to Tiiny Qwen-Image gets cropped to single front subject
+    bad5 = tmp_path / "deck_sheet_5view.png"
+    im5 = Image.new("RGB", (1344, 768), (255, 255, 255))
+    d5 = ImageDraw.Draw(im5)
+    for x0 in (40, 300, 560, 820, 1080):
+        d5.rectangle([x0, 70, x0 + 180, 700], fill=(40, 45, 65))
+    im5.save(bad5)
+
+    seen_refs: list[list[Path]] = []
+    monkeypatch.setattr(
+        tiiny,
+        "discover_tiiny",
+        lambda **_kw: {
+            "up": True,
+            "url": "http://127.0.0.1:18843",
+            "image_models": [tiiny.TIINY_QWEN_IMAGE_MODEL, tiiny.TIINY_ZIMAGE_MODEL],
+            "qwen_image_available": True,
+            "zimage_available": True,
+        },
+    )
+
+    @contextlib.contextmanager
+    def _noop_art(*_a, **_kw):
+        yield {}
+
+    monkeypatch.setattr(tiiny, "tiiny_art_mode", _noop_art)
+
+    def _fake_gen(**kwargs):
+        seen_refs.append([Path(p) for p in (kwargs.get("reference_image_paths") or [])])
+        out_p: Path = kwargs["out_path"]
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (kwargs["width"], kwargs["height"]), (100, 100, 100)).save(out_p)
+        return {"ok": True, "render_size": [kwargs["width"], kwargs["height"]], "reference_count": 1}
+
+    monkeypatch.setattr(tiiny, "generate_tiiny_image", _fake_gen)
+
+    eng = EngineConfig(
+        id="piper-tiiny",
+        name="Piper Tiiny",
+        role="both",
+        adapter="tiiny_ai",
+        endpoint="http://127.0.0.1:18843",
+    )
+    tiiny.TiinyAdapter().render_panel(
+        eng,
+        AdapterRenderRequest(
+            job_id="j5",
+            project_slug="zimg-dim",
+            page_number=1,
+            slot_id="s1",
+            panel_id="p1_s1",
+            render_id="r5",
+            out_path=tmp_path / "panels" / "p1_s1.png",
+            width=768,
+            height=768,
+            chunks=("Detective Deck", "dark trenchcoat", "standing alone in rain", "neon alley"),
+            panel_type="character",
+            reference_images=[bad5],
+        ),
+    )
+    assert len(seen_refs) == 1
+    assert seen_refs[0][0] != bad5
+    assert "_front_" in seen_refs[0][0].name
