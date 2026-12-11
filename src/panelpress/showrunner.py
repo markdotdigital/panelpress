@@ -6215,7 +6215,8 @@ def _build_system_prompt(
         lora_line = "Installed Image LoRAs: none — ALWAYS leave lora_name null; never invent LoRA names."
     return (
         "You are the PanelPress Comic Showrunner.\n"
-        f"Project: {project.title!r} (slug={project.slug}, pages={len(project.pages)}, autonomy=L{autonomy}).\n"
+        f"Project: {project.title!r} (slug={project.slug}, pages={len(project.pages)}, autonomy=L{autonomy}, "
+        f"default_image_engine={project.default_image_engine_id or 'auto'}).\n"
         f"Active focus: page={active_page or 1}, slot={active_slot or 'auto'}.\n"
         f"{active_slot_block}"
         f"{story_block}\n"
@@ -6232,7 +6233,7 @@ def _build_system_prompt(
         "Respect the user's pace and engine choice: if they ask to set up characters, generate character sheets, and write Page 1 WITHOUT "
         "asking to render the panels yet, do NOT sneak `render_slot` / `render_page` into that same turn (keep turns responsive and let the "
         "user review cast sheets first); and if they name an engine (e.g. 'on mac draw things'), explicitly pass that exact `engine_id` to "
-        "`render_and_composite` instead of leaving `engine_id` unset.\n"
+        "`render_and_composite` — otherwise use the project's `default_image_engine` (leave `engine_id` unset so it routes cleanly without hitting a paused engine).\n"
         "1. Story-First: When starting a new story or blank project (empty synopsis and no rendered pages) "
         "and the user asks to build it, establish and save the story arc via update_project_metadata(synopsis=...), plan_issue_pages, "
         "and manage_character_profile(action='upsert', art_style=..., sheet_layout='portrait'|'turnaround') — NEVER invent fake `sheet_paths` "
@@ -7116,6 +7117,23 @@ def run_showrunner_turn(
                 auto_applied = False
                 if not is_expected_policy_pause and str(exc) and str(exc) not in final_content:
                     final_content = f"⚠️ Auto-apply failed: {exc}\n\n{final_content}".strip()
+
+        if (
+            plan.actions
+            and plan.status == "proposed"
+            and plan.requires_approval
+            and plan.approval_reasons
+            and not final_content.startswith(("⚠️", "⏸️"))
+            and not any(
+                tok in final_content.lower()
+                for tok in ("approval", "apply plan", "paused", "awaiting")
+            )
+        ):
+            reasons_txt = "; ".join(str(r) for r in plan.approval_reasons[:3])
+            final_content = (
+                f"⏸️ Plan staged & paused awaiting human approval ({reasons_txt}). "
+                f"Review & click Apply Plan (or grant Protected Node approval) to execute.\n\n{final_content}"
+            ).strip()
 
         assistant_turn = ChatTurn(
             role="assistant",

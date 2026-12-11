@@ -1372,3 +1372,120 @@ def test_showrunner_catches_hallucinated_rendered_and_composited_claims() -> Non
     assert _reply_claims_unexecuted_mutation(
         "Here are two funny angles we could try before we render anything!"
     ) is False
+
+
+def test_showrunner_system_prompt_exposes_default_image_engine_and_paused_plan_banner(
+    tmp_path: Path,
+) -> None:
+    """System prompt includes default_image_engine and paused protected-node plans prepend a clear banner."""
+    import json
+
+    from panelpress.adapters.base import EngineProbeResult
+    from panelpress.showrunner import _build_system_prompt
+
+    proj = ProjectState(
+        slug="coffee-eng",
+        title="Starship Coffee",
+        default_image_engine_id="piper-tiiny",
+        pages=[{"page_number": 1, "template_id": "turning_point_4panel"}],
+    )
+    prompt_txt = _build_system_prompt(proj, autonomy=5, active_page=1, active_slot="s1")
+    assert "default_image_engine=piper-tiiny" in prompt_txt
+
+    cfg_path = tmp_path / "studio.yaml"
+    cfg_path.write_text(
+        "engines:\n"
+        "  - id: mac-dt\n"
+        "    name: Mac DT\n"
+        "    role: image\n"
+        "    adapter: draw_things_grpc\n"
+        "    endpoint: 127.0.0.1:7859\n"
+        "    enabled: true\n"
+        "    guard_policy:\n"
+        "      require_human_approval: true\n"
+        "  - id: w1\n"
+        "    name: Fake Writer\n"
+        "    role: writer\n"
+        "    adapter: lm_studio\n"
+        "    endpoint: http://127.0.0.1:1234\n"
+        "    default_model: fake-writer\n"
+        "    enabled: true\n",
+        encoding="utf-8",
+    )
+    app = create_app(
+        config_path=cfg_path,
+        local_config_path=tmp_path / "studio.local.yaml",
+        projects_dir=tmp_path / "projects",
+    )
+
+    class _FakeW:
+        adapter_type = "lm_studio"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def probe(self, eng: EngineConfig) -> EngineProbeResult:
+            return EngineProbeResult(
+                engine_id=eng.id, adapter="lm_studio", status="online", online=True, models=["fake-writer"]
+            )
+
+        def chat(self, eng, messages, **kwargs):
+            del eng, messages, kwargs
+            self.calls += 1
+            if self.calls == 1:
+                return {
+                    "model": "fake-writer",
+                    "content": "",
+                    "raw_content": "",
+                    "mode": "lm_studio",
+                    "tool_calls": [
+                        {
+                            "id": "tc1",
+                            "type": "function",
+                            "function": {
+                                "name": "render_and_composite",
+                                "arguments": json.dumps(
+                                    {"action": "render_slot", "page_number": 1, "slot_id": "s1", "engine_id": "mac-dt"}
+                                ),
+                            },
+                        }
+                    ],
+                }
+            return {
+                "model": "fake-writer",
+                "content": "Done! Page 1 is fully rendered!",
+                "raw_content": "Done! Page 1 is fully rendered!",
+                "mode": "lm_studio",
+                "tool_calls": [],
+            }
+
+    with TestClient(app) as client:
+        app.state.engine_registry.register_writer_adapter("lm_studio", _FakeW())
+        assert (
+            client.post(
+                "/api/projects",
+                json={
+                    "slug": "coffee-banner",
+                    "title": "Coffee Banner",
+                    "default_image_engine_id": "mac-dt",
+                    "default_writer_engine_id": "w1",
+                    "autonomy_level": 5,
+                },
+            ).status_code
+            == 201
+        )
+        assert (
+            client.patch(
+                "/api/projects/coffee-banner/pages/1",
+                json={"slots": {"s1": {"chunks": ["Captain", "gold shirt", "yelling", "bridge"]}}},
+            ).status_code
+            == 200
+        )
+        res = client.post(
+            "/api/projects/coffee-banner/showrunner/turn",
+            json={"prompt": "render s1", "engine_id": "w1", "autonomy_level": 5},
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["plan"]["status"] == "proposed"
+        assert body["content"].startswith("⏸️ Plan staged & paused awaiting human approval")
