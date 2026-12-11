@@ -409,8 +409,10 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                     "panels": {
                         "type": "object",
                         "description": (
-                            "Map of slot_id (e.g. s1..s4) to patch object with 4-chunk prompts "
-                            "and comic lettering (balloons, captions, sfx)."
+                            "Map of slot_id (e.g. s1..s4) to patch object with REQUIRED 4-chunk visual prompts "
+                            "and comic lettering. Example: "
+                            "{\"s1\": {\"chunks\": [\"subject\", \"wardrobe\", \"action\", \"environment\"], "
+                            "\"character_profile_ids\": [\"hero\"], \"balloons\": [{\"speaker\": \"Hero\", \"text\": \"Line\"}]}}."
                         ),
                         "additionalProperties": {
                             "type": "object",
@@ -6857,19 +6859,33 @@ def run_showrunner_turn(
                                 ),
                             }
                             skip_mutation = True
-                        else:
-                            staged_dup_streak = 0
-                        if (
-                            not skip_mutation
-                            and canon_name in idempotent_script_tools
+                        elif (
+                            canon_name in idempotent_script_tools
                             and mut_sig in seen_mutation_sigs
                         ):
+                            staged_dup_streak += 1
                             rem_pages = _unscripted_pages_in(working_project)
-                            next_hint = (
-                                f"Advance immediately to page {rem_pages[0]}."
-                                if rem_pages
-                                else "All pages are scripted — stop calling tools and write your final summary."
-                            )
+                            try:
+                                dup_pnum = (
+                                    _coerce_page_number(call_args.get("page_number"))
+                                    if canon_name == "write_page_panels"
+                                    else None
+                                )
+                            except Exception:
+                                dup_pnum = None
+                            if (
+                                canon_name == "write_page_panels"
+                                and dup_pnum is not None
+                                and dup_pnum in rem_pages
+                            ):
+                                next_hint = (
+                                    f"Page {dup_pnum} STILL has empty visual `chunks`! "
+                                    'Add a non-empty `"chunks": ["subject", "wardrobe", "action", "environment"]` array to every panel.'
+                                )
+                            elif rem_pages:
+                                next_hint = f"Advance immediately to page {rem_pages[0]}."
+                            else:
+                                next_hint = "All pages are scripted — stop calling tools and write your final summary."
                             res_payload = {
                                 "ok": False,
                                 "error": "duplicate_write_skipped",
@@ -6885,6 +6901,7 @@ def run_showrunner_turn(
                         elif canon_name == "write_page_panels" and not (
                             call_args.get("template_id") or call_args.get("koma_template")
                         ):
+                            staged_dup_streak = 0
                             try:
                                 wp_pnum = _coerce_page_number(call_args.get("page_number"))
                             except Exception:
@@ -6933,6 +6950,7 @@ def run_showrunner_turn(
                                 skip_mutation = True
 
                         if not skip_mutation:
+                            staged_dup_streak = 0
                             try:
                                 planned_action, res_payload = _stage_action_from_tool(
                                     canon_name,

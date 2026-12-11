@@ -2662,4 +2662,94 @@ def test_compact_panel_balloon_never_overlaps_caption_text() -> None:
     assert _rect_intersection_area(cap_box, bal_box) == 0.0
 
 
+def test_showrunner_write_page_panels_flags_empty_chunks_and_breaks_duplicate_loop(
+    tmp_path: Path,
+) -> None:
+    """Omitting visual chunks in write_page_panels returns ok=False and breaks out of identical retry loops."""
+    cfg_path = tmp_path / "studio.yaml"
+    cfg_path.write_text(
+        "version: 1\nengines:\n"
+        "  - id: blueprint-local\n"
+        "    name: Blueprint Local\n"
+        "    role: image\n"
+        "    adapter: blueprint\n"
+        "    enabled: true\n"
+        "  - id: w1\n"
+        "    name: Fake Writer\n"
+        "    role: writer\n"
+        "    adapter: lm_studio\n"
+        "    endpoint: http://127.0.0.1:1234\n"
+        "    default_model: fake-writer\n"
+        "    enabled: true\n",
+        encoding="utf-8",
+    )
+    app = create_app(
+        config_path=cfg_path,
+        local_config_path=tmp_path / "studio.local.yaml",
+        projects_dir=tmp_path / "projects",
+    )
+    calls = {"n": 0}
+
+    class _LoopingWriter:
+        def probe(self, eng: EngineConfig):
+            return EngineProbeResult(
+                engine_id=eng.id, adapter=eng.adapter, status="online", online=True, models=["fake-writer"]
+            )
+
+        def chat(self, *_a, **_kw):
+            calls["n"] += 1
+            if calls["n"] <= 6:
+                return {
+                    "model": "fake-writer",
+                    "content": "",
+                    "raw_content": "",
+                    "mode": "lm_studio",
+                    "tool_calls": [
+                        {
+                            "id": f"tc_{calls['n']}",
+                            "type": "function",
+                            "function": {
+                                "name": "write_page_panels",
+                                "arguments": json.dumps(
+                                    {
+                                        "page_number": 1,
+                                        "panels": {
+                                            "s1": {
+                                                "panel_type": "character",
+                                                "balloons": [{"speaker": "Ella", "text": "Hi"}],
+                                            }
+                                        },
+                                    }
+                                ),
+                            },
+                        }
+                    ],
+                }
+            return {
+                "model": "fake-writer",
+                "content": "Done.",
+                "raw_content": "Done.",
+                "mode": "lm_studio",
+                "tool_calls": [],
+            }
+
+    with TestClient(app) as client:
+        app.state.engine_registry.register_writer_adapter("lm_studio", _LoopingWriter())
+        assert client.post(
+            "/api/projects",
+            json={"slug": "empty-chunks-loop", "title": "Loop", "default_writer_engine_id": "w1", "autonomy_level": 5},
+        ).status_code == 201
+        r = client.post(
+            "/api/projects/empty-chunks-loop/showrunner/turn",
+            json={"prompt": "write page 1", "engine_id": "w1", "autonomy_level": 5},
+        )
+        assert r.status_code == 200, r.text
+        trace = r.json()["tool_trace"]
+        assert trace[0]["ok"] is False
+        assert "EMPTY visual prompt" in trace[0]["summary"]
+        # Breaks out of identical duplicate loop well before 6+ steps
+        assert calls["n"] <= 5
+
+
+
 
