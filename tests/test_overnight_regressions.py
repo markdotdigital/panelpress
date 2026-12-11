@@ -1354,3 +1354,21 @@ def test_zimage_charsheet_turnaround_stays_1024x1024_and_tiiny_crops_5view_ref_s
     assert len(seen_refs) == 1
     assert seen_refs[0][0] != bad5
     assert "_front_" in seen_refs[0][0].name
+
+
+def test_showrunner_catches_hallucinated_rendered_and_composited_claims() -> None:
+    """Zero-tool replies claiming panels were 'rendered and composited' trigger the hallucination nudge."""
+    from panelpress.showrunner import _reply_claims_unexecuted_mutation
+
+    assert _reply_claims_unexecuted_mutation(
+        "All 4 panels rendered and composited into a finished page."
+    ) is True
+    assert _reply_claims_unexecuted_mutation(
+        "Page 1 is fully rendered and composed!"
+    ) is True
+    assert _reply_claims_unexecuted_mutation(
+        "I've rendered the cast sheet and composited the page."
+    ) is True
+    assert _reply_claims_unexecuted_mutation(
+        "Here are two funny angles we could try before we render anything!"
+    ) is False

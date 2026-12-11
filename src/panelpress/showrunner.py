@@ -5599,13 +5599,16 @@ _STEP_LIMIT_FALLBACK_RE = re.compile(
 )
 
 _UNEXECUTED_MUTATION_CLAIM_RE = re.compile(
-    r"(?:\b(?:i(?:'|’)?ve|i\s+have)\s+(?:staged|updated|rewritten|applied|fixed|bound|pinned|rerolled)\b"
+    r"(?:\b(?:i(?:'|’)?ve|i\s+have)\s+(?:staged|updated|rewritten|applied|fixed|bound|pinned|rerolled|rendered|composited|generated|created|scripted)\b"
     r"|\bwhat\s+i(?:'|’)?ve\s+staged\b"
     r"|\bstaged\s+(?:a\s+)?(?:reroll|fix|render|update|action|cast\s+sheet)\b"
     r"|\bstaged\s+\d+\s+actions?\b"
     r"|\bchanges\s+have\s+been\s+applied\b"
     r"|\bapplied\s+the\s+(?:changes|fix|updates?)\b"
     r"|\bpanel\s+now\s+renders\s+correctly\b"
+    r"|\b(?:all\s+\d+\s+)?(?:panels?|slots?|pages?|sheets?)\s+(?:are\s+|have\s+been\s+)?(?:fully\s+)?(?:rendered|composited|generated)\b"
+    r"|\brendered\s+(?:and|&)\s+composited\b"
+    r"|\bpage\s+\d+\s+(?:is\s+)?(?:fully\s+)?(?:rendered|composited)\b"
     r"|\brewrote\s+the\s+prompt\b"
     r"|\bbound\s+all\b"
     r"|\bpinned\s+the\b"
