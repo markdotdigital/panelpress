@@ -1164,6 +1164,102 @@ def run_slot_qa(
     }
 
 
+def _infer_cast_sheet_layout(
+    sheet_path: Path,
+    width: int,
+    height: int,
+    expected_layout: str = "auto",
+) -> str:
+    """Resolve effective cast-sheet layout (`turnaround`, `portrait`, or `auto_square`)."""
+    layout_clean = str(expected_layout or "auto").strip().lower()
+    name_low = sheet_path.name.lower()
+    ratio = width / float(max(1, height))
+    if layout_clean == "turnaround" or "turnaround" in name_low or ratio >= 1.45:
+        return "turnaround"
+    if layout_clean == "portrait" or (height / float(max(1, width))) >= 1.2:
+        return "portrait"
+    return "auto_square"
+
+
+def _count_studio_sheet_figures(
+    arr: np.ndarray,
+    *,
+    studio_bg_cv_ok: bool,
+) -> tuple[int, int] | None:
+    """
+    Deterministically count horizontal figure clusters and rows on a studio-white cast sheet.
+    Returns `(row_count, total_figure_count)` or `None` when the background is not studio-white.
+    """
+    if not studio_bg_cv_ok or arr.ndim != 3:
+        return None
+    h, w, _ = arr.shape
+    if w < 256 or h < 256:
+        return None
+    patch = 16
+    corners = [
+        arr[:patch, :patch],
+        arr[:patch, -patch:],
+        arr[-patch:, :patch],
+        arr[-patch:, -patch:],
+    ]
+    light = [c for c in corners if float(c.mean()) >= 195.0 and float(c.std()) <= 28.0]
+    if len(light) < 3:
+        return None
+    bg = np.median(np.concatenate([c.reshape(-1, 3) for c in light], axis=0), axis=0)
+    ink = np.max(np.abs(arr - bg), axis=2) > 28.0
+    # Exclude top/bottom label strips on wide stitched turnarounds
+    y0 = int(0.06 * h) if (w / float(h)) >= 1.65 else 0
+    y1 = int(0.94 * h) if (w / float(h)) >= 1.65 else h
+    body = ink[y0:y1, :]
+    if body.size == 0:
+        return None
+    row_ink = body.mean(axis=1)
+    bh = body.shape[0]
+    mid_lo, mid_hi = int(0.28 * bh), int(0.72 * bh)
+    empty_rows = row_ink < 0.015
+    row_count = 1
+    run = 0
+    gutter_y: int | None = None
+    min_gutter_h = max(8, int(0.015 * bh))
+    for y in range(mid_lo, mid_hi):
+        if empty_rows[y]:
+            run += 1
+            if (
+                run >= min_gutter_h
+                and float(row_ink[: max(1, y - run + 1)].max()) > 0.08
+                and float(row_ink[min(bh - 1, y + 1) :].max()) > 0.08
+            ):
+                row_count = 2
+                gutter_y = y
+                break
+        else:
+            run = 0
+    band = body[:gutter_y, :] if gutter_y is not None else body
+    col_ink = band.mean(axis=0)
+    active = col_ink > 0.025
+    gap_tol = max(4, int(0.012 * w))
+    min_fig_w = max(24, int(0.07 * w))
+    clusters = 0
+    i = 0
+    while i < w:
+        if active[i]:
+            start = i
+            last = i
+            while i < w:
+                if active[i]:
+                    last = i
+                elif i - last > gap_tol:
+                    break
+                i += 1
+            if (last - start + 1) >= min_fig_w:
+                clusters += 1
+        else:
+            i += 1
+    if clusters <= 0:
+        return None
+    return (row_count, clusters * row_count)
+
+
 def build_cast_sheet_vlm_messages(
     sheet_path: Path,
     member: CastMember,
@@ -1171,35 +1267,43 @@ def build_cast_sheet_vlm_messages(
     expected_layout: str = "auto",
 ) -> list[dict[str, Any]]:
     """Build 6-point multimodal VLM critic messages specifically tailored to Cast Sheet quality."""
-    layout_clean = str(expected_layout or member.sheet_layout or "auto").strip().lower()
     with Image.open(sheet_path) as im:
         w, h = im.size
-    is_turnaround = layout_clean == "turnaround" or (
-        layout_clean == "auto" and (w / float(max(1, h))) >= 1.45
+    effective_layout = _infer_cast_sheet_layout(
+        sheet_path, w, h, expected_layout=expected_layout
     )
-    layout_expectation = (
-        "3-view turnaround sheet: strictly 3 consistent full-body views (Front, Side, Back) in ONE horizontal row at identical height — "
-        "FAIL if duplicated into 2 rows (e.g. 6 figures), 4-5 views, floating heads, or color swatches."
-        if is_turnaround
-        else "1-view Hero Portrait sheet: strictly ONE centered full-body front view — "
-        "FAIL if duplicated into multiple figures, split screen, or cropped above the knees."
-    )
+    if effective_layout == "turnaround":
+        layout_expectation = (
+            "3-view turnaround sheet: strictly 3 consistent full-body views (Front, Side, Back) in ONE horizontal row at identical height — "
+            "FAIL if there are 4 or 5 views, 2 rows (e.g. 6 figures), floating heads, or color swatches."
+        )
+    elif effective_layout == "portrait":
+        layout_expectation = (
+            "1-view Hero Portrait sheet: strictly ONE centered full-body front view — "
+            "FAIL if duplicated into multiple figures, split screen, or cropped above the knees."
+        )
+    else:
+        layout_expectation = (
+            "Square character sheet: EITHER strictly 1 centered full-body front view OR strictly 3 consistent full-body views (Front, Side, Back) in ONE horizontal row — "
+            "FAIL if duplicated into 2 rows (e.g. 6 figures), 4-5 views, floating heads, or color swatches."
+        )
 
     sys_prompt = (
         "You are an Adversarial Character Model Sheet Critic for a comic production studio. "
         "A flawed cast sheet corrupts every downstream comic panel, so grade STRICTLY (do NOT rubber-stamp 92). "
+        "FIRST count the exact number of full/partial character figures (`figure_count`) and horizontal rows (`row_count`) visible in the image, then grade all 6 checkpoints. "
         "Respond ONLY with a single JSON object:\n"
-        "1. layout_ok (bool): Exact requested view count & clean composition (no extra views, no 2-row duplication, no floating heads/swatches).\n"
+        "1. layout_ok (bool): Exact requested view count & clean composition (no extra views, no 4-view/5-view drift, no 2-row duplication, no floating heads/swatches).\n"
         "2. studio_background_ok (bool): Clean solid white or neutral studio background with zero cluttered room/scenery or garbled AI text.\n"
         "3. full_body_ok (bool): Full head-to-toe character visible inside frame without cropped head or feet/paws.\n"
         "4. trait_adherence_ok (bool): Matches Cast Bible species (e.g. real animal vs human with animal ears), hair/fur, wardrobe colors, "
         "accessories, asymmetric details (e.g. left-only cybernetic arm), and forbidden bans.\n"
-        "5. view_consistency_ok (bool): For multi-view turnarounds, 100% consistent outfit, colors, hair, and asymmetric details across every view (true for 1-view portraits).\n"
+        "5. view_consistency_ok (bool): For multi-view turnarounds, 100% consistent outfit, colors, hair, anatomy (no extra noses/faces/missing tails), and asymmetric details across every view (true for 1-view portraits).\n"
         "6. art_quality_ok (bool): Crisp linework, coherent hands/face/anatomy, zero CFG fry or melted artifacts.\n\n"
         "Scoring rubric: 90-100 = production-ready sheet; 75-89 = usable with minor quirks; 50-74 = noticeable drift/flaw (pass=false, reroll_recommended=true); "
         "0-49 = broken layout/wrong species/severe artifact (pass=false, reroll_recommended=true).\n\n"
         "Required JSON schema:\n"
-        '{"pass": bool, "score": int, "layout_ok": bool, "studio_background_ok": bool, '
+        '{"pass": bool, "score": int, "figure_count": int, "row_count": int, "layout_ok": bool, "studio_background_ok": bool, '
         '"full_body_ok": bool, "trait_adherence_ok": bool, "view_consistency_ok": bool, '
         '"art_quality_ok": bool, "defects": [str], "reroll_recommended": bool, "notes": str}'
     )
@@ -1273,6 +1377,13 @@ def audit_cast_sheet_image(
     except (UnidentifiedImageError, OSError) as exc:
         raise QaImageValidationError(f"Unreadable cast sheet {sheet_path}: {exc}") from exc
 
+    effective_layout = _infer_cast_sheet_layout(
+        sheet_path, w, h, expected_layout=expected_layout
+    )
+    cv_counts = _count_studio_sheet_figures(arr, studio_bg_cv_ok=studio_bg_cv_ok)
+    cv_row_count = cv_counts[0] if cv_counts is not None else None
+    cv_figure_count = cv_counts[1] if cv_counts is not None else None
+
     defects: list[str] = []
     if std_luma < 3.5 or mean_luma < 3.5 or mean_luma > 253.5:
         defects.append("blank_or_flat_canvas")
@@ -1280,13 +1391,29 @@ def audit_cast_sheet_image(
         defects.append("non_studio_background_corners")
 
     layout_ok = True
+    if cv_row_count is not None and cv_row_count >= 2:
+        layout_ok = False
+        defects.append(f"duplicate_rows_detected_cv ({cv_row_count} rows, {cv_figure_count} figures)")
+    elif cv_figure_count is not None:
+        if effective_layout == "turnaround" and cv_figure_count != 3:
+            layout_ok = False
+            defects.append(f"unexpected_view_count_cv (expected 3 turnaround views, detected {cv_figure_count})")
+        elif effective_layout == "portrait" and cv_figure_count != 1:
+            layout_ok = False
+            defects.append(f"unexpected_view_count_cv (expected 1 portrait view, detected {cv_figure_count})")
+        elif effective_layout == "auto_square" and cv_figure_count not in (1, 3):
+            layout_ok = False
+            defects.append(f"unexpected_view_count_cv (expected 1 or 3 views, detected {cv_figure_count})")
+
     studio_background_ok = studio_bg_cv_ok
     full_body_ok = True
     trait_adherence_ok = True
     view_consistency_ok = True
     art_quality_ok = True
-    score = 90 if not defects else 40
-    passed = len(defects) == 0
+    figure_count: int | None = cv_figure_count
+    row_count: int | None = cv_row_count
+    score = 90 if not defects else 50
+    passed = len(defects) == 0 and layout_ok
     reroll_recommended = not passed
     notes = ""
     vlm_mode = "deterministic_local"
@@ -1347,7 +1474,7 @@ def audit_cast_sheet_image(
             else:
                 vlm_mode = _VLM_MODE_BY_ADAPTER.get(used_engine.adapter, "openai_compat_vlm")
                 chosen_vlm_model = used_model_id
-                layout_ok = _coerce_vlm_bool(parsed_vlm.get("layout_ok"), True)
+                vlm_layout_ok = _coerce_vlm_bool(parsed_vlm.get("layout_ok"), True)
                 studio_background_ok = _coerce_vlm_bool(
                     parsed_vlm.get("studio_background_ok"), studio_bg_cv_ok
                 )
@@ -1355,6 +1482,50 @@ def audit_cast_sheet_image(
                 trait_adherence_ok = _coerce_vlm_bool(parsed_vlm.get("trait_adherence_ok"), True)
                 view_consistency_ok = _coerce_vlm_bool(parsed_vlm.get("view_consistency_ok"), True)
                 art_quality_ok = _coerce_vlm_bool(parsed_vlm.get("art_quality_ok"), True)
+
+                raw_fc = parsed_vlm.get("figure_count")
+                vlm_figure_count: int | None = None
+                if raw_fc is not None and not isinstance(raw_fc, bool):
+                    try:
+                        vlm_figure_count = int(round(float(raw_fc)))
+                    except (TypeError, ValueError):
+                        vlm_figure_count = None
+                raw_rc = parsed_vlm.get("row_count")
+                vlm_row_count: int | None = None
+                if raw_rc is not None and not isinstance(raw_rc, bool):
+                    try:
+                        vlm_row_count = int(round(float(raw_rc)))
+                    except (TypeError, ValueError):
+                        vlm_row_count = None
+
+                if vlm_figure_count is not None:
+                    figure_count = vlm_figure_count
+                if vlm_row_count is not None:
+                    row_count = vlm_row_count
+
+                # Combine deterministic CV layout gate with VLM layout & figure_count gates
+                layout_ok = layout_ok and vlm_layout_ok
+                if vlm_row_count is not None and vlm_row_count > 1:
+                    layout_ok = False
+                    msg = f"duplicate_rows_detected_vlm ({vlm_row_count} rows)"
+                    if msg not in defects:
+                        defects.append(msg)
+                if vlm_figure_count is not None:
+                    if effective_layout == "turnaround" and vlm_figure_count != 3:
+                        layout_ok = False
+                        msg = f"unexpected_view_count_vlm (expected 3 turnaround views, VLM counted {vlm_figure_count})"
+                        if msg not in defects:
+                            defects.append(msg)
+                    elif effective_layout == "portrait" and vlm_figure_count != 1:
+                        layout_ok = False
+                        msg = f"unexpected_view_count_vlm (expected 1 portrait view, VLM counted {vlm_figure_count})"
+                        if msg not in defects:
+                            defects.append(msg)
+                    elif effective_layout == "auto_square" and vlm_figure_count not in (1, 3):
+                        layout_ok = False
+                        msg = f"unexpected_view_count_vlm (expected 1 or 3 views, VLM counted {vlm_figure_count})"
+                        if msg not in defects:
+                            defects.append(msg)
 
                 raw_vlm_defects = parsed_vlm.get("defects")
                 if isinstance(raw_vlm_defects, list):
@@ -1393,7 +1564,7 @@ def audit_cast_sheet_image(
                     and "blank_or_flat_canvas" not in defects
                 )
                 if not passed and score >= 75:
-                    score = 65
+                    score = 58 if not layout_ok else 65
                 reroll_recommended = (
                     _coerce_vlm_bool(parsed_vlm.get("reroll_recommended"), False)
                     or not passed
@@ -1407,6 +1578,11 @@ def audit_cast_sheet_image(
         "vlm_mode": vlm_mode,
         "vlm_model": chosen_vlm_model,
         "vlm_warning": vlm_warning,
+        "effective_layout": effective_layout,
+        "figure_count": figure_count,
+        "row_count": row_count,
+        "cv_figure_count": cv_figure_count,
+        "cv_row_count": cv_row_count,
         "layout_ok": layout_ok,
         "studio_background_ok": studio_background_ok,
         "full_body_ok": full_body_ok,

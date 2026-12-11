@@ -992,3 +992,138 @@ def test_manage_character_profile_rejects_phantom_sheet_paths_and_preserves_real
     assert proj.cast["wolf"].sheet_paths == []
     assert res_wolf["missing_cast_sheet"] is True
     assert res_wolf["diff_preview"]["phantom_sheets_ignored"] == ["cast/wolf.png"]
+
+
+def test_cast_sheet_qa_cv_figure_counter_catches_4view_and_2row_and_passes_stitched_turnaround(
+    tmp_path: Path,
+) -> None:
+    """Deterministic CV figure counter catches 4-view & 2-row sheets and infers turnaround on 1920x1024."""
+    from panelpress.qa_service import audit_cast_sheet_image
+
+    member_portrait_setting = CastMember(
+        id="lyra",
+        name="Captain Lyra",
+        canonical_hair_lock="auburn braid",
+        default_wardrobe="crimson jacket",
+        sheet_layout="portrait",  # Stage 1 setting must NOT falsely fail Stage 2 1920x1024 turnaround!
+    )
+
+    # 1. Clean 1920x1024 3-view stitched turnaround -> PASS with cv_figure_count=3
+    t3 = tmp_path / "lyra_turnaround_ren_1.png"
+    im3 = Image.new("RGB", (1920, 1024), (255, 255, 255))
+    d3 = ImageDraw.Draw(im3)
+    for x0, x1 in ((150, 480), (790, 1120), (1430, 1760)):
+        d3.rectangle([x0, 90, x1, 930], fill=(160, 40, 50))
+    im3.save(t3)
+    rep3 = audit_cast_sheet_image(sheet_path=t3, member=member_portrait_setting, use_vlm=False)
+    assert rep3["effective_layout"] == "turnaround"
+    assert rep3["cv_figure_count"] == 3
+    assert rep3["cv_row_count"] == 1
+    assert rep3["layout_ok"] is True
+    assert rep3["passed"] is True
+
+    # 2. Broken 1344x768 4-view sheet (like Marcus Raccoon!) -> FAIL with cv_figure_count=4
+    t4 = tmp_path / "marcus_sheet_4view.png"
+    im4 = Image.new("RGB", (1344, 768), (255, 255, 255))
+    d4 = ImageDraw.Draw(im4)
+    for x0, x1 in ((40, 260), (360, 580), (700, 920), (1040, 1280)):
+        d4.rectangle([x0, 70, x1, 700], fill=(70, 70, 80))
+    im4.save(t4)
+    rep4 = audit_cast_sheet_image(sheet_path=t4, member=member_portrait_setting, use_vlm=False)
+    assert rep4["cv_figure_count"] == 4
+    assert rep4["layout_ok"] is False
+    assert rep4["passed"] is False
+    assert rep4["reroll_recommended"] is True
+
+    # 3. Broken 1024x1024 2-row 6-figure sheet (like Ramen Cat!) -> FAIL with cv_row_count=2
+    t6 = tmp_path / "cat_sheet_6fig.png"
+    im6 = Image.new("RGB", (1024, 1024), (255, 255, 255))
+    d6 = ImageDraw.Draw(im6)
+    for y0, y1 in ((60, 420), (560, 940)):
+        for x0, x1 in ((60, 260), (410, 610), (760, 960)):
+            d6.rectangle([x0, y0, x1, y1], fill=(210, 130, 50))
+    im6.save(t6)
+    rep6 = audit_cast_sheet_image(sheet_path=t6, member=member_portrait_setting, use_vlm=False)
+    assert rep6["cv_row_count"] == 2
+    assert rep6["cv_figure_count"] == 6
+    assert rep6["layout_ok"] is False
+    assert rep6["passed"] is False
+
+
+def test_showrunner_normalizes_5_chunks_and_prepends_render_before_empty_composite(
+    tmp_path: Path,
+) -> None:
+    """Showrunner merges 5+ chunks instead of failing, and never composites an unrendered page when user asked to render."""
+    from panelpress.models import PlannedAction
+    from panelpress.showrunner import (
+        _apply_state_mutation_in_place,
+        _ensure_renders_before_composite,
+    )
+
+    cfg_path = tmp_path / "studio.yaml"
+    cfg_path.write_text(
+        "engines:\n"
+        "  - id: piper-tiiny\n"
+        "    name: Piper Tiiny\n"
+        "    role: both\n"
+        "    adapter: tiiny_ai\n"
+        "    endpoint: http://127.0.0.1:18843\n"
+        "    enabled: true\n",
+        encoding="utf-8",
+    )
+    app = create_app(
+        config_path=cfg_path,
+        local_config_path=tmp_path / "studio.local.yaml",
+        projects_dir=tmp_path / "projects",
+    )
+    proj = ProjectState(
+        slug="render-before-comp",
+        default_image_engine_id="piper-tiiny",
+        pages=[{"page_number": 1, "template_id": "turning_point_4panel"}],
+    )
+
+    # 1. 5-element chunks normalize cleanly into 4 elements
+    res = _apply_state_mutation_in_place(
+        proj,
+        "update_panel_slot",
+        {
+            "page_number": 1,
+            "slot_id": "s1",
+            "chunks": ["Cinderella", "blue gown", "tapping phone", "midnight hall", "warm lamp"],
+        },
+    )
+    assert res["ok"] is True
+    assert len(proj.pages[0].slots["s1"].chunks) == 4
+    assert "warm lamp" in proj.pages[0].slots["s1"].chunks[3]
+
+    # 2. composite_page on unrendered scripted page auto-prepends render_slot(slot_id='all') when user asked to render
+    actions = [
+        PlannedAction(
+            action_id="c1",
+            kind="edit_layout",
+            target_page=1,
+            summary="Composite B5 page 1",
+            tool_name="render_and_composite",
+            tool_args={"action": "composite_page", "page_number": 1},
+        )
+    ]
+    out = _ensure_renders_before_composite(
+        actions,
+        user_text="go ahead and render page 1 and put the page together!",
+        working_project=proj,
+        config_manager=app.state.config_manager,
+    )
+    assert len(out) == 2
+    assert out[0].tool_name == "render_and_composite"
+    assert (out[0].tool_args or {}).get("action") == "render_slot"
+    assert (out[0].tool_args or {}).get("slot_id") == "all"
+    assert (out[1].tool_args or {}).get("action") == "composite_page"
+
+    # 3. If user said "don't render yet", do NOT auto-prepend render_slot
+    out_no = _ensure_renders_before_composite(
+        actions,
+        user_text="dont render panels yet, just composite layout",
+        working_project=proj,
+        config_manager=app.state.config_manager,
+    )
+    assert len(out_no) == 1

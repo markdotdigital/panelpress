@@ -1200,7 +1200,7 @@ def audit_cast_sheet_endpoint(
             use_vlm=bool(payload.get("use_vlm", True)),
             vlm_model=payload.get("vlm_model"),
             vlm_engine_id=payload.get("engine_id"),
-            expected_layout=str(payload.get("sheet_layout") or member.sheet_layout or "auto"),
+            expected_layout=str(payload.get("sheet_layout") or "auto"),
         )
     except HTTPException:
         raise

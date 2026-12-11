@@ -1391,10 +1391,13 @@ def _apply_slot_patch_to_slot(
     if full_chunks is not None:
         if isinstance(full_chunks, str):
             norm_chunks = [full_chunks, "", "", ""]
-        elif isinstance(full_chunks, (list, tuple)) and 1 <= len(full_chunks) <= 4:
-            norm_chunks = [str(x or "") for x in full_chunks]
-            while len(norm_chunks) < 4:
-                norm_chunks.append("")
+        elif isinstance(full_chunks, (list, tuple)) and len(full_chunks) >= 1:
+            raw_list = [str(x or "") for x in full_chunks]
+            if len(raw_list) <= 4:
+                norm_chunks = raw_list + [""] * (4 - len(raw_list))
+            else:
+                tail = ", ".join(p.strip() for p in raw_list[3:] if p.strip())
+                norm_chunks = [raw_list[0], raw_list[1], raw_list[2], tail]
         else:
             raise ValueError("chunks must be a 4-element list")
         chunks = [_dedupe_prompt_phrases(x) for x in norm_chunks]
@@ -2428,7 +2431,11 @@ def _apply_state_mutation_in_place(
                     f"(remaining_unscripted_pages={unscripted_pages})."
                 )
             else:
-                summary += " All pages are scripted — provide your final summary now."
+                summary += (
+                    " All pages are scripted. If the user asked to render panels, stage "
+                    "render_and_composite(action='render_slot', page_number=..., slot_id='all') "
+                    "BEFORE composite_page; otherwise provide your final summary."
+                )
         return {
             "ok": True,
             "summary": summary,
@@ -5331,6 +5338,100 @@ def _resolve_cast_sheet_engine_for_plan(
     return _engine_requires_human_approval(fallback_engine_id, None, project, config_manager)
 
 
+_USER_WANTS_RENDER_RE = re.compile(
+    r"\b(?:render|draw|generate|illustrate|paint)\b",
+    re.IGNORECASE,
+)
+_USER_FORBIDS_RENDER_RE = re.compile(
+    r"\b(?:don'?t|do\s+not|dont|skip|hold\s+off\s+on|no)\s+(?:render|rendering|draw|drawing)\b",
+    re.IGNORECASE,
+)
+
+
+def _ensure_renders_before_composite(
+    actions: list[PlannedAction],
+    *,
+    user_text: str,
+    working_project: ProjectState,
+    config_manager: ConfigManager,
+) -> list[PlannedAction]:
+    """
+    If the user asked to render AND Showrunner staged `composite_page` on a page whose scripted
+    slots have zero renders (without staging any `render_slot` for that page), automatically
+    prepend `render_slot(page_number=N, slot_id='all')` so we never composite an all-black page.
+    """
+    if not actions or not _USER_WANTS_RENDER_RE.search(user_text or "") or _USER_FORBIDS_RENDER_RE.search(user_text or ""):
+        return actions
+
+    pages_with_render: set[int] = set()
+    for act in actions:
+        args = act.tool_args or {}
+        if act.tool_name == "render_and_composite" and str(args.get("action") or "").strip().lower() == "render_slot":
+            if args.get("all_pages"):
+                return actions
+            pnum = act.target_page or args.get("page_number")
+            if pnum is not None:
+                try:
+                    pages_with_render.add(int(pnum))
+                except (TypeError, ValueError):
+                    pass
+
+    out: list[PlannedAction] = []
+    for act in actions:
+        args = act.tool_args or {}
+        if (
+            act.tool_name == "render_and_composite"
+            and str(args.get("action") or "").strip().lower() == "composite_page"
+        ):
+            raw_pn = act.target_page or args.get("page_number") or 1
+            try:
+                pnum = int(raw_pn)
+            except (TypeError, ValueError):
+                pnum = 1
+            if pnum not in pages_with_render and 1 <= pnum <= len(working_project.pages):
+                pg = working_project.pages[pnum - 1]
+                scripted_unrendered = [
+                    s
+                    for s in pg.slots.values()
+                    if any(str(c or "").strip() for c in (s.chunks or ()))
+                    and not (s.renders or [])
+                ]
+                if scripted_unrendered:
+                    eff_eid, _, req_prot = _engine_requires_human_approval(
+                        args.get("engine_id"), scripted_unrendered[0], working_project, config_manager
+                    )
+                    render_args: dict[str, Any] = {
+                        "action": "render_slot",
+                        "page_number": pnum,
+                        "slot_id": "all",
+                    }
+                    if args.get("engine_id"):
+                        render_args["engine_id"] = args["engine_id"]
+                    out.append(
+                        PlannedAction(
+                            action_id=f"act_{uuid4().hex[:8]}",
+                            kind="render_empty_or_draft",
+                            target_page=pnum,
+                            target_slot_id="all",
+                            targets_locked_or_approved=False,
+                            requires_protected_node=req_prot,
+                            summary=f"Auto-render {len(scripted_unrendered)} unrendered slot(s) on page {pnum} via {eff_eid} before compositing",
+                            diff_preview={
+                                "action": "render_slot",
+                                "page_number": pnum,
+                                "slot_id": "all",
+                                "engine_id": eff_eid,
+                                "auto_prepended_before_composite": True,
+                            },
+                            tool_name="render_and_composite",
+                            tool_args=render_args,
+                        )
+                    )
+                    pages_with_render.add(pnum)
+        out.append(act)
+    return out
+
+
 def _ensure_cast_sheets_before_renders(
     actions: list[PlannedAction],
     *,
@@ -6911,6 +7012,12 @@ def run_showrunner_turn(
     # Compile & evaluate ActionPlan
     raw_staged_count = len(staged_actions)
     staged_actions = _coalesce_staged_actions(staged_actions)
+    staged_actions = _ensure_renders_before_composite(
+        staged_actions,
+        user_text=user_text,
+        working_project=working_project,
+        config_manager=config_manager,
+    )
     staged_actions = _ensure_cast_sheets_before_renders(
         staged_actions,
         working_project=working_project,
