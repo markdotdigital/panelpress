@@ -532,7 +532,13 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                     "engine_id": {"type": "string"},
                     "model": {"type": "string"},
                     "seed": {"type": "integer"},
-                    "crop_center": {"type": "array", "items": {"type": "number"}},
+                    "crop_center": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "description": "Normalized [x, y] focal point in [0.0, 1.0] (exactly 2 numbers).",
+                    },
                     "balloons": {"type": "array", "items": {"type": "object"}},
                     "captions": {"type": "array", "items": {"type": "object"}},
                     "sfx": {"type": "array", "items": {"type": "object"}},
@@ -684,7 +690,13 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                     "steps": {"type": "integer"},
                     "cfg_scale": {"type": "number"},
                     "sampler": {"type": "string"},
-                    "crop_center": {"type": "array", "items": {"type": "number"}},
+                    "crop_center": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "description": "Normalized [x, y] focal point in [0.0, 1.0] (exactly 2 numbers).",
+                    },
                     "region": {},
                     "mask_b64": {"type": "string"},
                     "mask_path": {"type": "string"},
@@ -1484,8 +1496,11 @@ def _apply_slot_patch_to_slot(
             changed[num_key] = patch[num_key]
 
     if "crop_center" in patch and patch["crop_center"] is not None:
-        cur["crop_center"] = patch["crop_center"]
-        changed["crop_center"] = patch["crop_center"]
+        raw_cc = patch["crop_center"]
+        if isinstance(raw_cc, (list, tuple)) and len(raw_cc) >= 2:
+            raw_cc = [raw_cc[0], raw_cc[1]]
+        cur["crop_center"] = raw_cc
+        changed["crop_center"] = raw_cc
 
     stage_captions: list[dict[str, Any]] = []
     if patch.get("clear_dialogue"):

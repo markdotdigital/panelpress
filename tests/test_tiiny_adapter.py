@@ -846,3 +846,96 @@ def test_tiiny_charsheet_autoselect_in_adapter_and_render_service(monkeypatch, t
     assert bp_res.json()["engine_id"] == "blueprint-local"
     assert len(captured_service_reqs) == 1
 
+
+def test_swap_handles_zero_npu_after_stop_and_qwen4_reasoning_routing(monkeypatch):
+    monkeypatch.setattr(
+        tiiny,
+        "discover_tiiny",
+        lambda *_a, **_kw: {
+            "up": True,
+            "url": "http://npu-box.local:8848",
+            "npu_used": 48,
+            "npu_cap": 88,
+            "running_models": ["huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo"],
+            "running_chat_models": ["huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo"],
+            "running_image_models": [],
+            "chat_models": [
+                "huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo",
+                "orcarouter/Qwen4-35B-A3B-Uncensored",
+            ],
+            "model_npu_map": {
+                "huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo": 48,
+                "orcarouter/Qwen4-35B-A3B-Uncensored": 48,
+            },
+        },
+    )
+    monkeypatch.setattr(
+        tiiny,
+        "stop_tiiny_model",
+        lambda *_a, **_kw: {"status": "stopped", "model_id": "ornith", "npu_used": 0},
+    )
+    monkeypatch.setattr(
+        tiiny,
+        "ensure_tiiny_model_loaded",
+        lambda _b, model_id, **_kw: {"status": "launched", "model_id": model_id, "npu_used": 48},
+    )
+    swap_res = tiiny.swap_tiiny_chat_model(
+        "http://npu-box.local:8848",
+        "orcarouter/Qwen4-35B-A3B-Uncensored",
+        npu_cap=88,
+    )
+    assert swap_res["model_id"] == "orcarouter/Qwen4-35B-A3B-Uncensored"
+    assert swap_res["npu_used"] == 48
+    assert swap_res["stopped_models"] == ["huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo"]
+
+    # Uncensored default prioritization + auto reasoning_effort='low' vs explicit enable_thinking=False
+    monkeypatch.setattr(
+        tiiny,
+        "discover_tiiny",
+        lambda *_a, **_kw: {
+            "up": True,
+            "url": "http://npu-box.local:8848",
+            "npu_used": 48,
+            "npu_cap": 88,
+            "running_models": ["Qwen/Qwen3.6-35B-A3B-Turbo"],
+            "running_chat_models": ["Qwen/Qwen3.6-35B-A3B-Turbo"],
+            "chat_models": ["Qwen/Qwen3.6-35B-A3B-Turbo", "orcarouter/Qwen4-35B-A3B-Uncensored"],
+            "model_npu_map": {},
+        },
+    )
+    captured_payloads = []
+
+    def fake_http(method, url, payload=None, headers=None, timeout=10.0):
+        del method, url, headers, timeout
+        captured_payloads.append(payload)
+        return {"choices": [{"message": {"content": "ok"}}]}
+
+    monkeypatch.setattr(tiiny, "_http_json", fake_http)
+    eng = EngineConfig(
+        id="piper-tiiny",
+        name="Tiiny",
+        role="both",
+        adapter="tiiny_ai",
+        enabled=True,
+        endpoint="http://npu-box.local:8848",
+        default_model="orcarouter/Qwen4-35B-A3B-Uncensored",
+    )
+    adapter = tiiny.TiinyAdapter()
+    adapter.chat(eng, [{"role": "user", "content": "plan issue"}])
+    assert captured_payloads[0]["model"] == "orcarouter/Qwen4-35B-A3B-Uncensored"
+    assert captured_payloads[0]["reasoning_effort"] == "low"
+    assert "chat_template_kwargs" not in captured_payloads[0]
+
+    adapter.chat(eng, [{"role": "user", "content": "fast json"}], enable_thinking=False)
+    assert captured_payloads[1]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "reasoning_effort" not in captured_payloads[1]
+
+
+def test_apply_slot_patch_clamps_extra_crop_center_elements():
+    from panelpress.models import Slot
+    from panelpress.showrunner import _apply_slot_patch_to_slot
+
+    slot = Slot(slot_id="s2", panel_id="p1_s2")
+    patched, _ = _apply_slot_patch_to_slot(slot, {"crop_center": [0.5, 0.42, 1.0]})
+    assert patched.crop_center == (0.5, 0.42)
+

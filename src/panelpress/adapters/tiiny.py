@@ -862,7 +862,9 @@ def swap_tiiny_chat_model(
                     caller=caller,
                 )
                 stopped_models.append(cand)
-                cur_npu = int(stop_res.get("npu_used") or cur_npu)
+                raw_stop_npu = stop_res.get("npu_used")
+                if raw_stop_npu is not None:
+                    cur_npu = int(raw_stop_npu)
 
         if cur_npu + needed_npu > npu_cap:
             raise RuntimeError(
@@ -879,11 +881,12 @@ def swap_tiiny_chat_model(
             api_key=api_key,
             caller=caller,
         )
+        raw_launch_npu = launch_res.get("npu_used")
         return {
             "status": "swapped" if stopped_models else launch_res.get("status", "launched"),
             "model_id": launch_res.get("model_id", clean_model),
             "stopped_models": stopped_models,
-            "npu_used": int(launch_res.get("npu_used") or cur_npu),
+            "npu_used": int(raw_launch_npu) if raw_launch_npu is not None else cur_npu,
         }
     except Exception:
         for prev_mid in reversed(stopped_models):
@@ -1133,6 +1136,11 @@ def tiiny_art_mode(
                     _ART_MODE_COND.notify_all()
 
 
+def is_qwen4_model_id(model_id: str | None) -> bool:
+    """Return True if a Tiiny model ID targets the Qwen4 family."""
+    return "qwen4" in (model_id or "").strip().lower()
+
+
 def call_tiiny_chat(
     base_url: str,
     messages: list[dict[str, Any]],
@@ -1142,6 +1150,7 @@ def call_tiiny_chat(
     temperature: float = 0.35,
     max_tokens: int = 3072,
     enable_thinking: bool = False,
+    reasoning_effort: str | None = None,
     priority: str = "interactive",
     timeout: float = 240.0,
     ensure_loaded: bool = False,
@@ -1151,7 +1160,8 @@ def call_tiiny_chat(
 ) -> dict[str, Any]:
     """
     Call Tiiny OpenAI-compatible `/v1/chat/completions` via priority lane.
-    Passes `chat_template_kwargs: {"enable_thinking": bool(enable_thinking)}` and never `response_format`.
+    Passes `reasoning_effort` when set (`low`/`medium`/`high`/`xhigh`), otherwise passes
+    `chat_template_kwargs: {"enable_thinking": bool(enable_thinking)}` and never `response_format`.
     """
     target_model = (model or "").strip()
     if target_model.startswith("tiiny:"):
@@ -1168,8 +1178,12 @@ def call_tiiny_chat(
         "temperature": temperature,
         "max_tokens": max_tokens,
         "stream": False,
-        "chat_template_kwargs": {"enable_thinking": bool(enable_thinking)},
     }
+    clean_effort = str(reasoning_effort or "").strip().lower()
+    if clean_effort in {"low", "medium", "high", "xhigh"}:
+        payload["reasoning_effort"] = clean_effort
+    else:
+        payload["chat_template_kwargs"] = {"enable_thinking": bool(enable_thinking)}
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = tool_choice
@@ -2233,8 +2247,8 @@ class TiinyAdapter:
         if requested.startswith("tiiny:"):
             requested = requested.split(":", 1)[1].strip()
 
-        default_is_abliterated = bool(
-            engine.default_model and "abliterated" in engine.default_model.lower()
+        default_is_uncensored = bool(
+            engine.default_model and _is_uncensored_model_id(engine.default_model)
         )
         if requested and (
             not models or requested in models or requested in running_set or requested == "default"
@@ -2242,7 +2256,7 @@ class TiinyAdapter:
             target_model = requested
         elif engine.default_model and engine.default_model in running_chats:
             target_model = engine.default_model
-        elif default_is_abliterated and (not models or engine.default_model in models):
+        elif default_is_uncensored and (not models or engine.default_model in models):
             target_model = str(engine.default_model)
         elif running_chats:
             target_model = running_chats[0]
@@ -2270,7 +2284,15 @@ class TiinyAdapter:
                 else:
                     raise
 
+        explicit_enable_thinking = "enable_thinking" in kwargs
         enable_thinking = bool(kwargs.get("enable_thinking", False))
+        reasoning_effort = kwargs.get("reasoning_effort")
+        if (
+            reasoning_effort is None
+            and is_qwen4_model_id(target_model)
+            and not explicit_enable_thinking
+        ):
+            reasoning_effort = "low"
         prepared_messages = prepare_openai_multimodal_messages(messages, images=images)
         raw_res = call_tiiny_chat(
             base_url=base_url,
@@ -2281,6 +2303,7 @@ class TiinyAdapter:
             temperature=float(temperature),
             max_tokens=int(max_tokens),
             enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
             priority=priority,
             timeout=float(kwargs.get("timeout", 240.0)),
             ensure_loaded=False,

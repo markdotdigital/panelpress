@@ -15,7 +15,7 @@ import numpy as np
 from PIL import Image, UnidentifiedImageError
 
 from panelpress.adapters.registry import EngineRegistry
-from panelpress.adapters.tiiny import TiinyBusyError, is_tiiny_art_mode_active
+from panelpress.adapters.tiiny import TiinyBusyError, is_qwen4_model_id, is_tiiny_art_mode_active
 from panelpress.adapters.writer import (
     VLM_HEURISTIC_TOKENS,
     _encode_image_to_b64_and_data_url,
@@ -755,15 +755,22 @@ def audit_panel_image(
                     if adapter is None:
                         continue
                     try:
+                        qwen4_tiiny = eng.adapter == "tiiny_ai" and is_qwen4_model_id(model_id)
+                        chat_call_kwargs: dict[str, Any] = {
+                            "model": model_id,
+                            "temperature": 0.15,
+                            "max_tokens": 2048 if qwen4_tiiny else 1536,
+                            "priority": priority,
+                            "json_mode": (eng.adapter in {"ollama", "openai_compat"}),
+                        }
+                        if qwen4_tiiny:
+                            chat_call_kwargs["reasoning_effort"] = "low"
+                        else:
+                            chat_call_kwargs["enable_thinking"] = False
                         reply = adapter.chat(
                             eng,
                             messages,
-                            model=model_id,
-                            temperature=0.15,
-                            max_tokens=1536,
-                            priority=priority,
-                            json_mode=(eng.adapter in {"ollama", "openai_compat"}),
-                            enable_thinking=False,
+                            **chat_call_kwargs,
                         )
                         raw_text = str(reply.get("content") or reply.get("raw_content") or "")
                         parsed_vlm = extract_json_object(raw_text)
@@ -1703,15 +1710,22 @@ def audit_cast_sheet_image(
                 if adapter is None:
                     continue
                 try:
+                    qwen4_tiiny = eng.adapter == "tiiny_ai" and is_qwen4_model_id(model_id)
+                    sheet_chat_kwargs: dict[str, Any] = {
+                        "model": model_id,
+                        "temperature": 0.15,
+                        "max_tokens": 2048 if qwen4_tiiny else 1536,
+                        "priority": "interactive",
+                        "json_mode": (eng.adapter in {"ollama", "openai_compat"}),
+                    }
+                    if qwen4_tiiny:
+                        sheet_chat_kwargs["reasoning_effort"] = "low"
+                    else:
+                        sheet_chat_kwargs["enable_thinking"] = False
                     reply = adapter.chat(
                         eng,
                         messages,
-                        model=model_id,
-                        temperature=0.15,
-                        max_tokens=1536,
-                        priority="interactive",
-                        json_mode=(eng.adapter in {"ollama", "openai_compat"}),
-                        enable_thinking=False,
+                        **sheet_chat_kwargs,
                     )
                     raw_text = str(reply.get("content") or reply.get("raw_content") or "")
                     parsed_vlm = extract_json_object(raw_text)
