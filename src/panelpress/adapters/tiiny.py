@@ -1826,7 +1826,12 @@ class TiinyAdapter:
             )
 
         base_url = str(info["url"])
-        extra_image_default = str((engine.extra or {}).get("default_image_model") or "").strip()
+        is_cast_sheet_req = str(req.panel_id or "").startswith("cast_")
+        extra_image_default = (
+            ""
+            if is_cast_sheet_req
+            else str((engine.extra or {}).get("default_image_model") or "").strip()
+        )
         raw_chosen = str(req.model or extra_image_default or engine.default_model or "").strip()
         image_models_set = {
             str(m).strip().lower() for m in (info.get("image_models") or []) if str(m).strip()
@@ -1840,7 +1845,6 @@ class TiinyAdapter:
             )
         )
         chosen = raw_chosen if looks_like_tiiny_image else ""
-        is_cast_sheet_req = str(req.panel_id or "").startswith("cast_")
         if not chosen:
             if is_cast_sheet_req and info.get("charsheet_available"):
                 chosen = TIINY_CHARSHEET_MODEL

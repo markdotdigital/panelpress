@@ -3835,6 +3835,372 @@ def test_ensure_renders_before_composite_prepends_targeted_slot_for_visual_nitpi
     assert [a for a in patched_dialogue if (a.tool_args or {}).get("action") == "render_slot"] == []
 
 
+def test_load_and_unload_tiiny_image_model_preserves_dual_role_default_llm(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Loading/unloading Tiiny image checkpoints with persist_default/clear_default must update extra.default_image_model without overwriting default_model LLM, and must not hijack cast-sheet auto-selection."""
+    from panelpress.adapters.base import AdapterRenderRequest
+    from panelpress.adapters.registry import EngineRegistry
+    from panelpress.adapters.tiiny import TIINY_CHARSHEET_MODEL, TiinyAdapter
+    from panelpress.config import ConfigManager
+    from panelpress.model_manager import load_engine_model, unload_engine_model
+    from panelpress.models import EngineModelLoadRequest, EngineModelUnloadRequest
+    from panelpress.sse import SSEBus
+
+    cfg = ConfigManager(tmp_path / "studio.yaml")
+    cfg.upsert_engine(
+        EngineConfig(
+            id="local-npu",
+            name="Local NPU",
+            role="both",
+            adapter="tiiny_ai",
+            endpoint="http://127.0.0.1:18843",
+            default_model="huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo",
+            enabled=True,
+        )
+    )
+    eng = cfg.get_engine("local-npu")
+    assert eng is not None
+    reg = EngineRegistry()
+    bus = SSEBus()
+
+    load_engine_model(
+        eng,
+        EngineModelLoadRequest(model="Tongyi-MAI/Z-Image-Turbo", persist_default=True, prewarm=False),
+        config_manager=cfg,
+        registry=reg,
+        sse_bus=bus,
+    )
+    after_load = cfg.get_engine("local-npu")
+    assert after_load is not None
+    assert after_load.default_model == "huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo"
+    assert after_load.extra.get("default_image_model") == "Tongyi-MAI/Z-Image-Turbo"
+
+    # Verify cast_* sheet generation with req.model=None still selects CharacterDesignSheet, not extra.default_image_model
+    captured: list[str] = []
+
+    def _fake_probe(*_a, **_kw):
+        return {
+            "up": True,
+            "url": "http://127.0.0.1:18843",
+            "image_models": [TIINY_CHARSHEET_MODEL, "Tongyi-MAI/Z-Image-Turbo"],
+            "charsheet_available": True,
+            "zimage_available": True,
+        }
+
+    class _DummyCtx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    def _fake_art_mode(_url, target_model, **_kw):
+        captured.append(f"art:{target_model}")
+        return _DummyCtx()
+
+    def _fake_generate(*_a, **kw):
+        model_id = kw.get("model_id") or kw.get("model") or ""
+        out_path = kw.get("out_path") or (tmp_path / "cast_sheet.png")
+        captured.append(f"gen:{model_id}")
+        Image.new("RGB", (512, 512), (240, 240, 240)).save(out_path)
+        return {"ok": True, "path": str(out_path), "model": model_id}
+
+    monkeypatch.setattr("panelpress.adapters.tiiny.discover_tiiny", _fake_probe)
+    monkeypatch.setattr("panelpress.adapters.tiiny.tiiny_art_mode", _fake_art_mode)
+    monkeypatch.setattr("panelpress.adapters.tiiny.generate_tiiny_image", _fake_generate)
+
+    out_cast = tmp_path / "cast_hero.png"
+    res = TiinyAdapter().render_panel(
+        after_load,
+        AdapterRenderRequest(
+            job_id="job_cast_auto",
+            project_slug="demo-tiiny",
+            render_id="ren_cast_auto",
+            slot_id="cast_hero",
+            panel_id="cast_hero",
+            page_number=1,
+            chunks=["Hero", "red scarf", "boots", "studio backdrop"],
+            prompt="Hero character sheet",
+            width=512,
+            height=512,
+            out_path=out_cast,
+            model=None,
+        ),
+    )
+    assert res.model == TIINY_CHARSHEET_MODEL
+    assert f"gen:{TIINY_CHARSHEET_MODEL}" in captured
+
+    # Unloading an image model with clear_default=True clears extra.default_image_model only, preserving LLM default_model
+    monkeypatch.setattr(
+        "panelpress.model_manager.discover_tiiny",
+        lambda *_a, **_kw: {"up": True, "url": "http://127.0.0.1:18843", "running_models": []},
+    )
+    unload_engine_model(
+        after_load,
+        EngineModelUnloadRequest(model="Tongyi-MAI/Z-Image-Turbo", clear_default=True),
+        config_manager=cfg,
+        registry=reg,
+        sse_bus=bus,
+    )
+    after_unload = cfg.get_engine("local-npu")
+    assert after_unload is not None
+    assert after_unload.default_model == "huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo"
+    assert after_unload.extra.get("default_image_model") is None
+
+
+def test_parse_valid_norm_rect_overshoot_and_batch_qwen_scale_hint() -> None:
+    """Normalized >1.0 edge overshoots must never collapse via img_size pixel division, and small 0..1000 boxes share sibling scale_hint."""
+    from panelpress.qa_service import _infer_vlm_bbox_scale_hint, _parse_valid_norm_rect
+
+    # 1. Minor edge overshoot <= 1.02 clamps to 1.0 instead of dividing by 1024px into [0.0007, ...]
+    assert _parse_valid_norm_rect([0.75, 0.20, 1.01, 0.45], img_size=(1024, 1024)) == (0.75, 0.2, 1.0, 0.45)
+    # Larger invalid normalized overshoot (1.02 < max <= 1.5) returns None rather than dividing by img_size
+    assert _parse_valid_norm_rect([0.50, 0.20, 1.25, 0.45], img_size=(1024, 1024)) is None
+
+    # 2. Sibling 0..1000 face box infers scale_hint=1000.0 so a small top-left face (all coords <= 100) divides by 1000, not 100
+    parsed_vlm = {
+        "face_bboxes": [[20, 15, 95, 98], [640, 110, 860, 370]],
+        "speaker_faces": {"Tiny": [20, 15, 95, 98], "Large": [640, 110, 860, 370]},
+    }
+    hint = _infer_vlm_bbox_scale_hint(parsed_vlm)
+    assert hint == 1000.0
+    assert _parse_valid_norm_rect([20, 15, 95, 98], img_size=(1024, 1024), scale_hint=hint) == (
+        0.02,
+        0.015,
+        0.095,
+        0.098,
+    )
+    assert _parse_valid_norm_rect([640, 110, 860, 370], img_size=(1024, 1024), scale_hint=hint) == (
+        0.64,
+        0.11,
+        0.86,
+        0.37,
+    )
+
+
+def test_ensure_renders_before_composite_unrendered_siblings_empty_visual_args_multipage_and_engine_boundaries() -> None:
+    """Verify unrendered siblings aren't dropped, empty optional visual args don't clobber art, multi-page nitpicks work, and engine inference enforces word boundaries."""
+    from panelpress.models import PanelRender, PlannedAction, StudioConfig
+    from panelpress.showrunner import (
+        _ensure_renders_before_composite,
+        _infer_requested_engine_from_user_text,
+    )
+
+    class _FakeCfg:
+        def load(self):
+            return StudioConfig(
+                engines=[
+                    EngineConfig(
+                        id="blueprint-local",
+                        name="Blueprint Layout Engine",
+                        role="image",
+                        adapter="blueprint",
+                        enabled=True,
+                    ),
+                    EngineConfig(
+                        id="dt",
+                        name="Local DT",
+                        role="image",
+                        adapter="draw_things_grpc",
+                        endpoint="127.0.0.1:7859",
+                        enabled=True,
+                    ),
+                    EngineConfig(
+                        id="local-gpu",
+                        name="Mac Draw Things",
+                        role="image",
+                        adapter="draw_things_grpc",
+                        endpoint="127.0.0.1:7859",
+                        enabled=True,
+                    ),
+                ]
+            )
+
+        def get_engine(self, eid: str):
+            return next((e for e in self.load().engines if e.id == eid), None)
+
+    # Case E: Word-boundary & non-blueprint priority in engine inference
+    assert (
+        _infer_requested_engine_from_user_text(
+            "redraw the width of the blueprint on mac draw things", _FakeCfg()
+        )
+        == "local-gpu"
+    )
+
+    # Case A: All 4 slots unrendered + s1 edited -> must auto-render slot_id="all" (not drop s2..s4!)
+    proj_unrendered = ProjectState(
+        slug="unrendered-edit",
+        default_image_engine_id="local-gpu",
+        pages=[{"page_number": 1, "template_id": "climax_resolution_spread"}],
+    )
+    for sid in ("s1", "s2", "s3", "s4"):
+        proj_unrendered.pages[0].slots[sid].chunks = [f"Hero {sid}", "coat", "action", "street"]
+    acts_a = [
+        PlannedAction(
+            action_id="a1",
+            kind="edit_text_prompt",
+            target_page=1,
+            target_slot_id="s1",
+            summary="Update s1",
+            tool_name="update_panel_slot",
+            tool_args={"page_number": 1, "slot_id": "s1", "chunks": ["Rainy hero s1", "coat", "action", "street"]},
+        ),
+        PlannedAction(
+            action_id="a2",
+            kind="edit_layout",
+            target_page=1,
+            summary="Composite p1",
+            tool_name="render_and_composite",
+            tool_args={"action": "composite_page", "page_number": 1},
+        ),
+    ]
+    res_a = _ensure_renders_before_composite(
+        acts_a,
+        user_text="change panel 1 to rainy night then render and composite page 1",
+        working_project=proj_unrendered,
+        config_manager=_FakeCfg(),
+    )
+    renders_a = [a for a in res_a if (a.tool_args or {}).get("action") == "render_slot"]
+    assert len(renders_a) == 1
+    assert renders_a[0].tool_args["slot_id"] == "all"
+
+    # Case B: Partially rendered page (s2, s4 rendered; s1 edited, s3 unrendered) -> renders BOTH s1 and s3, preserving s2 & s4
+    for sid in ("s2", "s4"):
+        proj_unrendered.pages[0].slots[sid].renders = [
+            PanelRender(
+                render_id=f"ren_{sid}",
+                image_path=f"panels/p1_{sid}.png",
+                width=512,
+                height=512,
+                seed=1,
+                engine_id="local-gpu",
+                model="qwen",
+            )
+        ]
+    res_b = _ensure_renders_before_composite(
+        acts_a,
+        user_text="fix panel 1 and render page 1",
+        working_project=proj_unrendered,
+        config_manager=_FakeCfg(),
+    )
+    renders_b = [a.tool_args["slot_id"] for a in res_b if (a.tool_args or {}).get("action") == "render_slot"]
+    assert renders_b == ["s1", "s3"]
+
+    # Case C: Dialogue-only edit with empty optional visual args -> ZERO render_slot prepended!
+    for sid in ("s1", "s3"):
+        proj_unrendered.pages[0].slots[sid].renders = [
+            PanelRender(
+                render_id=f"ren_{sid}",
+                image_path=f"panels/p1_{sid}.png",
+                width=512,
+                height=512,
+                seed=1,
+                engine_id="local-gpu",
+                model="qwen",
+            )
+        ]
+    acts_c = [
+        PlannedAction(
+            action_id="c1",
+            kind="edit_layout",
+            target_page=1,
+            target_slot_id="s4",
+            summary="Edit s4 balloons",
+            tool_name="update_panel_slot",
+            tool_args={
+                "page_number": 1,
+                "slot_id": "s4",
+                "balloons": [{"speaker": "Hero", "text": "Fresh line!"}],
+                "negative_prompt": "",
+                "reference_images": [],
+                "chunk1_identity": "",
+            },
+        ),
+        PlannedAction(
+            action_id="c2",
+            kind="edit_layout",
+            target_page=1,
+            summary="Composite p1",
+            tool_name="render_and_composite",
+            tool_args={"action": "composite_page", "page_number": 1},
+        ),
+    ]
+    res_c = _ensure_renders_before_composite(
+        acts_c,
+        user_text="redo the dialogue on panel 4 and update page 1",
+        working_project=proj_unrendered,
+        config_manager=_FakeCfg(),
+    )
+    assert [a for a in res_c if (a.tool_args or {}).get("action") == "render_slot"] == []
+
+    # Case D: Multi-page targeted visual nitpick (p1_s2 + p2_s3 + composite_page(all_pages=True))
+    proj_multi = ProjectState(
+        slug="multi-nitpick",
+        default_image_engine_id="local-gpu",
+        pages=[
+            {"page_number": 1, "template_id": "climax_resolution_spread"},
+            {"page_number": 2, "template_id": "climax_resolution_spread"},
+        ],
+    )
+    for pg in proj_multi.pages:
+        for sid, sl in pg.slots.items():
+            sl.chunks = [f"Hero p{pg.page_number}_{sid}", "coat", "action", "street"]
+            sl.renders = [
+                PanelRender(
+                    render_id=f"ren_p{pg.page_number}_{sid}",
+                    image_path=f"panels/p{pg.page_number}_{sid}.png",
+                    width=512,
+                    height=512,
+                    seed=1,
+                    engine_id="local-gpu",
+                    model="qwen",
+                )
+            ]
+    acts_d = [
+        PlannedAction(
+            action_id="d1",
+            kind="edit_text_prompt",
+            target_page=1,
+            target_slot_id="s2",
+            summary="Edit p1_s2",
+            tool_name="update_panel_slot",
+            tool_args={"page_number": 1, "slot_id": "s2", "chunks": ["Hero holding umbrella", "coat", "rain", "street"]},
+        ),
+        PlannedAction(
+            action_id="d2",
+            kind="edit_text_prompt",
+            target_page=2,
+            target_slot_id="s3",
+            summary="Edit p2_s3",
+            tool_name="update_panel_slot",
+            tool_args={"page_number": 2, "slot_id": "s3", "shot_scale": "close_up"},
+        ),
+        PlannedAction(
+            action_id="d3",
+            kind="edit_layout",
+            target_page=1,
+            summary="Composite all pages",
+            tool_name="render_and_composite",
+            tool_args={"action": "composite_page", "all_pages": True},
+        ),
+    ]
+    res_d = _ensure_renders_before_composite(
+        acts_d,
+        user_text="redraw panel 2 on page 1 and panel 3 on page 2 then re-composite both pages",
+        working_project=proj_multi,
+        config_manager=_FakeCfg(),
+    )
+    renders_d = [
+        (a.tool_args["page_number"], a.tool_args["slot_id"])
+        for a in res_d
+        if (a.tool_args or {}).get("action") == "render_slot"
+    ]
+    assert renders_d == [(1, "s2"), (2, "s3")]
+    assert res_d[-1].tool_args.get("action") == "composite_page"
+
+
+
 
 
 

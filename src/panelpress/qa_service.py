@@ -94,9 +94,38 @@ def _crop_center_from_bbox(face_bbox: list[float] | tuple[float, ...]) -> tuple[
     )
 
 
+def _infer_vlm_bbox_scale_hint(parsed: dict[str, Any]) -> float | None:
+    """Detect whether a VLM JSON reply uses native 0..1000 bbox coordinates across sibling boxes."""
+    candidates: list[Any] = []
+    if parsed.get("face_bbox") is not None:
+        candidates.append(parsed.get("face_bbox"))
+    for key in ("face_bboxes", "all_face_bboxes"):
+        raw = parsed.get(key)
+        if isinstance(raw, list):
+            candidates.extend(raw)
+    for key in ("speaker_faces", "speaker_face_bboxes"):
+        raw = parsed.get(key)
+        if isinstance(raw, dict):
+            candidates.extend(raw.values())
+    max_seen = 0.0
+    for box in candidates:
+        if not isinstance(box, (list, tuple)) or len(box) != 4:
+            continue
+        try:
+            vals = [float(v) for v in box]
+        except (TypeError, ValueError):
+            continue
+        if all(math.isfinite(v) for v in vals):
+            max_seen = max(max_seen, max(vals))
+    if 100.0 < max_seen <= 1000.0:
+        return 1000.0
+    return None
+
+
 def _parse_valid_norm_rect(
     raw: Any,
     img_size: tuple[int, int] | None = None,
+    scale_hint: float | None = None,
 ) -> tuple[float, float, float, float] | None:
     if not isinstance(raw, (list, tuple)) or len(raw) != 4:
         return None
@@ -109,8 +138,20 @@ def _parse_valid_norm_rect(
     if x0 < 0.0 or y0 < 0.0 or x0 >= x1 or y0 >= y1:
         return None
     max_val = max(x0, y0, x1, y1)
-    if max_val <= 1.0:
-        pass
+    if max_val <= 1.02:
+        # Normalized 0..1 coordinates (clamping minor <=2% VLM edge overshoot to 1.0)
+        x0, y0, x1, y1 = min(1.0, x0), min(1.0, y0), min(1.0, x1), min(1.0, y1)
+    elif max_val <= 1.5:
+        # Invalid overshoot beyond normalized 0..1 — never fall through to pixel division
+        return None
+    elif scale_hint is not None and scale_hint > 1.0 and max_val <= scale_hint * 1.02:
+        # Batch-inferred scale (e.g. Qwen-VL 0..1000 where a small top-left face is <= 100)
+        x0, y0, x1, y1 = (
+            min(1.0, x0 / scale_hint),
+            min(1.0, y0 / scale_hint),
+            min(1.0, x1 / scale_hint),
+            min(1.0, y1 / scale_hint),
+        )
     elif max_val > 100.0 and max_val <= 1000.0:
         # Qwen-VL / Huihui-Ornith native 0..1000 normalized bounding boxes
         x0, y0, x1, y1 = x0 / 1000.0, y0 / 1000.0, x1 / 1000.0, y1 / 1000.0
@@ -808,20 +849,27 @@ def audit_panel_image(
                     notes = "" if raw_notes is None else str(raw_notes).strip()
 
                     panel_img_size = (int(cv.get("width") or 0), int(cv.get("height") or 0))
+                    vlm_scale_hint = _infer_vlm_bbox_scale_hint(parsed_vlm)
                     raw_vlm_fb = parsed_vlm.get("face_bbox")
-                    valid_vlm_fb = _parse_valid_norm_rect(raw_vlm_fb, img_size=panel_img_size)
+                    valid_vlm_fb = _parse_valid_norm_rect(
+                        raw_vlm_fb, img_size=panel_img_size, scale_hint=vlm_scale_hint
+                    )
                     raw_vlm_fbs = parsed_vlm.get("face_bboxes") or parsed_vlm.get("all_face_bboxes")
                     valid_vlm_fbs: list[tuple[float, float, float, float]] = []
                     if isinstance(raw_vlm_fbs, list):
                         for item in raw_vlm_fbs:
-                            parsed_r = _parse_valid_norm_rect(item, img_size=panel_img_size)
+                            parsed_r = _parse_valid_norm_rect(
+                                item, img_size=panel_img_size, scale_hint=vlm_scale_hint
+                            )
                             if parsed_r is not None and parsed_r not in valid_vlm_fbs:
                                 valid_vlm_fbs.append(parsed_r)
                     raw_spk_faces = parsed_vlm.get("speaker_faces") or parsed_vlm.get("speaker_face_bboxes")
                     if isinstance(raw_spk_faces, dict):
                         for spk_k, spk_v in raw_spk_faces.items():
                             clean_sk = str(spk_k or "").strip()
-                            parsed_sr = _parse_valid_norm_rect(spk_v, img_size=panel_img_size)
+                            parsed_sr = _parse_valid_norm_rect(
+                                spk_v, img_size=panel_img_size, scale_hint=vlm_scale_hint
+                            )
                             if clean_sk and parsed_sr is not None:
                                 speaker_face_bboxes[clean_sk] = parsed_sr
                                 if parsed_sr not in valid_vlm_fbs:
@@ -889,11 +937,14 @@ def audit_panel_image(
                                     str(retry_reply.get("content") or retry_reply.get("raw_content") or "")
                                 )
                                 if isinstance(retry_parsed, dict):
+                                    retry_scale_hint = _infer_vlm_bbox_scale_hint(retry_parsed)
                                     r_spk = retry_parsed.get("speaker_faces") or retry_parsed.get("speaker_face_bboxes")
                                     if isinstance(r_spk, dict):
                                         for sk, sv in r_spk.items():
                                             clean_sk = str(sk or "").strip()
-                                            pr = _parse_valid_norm_rect(sv, img_size=panel_img_size)
+                                            pr = _parse_valid_norm_rect(
+                                                sv, img_size=panel_img_size, scale_hint=retry_scale_hint
+                                            )
                                             if clean_sk and pr is not None:
                                                 speaker_face_bboxes[clean_sk] = pr
                                                 if pr not in valid_vlm_fbs:
@@ -901,7 +952,9 @@ def audit_panel_image(
                                     r_fbs = retry_parsed.get("face_bboxes") or retry_parsed.get("all_face_bboxes")
                                     if isinstance(r_fbs, list):
                                         for item in r_fbs:
-                                            pr = _parse_valid_norm_rect(item, img_size=panel_img_size)
+                                            pr = _parse_valid_norm_rect(
+                                                item, img_size=panel_img_size, scale_hint=retry_scale_hint
+                                            )
                                             if pr is not None and pr not in valid_vlm_fbs:
                                                 valid_vlm_fbs.append(pr)
                             except Exception:

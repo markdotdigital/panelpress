@@ -614,6 +614,22 @@ def _update_download_job(
     return entry
 
 
+def _is_tiiny_image_model(model_name: str, probe_res: Any = None) -> bool:
+    clean = str(model_name or "").strip()
+    if not clean:
+        return False
+    low = clean.lower()
+    details = getattr(probe_res, "details", None)
+    if isinstance(details, dict):
+        img_set = {str(m).strip().lower() for m in (details.get("image_models") or []) if str(m).strip()}
+        if low in img_set:
+            return True
+    return any(
+        tok in low
+        for tok in ("z-image", "z_image", "qwen-image", "qwen_image", "characterdesignsheet")
+    )
+
+
 def _enforce_protected_node_for_model_op(
     engine: EngineConfig,
     *,
@@ -1196,7 +1212,16 @@ def load_engine_model(
     )
 
     if req.persist_default:
-        config_manager.patch_engine(engine.id, {"default_model": model_name})
+        if (
+            engine.role == "both"
+            and engine.adapter == "tiiny_ai"
+            and _is_tiiny_image_model(model_name, registry.cached_probe(engine))
+        ):
+            next_extra = dict(engine.extra or {})
+            next_extra["default_image_model"] = model_name
+            config_manager.patch_engine(engine.id, {"extra": next_extra})
+        else:
+            config_manager.patch_engine(engine.id, {"default_model": model_name})
         updated_eng = config_manager.get_engine(engine.id) or engine
     else:
         updated_eng = engine
@@ -1527,7 +1552,17 @@ def unload_engine_model(
                     remaining_loaded = [m for m in running_set if m not in set(unloaded_items)]
 
     if req.clear_default:
-        config_manager.patch_engine(engine.id, {"default_model": None})
+        if (
+            engine.role == "both"
+            and engine.adapter == "tiiny_ai"
+            and target_model
+            and _is_tiiny_image_model(target_model, registry.cached_probe(engine))
+        ):
+            next_extra = dict(engine.extra or {})
+            next_extra["default_image_model"] = None
+            config_manager.patch_engine(engine.id, {"extra": next_extra})
+        else:
+            config_manager.patch_engine(engine.id, {"default_model": None})
 
     cached = registry.cached_probe(engine)
     if remaining_loaded is not None:

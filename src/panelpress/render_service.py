@@ -1444,7 +1444,12 @@ class RenderService:
 
         engine, adapter = self._resolve_engine(req.engine_id, slot, project)
         explicit_model = req.model or slot.model
-        chosen_model = explicit_model or engine.default_model
+        extra_img_model = (
+            str((engine.extra or {}).get("default_image_model") or "").strip() or None
+            if engine.role == "both"
+            else None
+        )
+        chosen_model = explicit_model or extra_img_model or engine.default_model
         if engine.adapter == "tiiny_ai" and chosen_model and not self._is_tiiny_image_model_name(chosen_model):
             chosen_model = None
         if is_video_model_name(chosen_model):
@@ -1643,7 +1648,12 @@ class RenderService:
 
         engine, adapter = self._resolve_engine(req.engine_id, slot, project)
         explicit_model = req.model or slot.model
-        chosen_model = explicit_model or engine.default_model
+        extra_img_model = (
+            str((engine.extra or {}).get("default_image_model") or "").strip() or None
+            if engine.role == "both"
+            else None
+        )
+        chosen_model = explicit_model or extra_img_model or engine.default_model
         if engine.adapter == "tiiny_ai" and chosen_model and not self._is_tiiny_image_model_name(chosen_model):
             chosen_model = None
         if is_video_model_name(chosen_model):

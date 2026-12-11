@@ -1923,60 +1923,70 @@ export function App() {
       />
 
       {/* Protected Node Inline Approval Banner */}
-      {approvalAlert && (
-        <div
-          data-testid="approval-alert-banner"
-          className={
-            castModalOpen || projectsModalOpen || enginesDrawerOpen
-              ? "fixed top-3 left-1/2 -translate-x-1/2 w-[min(96vw,780px)] z-[60] rounded-xl px-3 py-2 bg-[#181B22] border border-[#E5484D]/60 shadow-2xl flex items-center justify-between gap-2 text-xs flex-wrap"
-              : "px-3 py-2 bg-[#E5484D]/15 border-b border-[#E5484D]/50 flex items-center justify-between gap-2 text-xs shrink-0 z-30 flex-wrap"
-          }
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            <ShieldAlert className="w-4 h-4 text-[#E5484D] shrink-0" />
-            <span className="truncate">
-              <strong>{approvalAlert.engine_id}</strong>: {approvalAlert.reason}
-            </span>
+      {approvalAlert && (() => {
+        const alertEngine = engines.find((e) => e.id === approvalAlert.engine_id);
+        const alertMaxLeaseMinutes = Math.max(
+          60,
+          Math.min(1440, Math.round(alertEngine?.guard_policy?.max_lease_minutes ?? 1440))
+        );
+        const alertMaxLeaseHours = Math.max(1, Math.floor(alertMaxLeaseMinutes / 60));
+        return (
+          <div
+            data-testid="approval-alert-banner"
+            className={
+              castModalOpen || projectsModalOpen || enginesDrawerOpen
+                ? "fixed top-3 left-1/2 -translate-x-1/2 w-[min(96vw,780px)] z-[60] rounded-xl px-3 py-2 bg-[#181B22] border border-[#E5484D]/60 shadow-2xl flex items-center justify-between gap-2 text-xs flex-wrap"
+                : "px-3 py-2 bg-[#E5484D]/15 border-b border-[#E5484D]/50 flex items-center justify-between gap-2 text-xs shrink-0 z-30 flex-wrap"
+            }
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <ShieldAlert className="w-4 h-4 text-[#E5484D] shrink-0" />
+              <span className="truncate">
+                <strong>{approvalAlert.engine_id}</strong>: {approvalAlert.reason}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleApproveEngine(approvalAlert.engine_id, "panel", 30)}
+                className="min-h-[40px] px-2.5 rounded-lg bg-[#E5484D] text-white font-semibold cursor-pointer"
+              >
+                Approve Panel (30m)
+              </button>
+              <button
+                type="button"
+                data-testid="approval-banner-extend-60m"
+                onClick={() =>
+                  void handleApproveEngine(approvalAlert.engine_id, "window", 60, { extend: true })
+                }
+                className="min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-[#E6E8EC] cursor-pointer"
+              >
+                +60m Window
+              </button>
+              <button
+                type="button"
+                data-testid="approval-banner-24h"
+                onClick={() =>
+                  void handleApproveEngine(approvalAlert.engine_id, "window", alertMaxLeaseMinutes, {
+                    extend: false,
+                  })
+                }
+                className="min-h-[40px] px-2.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-200 font-semibold cursor-pointer"
+              >
+                {alertMaxLeaseHours}h Lease
+              </button>
+              <button
+                type="button"
+                onClick={() => setApprovalAlert(null)}
+                aria-label="Dismiss approval alert"
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-[#8C93A3] hover:text-[#E6E8EC] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => void handleApproveEngine(approvalAlert.engine_id, "panel", 30)}
-              className="min-h-[40px] px-2.5 rounded-lg bg-[#E5484D] text-white font-semibold cursor-pointer"
-            >
-              Approve Panel (30m)
-            </button>
-            <button
-              type="button"
-              data-testid="approval-banner-extend-60m"
-              onClick={() =>
-                void handleApproveEngine(approvalAlert.engine_id, "window", 60, { extend: true })
-              }
-              className="min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-[#E6E8EC] cursor-pointer"
-            >
-              +60m Window
-            </button>
-            <button
-              type="button"
-              data-testid="approval-banner-24h"
-              onClick={() =>
-                void handleApproveEngine(approvalAlert.engine_id, "window", 1440, { extend: false })
-              }
-              className="min-h-[40px] px-2.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-200 font-semibold cursor-pointer"
-            >
-              24h Lease
-            </button>
-            <button
-              type="button"
-              onClick={() => setApprovalAlert(null)}
-              aria-label="Dismiss approval alert"
-              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-[#8C93A3] hover:text-[#E6E8EC] cursor-pointer"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Main Body */}
       {bootLoading ? (

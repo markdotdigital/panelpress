@@ -255,9 +255,15 @@ export function CastBibleModal({
   const activeProjectEngine = engines.find(
     (e) => e.id === project.default_image_engine_id
   );
+  const activeProjectImageModel =
+    activeProjectEngine?.role === "both" &&
+    typeof activeProjectEngine.extra?.default_image_model === "string" &&
+    activeProjectEngine.extra.default_image_model.trim()
+      ? activeProjectEngine.extra.default_image_model.trim()
+      : activeProjectEngine?.default_model || activeProjectEngine?.last_probe?.active_model;
   const compatibleCastLoras = filterCompatibleLoras(
     installedLoras,
-    selectedModel || activeProjectEngine?.default_model || activeProjectEngine?.last_probe?.active_model
+    selectedModel || activeProjectImageModel
   );
   const sheetOpts: CastSheetGenerationOpts = {
     engineId: selectedEngineId || null,

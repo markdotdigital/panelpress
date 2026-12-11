@@ -554,6 +554,7 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                 "properties": {
                     "page_number": {"type": "integer", "minimum": 1},
                     "cover_role": {"type": "string", "enum": ["front", "back"]},
+                    "scene_header": {"type": "string"},
                     "cover_title": {"type": "string"},
                     "cover_subtitle": {"type": "string"},
                     "issue_badge": {"type": "string"},
@@ -5505,6 +5506,25 @@ _VISUAL_SLOT_EDIT_KEYS: frozenset[str] = frozenset(
 )
 
 
+def _has_nonempty_visual_slot_edit(args: dict[str, Any]) -> bool:
+    """Return True only when update_panel_slot args contain a real non-empty visual mutation."""
+    for key in _VISUAL_SLOT_EDIT_KEYS:
+        if key not in args:
+            continue
+        val = args[key]
+        if val is None:
+            continue
+        if isinstance(val, str):
+            if val.strip():
+                return True
+        elif isinstance(val, (list, tuple, set)):
+            if any(str(item or "").strip() for item in val):
+                return True
+        else:
+            return True
+    return False
+
+
 def _infer_requested_engine_from_user_text(
     user_text: str,
     config_manager: ConfigManager,
@@ -5517,14 +5537,22 @@ def _infer_requested_engine_from_user_text(
         engines = list(config_manager.load().engines)
     except Exception:
         return None
+    best: tuple[int, int, str] | None = None
     for eng in engines:
         if not eng.enabled or eng.role not in {"image", "both"}:
             continue
         eid_norm = re.sub(r"[^a-z0-9]+", " ", (eng.id or "").lower()).strip()
         ename_norm = re.sub(r"[^a-z0-9]+", " ", (eng.name or "").lower()).strip()
-        if (eid_norm and eid_norm in norm_text) or (ename_norm and ename_norm in norm_text):
-            return eng.id
-    return None
+        matched_len = 0
+        for tok in (eid_norm, ename_norm):
+            if tok and re.search(rf"(?<!\w){re.escape(tok)}(?!\w)", norm_text):
+                matched_len = max(matched_len, len(tok))
+        if matched_len > 0:
+            non_bp = 0 if eng.adapter == "blueprint" else 1
+            cand = (non_bp, matched_len, eng.id)
+            if best is None or (cand[0], cand[1]) > (best[0], best[1]):
+                best = cand
+    return best[2] if best is not None else None
 
 
 def _ensure_renders_before_composite(
@@ -5536,12 +5564,12 @@ def _ensure_renders_before_composite(
 ) -> list[PlannedAction]:
     """
     If the user asked to render/redraw AND Showrunner staged `composite_page`:
-      1. On a page with unrendered scripted slots (and no `render_slot` staged for that page),
+      1. On a page where all scripted slots are unrendered (and no partial `render_slot` was staged),
          prepend `render_slot(page_number=N, slot_id='all')`.
-      2. On a page where `update_panel_slot` mutated visual prompt fields (e.g. targeted nitpicker
-         redraw of `s3`) without staging `render_slot` for those edited slot(s), prepend targeted
-         `render_slot(page_number=N, slot_id=sid)` for ONLY those visually edited slot(s) — never
-         re-rendering untouched panels or dialogue-only edits!
+      2. On a page with existing renders where `update_panel_slot` mutated visual prompt fields
+         (e.g. targeted nitpicker redraw of `s3`) and/or left sibling scripted slot(s) unrendered,
+         prepend targeted `render_slot(page_number=N, slot_id=sid)` for ONLY those edited/unrendered
+         slot(s) — never re-rendering untouched already-rendered panels or dialogue-only edits!
     """
     if not actions or not _USER_WANTS_RENDER_RE.search(user_text or "") or _USER_FORBIDS_RENDER_RE.search(user_text or ""):
         return actions
@@ -5567,7 +5595,7 @@ def _ensure_renders_before_composite(
                 except (TypeError, ValueError):
                     pass
         elif act.tool_name == "update_panel_slot":
-            if any(k in args and args[k] is not None for k in _VISUAL_SLOT_EDIT_KEYS):
+            if _has_nonempty_visual_slot_edit(args):
                 pnum = act.target_page or args.get("page_number") or 1
                 sid = str(act.target_slot_id or args.get("slot_id") or "").strip().lower()
                 try:
@@ -5601,11 +5629,15 @@ def _ensure_renders_before_composite(
                     continue
                 pg = working_project.pages[pnum - 1]
                 explicit_eid = args.get("engine_id") or user_req_engine
-                scripted_unrendered = [
+                scripted_slots = [
                     s
                     for s in pg.slots.values()
                     if any(str(c or "").strip() for c in (s.chunks or ()))
-                    and not (s.renders or [])
+                ]
+                scripted_unrendered = [
+                    s
+                    for s in scripted_slots
+                    if not (s.renders or [])
                     and (pnum, s.slot_id.lower()) not in rendered_page_slots
                 ]
                 edited_sids = [
@@ -5615,7 +5647,9 @@ def _ensure_renders_before_composite(
                     and sid in pg.slots
                     and any(str(c or "").strip() for c in (pg.slots[sid].chunks or ()))
                 ]
-                if scripted_unrendered and not edited_sids:
+                has_any_rendered_slot = any(bool(s.renders) for s in scripted_slots)
+                has_partial_staged_render = any(rp == pnum for rp, _ in rendered_page_slots)
+                if scripted_unrendered and not has_any_rendered_slot and not has_partial_staged_render:
                     eff_eid, _, req_prot = _engine_requires_human_approval(
                         explicit_eid, scripted_unrendered[0], working_project, config_manager
                     )
@@ -5647,8 +5681,11 @@ def _ensure_renders_before_composite(
                         )
                     )
                     pages_with_full_render.add(pnum)
-                elif edited_sids:
-                    for sid in edited_sids:
+                else:
+                    target_sids = list(
+                        dict.fromkeys([*edited_sids, *(s.slot_id.lower() for s in scripted_unrendered)])
+                    )
+                    for sid in target_sids:
                         target_slot = pg.slots[sid]
                         eff_eid, _, req_prot = _engine_requires_human_approval(
                             explicit_eid, target_slot, working_project, config_manager
@@ -5671,7 +5708,7 @@ def _ensure_renders_before_composite(
                                     target_slot.locked or target_slot.approval_state == "approved"
                                 ),
                                 requires_protected_node=req_prot,
-                                summary=f"Auto-render revised slot p{pnum}_{sid} via {eff_eid} before compositing",
+                                summary=f"Auto-render {'revised' if has_prior else 'unrendered'} slot p{pnum}_{sid} via {eff_eid} before compositing",
                                 diff_preview={
                                     "action": "render_slot",
                                     "page_number": pnum,
