@@ -18,6 +18,7 @@ from panelpress.adapters import drawthings_client
 from panelpress.adapters.base import AdapterInpaintRequest, EngineProbeResult
 from panelpress.app import create_app
 from panelpress.approval_gate import (
+    AgentBoundaryError,
     ProtectedNodeGate,
     clear_headroom_cache,
     expected_model_footprint_gb,
@@ -1149,6 +1150,8 @@ def test_approval_lease_persistence_expiry_purge_and_agent_boundary_integrity(
     with TestClient(app1) as c1:
         for bad_payload, bad_headers in (
             ({"scope": "window", "source": "showrunner"}, {}),
+            ({"scope": "window", "granted_by": "showrunner"}, {}),
+            ({"scope": "window", "granted_by": "agent"}, {}),
             ({"scope": "window", "from_tool": True}, {}),
             ({"scope": "window", "human_confirmed": False}, {}),
             ({"scope": "window"}, {"X-Agent-Caller": "1"}),
@@ -1206,6 +1209,13 @@ def test_approval_lease_persistence_expiry_purge_and_agent_boundary_integrity(
                         "granted_at": time.time(),
                         "granted_by": "showrunner",
                     },
+                    "tampered-eternal": {
+                        "approved": True,
+                        "scope": "window",
+                        "expires_at": time.time() + 10_000_000.0,
+                        "granted_at": time.time(),
+                        "granted_by": "human_ui",
+                    },
                 },
             }
         ),
@@ -1214,6 +1224,9 @@ def test_approval_lease_persistence_expiry_purge_and_agent_boundary_integrity(
     gate_reload = ProtectedNodeGate(state_path=approvals_file)
     assert gate_reload.is_approved("protected-dt") is False
     assert gate_reload.is_approved("tampered-agent") is False
+    assert gate_reload.is_approved("tampered-eternal") is False
+    with pytest.raises(AgentBoundaryError):
+        gate_reload.grant_approval("protected-dt", scope="window", granted_by="showrunner")
     cleaned_disk = json.loads(approvals_file.read_text(encoding="utf-8"))
     assert cleaned_disk["engines"] == {}
 

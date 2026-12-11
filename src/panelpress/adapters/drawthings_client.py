@@ -2008,6 +2008,7 @@ class DrawThingsGrpcAdapter(ImageEngineAdapter):
                 shot_scale=req.shot_scale,
                 prompt=req.prompt or " ".join(c for c in req.chunks if c),
                 canonical_wardrobes=req.canonical_wardrobes,
+                reference_labels=req.reference_labels,
             )
 
         gen_w, gen_h = req.width, req.height

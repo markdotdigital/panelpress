@@ -886,10 +886,20 @@ export function CastBibleModal({
                       )}
                       {(() => {
                         const manualQa = sheetQaByProfile[member.id];
+                        const activeSheet = (sheets[0] ?? "").replace(/^\/+/, "");
+                        const persistedQa =
+                          member.latest_sheet_qa &&
+                          activeSheet &&
+                          (!member.latest_sheet_qa.sheet_path ||
+                            member.latest_sheet_qa.sheet_path.replace(/^\/+/, "") === activeSheet)
+                            ? member.latest_sheet_qa
+                            : null;
                         const qa =
-                          manualQa && (!sheets[0] || manualQa.sheet_path === sheets[0])
+                          manualQa &&
+                          activeSheet &&
+                          manualQa.sheet_path.replace(/^\/+/, "") === activeSheet
                             ? manualQa.qa_report
-                            : member.latest_sheet_qa ?? null;
+                            : persistedQa;
                         if (!qa) return null;
                         return (
                           <div

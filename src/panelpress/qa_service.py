@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import shutil
@@ -356,8 +357,17 @@ def build_vlm_critic_messages(
         attached_paths.append(ref_p)
 
     cast_line = ""
+    expected_speaker_keys: list[str] = []
     if slot is not None and slot.character_profile_ids:
         cast_line = f"Expected cast IDs in frame: {', '.join(slot.character_profile_ids)}\n"
+        for cid in slot.character_profile_ids:
+            cname = (
+                project.cast[cid].name.strip()
+                if (project is not None and cid in project.cast and project.cast[cid].name.strip())
+                else cid
+            )
+            if cname and cname not in expected_speaker_keys:
+                expected_speaker_keys.append(cname)
     cast_bible_block = _format_cast_bible_context(slot, project)
 
     lettering_lines: list[str] = []
@@ -367,6 +377,8 @@ def build_vlm_critic_messages(
             if txt:
                 spk = str(b.speaker or "Character").strip() or "Character"
                 lettering_lines.append(f'Balloon ({spk}): "{txt}"')
+                if spk.lower() not in {"narrator", "caption", "system"} and spk not in expected_speaker_keys:
+                    expected_speaker_keys.append(spk)
         for c in (slot.captions or [])[:4]:
             txt = str(c.text or "").strip()
             if txt:
@@ -382,6 +394,13 @@ def build_vlm_critic_messages(
             + "\n".join(f"- {ln}" for ln in lettering_lines)
             + "\n"
         )
+    multi_speaker_req = ""
+    if panel_type != "environment" and len(expected_speaker_keys) >= 2:
+        keys_json = json.dumps(expected_speaker_keys)
+        multi_speaker_req = (
+            f"Multi-character panel — REQUIRED: populate \"speaker_faces\" using exact keys {keys_json} "
+            "mapping EVERY visible character to their normalized face [x0, y0, x1, y1] in Image 1.\n"
+        )
 
     user_text = (
         f"Panel type: {panel_type}\n"
@@ -390,6 +409,7 @@ def build_vlm_critic_messages(
         f"{cast_bible_block}"
         f"Expected prompt: {prompt_summary}\n"
         f"{lettering_block}"
+        f"{multi_speaker_req}"
         f"Attached images:\n- " + "\n- ".join(image_descriptions) + "\n"
         "Evaluate all 6 points strictly and return valid JSON only."
     )
@@ -776,6 +796,86 @@ def audit_panel_image(
                                     valid_vlm_fbs.append(parsed_sr)
                     if valid_vlm_fb is not None and valid_vlm_fb not in valid_vlm_fbs:
                         valid_vlm_fbs.insert(0, valid_vlm_fb)
+
+                    # Targeted 1-retry when a multi-character VLM audit omits speaker_faces AND misses a face
+                    if (
+                        slot is not None
+                        and slot.panel_type != "environment"
+                        and len(slot.character_profile_ids) >= 2
+                        and not speaker_face_bboxes
+                        and len(valid_vlm_fbs) < len(slot.character_profile_ids)
+                        and used_engine is not None
+                        and used_model_id is not None
+                        and not (used_engine.adapter == "tiiny_ai" and is_tiiny_art_mode_active())
+                    ):
+                        retry_adp = engine_registry.get_writer_adapter(used_engine.adapter)
+                        if retry_adp is not None:
+                            expected_names = [
+                                (
+                                    project.cast[cid].name.strip()
+                                    if (project is not None and cid in project.cast and project.cast[cid].name.strip())
+                                    else cid
+                                )
+                                for cid in slot.character_profile_ids
+                            ]
+                            try:
+                                _, panel_data_url = _encode_image_to_b64_and_data_url(image_path)
+                                retry_msgs = [
+                                    {
+                                        "role": "system",
+                                        "content": (
+                                            "Locate every visible character's face in this comic panel. "
+                                            'Respond ONLY with JSON: {"face_bboxes": [[x0, y0, x1, y1], ...], '
+                                            '"speaker_faces": {"CharacterName": [x0, y0, x1, y1]}} '
+                                            "with normalized 0..1 coordinates."
+                                        ),
+                                    },
+                                    {
+                                        "role": "user",
+                                        "content": [
+                                            {
+                                                "type": "text",
+                                                "text": (
+                                                    f"Expected characters in frame: {json.dumps(expected_names)}. "
+                                                    "Return exact normalized [x0, y0, x1, y1] face boxes for every visible character."
+                                                ),
+                                            },
+                                            {"type": "image_url", "image_url": {"url": panel_data_url}},
+                                        ],
+                                    },
+                                ]
+                                retry_reply = retry_adp.chat(
+                                    used_engine,
+                                    retry_msgs,
+                                    model=used_model_id,
+                                    temperature=0.1,
+                                    max_tokens=512,
+                                    priority=priority,
+                                    json_mode=(used_engine.adapter in {"ollama", "openai_compat"}),
+                                    enable_thinking=False,
+                                )
+                                retry_parsed = extract_json_object(
+                                    str(retry_reply.get("content") or retry_reply.get("raw_content") or "")
+                                )
+                                if isinstance(retry_parsed, dict):
+                                    r_spk = retry_parsed.get("speaker_faces") or retry_parsed.get("speaker_face_bboxes")
+                                    if isinstance(r_spk, dict):
+                                        for sk, sv in r_spk.items():
+                                            clean_sk = str(sk or "").strip()
+                                            pr = _parse_valid_norm_rect(sv)
+                                            if clean_sk and pr is not None:
+                                                speaker_face_bboxes[clean_sk] = pr
+                                                if pr not in valid_vlm_fbs:
+                                                    valid_vlm_fbs.append(pr)
+                                    r_fbs = retry_parsed.get("face_bboxes") or retry_parsed.get("all_face_bboxes")
+                                    if isinstance(r_fbs, list):
+                                        for item in r_fbs:
+                                            pr = _parse_valid_norm_rect(item)
+                                            if pr is not None and pr not in valid_vlm_fbs:
+                                                valid_vlm_fbs.append(pr)
+                            except Exception:
+                                pass
+
                     # On multi-character panels, preserve non-overlapping secondary CV faces if VLM only returned 1 face
                     if (
                         len(valid_vlm_fbs) == 1

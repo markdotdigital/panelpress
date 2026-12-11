@@ -1102,6 +1102,11 @@ def pin_or_generate_cast_sheet(
             rel_path,
             *[sp for sp in (member.sheet_paths or []) if sp != rel_path],
         ]
+        if (
+            member.latest_sheet_qa is not None
+            and (member.latest_sheet_qa.sheet_path or "").lstrip("/") != rel_path.lstrip("/")
+        ):
+            member.latest_sheet_qa = None
         saved = store.save_project(fresh)
         saved_member = saved.cast[profile_id]
     return {

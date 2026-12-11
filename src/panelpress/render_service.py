@@ -2465,7 +2465,6 @@ class RenderService:
                             prefer_portrait
                             and engine.adapter == "tiiny_ai"
                             and spec["model_family"] == "zimage_charsheet"
-                            and model is None
                         ):
                             heal_model = TIINY_ZIMAGE_MODEL
                         heal_spec = self.build_cast_sheet_spec(
@@ -2561,6 +2560,11 @@ class RenderService:
                 fresh_member.sheet_generation_count = prior_count + 1
                 if qa_report_model is not None:
                     fresh_member.latest_sheet_qa = qa_report_model
+                elif (
+                    fresh_member.latest_sheet_qa is not None
+                    and (fresh_member.latest_sheet_qa.sheet_path or "").lstrip("/") != rel_path.lstrip("/")
+                ):
+                    fresh_member.latest_sheet_qa = None
                 saved = self.project_store.save_project(fresh)
                 saved_member = saved.cast[profile_id]
         finally:
@@ -2927,6 +2931,11 @@ class RenderService:
                 "turnaround_views": [hero_rel, side_rel, back_rel],
             }
             fresh_member.sheet_generation_count = prior_count + 1
+            if (
+                fresh_member.latest_sheet_qa is not None
+                and (fresh_member.latest_sheet_qa.sheet_path or "").lstrip("/") != stitched_rel.lstrip("/")
+            ):
+                fresh_member.latest_sheet_qa = None
             saved = self.project_store.save_project(fresh)
             saved_member = saved.cast[profile_id]
 

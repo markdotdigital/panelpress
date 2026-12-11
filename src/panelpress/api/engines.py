@@ -250,6 +250,7 @@ def manage_engine_approval(
         gate.check_agent_boundary(
             body_source=body.source,
             query_source=source,
+            body_granted_by=body.granted_by,
             body_from_tool=body.from_tool,
             query_from_tool=from_tool,
             body_human_confirmed=body.human_confirmed,

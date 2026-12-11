@@ -5513,51 +5513,55 @@ def _ensure_renders_before_composite(
             act.tool_name == "render_and_composite"
             and str(args.get("action") or "").strip().lower() == "composite_page"
         ):
-            raw_pn = act.target_page or args.get("page_number") or 1
-            try:
-                pnum = int(raw_pn)
-            except (TypeError, ValueError):
-                pnum = 1
-            if pnum not in pages_with_render and 1 <= pnum <= len(working_project.pages):
-                pg = working_project.pages[pnum - 1]
-                scripted_unrendered = [
-                    s
-                    for s in pg.slots.values()
-                    if any(str(c or "").strip() for c in (s.chunks or ()))
-                    and not (s.renders or [])
-                ]
-                if scripted_unrendered:
-                    eff_eid, _, req_prot = _engine_requires_human_approval(
-                        args.get("engine_id"), scripted_unrendered[0], working_project, config_manager
-                    )
-                    render_args: dict[str, Any] = {
-                        "action": "render_slot",
-                        "page_number": pnum,
-                        "slot_id": "all",
-                    }
-                    if args.get("engine_id"):
-                        render_args["engine_id"] = args["engine_id"]
-                    out.append(
-                        PlannedAction(
-                            action_id=f"act_{uuid4().hex[:8]}",
-                            kind="render_empty_or_draft",
-                            target_page=pnum,
-                            target_slot_id="all",
-                            targets_locked_or_approved=False,
-                            requires_protected_node=req_prot,
-                            summary=f"Auto-render {len(scripted_unrendered)} unrendered slot(s) on page {pnum} via {eff_eid} before compositing",
-                            diff_preview={
-                                "action": "render_slot",
-                                "page_number": pnum,
-                                "slot_id": "all",
-                                "engine_id": eff_eid,
-                                "auto_prepended_before_composite": True,
-                            },
-                            tool_name="render_and_composite",
-                            tool_args=render_args,
+            if bool(args.get("all_pages")):
+                target_pnums = [pg.page_number for pg in working_project.pages]
+            else:
+                raw_pn = act.target_page or args.get("page_number") or 1
+                try:
+                    target_pnums = [int(raw_pn)]
+                except (TypeError, ValueError):
+                    target_pnums = [1]
+            for pnum in target_pnums:
+                if pnum not in pages_with_render and 1 <= pnum <= len(working_project.pages):
+                    pg = working_project.pages[pnum - 1]
+                    scripted_unrendered = [
+                        s
+                        for s in pg.slots.values()
+                        if any(str(c or "").strip() for c in (s.chunks or ()))
+                        and not (s.renders or [])
+                    ]
+                    if scripted_unrendered:
+                        eff_eid, _, req_prot = _engine_requires_human_approval(
+                            args.get("engine_id"), scripted_unrendered[0], working_project, config_manager
                         )
-                    )
-                    pages_with_render.add(pnum)
+                        render_args: dict[str, Any] = {
+                            "action": "render_slot",
+                            "page_number": pnum,
+                            "slot_id": "all",
+                        }
+                        if args.get("engine_id"):
+                            render_args["engine_id"] = args["engine_id"]
+                        out.append(
+                            PlannedAction(
+                                action_id=f"act_{uuid4().hex[:8]}",
+                                kind="render_empty_or_draft",
+                                target_page=pnum,
+                                target_slot_id="all",
+                                targets_locked_or_approved=False,
+                                requires_protected_node=req_prot,
+                                summary=f"Auto-render {len(scripted_unrendered)} unrendered slot(s) on page {pnum} via {eff_eid} before compositing",
+                                diff_preview={
+                                    "action": "render_slot",
+                                    "page_number": pnum,
+                                    "slot_id": "all",
+                                    "engine_id": eff_eid,
+                                    "auto_prepended_before_composite": True,
+                                },
+                                tool_name="render_and_composite",
+                                tool_args=render_args,
+                            )
+                        )
+                        pages_with_render.add(pnum)
         out.append(act)
     return out
 

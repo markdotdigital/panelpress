@@ -2960,6 +2960,403 @@ def test_showrunner_composite_page_honors_all_pages_true(tmp_path: Path) -> None
         assert (pdir / "pages" / "page_002.png").is_file()
 
 
+def test_wardrobe_swap_avoids_non_swap_false_positive_and_detects_rags_to_gown(tmp_path: Path) -> None:
+    """Normal multi-char panels never false-crop Character 1 when only Character 2's canonical coat is mentioned; rags->gown swaps still crop Character 1."""
+    from panelpress.adapters.drawthings_grpc import prepare_kontext_reference_images
+
+    s1 = tmp_path / "char1.png"
+    s2 = tmp_path / "char2.png"
+    for p, col in ((s1, (60, 80, 140)), (s2, (160, 160, 160))):
+        im = Image.new("RGB", (832, 1216), (255, 255, 255))
+        ImageDraw.Draw(im).rectangle([260, 120, 570, 1100], fill=col)
+        im.save(p)
+
+    cache = tmp_path / "cache"
+    # 1. Non-swap 2-char panel mentioning ONLY Bob's canonical lab coat -> NEITHER Alice nor Bob gets head_only!
+    out_nonswap = prepare_kontext_reference_images(
+        [s1, s2],
+        cache,
+        shot_scale="medium_shot",
+        prompt="Alice and Bob arguing across a desk, Bob adjusts his white lab coat while Alice points at a hologram",
+        canonical_wardrobes=["navy blue jacket and jeans", "white lab coat"],
+        reference_labels=["Alice", "Bob"],
+    )
+    assert "_head_" not in out_nonswap[0].name
+    assert "_head_" not in out_nonswap[1].name
+
+    # 2. Same non-swap without reference_labels -> still NO false-positive head crop
+    out_nonswap_nolbl = prepare_kontext_reference_images(
+        [s1, s2],
+        cache,
+        shot_scale="medium_shot",
+        prompt="Alice and Bob arguing across a desk, Bob adjusts his white lab coat while Alice points at a hologram",
+        canonical_wardrobes=["navy blue jacket and jeans", "white lab coat"],
+    )
+    assert "_head_" not in out_nonswap_nolbl[0].name
+    assert "_head_" not in out_nonswap_nolbl[1].name
+
+    # 3. Ella swapping from "tattered brown rags" -> "silver evening gown" beside Tremaine's "plum velvet gown"
+    out_rags = prepare_kontext_reference_images(
+        [s1, s2],
+        cache,
+        shot_scale="medium_shot",
+        prompt="Ella in a shimmering silver evening gown confronting Lady Tremaine in her plum velvet gown",
+        canonical_wardrobes=["tattered brown rags", "plum velvet gown"],
+        reference_labels=["Ella", "Lady Tremaine"],
+    )
+    assert "_head_" in out_rags[0].name
+    assert "_head_" not in out_rags[1].name
+
+
+def test_cast_sheet_stale_qa_cleared_on_pin_or_unchecked_render_and_explicit_charsheet_heals(
+    tmp_path: Path,
+) -> None:
+    """Pinning or rendering without QA clears stale latest_sheet_qa; explicit zimage_charsheet 2x3 grid heals to Z-Image portrait."""
+    from panelpress.adapters.base import AdapterRenderResult, EngineProbeResult
+
+    cfg_path = tmp_path / "studio.yaml"
+    cfg_path.write_text(
+        "version: 1\nengines:\n"
+        "  - id: npu-box\n"
+        "    name: Local NPU\n"
+        "    role: both\n"
+        "    adapter: tiiny_ai\n"
+        "    endpoint: http://127.0.0.1:18843\n"
+        "    enabled: true\n",
+        encoding="utf-8",
+    )
+    app = create_app(
+        config_path=cfg_path,
+        local_config_path=tmp_path / "studio.local.yaml",
+        projects_dir=tmp_path / "projects",
+    )
+    render_calls: list[dict[str, object]] = []
+
+    class _BlankThenCleanAdapter:
+        adapter_type = "tiiny_ai"
+
+        def probe(self, engine: EngineConfig) -> EngineProbeResult:
+            return EngineProbeResult(
+                engine_id=engine.id,
+                adapter="tiiny_ai",
+                status="online",
+                online=True,
+                models=[tiiny.TIINY_CHARSHEET_MODEL, tiiny.TIINY_ZIMAGE_MODEL],
+                details={"charsheet_available": True, "zimage_available": True},
+            )
+
+        def render_panel(self, eng: EngineConfig, req: AdapterRenderRequest, emit_event=None) -> AdapterRenderResult:
+            del emit_event
+            render_calls.append({"model": req.model, "seed": req.seed, "size": (req.width, req.height)})
+            req.out_path.parent.mkdir(parents=True, exist_ok=True)
+            if len(render_calls) == 1:
+                # 1st attempt: broken 2x3 6-figure grid on explicit zimage_charsheet -> must heal to Z-Image portrait!
+                im = Image.new("RGB", (req.width, req.height), (255, 255, 255))
+                d = ImageDraw.Draw(im)
+                for y0, y1 in ((60, 420), (560, 940)):
+                    for x0, x1 in ((60, 260), (410, 610), (760, 960)):
+                        d.rectangle([x0, y0, x1, y1], fill=(75, 110, 175))
+                im.save(req.out_path)
+            else:
+                im = Image.new("RGB", (req.width, req.height), (255, 255, 255))
+                ImageDraw.Draw(im).rectangle([260, 120, 570, 1080], fill=(75, 110, 175))
+                im.save(req.out_path)
+            return AdapterRenderResult(
+                render_id=req.render_id,
+                engine_id=eng.id,
+                image_path=req.out_path,
+                seed=req.seed,
+                width=req.width,
+                height=req.height,
+                model=req.model or tiiny.TIINY_ZIMAGE_MODEL,
+            )
+
+    with TestClient(app) as client:
+        app.state.engine_registry.register_image_adapter("tiiny_ai", _BlankThenCleanAdapter())
+        assert client.post(
+            "/api/projects",
+            json={"slug": "qa-stale-check", "title": "QA Stale", "default_image_engine_id": "npu-box"},
+        ).status_code == 201
+        assert client.patch(
+            "/api/projects/qa-stale-check",
+            json={
+                "cast": {
+                    "nova": {
+                        "id": "nova",
+                        "name": "Nova",
+                        "canonical_hair_lock": "short teal bob",
+                        "default_wardrobe": "white jumpsuit",
+                        "sheet_layout": "turnaround",
+                    }
+                }
+            },
+        ).status_code == 200
+
+        # 1. Explicit zimage_charsheet 2x3 grid heals to TIINY_ZIMAGE_MODEL portrait (832x1216) and persists passing QA
+        r_gen = client.post(
+            "/api/projects/qa-stale-check/cast/nova/sheet",
+            json={
+                "generate": True,
+                "engine_id": "npu-box",
+                "model": tiiny.TIINY_CHARSHEET_MODEL,
+                "use_vlm_qa": False,
+            },
+        )
+        assert r_gen.status_code == 200, r_gen.text
+        data = r_gen.json()
+        assert len(render_calls) == 2
+        assert render_calls[0]["model"] == tiiny.TIINY_CHARSHEET_MODEL
+        assert render_calls[1]["model"] == tiiny.TIINY_ZIMAGE_MODEL
+        assert data["auto_healed"] is True
+        assert data["cast_member"]["latest_sheet_qa"]["passed"] is True
+
+        # 2. Pinning a DIFFERENT sheet clears stale latest_sheet_qa
+        pdir = tmp_path / "projects" / "qa-stale-check"
+        alt_sheet = pdir / "cast" / "nova_alt.png"
+        _make_studio_png(alt_sheet, size=(832, 1216))
+        r_pin = client.post(
+            "/api/projects/qa-stale-check/cast/nova/sheet",
+            json={"generate": False, "image_path": "cast/nova_alt.png"},
+        )
+        assert r_pin.status_code == 200, r_pin.text
+        assert r_pin.json()["cast_member"]["sheet_paths"][0] == "cast/nova_alt.png"
+        assert r_pin.json()["cast_member"]["latest_sheet_qa"] is None
+
+        # 3. Re-audit alt sheet, then generate a new sheet with auto_qa=False -> clears stale QA
+        r_aud = client.post(
+            "/api/projects/qa-stale-check/cast/nova/sheet/qa",
+            json={"use_vlm": False},
+        )
+        assert r_aud.status_code == 200
+        assert r_aud.json()["cast_member"]["latest_sheet_qa"] is not None
+
+        r_noqa = client.post(
+            "/api/projects/qa-stale-check/cast/nova/sheet",
+            json={"generate": True, "engine_id": "npu-box", "auto_qa": False},
+        )
+        assert r_noqa.status_code == 200
+        assert r_noqa.json()["cast_member"]["latest_sheet_qa"] is None
+
+
+def test_speaker_face_matching_ignores_title_stopwords_and_reserves_used_face_index() -> None:
+    """Title stopwords ('Lady', 'Captain', 'The') never misroute speakers; explicit matches reserve their face index."""
+    from panelpress.compositor.lettering import render_panel_lettering
+    from panelpress.models import Balloon
+
+    canvas = Image.new("RGB", (900, 700), (40, 40, 60))
+
+    # 1. "Lady Ella" must NOT collide with "lady_tremaine" via shared title token "lady"
+    slot_titles = Slot(
+        slot_id="s1",
+        panel_id="p1_s1",
+        balloons=[
+            Balloon(speaker="Lady Ella", text="Tonight changes everything.", position="top_left"),
+            Balloon(speaker="Lady Tremaine", text="How dare you!", position="top_right"),
+        ],
+    )
+    res_titles = render_panel_lettering(
+        canvas,
+        {"bbox": [0, 0, 900, 700], "polygon": [[0, 0], [900, 0], [900, 700], [0, 700]]},
+        slot_titles.model_dump()
+        | {
+            "speaker_face_bboxes": {
+                "lady_tremaine": [0.65, 0.10, 0.88, 0.45],
+                "lady_ella": [0.10, 0.10, 0.33, 0.45],
+            }
+        },
+    )
+    assert res_titles["resolved_balloons"][0]["tail_target_norm"][0] < 0.35
+    assert res_titles["resolved_balloons"][1]["tail_target_norm"][0] > 0.60
+
+    # 2. Partial speaker_face_bboxes: Speaker 1 matches face 0 explicitly -> Speaker 2 gets unused face 1
+    slot_partial = Slot(
+        slot_id="s2",
+        panel_id="p1_s2",
+        balloons=[
+            Balloon(speaker="Ella", text="Wait!", position="top_left"),
+            Balloon(speaker="Stepmother", text="Never!", position="top_left"),
+        ],
+    )
+    res_partial = render_panel_lettering(
+        canvas,
+        {"bbox": [0, 0, 900, 700], "polygon": [[0, 0], [900, 0], [900, 700], [0, 700]]},
+        slot_partial.model_dump()
+        | {
+            "face_bboxes": [[0.10, 0.10, 0.33, 0.45], [0.65, 0.10, 0.88, 0.45]],
+            "speaker_face_bboxes": {"ella": [0.10, 0.10, 0.33, 0.45]},
+        },
+    )
+    assert res_partial["resolved_balloons"][0]["tail_target_norm"][0] < 0.35
+    assert res_partial["resolved_balloons"][1]["tail_target_norm"][0] > 0.60
+
+
+def test_ensure_renders_before_composite_all_pages_prepends_every_unrendered_page(tmp_path: Path) -> None:
+    """composite_page(all_pages=True) auto-prepends render_slot for EVERY unrendered scripted page, not just Page 1."""
+    from panelpress.models import PlannedAction
+    from panelpress.showrunner import _ensure_renders_before_composite
+
+    cfg_path = tmp_path / "studio.yaml"
+    cfg_path.write_text(
+        "engines:\n"
+        "  - id: blueprint-local\n"
+        "    name: Blueprint Local\n"
+        "    role: image\n"
+        "    adapter: blueprint\n"
+        "    enabled: true\n",
+        encoding="utf-8",
+    )
+    app = create_app(
+        config_path=cfg_path,
+        local_config_path=tmp_path / "studio.local.yaml",
+        projects_dir=tmp_path / "projects",
+    )
+    proj = ProjectState(
+        slug="all-pages-pre-render",
+        default_image_engine_id="blueprint-local",
+        pages=[
+            {"page_number": 1, "template_id": "turning_point_4panel"},
+            {"page_number": 2, "template_id": "climax_resolution_spread"},
+        ],
+    )
+    proj.pages[0].slots["s1"].chunks = ["Ella", "apron", "creeping", "hallway"]
+    proj.pages[1].slots["s1"].chunks = ["Ella", "silver gown", "entering", "ballroom"]
+    actions = [
+        PlannedAction(
+            action_id="c_all",
+            kind="edit_layout",
+            target_page=None,
+            summary="Composite all 2 B5 pages",
+            tool_name="render_and_composite",
+            tool_args={"action": "composite_page", "all_pages": True},
+        )
+    ]
+    out = _ensure_renders_before_composite(
+        actions,
+        user_text="render and composite all pages please!",
+        working_project=proj,
+        config_manager=app.state.config_manager,
+    )
+    assert [(a.tool_args.get("action"), a.tool_args.get("page_number")) for a in out] == [
+        ("render_slot", 1),
+        ("render_slot", 2),
+        ("composite_page", None),
+    ]
+
+
+def test_vlm_panel_qa_retries_missing_multichar_speaker_faces(tmp_path: Path) -> None:
+    """When first VLM QA call on a 2-character panel drops speaker_faces & misses a face, one targeted retry recovers both."""
+    from panelpress.qa_service import audit_panel_image
+
+    panel_p = tmp_path / "duo_retry.png"
+    _make_studio_png(panel_p, size=(1024, 640), bg=(35, 42, 58))
+
+    class _FakeCfg:
+        def load(self):
+            from panelpress.models import StudioConfig
+
+            return StudioConfig(
+                engines=[
+                    EngineConfig(
+                        id="w-vlm",
+                        name="Fake VLM",
+                        role="writer",
+                        adapter="lm_studio",
+                        endpoint="http://127.0.0.1:1234",
+                        default_model="abliterated-vlm",
+                        enabled=True,
+                    )
+                ]
+            )
+
+        def get_engine(self, eid: str):
+            return self.load().engines[0] if eid == "w-vlm" else None
+
+    vlm_calls = {"n": 0}
+
+    class _RetryWriter:
+        def probe(self, eng: EngineConfig) -> EngineProbeResult:
+            return EngineProbeResult(
+                engine_id=eng.id,
+                adapter=eng.adapter,
+                status="online",
+                online=True,
+                models=["abliterated-vlm"],
+                vlm_models=["abliterated-vlm"],
+            )
+
+        def chat(self, *_a, **_kw):
+            vlm_calls["n"] += 1
+            if vlm_calls["n"] == 1:
+                return {
+                    "model": "abliterated-vlm",
+                    "content": json.dumps(
+                        {
+                            "pass": True,
+                            "score": 92,
+                            "subject_count": 2,
+                            "twin_clone_detected": False,
+                            "finger_anatomy_ok": True,
+                            "facial_coherence_ok": True,
+                            "prompt_adherence_ok": True,
+                            "identity_match_ok": True,
+                            "face_bbox": [0.08, 0.08, 0.36, 0.46],
+                            "face_bboxes": [[0.08, 0.08, 0.36, 0.46]],
+                            "speaker_faces": {},
+                            "defects": [],
+                            "reroll_recommended": False,
+                            "notes": "Clean ballroom scene.",
+                        }
+                    ),
+                }
+            return {
+                "model": "abliterated-vlm",
+                "content": json.dumps(
+                    {
+                        "face_bboxes": [
+                            [0.08, 0.08, 0.36, 0.46],
+                            [0.60, 0.06, 0.84, 0.46],
+                        ],
+                        "speaker_faces": {
+                            "Ella": [0.08, 0.08, 0.36, 0.46],
+                            "Lady Tremaine": [0.60, 0.06, 0.84, 0.46],
+                        },
+                    }
+                ),
+            }
+
+    from panelpress.adapters.registry import EngineRegistry
+
+    reg = EngineRegistry()
+    reg.register_writer_adapter("lm_studio", _RetryWriter())
+    proj = ProjectState(
+        slug="retry-faces",
+        pages=[{"page_number": 1, "template_id": "turning_point_4panel"}],
+        cast={
+            "ella": CastMember(id="ella", name="Ella"),
+            "lady_tremaine": CastMember(id="lady_tremaine", name="Lady Tremaine"),
+        },
+    )
+    slot = Slot(
+        slot_id="s1",
+        panel_id="p2_s1",
+        panel_type="character",
+        character_profile_ids=["ella", "lady_tremaine"],
+        chunks=["Ella and Lady Tremaine facing off", "gowns", "staring", "ballroom"],
+    )
+    rep = audit_panel_image(
+        image_path=panel_p,
+        slot=slot,
+        project=proj,
+        config_manager=_FakeCfg(),
+        engine_registry=reg,
+        use_vlm=True,
+    )
+    assert vlm_calls["n"] == 2
+    assert set(rep.speaker_face_bboxes.keys()) == {"Ella", "Lady Tremaine"}
+    assert len(rep.all_face_bboxes) == 2
+
+
+
 
 
 

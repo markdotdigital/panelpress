@@ -2138,6 +2138,8 @@ _KONTEXT_ORDINARY_WARDROBE_TOKENS = (
     "blouse",
     "jacket",
     "coat",
+    "trenchcoat",
+    "trench coat",
     "sweater",
     "uniform",
     "bodysuit",
@@ -2147,10 +2149,15 @@ _KONTEXT_ORDINARY_WARDROBE_TOKENS = (
     "suit",
     "tuxedo",
     "jeans",
+    "trousers",
+    "pants",
     "tank top",
     "t-shirt",
     "apron",
     "overalls",
+    "rags",
+    "tunic",
+    "pajamas",
     "armor",
     "robe",
     "kimono",
@@ -2164,6 +2171,44 @@ def _has_wardrobe_token(text: str, token: str) -> bool:
     return bool(re.search(rf"\b{re.escape(token)}s?\b", text))
 
 
+def _count_wardrobe_token(text: str, token: str) -> int:
+    return len(re.findall(rf"\b{re.escape(token)}s?\b", text))
+
+
+def _extract_character_prompt_clauses(
+    pos_low: str,
+    reference_labels: list[str] | tuple[str, ...],
+) -> dict[int, str]:
+    """Segment prompt text into spans attributed to each referenced character by name mention."""
+    mentions: list[tuple[int, int]] = []
+    for idx, raw_lbl in enumerate(reference_labels):
+        lbl = str(raw_lbl or "").strip().lower()
+        if not lbl:
+            continue
+        pats = [lbl]
+        parts = [p for p in re.findall(r"[a-z0-9]+", lbl) if len(p) >= 3]
+        for p in parts:
+            if p not in pats and p not in {"the", "lady", "lord", "sir", "captain", "doctor", "detective", "officer", "agent"}:
+                pats.append(p)
+        for pat in pats:
+            for m in re.finditer(rf"\b{re.escape(pat)}\b", pos_low):
+                mentions.append((m.start(), idx))
+    if not mentions:
+        return {}
+    mentions.sort(key=lambda item: item[0])
+    # Deduplicate overlapping/adjacent mentions for the same character within 20 chars
+    dedup: list[tuple[int, int]] = []
+    for pos_i, cid in mentions:
+        if dedup and dedup[-1][1] == cid and (pos_i - dedup[-1][0]) < 24:
+            continue
+        dedup.append((pos_i, cid))
+    clauses: dict[int, list[str]] = {}
+    for i, (start_pos, cid) in enumerate(dedup):
+        end_pos = dedup[i + 1][0] if (i + 1) < len(dedup) else len(pos_low)
+        clauses.setdefault(cid, []).append(pos_low[start_pos:end_pos])
+    return {cid: " ".join(segs) for cid, segs in clauses.items()}
+
+
 def prepare_kontext_reference_images(
     ref_paths: list[Path],
     cache_dir: Path,
@@ -2171,6 +2216,7 @@ def prepare_kontext_reference_images(
     shot_scale: str = "",
     prompt: str = "",
     canonical_wardrobes: list[str] | tuple[str, ...] = (),
+    reference_labels: list[str] | tuple[str, ...] = (),
 ) -> list[Path]:
     """
     Shared Kontext / Qwen-Image reference sheet preparation for both Draw Things and Tiiny:
@@ -2194,11 +2240,30 @@ def prepare_kontext_reference_images(
     has_explicit_override = any(
         _has_wardrobe_token(pos_low, tok) for tok in _KONTEXT_EXPLICIT_ATTIRE_OVERRIDE_TOKENS
     )
-    prompt_garments = [
-        tok for tok in _KONTEXT_ORDINARY_WARDROBE_TOKENS if _has_wardrobe_token(pos_low, tok)
+    prompt_garment_counts = {
+        tok: cnt
+        for tok in _KONTEXT_ORDINARY_WARDROBE_TOKENS
+        if (cnt := _count_wardrobe_token(pos_low, tok)) > 0
+    }
+    prompt_garments = list(prompt_garment_counts.keys())
+    novel_garments = [
+        tok for tok in prompt_garments if canonical_blob and not _has_wardrobe_token(canonical_blob, tok)
     ]
-    global_wardrobe_swap = bool(canonical_blob) and any(
-        not _has_wardrobe_token(canonical_blob, tok) for tok in prompt_garments
+    global_wardrobe_swap = bool(novel_garments)
+
+    canonical_wearers: dict[str, int] = {}
+    if len(per_ref_wardrobes) == len(ref_paths):
+        for tok in prompt_garments:
+            canonical_wearers[tok] = sum(1 for w in per_ref_wardrobes if w and _has_wardrobe_token(w, tok))
+    surplus_garments = [
+        tok
+        for tok, cnt in prompt_garment_counts.items()
+        if cnt > canonical_wearers.get(tok, 0)
+    ]
+    char_clauses = (
+        _extract_character_prompt_clauses(pos_low, reference_labels)
+        if len(reference_labels) == len(ref_paths)
+        else {}
     )
 
     prepared: list[Path] = []
@@ -2212,12 +2277,29 @@ def prepare_kontext_reference_images(
             char_garments = [
                 tok for tok in _KONTEXT_ORDINARY_WARDROBE_TOKENS if _has_wardrobe_token(w_i, tok)
             ]
-            if char_garments and prompt_garments:
-                # Character's canonical garments disappeared from the prompt while another
-                # garment is described -> this character swapped outfits!
-                ref_head_only = not any(tok in prompt_garments for tok in char_garments)
+            clause_i = char_clauses.get(idx, "")
+            clause_garments = (
+                [tok for tok in _KONTEXT_ORDINARY_WARDROBE_TOKENS if _has_wardrobe_token(clause_i, tok)]
+                if clause_i
+                else []
+            )
+            if clause_garments and any(tok not in char_garments for tok in clause_garments):
+                # Prompt explicitly dresses this specific character in a non-canonical garment
+                ref_head_only = True
+            elif not surplus_garments:
+                # Every garment mentioned in the prompt matches its canonical wearer count -> no swap!
+                ref_head_only = False
+            elif any(tok in char_garments for tok in surplus_garments):
+                # This character is the canonical wearer of the duplicated garment (e.g. Tremaine's gown)
+                ref_head_only = False
+            elif not char_garments:
+                ref_head_only = True
+            elif not any(tok in prompt_garments for tok in char_garments):
+                ref_head_only = True
+            elif novel_garments and not all(tok in prompt_garments for tok in char_garments):
+                ref_head_only = True
             else:
-                ref_head_only = global_wardrobe_swap
+                ref_head_only = False
         else:
             ref_head_only = global_wardrobe_swap
 

@@ -1467,4 +1467,65 @@ describe("Slice 3 components SSR rendering", () => {
     expect(html).toContain("94/100");
     expect(html).toContain("fallback_portrait");
   });
+
+  it("hides stale latest_sheet_qa when active sheet_paths[0] points to a different sheet", () => {
+    const projectWithStaleQa = makeProject({
+      cast: {
+        barnaby: {
+          id: "barnaby",
+          name: "Barnaby Pig",
+          canonical_hair_lock: "plump pink piglet",
+          default_wardrobe: "blue overalls",
+          accessories: "yellow hard hat",
+          negative_hair_bans: [],
+          art_style: "graphic novel",
+          sheet_layout: "portrait",
+          sheet_pose: "a_pose",
+          sheet_notes: "",
+          lora_name: null,
+          lora_strength: 0.7,
+          sheet_paths: ["cast/barnaby_new_pinned.png"],
+          variant_sheets: {},
+          sheet_generation_count: 2,
+          latest_sheet_qa: {
+            passed: true,
+            score: 96,
+            vlm_mode: "tiiny_vlm",
+            vlm_model: "abliterated-vlm",
+            effective_layout: "portrait",
+            figure_count: 1,
+            row_count: 1,
+            layout_ok: true,
+            studio_background_ok: true,
+            full_body_ok: true,
+            trait_adherence_ok: true,
+            view_consistency_ok: true,
+            art_quality_ok: true,
+            width: 832,
+            height: 1216,
+            studio_bg_cv_ok: true,
+            defects: [],
+            reroll_recommended: false,
+            notes: "Old sheet report.",
+            sheet_path: "cast/barnaby_old_sheet.png",
+            auto_healed: true,
+            heal_action: "fallback_portrait",
+          },
+        },
+      },
+    });
+    const html = renderToStaticMarkup(
+      <CastBibleModal
+        open={true}
+        onClose={() => {}}
+        project={projectWithStaleQa}
+        cacheBust={1}
+        onSaveCast={async () => {}}
+        onGenerateCastSheet={async () => {}}
+        onRemoveCastSheet={async () => {}}
+      />
+    );
+    expect(html).not.toContain('data-testid="cast-sheet-qa-barnaby"');
+    expect(html).not.toContain("Old sheet report.");
+  });
 });

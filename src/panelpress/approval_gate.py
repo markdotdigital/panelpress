@@ -27,6 +27,7 @@ _HEADROOM_CACHE_TTL_SEC = 3.0
 _FORBIDDEN_AGENT_SOURCES = frozenset(
     {"showrunner", "agent", "tool", "llm", "mcp", "autonomous"}
 )
+_MAX_PERSISTED_LEASE_SEC = 1440.0 * 60.0 + 60.0
 
 
 class ApprovalRequiredError(RuntimeError):
@@ -276,7 +277,7 @@ class ProtectedNodeGate:
             except (TypeError, ValueError):
                 dirty = True
                 continue
-            if not math.isfinite(exp) or exp <= now_t:
+            if not math.isfinite(exp) or exp <= now_t or exp > (now_t + _MAX_PERSISTED_LEASE_SEC):
                 dirty = True
                 continue
             raw_granted = entry.get("granted_at")
@@ -288,6 +289,9 @@ class ProtectedNodeGate:
                 )
             except (TypeError, ValueError):
                 granted_at = None
+            if granted_at is not None and (exp - granted_at) > _MAX_PERSISTED_LEASE_SEC:
+                dirty = True
+                continue
             self._states[eid] = {
                 "approved": True,
                 "scope": scope,
@@ -518,6 +522,11 @@ class ProtectedNodeGate:
         if clean_scope not in ("panel", "batch", "window"):
             raise ValueError(
                 f"Unsupported approval scope {scope!r}. Expected panel, batch, or window."
+            )
+        clean_granted_by = str(granted_by or "human_ui").strip() or "human_ui"
+        if clean_granted_by.lower() in _FORBIDDEN_AGENT_SOURCES:
+            raise AgentBoundaryError(
+                f"Protected Node approval cannot be granted by {clean_granted_by!r}; human confirmation required."
             )
 
         if isinstance(engine, EngineConfig):
@@ -759,6 +768,7 @@ class ProtectedNodeGate:
         *,
         body_source: str | None = None,
         query_source: str | None = None,
+        body_granted_by: str | None = None,
         body_from_tool: bool = False,
         query_from_tool: bool = False,
         body_human_confirmed: bool = True,
@@ -767,7 +777,7 @@ class ProtectedNodeGate:
         header_agent_caller: str | None = None,
         header_tool_caller: str | None = None,
     ) -> None:
-        for src in (body_source, query_source):
+        for src in (body_source, query_source, body_granted_by):
             if src and src.strip().lower() in _FORBIDDEN_AGENT_SOURCES:
                 raise AgentBoundaryError(
                     f"Protected Node approval cannot be modified by {src.strip()!r}; human confirmation required."

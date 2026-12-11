@@ -3,7 +3,7 @@
 **Branch:** `feat/overnight-human-workflow-cast-qa`  
 **Writer / VLM Engine:** Local Tiiny NPU running strictly abliterated `huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo`  
 **Image Engines Tested:** Draw Things gRPC (Model & LoRA Shootout + A/B Cast-Sheet Shootout) and Tiiny NPU (`YeiYeiArt/Z-Image-Turbo-CharacterDesignSheet`, `Qwen/Qwen-Image-2.1-Uncensored-Quantized`, `Tongyi-MAI/Z-Image-Turbo`)  
-**Regression Test Suite:** `tests/test_overnight_regressions.py` (**38** backend tests) + `tests/test_protected_node_gate.py` (**1** new lease persistence/boundary test) + `frontend/src/components/slice3Components.test.tsx` (**2** Cast-Sheet QA UI tests) = **41 automated regression tests**
+**Regression Test Suite:** `tests/test_overnight_regressions.py` (**43** backend tests) + `tests/test_protected_node_gate.py` (**1** lease persistence/boundary test) + `frontend/src/components/slice3Components.test.tsx` (**3** Cast-Sheet QA UI tests) = **47 automated regression tests**
 
 ---
 
@@ -123,9 +123,9 @@ Independent visual audit of Round 1 pages spotted misdirected tails and corner-p
 
 ---
 
-## 3. Complete Bug & Permanent Regression Ledger (39 Bugs Fixed, 41 Automated Regression Tests)
+## 3. Complete Bug & Permanent Regression Ledger (46 Bugs Fixed, 47 Automated Regression Tests)
 
-Every bug caught during the model/LoRA shootout, A/B cast-sheet shootout, VLM calibration, and Round 1 + Round 2 dumb-human comic runs is locked into permanent tests (`tests/test_overnight_regressions.py` [38] + `tests/test_protected_node_gate.py` [1] + `frontend/src/components/slice3Components.test.tsx` [2]).
+Every bug caught during the model/LoRA shootout, A/B cast-sheet shootout, VLM calibration, Round 1 + Round 2 dumb-human comic runs, and adversarial review is locked into permanent tests (`tests/test_overnight_regressions.py` [43] + `tests/test_protected_node_gate.py` [1] + `frontend/src/components/slice3Components.test.tsx` [3]).
 
 | # | Bug / Root Cause | Commit | Modules Modified | Regression Test(s) |
 |---|---|---|---|---|
@@ -168,3 +168,10 @@ Every bug caught during the model/LoRA shootout, A/B cast-sheet shootout, VLM ca
 | 37 | Writer LLMs emitting `{"speaker": "Caption"/"Narrator"}` inside `balloons` rendered narrator boxes as speech bubbles with tails | `aa9ce12` | `src/panelpress/showrunner.py` | `test_showrunner_routes_caption_and_narrator_speaker_balloons_to_captions` |
 | 38 | `_KONTEXT_EXPLICIT_ATTIRE_OVERRIDE_TOKENS` matched `"bra"` as a raw substring inside `"vibrant"`, `"braided"`, `"brass"`, and `"library"`, silently triggering `head_only=True` on non-swap panels | `894d899` | `src/panelpress/adapters/drawthings_grpc.py` | `test_per_character_wardrobe_swap_crops_only_swapping_character_to_head_only` |
 | 39 | Showrunner `render_and_composite(action="composite_page", all_pages=True)` ignored `all_pages=True` and only composited Page 1 on multi-page issues | `0ce18e6` | `src/panelpress/showrunner.py` | `test_showrunner_composite_page_honors_all_pages_true` |
+| 40 | `POST /api/engines/{id}/approval` accepted agent-identified `granted_by` (`"showrunner"`/`"agent"`) with HTTP 200 instead of 403, and `_load_persisted_unlocked()` loaded unbounded multi-year `expires_at` from `approvals.json` | Wave 22 | `src/panelpress/approval_gate.py`, `src/panelpress/api/engines.py` | `test_approval_lease_persistence_expiry_purge_and_agent_boundary_integrity` (`test_protected_node_gate.py`) |
+| 41 | Multi-character wardrobe-swap detection false-cropped Character 1 (`head_only=True`) on normal non-swap scenes mentioning only Character 2's canonical coat, and missed `rags`→`gown` swaps masked by Character 2's gown | Wave 22 | `src/panelpress/adapters/drawthings_grpc.py`, `drawthings_client.py`, `tiiny.py` | `test_wardrobe_swap_avoids_non_swap_false_positive_and_detects_rags_to_gown` |
+| 42 | Stale `latest_sheet_qa` persisted and rendered in `CastBibleModal` after pinning a different sheet, running `auto_qa=False`, or building a stitched 3-view turnaround | Wave 22 | `src/panelpress/api/projects.py`, `src/panelpress/render_service.py`, `frontend/src/components/CastBibleModal.tsx` | `test_cast_sheet_stale_qa_cleared_on_pin_or_unchecked_render_and_explicit_charsheet_heals` + Vitest stale QA hide test |
+| 43 | `render_cast_sheet()` retained turnaround-tuned `Z-Image-Turbo-CharacterDesignSheet` during portrait auto-heal fallback whenever explicitly selected on Tiiny | Wave 22 | `src/panelpress/render_service.py` | `test_cast_sheet_stale_qa_cleared_on_pin_or_unchecked_render_and_explicit_charsheet_heals` |
+| 44 | Multi-speaker `speaker_face_bboxes` matching collided on shared title stopwords (`"Lady"`, `"Captain"`, `"The"`), and explicit matches failed to mark their face index used (causing both speakers to target Face 0 on partial maps) | Wave 22 | `src/panelpress/compositor/lettering.py` | `test_speaker_face_matching_ignores_title_stopwords_and_reserves_used_face_index` |
+| 45 | `_ensure_renders_before_composite()` ignored `composite_page(all_pages=True)` and only prepended `render_slot` for Page 1, leaving Page 2+ unrendered | Wave 22 | `src/panelpress/showrunner.py` | `test_ensure_renders_before_composite_all_pages_prepends_every_unrendered_page` |
+| 46 | Multi-character Panel VLM QA omitted explicit required `speaker_faces` keys in prompt and had no retry recovery when 35B MoE VLMs dropped `speaker_faces` + missed a pale/secondary face | Wave 22 | `src/panelpress/qa_service.py` | `test_vlm_panel_qa_retries_missing_multichar_speaker_faces` |

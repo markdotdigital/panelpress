@@ -1423,6 +1423,44 @@ def render_panel_lettering(
                 if clean_sk and nb is not None:
                     explicit_speaker_faces[clean_sk] = nb
 
+        _TITLE_STOPWORDS = frozenset(
+            {
+                "the",
+                "sir",
+                "mrs",
+                "miss",
+                "lady",
+                "lord",
+                "king",
+                "queen",
+                "prince",
+                "princess",
+                "captain",
+                "capt",
+                "doctor",
+                "doc",
+                "prof",
+                "professor",
+                "detective",
+                "officer",
+                "agent",
+                "inspector",
+                "master",
+                "chief",
+                "general",
+                "major",
+                "sergeant",
+                "big",
+                "bad",
+                "old",
+                "young",
+                "little",
+            }
+        )
+
+        def _norm_spk_key(raw_s: str) -> str:
+            return " ".join(re.findall(r"[a-z0-9]+", raw_s.strip().lower()))
+
         def _match_explicit_speaker_face(spk_name: str) -> list[float] | None:
             if not explicit_speaker_faces:
                 return None
@@ -1431,15 +1469,37 @@ def render_panel_lettering(
                 return None
             if low in explicit_speaker_faces:
                 return explicit_speaker_faces[low]
-            # Token / substring match (e.g. "Beast" <-> "the beast", "Captain Kirkwood" <-> "kirkwood")
-            spk_tokens = {tok for tok in re.findall(r"[a-z0-9]+", low) if len(tok) >= 3}
+            norm_spk = _norm_spk_key(low)
+            spk_all_tokens = {tok for tok in re.findall(r"[a-z0-9]+", low) if len(tok) >= 2}
+            spk_distinct = {tok for tok in spk_all_tokens if len(tok) >= 3 and tok not in _TITLE_STOPWORDS}
+
+            best_score = 0
+            best_rect: list[float] | None = None
             for k, rect in explicit_speaker_faces.items():
-                if low in k or k in low:
+                norm_k = _norm_spk_key(k)
+                if norm_spk and norm_spk == norm_k:
                     return rect
-                k_tokens = {tok for tok in re.findall(r"[a-z0-9]+", k) if len(tok) >= 3}
-                if spk_tokens and k_tokens and (spk_tokens & k_tokens):
-                    return rect
-            return None
+                k_all_tokens = {tok for tok in re.findall(r"[a-z0-9]+", k) if len(tok) >= 2}
+                k_distinct = {tok for tok in k_all_tokens if len(tok) >= 3 and tok not in _TITLE_STOPWORDS}
+                distinct_overlap = spk_distinct & k_distinct
+                score = 0
+                if distinct_overlap:
+                    sym_diff = len(spk_distinct ^ k_distinct)
+                    score = 50 + 20 * len(distinct_overlap) - 2 * sym_diff
+                elif (
+                    len(norm_spk) >= 3
+                    and len(norm_k) >= 3
+                    and (norm_spk not in _TITLE_STOPWORDS)
+                    and (norm_k not in _TITLE_STOPWORDS)
+                    and (norm_spk in norm_k or norm_k in norm_spk)
+                ):
+                    score = 25
+                elif not spk_distinct and spk_all_tokens and (spk_all_tokens & k_all_tokens):
+                    score = 5
+                if score > best_score:
+                    best_score = score
+                    best_rect = rect
+            return best_rect
 
         def _assign_speaker_target(
             spk_name: str,
@@ -1467,6 +1527,22 @@ def render_panel_lettering(
             matched_spk_fb = _match_explicit_speaker_face(spk_name)
             if matched_spk_fb is not None:
                 _, tr_matched = _derive_eye_and_tail_from_face(matched_spk_fb)
+                if paired_faces_tails:
+                    nearest_idx = min(
+                        range(len(paired_faces_tails)),
+                        key=lambda i: math.hypot(
+                            paired_faces_tails[i][1][0] - tr_matched[0],
+                            paired_faces_tails[i][1][1] - tr_matched[1],
+                        ),
+                    )
+                    nearest_dist = math.hypot(
+                        paired_faces_tails[nearest_idx][1][0] - tr_matched[0],
+                        paired_faces_tails[nearest_idx][1][1] - tr_matched[1],
+                    )
+                    if nearest_dist <= 0.25:
+                        used_face_indices.add(nearest_idx)
+                        spk_key_m = spk_name.strip().lower() or f"_speech_{cur_speech_idx}"
+                        speaker_to_face_idx[spk_key_m] = nearest_idx
                 fb_px = (
                     matched_spk_fb[0] * pw,
                     matched_spk_fb[1] * ph,
