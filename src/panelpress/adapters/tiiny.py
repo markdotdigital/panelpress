@@ -1805,7 +1805,19 @@ class TiinyAdapter:
             )
 
         base_url = str(info["url"])
-        chosen = str(req.model or engine.default_model or "").strip()
+        raw_chosen = str(req.model or engine.default_model or "").strip()
+        image_models_set = {
+            str(m).strip().lower() for m in (info.get("image_models") or []) if str(m).strip()
+        }
+        chosen_low = raw_chosen.lower()
+        looks_like_tiiny_image = bool(raw_chosen) and (
+            chosen_low in image_models_set
+            or any(
+                tok in chosen_low
+                for tok in ("characterdesignsheet", "z-image", "z_image", "qwen-image", "qwen_image")
+            )
+        )
+        chosen = raw_chosen if looks_like_tiiny_image else ""
         is_cast_sheet_req = str(req.panel_id or "").startswith("cast_")
         if not chosen:
             if is_cast_sheet_req and info.get("charsheet_available"):
@@ -2141,10 +2153,17 @@ class TiinyAdapter:
         if requested.startswith("tiiny:"):
             requested = requested.split(":", 1)[1].strip()
 
+        default_is_abliterated = bool(
+            engine.default_model and "abliterated" in engine.default_model.lower()
+        )
         if requested and (
             not models or requested in models or requested in running_set or requested == "default"
         ):
             target_model = requested
+        elif engine.default_model and engine.default_model in running_chats:
+            target_model = engine.default_model
+        elif default_is_abliterated and (not models or engine.default_model in models):
+            target_model = str(engine.default_model)
         elif running_chats:
             target_model = running_chats[0]
         elif engine.default_model and (not models or engine.default_model in models):

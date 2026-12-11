@@ -41,6 +41,7 @@ from panelpress.charsheet_kit import (
     classify_charsheet_model,
     craft_charsheet_prompts,
     detect_charsheet_warnings,
+    is_non_human_subject,
     render_openpose_sheet_guide,
     stitch_turnaround_sheet,
 )
@@ -550,10 +551,41 @@ def resolve_slot_reference_images(
         seen_paths.add(resolved)
         ordered.append((label or resolved.stem, resolved))
 
+    # Map existing cast sheet paths on disk -> CastMember so explicit refs never duplicate cast sheets
+    sheet_path_to_member: dict[Path, CastMember] = {}
+    for member in project.cast.values():
+        for sp in member.sheet_paths or []:
+            if sp:
+                res_sp = resolve_safe_repo_path(sp, pdir)
+                if res_sp is not None:
+                    sheet_path_to_member[res_sp] = member
+        for vlist in (member.variant_sheets or {}).values():
+            for sp in vlist or []:
+                if sp:
+                    res_sp = resolve_safe_repo_path(sp, pdir)
+                    if res_sp is not None:
+                        sheet_path_to_member[res_sp] = member
+
+    represented_member_ids: set[str] = set()
+
     # 1. Explicit slot reference images
     for raw_ref in slot.reference_images:
         if raw_ref:
-            _add_ref(Path(raw_ref).stem, raw_ref)
+            resolved_explicit = resolve_safe_repo_path(raw_ref, pdir)
+            owner = sheet_path_to_member.get(resolved_explicit) if resolved_explicit is not None else None
+            if owner is None and resolved_explicit is not None:
+                stem_low = resolved_explicit.stem.lower()
+                for m_id, m_obj in project.cast.items():
+                    if stem_low.startswith(f"{m_id.lower()}_sheet_") or stem_low.startswith(
+                        f"{m_id.lower()}_turnaround_"
+                    ):
+                        owner = m_obj
+                        break
+            if owner is not None:
+                represented_member_ids.add(owner.id)
+                _add_ref(owner.name, raw_ref)
+            else:
+                _add_ref(Path(raw_ref).stem, raw_ref)
 
     if slot.panel_type == "environment":
         return [p for _, p in ordered[:10]], [lbl for lbl, _ in ordered[:10]]
@@ -562,6 +594,8 @@ def resolve_slot_reference_images(
     for member in resolve_slot_cast_members(
         slot, project, has_explicit_refs=bool(ordered)
     ):
+        if member.id in represented_member_ids:
+            continue
         sp = _cast_sheet_path(member, pdir)
         if sp:
             _add_ref(member.name, sp)
@@ -1270,6 +1304,8 @@ class RenderService:
 
         engine, adapter = self._resolve_engine(req.engine_id, slot, project)
         chosen_model = req.model or slot.model or engine.default_model
+        if engine.adapter == "tiiny_ai" and chosen_model and not self._is_tiiny_image_model_name(chosen_model):
+            chosen_model = None
         if is_video_model_name(chosen_model):
             raise ValueError(
                 f"Video model {chosen_model!r} is rejected for still panel rendering"
@@ -1456,6 +1492,8 @@ class RenderService:
 
         engine, adapter = self._resolve_engine(req.engine_id, slot, project)
         chosen_model = req.model or slot.model or engine.default_model
+        if engine.adapter == "tiiny_ai" and chosen_model and not self._is_tiiny_image_model_name(chosen_model):
+            chosen_model = None
         if is_video_model_name(chosen_model):
             raise ValueError(
                 f"Video model {chosen_model!r} is rejected for still panel rendering"
@@ -1839,10 +1877,12 @@ class RenderService:
         )
 
         pose_controlnet_file = capabilities.get("pose_controlnet_file")
+        non_human_member = is_non_human_subject(member.name, member.canonical_hair_lock)
         pose_controlnet_active = bool(
             capabilities.get("supports_pose_controlnet")
             and pose_controlnet_file
             and use_pose_controlnet is not False
+            and (use_pose_controlnet is True or not non_human_member)
             and effective_pose != "dynamic"
             and not ref_paths
             and view_angle == "sheet"

@@ -860,6 +860,54 @@ export interface CastTurnaroundPayload {
   allow_insufficient_override?: boolean;
 }
 
+export interface CastSheetQaReport {
+  passed: boolean;
+  score: number;
+  vlm_mode: string;
+  vlm_model?: string | null;
+  vlm_warning?: string | null;
+  layout_ok: boolean;
+  studio_background_ok: boolean;
+  full_body_ok: boolean;
+  trait_adherence_ok: boolean;
+  view_consistency_ok: boolean;
+  art_quality_ok: boolean;
+  width: number;
+  height: number;
+  studio_bg_cv_ok: boolean;
+  defects: string[];
+  reroll_recommended: boolean;
+  notes: string;
+}
+
+export interface CastSheetQaResponse {
+  ok: boolean;
+  profile_id: string;
+  sheet_path: string;
+  qa_report: CastSheetQaReport;
+}
+
+export async function auditCastSheet(
+  slug: string,
+  profileId: string,
+  payload: {
+    sheet_path?: string | null;
+    use_vlm?: boolean;
+    engine_id?: string | null;
+    vlm_model?: string | null;
+    sheet_layout?: string | null;
+  } = {}
+): Promise<CastSheetQaResponse> {
+  const { data } = await requestJson<CastSheetQaResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/cast/${encodeURIComponent(profileId)}/sheet/qa`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+  return data;
+}
+
 export async function previewCastSheet(
   slug: string,
   profileId: string,

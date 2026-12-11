@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import shutil
 import threading
 from pathlib import Path
@@ -21,7 +22,14 @@ from panelpress.adapters.writer import (
 )
 from panelpress.compositor.lettering import detect_face_and_eye_regions as _detect_faces_rgb
 from panelpress.config import ConfigManager
-from panelpress.models import EngineConfig, ProjectState, Slot, SlotQaRequest, VlmQaReport
+from panelpress.models import (
+    CastMember,
+    EngineConfig,
+    ProjectState,
+    Slot,
+    SlotQaRequest,
+    VlmQaReport,
+)
 from panelpress.project_store import ProjectStore, resolve_safe_repo_path, validate_slug
 from panelpress.render_service import (
     EngineUnavailableError,
@@ -30,6 +38,7 @@ from panelpress.render_service import (
     UnknownEngineError,
     extract_512_audit_crop,
     fresh_face_detection_panel_data,
+    resolve_slot_cast_members,
     resolve_slot_reference_images,
 )
 
@@ -220,15 +229,63 @@ def _resolve_cast_reference_sheet(
     project: ProjectState | None,
     project_dir: Path | None,
 ) -> Path | None:
+    refs = _resolve_cast_reference_sheets(slot, project, project_dir, max_sheets=1)
+    return refs[0][0] if refs else None
+
+
+def _resolve_cast_reference_sheets(
+    slot: Slot | None,
+    project: ProjectState | None,
+    project_dir: Path | None,
+    *,
+    max_sheets: int = 3,
+) -> list[tuple[Path, str]]:
+    """Return up to `max_sheets` `(path, label)` cast reference sheets for a character panel."""
     if slot is None or project is None or project_dir is None:
-        return None
+        return []
     if slot.panel_type == "environment":
-        return None
-    ref_paths, _ = resolve_slot_reference_images(slot, project, project_dir)
-    for p in ref_paths:
+        return []
+    ref_paths, ref_labels = resolve_slot_reference_images(slot, project, project_dir)
+    out: list[tuple[Path, str]] = []
+    for idx, p in enumerate(ref_paths):
         if p.is_file():
-            return p
-    return None
+            lbl = ref_labels[idx] if idx < len(ref_labels) else p.stem
+            out.append((p, lbl))
+            if len(out) >= max_sheets:
+                break
+    return out
+
+
+_CRITICAL_ADHERENCE_DEFECT_RE = re.compile(
+    r"(?:"
+    r"\btwo\s+identical\b|\bduplicate(?:d)?\s+(?:character|subject|figure|person|cat|wolf|bear)\b|"
+    r"\bsplit[- ]?screen\b|\bupper\s+panel\b|\blower\s+panel\b|\btwo\s+panels\b|\bmulti[- ]?panel\b|"
+    r"\bturnaround\s+(?:sheet|grid|bleed)\b|\bwrong\s+species\b|\bdeep[- ]?fried\b|"
+    r"\bseverely\s+over[- ]?saturated\b|\bstained[- ]?glass\s+artifact\b|\bmelted\s+(?:face|hands?|background)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _format_cast_bible_context(slot: Slot | None, project: ProjectState | None) -> str:
+    if slot is None or project is None or slot.panel_type == "environment":
+        return ""
+    members = resolve_slot_cast_members(slot, project, has_explicit_refs=bool(slot.reference_images))
+    if not members:
+        return ""
+    lines = ["Canonical Cast Bible (ground truth for characters expected in this panel):"]
+    for m in members[:4]:
+        parts = [f"- {m.name} (id={m.id})"]
+        if m.canonical_hair_lock:
+            parts.append(f"Appearance: {m.canonical_hair_lock}")
+        if m.default_wardrobe:
+            parts.append(f"Wardrobe: {m.default_wardrobe}")
+        if m.accessories:
+            parts.append(f"Accessories: {m.accessories}")
+        if m.negative_hair_bans:
+            parts.append(f"Forbidden traits: {', '.join(m.negative_hair_bans)}")
+        lines.append(" | ".join(parts))
+    return "\n".join(lines) + "\n"
 
 
 def build_vlm_critic_messages(
@@ -236,35 +293,47 @@ def build_vlm_critic_messages(
     crop_path: Path | None,
     slot: Slot | None,
     reference_sheet_path: Path | None = None,
+    *,
+    reference_sheets: list[tuple[Path, str]] | None = None,
+    project: ProjectState | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Build 6-point multimodal VLM critic messages `[panel, 512_crop, cast_sheet?]`."""
+    """Build calibrated 6-point multimodal VLM critic messages `[panel, 512_crop, cast_sheets...]`."""
     panel_type = slot.panel_type if slot is not None else "character"
     shot_scale = slot.shot_scale if slot is not None else "medium_shot"
     chunks = [c.strip() for c in (slot.chunks if slot is not None else []) if c and c.strip()]
     prompt_summary = ", ".join(chunks) if chunks else "(no prompt chunks specified)"
 
-    include_ref = (
-        panel_type != "environment"
-        and reference_sheet_path is not None
-        and reference_sheet_path.is_file()
-    )
+    eff_refs: list[tuple[Path, str]] = []
+    if panel_type != "environment":
+        if reference_sheets:
+            eff_refs = [(p, lbl) for p, lbl in reference_sheets if p is not None and p.is_file()][:3]
+        elif reference_sheet_path is not None and reference_sheet_path.is_file():
+            eff_refs = [(reference_sheet_path, "Primary Cast Member")]
 
     sys_prompt = (
-        "You are an Adversarial Comic Art Quality Critic. Inspect the provided panel images "
-        "carefully across all 6 checkpoints and respond ONLY with a single JSON object:\n"
-        "1. finger_anatomy_ok (bool): Check hands and fingers for extra/fused/missing/deformed digits.\n"
+        "You are an Adversarial Comic Art Quality Critic. Do NOT rubber-stamp scores around 92. "
+        "Inspect the provided panel images critically across all 6 checkpoints and respond ONLY with a single JSON object:\n"
+        "1. finger_anatomy_ok (bool): Check hands and fingers for extra/fused/missing/deformed digits or mangled grips.\n"
         "2. facial_coherence_ok (bool): Check eyes, pupils, nose, mouth alignment, and expression.\n"
         "3. face_bbox ([x0, y0, x1, y1] | null): Normalized 0..1 bounding box of the primary character face "
         "in Image 1 (or null for pure environment / no-human scenes).\n"
-        "4. style & framing (score 0..100, defects list[str]): Flag artifacts, blur, anatomical errors, or text watermarks.\n"
-        "5. prompt_adherence_ok (bool): Verify the rendered composition matches the requested prompt, shot scale, "
-        "exact character/creature count, species, and key subjects — AND when dialogue/captions/SFX are listed, verify "
-        "that speaker expressions, pose/action, and clear negative space coherently support those lines (dialogue is composited "
-        "separately afterward; still penalize garbled AI-baked text artifacts). Set prompt_adherence_ok=false and "
-        "reroll_recommended=true if any requested character/creature is missing, extra/duplicated, or replaced by the "
-        "wrong species/animal (e.g. a sheep instead of a bear cub).\n"
-        "6. identity_match_ok (bool): When a cast reference sheet is attached, verify hair/face/wardrobe identity "
-        "matches the cast sheet (set true for environment panels or when no reference sheet is supplied).\n\n"
+        "4. style & visual quality (score 0..100, defects list[str]): Calibrated scoring bands:\n"
+        "   - 90..100: Print-ready comic panel with crisp linework, clean anatomy, zero artifacts, exact prompt & cast match.\n"
+        "   - 75..89: Good usable panel with only minor cosmetic quirks.\n"
+        "   - 50..74: Noticeable defect (CFG burn/over-saturation, stained-glass/melted diffusion noise, wardrobe color drift, missing prop, or minor anatomy glitch) -> set pass=false and reroll_recommended=true.\n"
+        "   - 0..49: Severe failure (split-screen/two-panel bleed, duplicated/cloned character, wrong species, deep-fried contrast, garbled baked text, or severely broken hands/face) -> set pass=false and reroll_recommended=true.\n"
+        "   Do NOT mistake intentional decorative patterns (e.g. patterned porcelain bowls, checkered curtains, plaid fabrics) for rendering glitches.\n"
+        "5. prompt_adherence_ok (bool): Verify the rendered composition is ONE unified single comic panel matching the prompt, "
+        "shot scale, exact character/creature count, species, and key subjects — AND when dialogue/captions/SFX are listed, verify "
+        "speaker expressions, pose/action, and negative space support those lines (dialogue is composited separately afterward; "
+        "penalize garbled AI-baked text or baked speech bubbles). You MUST set prompt_adherence_ok=false, pass=false, and "
+        "reroll_recommended=true if:\n"
+        "   - The image is split into multiple panels / diptych / split-screen / horizontal or vertical divider bars,\n"
+        "   - Any requested character/creature is duplicated/cloned, missing, extra, or rendered as the wrong species (e.g. human with cat ears instead of an actual cat),\n"
+        "   - Severe diffusion fry, stained-glass melting, or nuclear over-saturation corrupts the image.\n"
+        "6. identity_match_ok (bool): When cast reference sheet(s) and/or Cast Bible entries are supplied, verify EVERY visible "
+        "character's species, face, hairstyle, hair color, signature wardrobe colors, and asymmetric features (e.g. left-only cybernetic arm, scars, goggles) "
+        "match their cast sheet (set true for environment panels or when no reference sheet is supplied).\n\n"
         "Required JSON schema:\n"
         '{"pass": bool, "score": int, "finger_anatomy_ok": bool, "facial_coherence_ok": bool, '
         '"prompt_adherence_ok": bool, "identity_match_ok": bool, '
@@ -277,15 +346,16 @@ def build_vlm_critic_messages(
     if crop_path is not None and crop_path.is_file():
         image_descriptions.append("Image 2: 512x512 native-resolution detail audit crop.")
         attached_paths.append(crop_path)
-    if include_ref and reference_sheet_path is not None:
+    for ref_p, ref_lbl in eff_refs:
         image_descriptions.append(
-            f"Image {len(attached_paths) + 1}: Character cast reference sheet for identity verification."
+            f"Image {len(attached_paths) + 1}: Character cast reference sheet for {ref_lbl} (verify identity & wardrobe)."
         )
-        attached_paths.append(reference_sheet_path)
+        attached_paths.append(ref_p)
 
     cast_line = ""
     if slot is not None and slot.character_profile_ids:
         cast_line = f"Expected cast IDs in frame: {', '.join(slot.character_profile_ids)}\n"
+    cast_bible_block = _format_cast_bible_context(slot, project)
 
     lettering_lines: list[str] = []
     if slot is not None:
@@ -314,6 +384,7 @@ def build_vlm_critic_messages(
         f"Panel type: {panel_type}\n"
         f"Shot scale: {shot_scale}\n"
         f"{cast_line}"
+        f"{cast_bible_block}"
         f"Expected prompt: {prompt_summary}\n"
         f"{lettering_block}"
         f"Attached images:\n- " + "\n- ".join(image_descriptions) + "\n"
@@ -447,12 +518,22 @@ def _discover_vlm_candidates(
                 exact_matches.append((eng, requested_clean))
 
         is_requested_engine = bool(requested_engine_id and eng.id == requested_engine_id)
-        for mid in vlm_models:
+        # Prioritize engine.default_model (e.g. abliterated VLM) before other models on the same engine
+        ordered_vlm_models = list(vlm_models)
+        if eng.default_model and eng.default_model in ordered_vlm_models:
+            ordered_vlm_models.remove(eng.default_model)
+            ordered_vlm_models.insert(0, eng.default_model)
+        for mid in ordered_vlm_models:
             pair = (eng.id, mid)
             if pair in seen_pairs:
                 continue
             seen_pairs.add(pair)
-            if mid in running_set:
+            is_abliterated_default = bool(
+                eng.default_model
+                and mid == eng.default_model
+                and "abliterated" in mid.lower()
+            )
+            if mid in running_set or is_abliterated_default:
                 if is_requested_engine:
                     req_loaded.append((eng, mid))
                 else:
@@ -558,12 +639,13 @@ def audit_panel_image(
             if status_mode != "ok":
                 vlm_mode = status_mode
             else:
-                ref_sheet_path = _resolve_cast_reference_sheet(slot, project, project_dir)
+                ref_sheets = _resolve_cast_reference_sheets(slot, project, project_dir, max_sheets=3)
                 messages, _ = build_vlm_critic_messages(
                     panel_path=image_path,
                     crop_path=crop_path,
                     slot=slot,
-                    reference_sheet_path=ref_sheet_path,
+                    reference_sheets=ref_sheets,
+                    project=project,
                 )
                 last_err: Exception | None = None
                 parsed_vlm: dict[str, Any] | None = None
@@ -625,6 +707,12 @@ def audit_panel_image(
                             s = str(item or "").strip()
                             if s and s not in defects:
                                 defects.append(s)
+
+                    # Catch VLM self-contradictions (e.g., citing split-screen or cloned characters while returning pass=true)
+                    if prompt_adherence_ok and any(
+                        _CRITICAL_ADHERENCE_DEFECT_RE.search(d) for d in defects
+                    ):
+                        prompt_adherence_ok = False
 
                     if not prompt_adherence_ok and "prompt_adherence_mismatch" not in defects:
                         defects.append("prompt_adherence_mismatch")
@@ -862,6 +950,12 @@ def run_slot_qa(
         ):
             img_engine, img_adapter = render_service._resolve_engine(image_engine_id, slot, project)
             chosen_img_model = slot.model or img_engine.default_model
+            if (
+                img_engine.adapter == "tiiny_ai"
+                and chosen_img_model
+                and not render_service._is_tiiny_image_model_name(chosen_img_model)
+            ):
+                chosen_img_model = None
             max_total_attempts = (
                 min(1 + clamped_max_rerolls, 2)
                 if is_qwen21_model(chosen_img_model)
@@ -1067,4 +1161,262 @@ def run_slot_qa(
         "reroll_history": reroll_history,
         "slot": updated_slot.model_dump(mode="json"),
         "project": saved_project.model_dump(mode="json"),
+    }
+
+
+def build_cast_sheet_vlm_messages(
+    sheet_path: Path,
+    member: CastMember,
+    *,
+    expected_layout: str = "auto",
+) -> list[dict[str, Any]]:
+    """Build 6-point multimodal VLM critic messages specifically tailored to Cast Sheet quality."""
+    layout_clean = str(expected_layout or member.sheet_layout or "auto").strip().lower()
+    with Image.open(sheet_path) as im:
+        w, h = im.size
+    is_turnaround = layout_clean == "turnaround" or (
+        layout_clean == "auto" and (w / float(max(1, h))) >= 1.45
+    )
+    layout_expectation = (
+        "3-view turnaround sheet: strictly 3 consistent full-body views (Front, Side, Back) in ONE horizontal row at identical height — "
+        "FAIL if duplicated into 2 rows (e.g. 6 figures), 4-5 views, floating heads, or color swatches."
+        if is_turnaround
+        else "1-view Hero Portrait sheet: strictly ONE centered full-body front view — "
+        "FAIL if duplicated into multiple figures, split screen, or cropped above the knees."
+    )
+
+    sys_prompt = (
+        "You are an Adversarial Character Model Sheet Critic for a comic production studio. "
+        "A flawed cast sheet corrupts every downstream comic panel, so grade STRICTLY (do NOT rubber-stamp 92). "
+        "Respond ONLY with a single JSON object:\n"
+        "1. layout_ok (bool): Exact requested view count & clean composition (no extra views, no 2-row duplication, no floating heads/swatches).\n"
+        "2. studio_background_ok (bool): Clean solid white or neutral studio background with zero cluttered room/scenery or garbled AI text.\n"
+        "3. full_body_ok (bool): Full head-to-toe character visible inside frame without cropped head or feet/paws.\n"
+        "4. trait_adherence_ok (bool): Matches Cast Bible species (e.g. real animal vs human with animal ears), hair/fur, wardrobe colors, "
+        "accessories, asymmetric details (e.g. left-only cybernetic arm), and forbidden bans.\n"
+        "5. view_consistency_ok (bool): For multi-view turnarounds, 100% consistent outfit, colors, hair, and asymmetric details across every view (true for 1-view portraits).\n"
+        "6. art_quality_ok (bool): Crisp linework, coherent hands/face/anatomy, zero CFG fry or melted artifacts.\n\n"
+        "Scoring rubric: 90-100 = production-ready sheet; 75-89 = usable with minor quirks; 50-74 = noticeable drift/flaw (pass=false, reroll_recommended=true); "
+        "0-49 = broken layout/wrong species/severe artifact (pass=false, reroll_recommended=true).\n\n"
+        "Required JSON schema:\n"
+        '{"pass": bool, "score": int, "layout_ok": bool, "studio_background_ok": bool, '
+        '"full_body_ok": bool, "trait_adherence_ok": bool, "view_consistency_ok": bool, '
+        '"art_quality_ok": bool, "defects": [str], "reroll_recommended": bool, "notes": str}'
+    )
+
+    bible_parts = [f"Character Name: {member.name} (id={member.id})"]
+    if member.canonical_hair_lock:
+        bible_parts.append(f"Appearance / Species / Hair: {member.canonical_hair_lock}")
+    if member.default_wardrobe:
+        bible_parts.append(f"Wardrobe: {member.default_wardrobe}")
+    if member.accessories:
+        bible_parts.append(f"Accessories: {member.accessories}")
+    if member.negative_hair_bans:
+        bible_parts.append(f"Forbidden traits: {', '.join(member.negative_hair_bans)}")
+    if member.art_style:
+        bible_parts.append(f"Art style: {member.art_style}")
+
+    user_text = (
+        f"Expected sheet layout: {layout_expectation}\n"
+        f"Image dimensions: {w}x{h}\n"
+        + "\n".join(bible_parts)
+        + "\nEvaluate all 6 cast-sheet checkpoints strictly and return valid JSON only."
+    )
+    _, data_url = _encode_image_to_b64_and_data_url(sheet_path)
+    return [
+        {"role": "system", "content": sys_prompt},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": user_text},
+                {"type": "image_url", "image_url": {"url": data_url}},
+            ],
+        },
+    ]
+
+
+def audit_cast_sheet_image(
+    *,
+    sheet_path: Path,
+    member: CastMember,
+    config_manager: ConfigManager | None = None,
+    engine_registry: EngineRegistry | None = None,
+    use_vlm: bool = True,
+    vlm_model: str | None = None,
+    vlm_engine_id: str | None = None,
+    expected_layout: str = "auto",
+) -> dict[str, Any]:
+    """Audit a generated character cast sheet with deterministic studio-bg CV checks + 6-point VLM critic."""
+    try:
+        with Image.open(sheet_path) as im:
+            rgb = im.convert("RGB")
+            w, h = rgb.size
+            if w < 512 or h < 512:
+                raise QaImageValidationError(
+                    f"Cast sheet {w}x{h} is smaller than 512x512 minimum for QA audit"
+                )
+            arr = np.asarray(rgb, dtype=np.float32)
+            luma = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+            std_luma = round(float(np.std(luma)), 2)
+            mean_luma = round(float(np.mean(luma)), 2)
+            patch = 16
+            corners = [
+                arr[:patch, :patch],
+                arr[:patch, -patch:],
+                arr[-patch:, :patch],
+                arr[-patch:, -patch:],
+            ]
+            light_corners = sum(
+                1 for c in corners if float(c.mean()) >= 195.0 and float(c.std()) <= 28.0
+            )
+            studio_bg_cv_ok = light_corners >= 3
+    except (UnidentifiedImageError, OSError) as exc:
+        raise QaImageValidationError(f"Unreadable cast sheet {sheet_path}: {exc}") from exc
+
+    defects: list[str] = []
+    if std_luma < 3.5 or mean_luma < 3.5 or mean_luma > 253.5:
+        defects.append("blank_or_flat_canvas")
+    if not studio_bg_cv_ok:
+        defects.append("non_studio_background_corners")
+
+    layout_ok = True
+    studio_background_ok = studio_bg_cv_ok
+    full_body_ok = True
+    trait_adherence_ok = True
+    view_consistency_ok = True
+    art_quality_ok = True
+    score = 90 if not defects else 40
+    passed = len(defects) == 0
+    reroll_recommended = not passed
+    notes = ""
+    vlm_mode = "deterministic_local"
+    chosen_vlm_model: str | None = None
+    vlm_warning: str | None = None
+
+    if use_vlm and config_manager is not None and engine_registry is not None:
+        candidates, disc_warning, status_mode = _discover_vlm_candidates(
+            config_manager,
+            engine_registry,
+            requested_engine_id=vlm_engine_id,
+            vlm_model=vlm_model,
+        )
+        vlm_warning = disc_warning
+        if status_mode != "ok":
+            vlm_mode = status_mode
+        else:
+            messages = build_cast_sheet_vlm_messages(
+                sheet_path, member, expected_layout=expected_layout
+            )
+            parsed_vlm: dict[str, Any] | None = None
+            used_engine: EngineConfig | None = None
+            used_model_id: str | None = None
+            last_err: Exception | None = None
+            for eng, model_id in candidates:
+                if eng.adapter == "tiiny_ai" and is_tiiny_art_mode_active():
+                    continue
+                adapter = engine_registry.get_writer_adapter(eng.adapter)
+                if adapter is None:
+                    continue
+                try:
+                    reply = adapter.chat(
+                        eng,
+                        messages,
+                        model=model_id,
+                        temperature=0.15,
+                        max_tokens=1536,
+                        priority="interactive",
+                        json_mode=(eng.adapter in {"ollama", "openai_compat"}),
+                        enable_thinking=False,
+                    )
+                    raw_text = str(reply.get("content") or reply.get("raw_content") or "")
+                    parsed_vlm = extract_json_object(raw_text)
+                    used_engine = eng
+                    used_model_id = str(reply.get("model") or model_id)
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    continue
+
+            if parsed_vlm is None or used_engine is None:
+                vlm_mode = "local_fallback_after_vlm_error"
+                vlm_warning = (
+                    f"Cast-sheet VLM audit failed ({last_err}); using local CV metrics."
+                    if last_err
+                    else "Cast-sheet VLM audit failed; using local CV metrics."
+                )
+            else:
+                vlm_mode = _VLM_MODE_BY_ADAPTER.get(used_engine.adapter, "openai_compat_vlm")
+                chosen_vlm_model = used_model_id
+                layout_ok = _coerce_vlm_bool(parsed_vlm.get("layout_ok"), True)
+                studio_background_ok = _coerce_vlm_bool(
+                    parsed_vlm.get("studio_background_ok"), studio_bg_cv_ok
+                )
+                full_body_ok = _coerce_vlm_bool(parsed_vlm.get("full_body_ok"), True)
+                trait_adherence_ok = _coerce_vlm_bool(parsed_vlm.get("trait_adherence_ok"), True)
+                view_consistency_ok = _coerce_vlm_bool(parsed_vlm.get("view_consistency_ok"), True)
+                art_quality_ok = _coerce_vlm_bool(parsed_vlm.get("art_quality_ok"), True)
+
+                raw_vlm_defects = parsed_vlm.get("defects")
+                if isinstance(raw_vlm_defects, list):
+                    for item in raw_vlm_defects:
+                        s = str(item or "").strip()
+                        if s and s not in defects:
+                            defects.append(s)
+
+                raw_score = parsed_vlm.get("score")
+                try:
+                    vlm_score = (
+                        int(round(float(raw_score)))
+                        if raw_score is not None and not isinstance(raw_score, bool)
+                        else score
+                    )
+                except (TypeError, ValueError):
+                    vlm_score = score
+                score = max(0, min(100, vlm_score))
+                raw_pass = parsed_vlm.get("pass")
+                if raw_pass is None:
+                    raw_pass = parsed_vlm.get("passed")
+                all_checks_ok = all(
+                    (
+                        layout_ok,
+                        studio_background_ok,
+                        full_body_ok,
+                        trait_adherence_ok,
+                        view_consistency_ok,
+                        art_quality_ok,
+                    )
+                )
+                passed = (
+                    _coerce_vlm_bool(raw_pass, True)
+                    and all_checks_ok
+                    and score >= 75
+                    and "blank_or_flat_canvas" not in defects
+                )
+                if not passed and score >= 75:
+                    score = 65
+                reroll_recommended = (
+                    _coerce_vlm_bool(parsed_vlm.get("reroll_recommended"), False)
+                    or not passed
+                )
+                raw_notes = parsed_vlm.get("notes")
+                notes = "" if raw_notes is None else str(raw_notes).strip()
+
+    return {
+        "passed": passed,
+        "score": score,
+        "vlm_mode": vlm_mode,
+        "vlm_model": chosen_vlm_model,
+        "vlm_warning": vlm_warning,
+        "layout_ok": layout_ok,
+        "studio_background_ok": studio_background_ok,
+        "full_body_ok": full_body_ok,
+        "trait_adherence_ok": trait_adherence_ok,
+        "view_consistency_ok": view_consistency_ok,
+        "art_quality_ok": art_quality_ok,
+        "width": w,
+        "height": h,
+        "studio_bg_cv_ok": studio_bg_cv_ok,
+        "defects": defects,
+        "reroll_recommended": reroll_recommended,
+        "notes": notes,
     }

@@ -29,17 +29,36 @@ _COLOR_WORD_RE = re.compile(
 )
 
 _FEMALE_RE = re.compile(
-    r"\b(?:1girl|girl|woman|female|lady|queen|princess|maiden|mother|daughter|sister|wife)\b",
+    r"\b(?:1girl|girl|woman|female|lady|queen|princess|maiden|mother|daughter|sister|wife|jessica|gown|dress|blouse|skirt)\b",
     re.IGNORECASE,
 )
 _MALE_RE = re.compile(
-    r"\b(?:1boy|boy|man|male|gentleman|king|prince|father|son|brother|husband)\b",
+    r"\b(?:1boy|boy|man|male|gentleman|king|prince|father|son|brother|husband|guy|dude|fellow|sir|mr|lord|wizard|bearded|beard|mustache|grandpa|grandfather)\b",
     re.IGNORECASE,
 )
 _NON_HUMAN_RE = re.compile(
-    r"\b(?:wolf|creature|monster|animal|dog|cat|fox|bear|dragon|beast|robot|mech|bird|owl|crow|horse|deer|stag|werewolf|no humans)\b",
+    r"\b(?:wolf|creature|monster|animal|dog|cat|tabby|feline|canine|fox|bear|dragon|beast|robot|droid|android|mech|bird|owl|crow|horse|deer|stag|werewolf|pig|piglet|frog|toad|mouse|rat|duck|lion|tiger|monkey|goblin|orc|troll|ogre|golem|alien|anthropomorphic|no humans)\b",
     re.IGNORECASE,
 )
+
+
+def is_non_human_subject(name: str = "", canonical_hair_lock: str = "") -> bool:
+    """Return True when a cast profile describes an animal, creature, robot, or non-human subject."""
+    blob = f"{name} {canonical_hair_lock}".strip()
+    if not blob:
+        return False
+    if "no humans" in blob.lower() or "anthropomorphic" in blob.lower():
+        return True
+    if _NON_HUMAN_RE.search(blob) and not _FEMALE_RE.search(blob) and not _MALE_RE.search(blob):
+        return True
+    # Explicit animal species with male honorific (e.g. "Sir Barnaby Puss, ginger tabby cat") is still non-human
+    if re.search(
+        r"\b(?:tabby|cat|wolf|bear|fox|dog|pig|piglet|frog|dragon|robot|droid|mech|bird|owl|horse|goblin|orc|troll|golem)\b",
+        canonical_hair_lock or "",
+        re.IGNORECASE,
+    ):
+        return True
+    return False
 
 # Standard COCO-18 OpenPose limb connections (0-indexed) and RGB colors.
 # Keypoint order:
@@ -202,8 +221,10 @@ def classify_charsheet_model(
         family = "unknown"
 
     is_turbo = any(tok in low for tok in ("turbo", "schnell", "lightning", "characterdesignsheet"))
-    has_sdxl_ipa = adp == "draw_things_grpc" and _has_ipadapter_controlnet(
-        probe_inventory, model_version
+    has_sdxl_ipa = (
+        adp == "draw_things_grpc"
+        and family not in ("noobai", "illustrious")
+        and _has_ipadapter_controlnet(probe_inventory, model_version)
     )
     supports_reference = family in ("qwen_image", "flux_kontext", "cloud_image") or has_sdxl_ipa
 
@@ -316,13 +337,15 @@ def detect_charsheet_warnings(
     return warnings
 
 
-def _infer_danbooru_subject_tag(canonical_hair_lock: str, name: str) -> str:
-    blob = f"{name} {canonical_hair_lock}".strip()
-    if _NON_HUMAN_RE.search(blob) and not _FEMALE_RE.search(blob) and not _MALE_RE.search(blob):
-        return "solo"
+def _infer_danbooru_subject_tag(canonical_hair_lock: str, name: str, wardrobe: str = "") -> str:
+    if is_non_human_subject(name, canonical_hair_lock):
+        return "solo, no humans"
+    blob = f"{name} {canonical_hair_lock} {wardrobe}".strip()
     if _MALE_RE.search(blob) and not _FEMALE_RE.search(blob):
         return "1boy, solo"
-    return "1girl, solo"
+    if _FEMALE_RE.search(blob) and not _MALE_RE.search(blob):
+        return "1girl, solo"
+    return "solo"
 
 
 def _join_nonempty(*parts: str, sep: str = ", ") -> str:
@@ -367,14 +390,19 @@ def craft_charsheet_prompts(
     bans = ", ".join(str(b).strip() for b in (negative_hair_bans or []) if str(b).strip())
 
     # 1. Danbooru-tag-native SDXL checkpoints (NoobAI / Illustrious)
+    non_human = is_non_human_subject(clean_name, hair_lock)
+    has_footwear = bool(re.search(r"\b(?:boot|boots|shoe|shoes|sandal|sneaker|heel|slipper)\b", wardrobe, re.IGNORECASE))
     if family in ("noobai", "illustrious"):
         quality = (
             "very awa, masterpiece, best quality, newest, absurdres"
             if family == "noobai"
             else "masterpiece, best quality, very aesthetic, absurdres, newest"
         )
-        subj_tag = _infer_danbooru_subject_tag(hair_lock, clean_name)
-        if pose == "relaxed_standing":
+        subj_tag = _infer_danbooru_subject_tag(hair_lock, clean_name, wardrobe)
+        if non_human:
+            foot_tag = "feet visible, boots visible" if has_footwear else "full body visible, paws visible"
+            pose_tags = f"full body, neutral standing pose, {foot_tag}, head to toe, flat studio lighting"
+        elif pose == "relaxed_standing":
             pose_tags = (
                 "full body, standing, relaxed pose, arms at sides, feet visible, shoes visible, "
                 "head to toe, even studio lighting"
@@ -437,7 +465,10 @@ def craft_charsheet_prompts(
     # 2. Dedicated CharacterDesignIZT (Z-Image-Turbo-CharacterDesignSheet)
     details = _join_nonempty(hair_lock, wardrobe, acc, notes) or "distinctive character design"
     clean_style = style or "crisp full-color anime illustration"
-    if pose == "relaxed_standing":
+    if non_human:
+        foot_clause = "boots/feet clearly visible" if has_footwear else "full body and paws/base clearly visible"
+        pose_prose = f"neutral relaxed standing character reference posture with {foot_clause}"
+    elif pose == "relaxed_standing":
         pose_prose = "neutral relaxed standing posture with arms at sides and feet/shoes clearly visible"
     elif pose == "dynamic":
         pose_prose = "full-body standing character pose with feet/shoes visible"

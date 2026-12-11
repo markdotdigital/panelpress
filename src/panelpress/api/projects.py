@@ -1148,3 +1148,73 @@ def delete_cast_sheet(
         "project": saved.model_dump(mode="json"),
     }
 
+
+@router.post("/api/projects/{slug}/cast/{profile_id}/sheet/qa")
+def audit_cast_sheet_endpoint(
+    request: Request,
+    slug: str,
+    profile_id: str,
+    body: dict[str, Any] | None = Body(default=None),
+) -> dict[str, Any]:
+    """Run deterministic + 6-point VLM quality audit on a character's cast sheet."""
+    from panelpress.qa_service import QaImageValidationError, audit_cast_sheet_image
+
+    payload = body if isinstance(body, dict) else {}
+    store = request.app.state.project_store
+    cfg_mgr = request.app.state.config_manager
+    reg = request.app.state.engine_registry
+    try:
+        clean_slug = validate_slug(slug)
+        project = store.get_project(clean_slug)
+        member = project.cast.get(profile_id)
+        if member is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Cast profile {profile_id!r} not found",
+            )
+        raw_sheet = str(payload.get("sheet_path") or "").strip() or (
+            member.sheet_paths[0] if member.sheet_paths else ""
+        )
+        if not raw_sheet:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Cast profile {profile_id!r} has no cast sheet to audit",
+            )
+        pdir = store.project_dir(clean_slug)
+        resolved = resolve_safe_repo_path(raw_sheet, pdir)
+        if resolved is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="sheet_path escapes project root",
+            )
+        if not resolved.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Cast sheet image not found: {raw_sheet}",
+            )
+        report = audit_cast_sheet_image(
+            sheet_path=resolved,
+            member=member,
+            config_manager=cfg_mgr,
+            engine_registry=reg,
+            use_vlm=bool(payload.get("use_vlm", True)),
+            vlm_model=payload.get("vlm_model"),
+            vlm_engine_id=payload.get("engine_id"),
+            expected_layout=str(payload.get("sheet_layout") or member.sheet_layout or "auto"),
+        )
+    except HTTPException:
+        raise
+    except QaImageValidationError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    except ProjectNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    return {
+        "ok": True,
+        "profile_id": profile_id,
+        "sheet_path": str(resolved.resolve().relative_to(pdir.resolve())),
+        "qa_report": report,
+    }
+

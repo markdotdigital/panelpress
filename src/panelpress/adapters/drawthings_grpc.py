@@ -1963,7 +1963,8 @@ def extract_single_subject_ref_for_kontext(
         with Image.open(ref_path) as im:
             rgb = im.convert("RGB")
             w, h = rgb.size
-            if w < 256 or h < 256 or not (0.75 <= (w / float(h)) <= 1.65):
+            # Support 1024x1024 (1.0), 1344x768 (1.75), and 1920x1024 stitched (1.875) turnaround sheets
+            if w < 256 or h < 256 or not (0.75 <= (w / float(h)) <= 2.35):
                 return ref_path
             arr = np.asarray(rgb, dtype=np.float32)
 
@@ -1978,15 +1979,24 @@ def extract_single_subject_ref_for_kontext(
             c for c in corners if float(c.mean()) >= 195.0 and float(c.std()) <= 28.0
         ]
         name_low = f"{ref_path.parent.name}/{ref_path.name}".lower()
-        looks_like_sheet = ("sheet" in name_low) or (len(light_corners) >= 3)
+        looks_like_sheet = (
+            ("sheet" in name_low)
+            or ("turnaround" in name_low)
+            or (len(light_corners) >= 3)
+        )
         if not looks_like_sheet or len(light_corners) < 3:
             return ref_path
 
         bg_color = np.median(
             np.concatenate([c.reshape(-1, 3) for c in light_corners], axis=0), axis=0
         )
-        ink_mask = np.max(np.abs(arr - bg_color), axis=2) > 22.0
-        col_ink = ink_mask.mean(axis=0)
+        # Threshold 28.0 ignores subtle studio divider hairlines (~RGB 230 vs 255) on stitched sheets
+        ink_mask = np.max(np.abs(arr - bg_color), axis=2) > 28.0
+        # Exclude narrow top/bottom header/footer label strips when searching for vertical gutters
+        y_band_top = int(0.055 * h) if (w / float(h)) >= 1.65 else 0
+        y_band_bot = int(0.945 * h) if (w / float(h)) >= 1.65 else h
+        body_ink = ink_mask[y_band_top:y_band_bot, :]
+        col_ink = body_ink.mean(axis=0) if body_ink.size else ink_mask.mean(axis=0)
 
         lo = max(1, int(0.24 * w))
         hi = min(w - 2, int(0.50 * w))
@@ -2002,7 +2012,8 @@ def extract_single_subject_ref_for_kontext(
         ):
             return ref_path
 
-        left_mask = ink_mask[:, :x_split]
+        left_mask = np.zeros_like(ink_mask[:, :x_split])
+        left_mask[y_band_top:y_band_bot, :] = ink_mask[y_band_top:y_band_bot, :x_split]
         ys, xs = np.where(left_mask)
         if len(ys) < 64 or len(xs) < 64:
             return ref_path

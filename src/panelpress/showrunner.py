@@ -254,6 +254,20 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                     },
                     "default_wardrobe": {"type": "string"},
                     "accessories": {"type": "string"},
+                    "art_style": {
+                        "type": "string",
+                        "description": "Consistent visual art style for this character's sheets and panels (e.g. 'vibrant modern graphic novel illustration, clean ink linework, warm cel shading').",
+                    },
+                    "sheet_layout": {
+                        "type": "string",
+                        "enum": ["auto", "portrait", "square", "turnaround"],
+                        "description": "Preferred cast sheet layout: 'portrait' (1-view Hero Front, great before build_turnaround) or 'turnaround' (3-view Front/Side/Back).",
+                    },
+                    "sheet_pose": {
+                        "type": "string",
+                        "enum": ["a_pose", "relaxed_standing", "dynamic"],
+                    },
+                    "sheet_notes": {"type": "string"},
                     "lora_name": {
                         "type": "string",
                         "description": (
@@ -267,8 +281,9 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                         "type": "array",
                         "items": {"type": "string"},
                         "description": (
-                            "Optional project-relative visual reference image paths (e.g. panels/... or cast/...) "
-                            "for Draw Things Kontext multi-panel identity consistency."
+                            "Optional EXISTING project-relative image paths on disk to pin as reference "
+                            "(NEVER invent non-existent filenames when creating a new character; omit and "
+                            "call render_and_composite(action='render_cast_sheet') instead)."
                         ),
                     },
                     "target_pages": {"type": "array", "items": {"type": "integer"}},
@@ -567,6 +582,7 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                         "enum": [
                             "render_slot",
                             "render_cast_sheet",
+                            "build_turnaround",
                             "composite_page",
                             "export_pdf",
                             "export_continuity",
@@ -577,6 +593,17 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                     "profile_id": {"type": "string"},
                     "engine_id": {"type": "string"},
                     "model": {"type": "string"},
+                    "sheet_layout": {
+                        "type": "string",
+                        "enum": ["auto", "portrait", "square", "turnaround"],
+                    },
+                    "pose_preset": {
+                        "type": "string",
+                        "enum": ["a_pose", "relaxed_standing", "dynamic"],
+                    },
+                    "art_style": {"type": "string"},
+                    "sheet_notes": {"type": "string"},
+                    "hero_image_path": {"type": "string"},
                     "seed": {"type": "integer"},
                     "steps": {"type": "integer"},
                     "cfg_scale": {"type": "number"},
@@ -1362,9 +1389,15 @@ def _apply_slot_patch_to_slot(
         chunks.append("")
     full_chunks = patch.get("chunks") if "chunks" in patch else patch.get("positive_chunks")
     if full_chunks is not None:
-        if not isinstance(full_chunks, (list, tuple)) or len(full_chunks) != 4:
+        if isinstance(full_chunks, str):
+            norm_chunks = [full_chunks, "", "", ""]
+        elif isinstance(full_chunks, (list, tuple)) and 1 <= len(full_chunks) <= 4:
+            norm_chunks = [str(x or "") for x in full_chunks]
+            while len(norm_chunks) < 4:
+                norm_chunks.append("")
+        else:
             raise ValueError("chunks must be a 4-element list")
-        chunks = [_dedupe_prompt_phrases(str(x or "")) for x in full_chunks]
+        chunks = [_dedupe_prompt_phrases(x) for x in norm_chunks]
         changed["chunks"] = list(chunks)
 
     chunk_map = (
@@ -1901,6 +1934,18 @@ def _apply_state_mutation_in_place(
                 data["accessories"] = str(args["accessories"])
             elif args.get("chunk3_accessories") is not None:
                 data["accessories"] = str(args["chunk3_accessories"])
+            if args.get("art_style") is not None:
+                data["art_style"] = str(args["art_style"]).strip()
+            if args.get("sheet_layout") is not None:
+                raw_sl = str(args["sheet_layout"]).strip().lower()
+                if raw_sl in {"auto", "portrait", "square", "turnaround"}:
+                    data["sheet_layout"] = raw_sl
+            if args.get("sheet_pose") is not None:
+                raw_sp = str(args["sheet_pose"]).strip().lower()
+                if raw_sp in {"a_pose", "relaxed_standing", "dynamic"}:
+                    data["sheet_pose"] = raw_sp
+            if args.get("sheet_notes") is not None:
+                data["sheet_notes"] = str(args["sheet_notes"]).strip()
             lora_ignored_reason: str | None = None
             if "lora_name" in args:
                 raw_lora = args["lora_name"]
@@ -3343,10 +3388,10 @@ def _stage_action_from_tool(
             )
             return pa, {"ok": True, "staged": True, "action_id": action_id, "kind": "edit_layout", "summary": summary}
 
-        if act == "render_cast_sheet":
+        if act in {"render_cast_sheet", "build_turnaround"}:
             pid = str(args.get("profile_id") or "").strip()
             if not pid:
-                raise ValueError("profile_id is required for render_cast_sheet")
+                raise ValueError(f"profile_id is required for {act}")
             if pid not in working_project.cast:
                 raise ValueError(f"Character profile {pid!r} not found")
             eid_req = args.get("engine_id")
@@ -3361,14 +3406,18 @@ def _stage_action_from_tool(
             eff_eid, _, req_prot = _engine_requires_human_approval(
                 eid_req, None, working_project, config_manager
             )
-            summary = f"Generate cast sheet for {pid} via {eff_eid}"
+            summary = (
+                f"Build 3-view stitched turnaround for {pid} via {eff_eid}"
+                if act == "build_turnaround"
+                else f"Generate cast sheet for {pid} via {eff_eid}"
+            )
             pa = PlannedAction(
                 action_id=action_id,
                 kind="render_empty_or_draft",
                 requires_protected_node=req_prot,
                 summary=summary,
                 diff_preview={
-                    "action": "render_cast_sheet",
+                    "action": act,
                     "profile_id": pid,
                     "engine_id": eff_eid,
                 },
@@ -3676,7 +3725,8 @@ def evaluate_plan(
                 req_eid = None
             elif (
                 action.tool_name == "render_and_composite"
-                and str(action.tool_args.get("action") or "").lower() == "render_cast_sheet"
+                and str(action.tool_args.get("action") or "").lower()
+                in {"render_cast_sheet", "build_turnaround"}
                 and req_eid is None
                 and isinstance(action.diff_preview, dict)
                 and action.diff_preview.get("engine_id")
@@ -4160,6 +4210,10 @@ def _execute_single_action(
                 engine_id=args.get("engine_id"),
                 model=args.get("model"),
                 seed=args.get("seed"),
+                sheet_layout=args.get("sheet_layout"),
+                pose_preset=args.get("pose_preset"),
+                art_style=args.get("art_style"),
+                sheet_notes=args.get("sheet_notes"),
                 cancel_event=cancel_event,
             )
             return {
@@ -4170,6 +4224,31 @@ def _execute_single_action(
                 "summary": f"Generated cast sheet for {pid}",
                 "profile_id": pid,
                 "sheet_path": sheet_res.get("sheet_path"),
+            }
+
+        if sub == "build_turnaround":
+            pid = str(args.get("profile_id") or "").strip()
+            turn_res = render_service.render_stitched_turnaround(
+                slug,
+                pid,
+                hero_image_path=args.get("hero_image_path"),
+                engine_id=args.get("engine_id"),
+                model=args.get("model"),
+                art_style=args.get("art_style"),
+                sheet_notes=args.get("sheet_notes"),
+                pose_preset=args.get("pose_preset"),
+                seed=args.get("seed"),
+                cancel_event=cancel_event,
+            )
+            return {
+                "action_id": act.action_id,
+                "tool_name": tool,
+                "kind": act.kind,
+                "ok": True,
+                "summary": f"Built 3-view stitched turnaround for {pid}",
+                "profile_id": pid,
+                "sheet_path": turn_res.get("sheet_path"),
+                "views": turn_res.get("views", []),
             }
 
     raise ValueError(f"Cannot execute action {tool!r}")
@@ -4408,7 +4487,7 @@ def _prevalidate_actions_before_apply(
 
         if (
             tool == "render_and_composite"
-            and str(args.get("action") or "").lower() == "render_cast_sheet"
+            and str(args.get("action") or "").lower() in {"render_cast_sheet", "build_turnaround"}
         ):
             pid = str(args.get("profile_id") or "").strip()
             if not pid or pid not in sim_project.cast:
@@ -5011,7 +5090,7 @@ def _rollback_scoped_changes(
                             ].composite_path
                 elif sub == "export_continuity":
                     restored.continuity_sheet_path = pre_apply_backup.continuity_sheet_path
-                elif sub == "render_cast_sheet":
+                elif sub in {"render_cast_sheet", "build_turnaround"}:
                     restored.cast = copy.deepcopy(pre_apply_backup.cast)
                 continue
 
@@ -5122,9 +5201,9 @@ def _render_qa_dedup_key(act: PlannedAction) -> tuple[Any, ...] | None:
             if bool((act.tool_args or {}).get("all_pages")):
                 return ("render_slot_all_pages",)
             return ("render_slot", act.target_page, act.target_slot_id)
-        if sub == "render_cast_sheet":
+        if sub in {"render_cast_sheet", "build_turnaround"}:
             return (
-                "render_cast_sheet",
+                sub,
                 str((act.tool_args or {}).get("profile_id") or "").strip(),
             )
         if sub == "composite_page":
@@ -5163,9 +5242,9 @@ def _candidate_render_qa_key(
                 if w_slot is None:
                     return None
                 return ("render_slot", pnum, w_slot.slot_id)
-            if sub == "render_cast_sheet":
+            if sub in {"render_cast_sheet", "build_turnaround"}:
                 pid = str(args.get("profile_id") or "").strip()
-                return ("render_cast_sheet", pid) if pid else None
+                return (sub, pid) if pid else None
             if sub == "composite_page":
                 pnum = _coerce_page_number(args.get("page_number"))
                 return ("composite_page", pnum)
@@ -5264,14 +5343,21 @@ def _ensure_cast_sheets_before_renders(
         if act.tool_name == "manage_character_profile":
             if args.get("sheet_paths"):
                 raw_pid = args.get("profile_id") or args.get("id")
-                if raw_pid:
+                has_real_file = any(
+                    (res_p := resolve_safe_repo_path(str(sp), project_dir)) is not None
+                    and res_p.is_file()
+                    for sp in (args.get("sheet_paths") or [])
+                    if sp
+                )
+                if raw_pid and has_real_file:
                     has_sheet.add(str(raw_pid).strip())
             ordered.append(act)
             continue
 
         if (
             act.tool_name == "render_and_composite"
-            and str(args.get("action") or "").strip().lower() == "render_cast_sheet"
+            and str(args.get("action") or "").strip().lower()
+            in {"render_cast_sheet", "build_turnaround"}
         ):
             pid = str(args.get("profile_id") or "").strip()
             if pid:
@@ -6015,12 +6101,18 @@ def _build_system_prompt(
         f"Koma-Wari Layout Guide:\n{layout_catalog}\n"
         f"{notes_block}\n"
         "Directing & Workflow Rules:\n"
+        "0. Human-First Conversational Partner: Talk like a sharp, friendly comic co-creator — NOT a robotic tool manual. "
+        "When the user pitches a rough or casual idea ('got any fun ideas?', 'pitch me?'), reply quickly in plain conversational language "
+        "with a punchy concept + 1–2 quick creative choices (character look, visual style, comedic twist) instead of dumping internal jargon "
+        "(`chunks`, `template_id`, `ActionPlan`, `total_project_slots`). When the user gives the green light ('go ahead', 'love it, set it up', "
+        "'make X funnier'), translate their casual phrasing directly into rich Cast Bible profiles (including `art_style` and distinctive "
+        "wardrobe/accessories) and full panels in minimal tool calls — never stall or burn steps on redundant slot-by-slot edits.\n"
         "1. Story-First: When starting a new story or blank project (empty synopsis and no rendered pages) "
-        "and the user has not explicitly demanded immediate rendering, first establish and save the multi-page "
-        "story arc via update_project_metadata(synopsis=...), plan_issue_pages, and manage_character_profile(action='upsert'), "
-        "and generate character sheets via render_and_composite(action='render_cast_sheet', profile_id=...) for recurring cast "
-        "before running image renders. Call plan_issue_pages ONCE with ALL pages (template_id + scene_header only), "
-        "then call write_page_panels once per page to populate prompts and lettering.\n"
+        "and the user asks to build it, establish and save the story arc via update_project_metadata(synopsis=...), plan_issue_pages, "
+        "and manage_character_profile(action='upsert', art_style=..., sheet_layout='portrait'|'turnaround') — NEVER invent fake `sheet_paths` "
+        "that don't exist on disk. Generate high-clarity cast sheets via render_and_composite(action='render_cast_sheet', profile_id=...) "
+        "(and optionally `action='build_turnaround'` to upgrade a Hero Portrait into a 3-view Front/Side/Back sheet) before running panel renders. "
+        "Call plan_issue_pages ONCE with ALL pages (template_id + scene_header only), then call write_page_panels once per page to populate prompts and lettering.\n"
         "2. Beat-Driven Layouts: When planning or adding pages, ALWAYS match each page's template_id to its dramatic beat "
         "(or pass 'auto'). Never stamp the same template across consecutive pages in a multi-page issue. "
         "Use interior story templates (`establishing_5panel`, `turning_point_4panel`, `escalation_hero_insets`, "
@@ -6888,7 +6980,7 @@ def run_showrunner_turn(
                 plan.status = "proposed"
                 auto_applied = False
                 if not is_expected_policy_pause and str(exc) and str(exc) not in final_content:
-                    final_content = f"{final_content} (Auto-apply failed: {exc})".strip()
+                    final_content = f"⚠️ Auto-apply failed: {exc}\n\n{final_content}".strip()
 
         assistant_turn = ChatTurn(
             role="assistant",

@@ -9,7 +9,9 @@ import type {
   ProjectState,
 } from "../types/api";
 import {
+  auditCastSheet,
   type CastSheetPreviewResponse,
+  type CastSheetQaResponse,
   fetchEngineModels,
   previewCastSheet,
   projectFileUrl,
@@ -165,6 +167,9 @@ export function CastBibleModal({
   const [previewByProfile, setPreviewByProfile] = useState<Record<string, CastSheetPreviewResponse>>({});
   const [previewBusyProfileId, setPreviewBusyProfileId] = useState<string | null>(null);
   const [previewErrorByProfile, setPreviewErrorByProfile] = useState<Record<string, string>>({});
+  const [sheetQaByProfile, setSheetQaByProfile] = useState<Record<string, CastSheetQaResponse>>({});
+  const [sheetQaBusyProfileId, setSheetQaBusyProfileId] = useState<string | null>(null);
+  const [sheetQaErrorByProfile, setSheetQaErrorByProfile] = useState<Record<string, string>>({});
   const [overrideEnabledByProfile, setOverrideEnabledByProfile] = useState<Record<string, boolean>>({});
   const [customPromptByProfile, setCustomPromptByProfile] = useState<Record<string, string>>({});
   const [customNegByProfile, setCustomNegByProfile] = useState<Record<string, string>>({});
@@ -745,6 +750,40 @@ export function CastBibleModal({
                         <Sparkles className="w-3 h-3 text-[#E5484D]" />
                         <span>{busyProfileId === member.id ? "Generating..." : "Gen Sheet"}</span>
                       </button>
+                      {sheets.length > 0 && (
+                        <button
+                          type="button"
+                          data-testid={`cast-modal-audit-${member.id}`}
+                          disabled={isBusy || sheetQaBusyProfileId === member.id}
+                          title="Run 6-point VLM quality audit on this character's primary cast sheet"
+                          onClick={async () => {
+                            setSheetQaBusyProfileId(member.id);
+                            setSheetQaErrorByProfile((prev) => ({ ...prev, [member.id]: "" }));
+                            try {
+                              const qaRes = await auditCastSheet(project.slug, member.id, {
+                                sheet_path: (refSheetByProfile[member.id] ?? "").trim() || sheets[0],
+                                use_vlm: true,
+                                sheet_layout: member.sheet_layout ?? "auto",
+                              });
+                              setSheetQaByProfile((prev) => ({ ...prev, [member.id]: qaRes }));
+                            } catch (err) {
+                              setSheetQaErrorByProfile((prev) => ({
+                                ...prev,
+                                [member.id]:
+                                  err instanceof Error ? err.message : "Cast sheet audit failed",
+                              }));
+                            } finally {
+                              setSheetQaBusyProfileId(null);
+                            }
+                          }}
+                          className="min-h-[34px] px-2.5 rounded-lg bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/40 text-[11px] font-semibold text-sky-200 flex items-center gap-1 cursor-pointer disabled:opacity-45"
+                        >
+                          <Eye className="w-3 h-3 text-sky-300" />
+                          <span>
+                            {sheetQaBusyProfileId === member.id ? "Auditing..." : "Audit Sheet"}
+                          </span>
+                        </button>
+                      )}
                       {onBuildTurnaroundSheet && sheets.length > 0 && (
                         <button
                           type="button"
@@ -800,44 +839,81 @@ export function CastBibleModal({
 
                   {/* Sheet thumbnails */}
                   {sheets.length > 0 && (
-                    <div className="flex flex-wrap gap-2">
-                      {sheets.map((sp) => {
-                        const thumbUrl = projectFileUrl(project.slug, sp, cacheBust);
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap gap-2">
+                        {sheets.map((sp) => {
+                          const thumbUrl = projectFileUrl(project.slug, sp, cacheBust);
+                          return (
+                            <div
+                              key={sp}
+                              className="relative group rounded-lg overflow-hidden border border-white/[0.12] bg-[#0B0C0F]"
+                            >
+                              <button
+                                type="button"
+                                data-testid={`cast-sheet-thumb-${member.id}`}
+                                onClick={() =>
+                                  setLightboxSheet({
+                                    url: thumbUrl,
+                                    name: member.name,
+                                    path: sp,
+                                  })
+                                }
+                                title="Click to inspect full-size character sheet"
+                                className="block cursor-zoom-in"
+                              >
+                                <img
+                                  src={thumbUrl}
+                                  alt={`${member.name} sheet`}
+                                  className="w-16 h-16 object-cover block"
+                                />
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Remove sheet ${sp}`}
+                                onClick={() => void onRemoveCastSheet(member.id, sp)}
+                                className="absolute top-0.5 right-0.5 w-5 h-5 rounded-full bg-black/75 text-white text-[11px] flex items-center justify-center hover:bg-[#E5484D] cursor-pointer"
+                              >
+                                ×
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      {sheetQaErrorByProfile[member.id] && (
+                        <div className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg px-2.5 py-1.5">
+                          {sheetQaErrorByProfile[member.id]}
+                        </div>
+                      )}
+                      {sheetQaByProfile[member.id] && (() => {
+                        const qa = sheetQaByProfile[member.id].qa_report;
                         return (
                           <div
-                            key={sp}
-                            className="relative group rounded-lg overflow-hidden border border-white/[0.12] bg-[#0B0C0F]"
+                            data-testid={`cast-sheet-qa-${member.id}`}
+                            className={`rounded-lg border px-2.5 py-2 text-[11px] space-y-1 ${
+                              qa.passed
+                                ? "bg-emerald-500/10 border-emerald-500/35 text-emerald-100"
+                                : "bg-[#E5484D]/10 border-[#E5484D]/45 text-[#E6E8EC]"
+                            }`}
                           >
-                            <button
-                              type="button"
-                              data-testid={`cast-sheet-thumb-${member.id}`}
-                              onClick={() =>
-                                setLightboxSheet({
-                                  url: thumbUrl,
-                                  name: member.name,
-                                  path: sp,
-                                })
-                              }
-                              title="Click to inspect full-size character sheet"
-                              className="block cursor-zoom-in"
-                            >
-                              <img
-                                src={thumbUrl}
-                                alt={`${member.name} sheet`}
-                                className="w-16 h-16 object-cover block"
-                              />
-                            </button>
-                            <button
-                              type="button"
-                              aria-label={`Remove sheet ${sp}`}
-                              onClick={() => void onRemoveCastSheet(member.id, sp)}
-                              className="absolute top-0.5 right-0.5 w-5 h-5 rounded-full bg-black/75 text-white text-[11px] flex items-center justify-center hover:bg-[#E5484D] cursor-pointer"
-                            >
-                              ×
-                            </button>
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <span className="font-semibold">
+                                Sheet QA: {qa.passed ? "PASS" : "REROLL RECOMMENDED"} · {qa.score}/100
+                              </span>
+                              <span className="text-[10px] font-mono opacity-80">
+                                {qa.vlm_model || qa.vlm_mode}
+                              </span>
+                            </div>
+                            {qa.notes && <p className="text-[11px] opacity-90">{qa.notes}</p>}
+                            {qa.defects.length > 0 && (
+                              <ul className="list-disc pl-4 space-y-0.5 text-[10px] opacity-90">
+                                {qa.defects.slice(0, 4).map((d, i) => (
+                                  <li key={i}>{d}</li>
+                                ))}
+                              </ul>
+                            )}
                           </div>
                         );
-                      })}
+                      })()}
                     </div>
                   )}
 

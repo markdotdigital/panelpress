@@ -17,8 +17,7 @@ SCHEMA_VERSION: Literal[1] = 1
 UNIVERSAL_NEGATIVE = (
     "worst quality, low quality, worst detail, sketch, simple background, "
     "transparent background, bad anatomy, bad hands, deformed fingers, extra fingers, "
-    "missing fingers, fused fingers, mutated hands, blonde hair, pink hair, blue hair, "
-    "watermark, text, signature"
+    "missing fingers, fused fingers, mutated hands, watermark, text, signature"
 )
 
 KomaTemplateId = Literal[

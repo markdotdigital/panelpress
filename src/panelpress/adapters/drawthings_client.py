@@ -653,10 +653,15 @@ def normalize_drawthings_knobs(
         "lightning" in str((lora.get("file") if isinstance(lora, dict) else "") or "").lower()
         for lora in (loras or [])
     )
+    has_dmd2 = any(
+        "dmd2" in str((lora.get("file") if isinstance(lora, dict) else "") or "").lower()
+        for lora in (loras or [])
+    )
     is_vpred_sdxl = (
         not is_qwen21
         and not is_zimage_any
         and not has_lightning
+        and not has_dmd2
         and ("wai_shuffle_noob" in m_low or "v_pred" in m_low or "vpred" in m_low)
     )
 
@@ -664,31 +669,39 @@ def normalize_drawthings_knobs(
         "DDIM Trailing"
         if is_qwen21
         else (
-            "Euler A Trailing"
-            if (is_zimage_any or is_vpred_sdxl)
-            else ("Euler A" if has_lightning else "DPM++ 2M AYS")
+            "LCM"
+            if has_dmd2
+            else (
+                "Euler A Trailing"
+                if (is_zimage_any or is_vpred_sdxl or has_lightning)
+                else "DPM++ 2M AYS"
+            )
         )
     )
     default_steps = (
-        8
-        if (is_qwen21_turbo or is_zimage_turbo or has_lightning)
+        4
+        if has_dmd2
         else (
-            28
-            if (is_vpred_sdxl or is_zimage_base)
+            8
+            if (is_qwen21_turbo or is_zimage_turbo or has_lightning)
             else (
-                24
-                if is_qwen21
-                else (24 if is_inpaint else (22 if panel_type == "environment" else 26))
+                28
+                if (is_vpred_sdxl or is_zimage_base)
+                else (
+                    24
+                    if is_qwen21
+                    else (24 if is_inpaint else (22 if panel_type == "environment" else 26))
+                )
             )
         )
     )
     default_cfg = (
         1.0
-        if (is_qwen21_turbo or is_zimage_turbo)
+        if (is_qwen21_turbo or is_zimage_turbo or has_dmd2)
         else (
             4.0
             if is_qwen21
-            else (3.5 if is_zimage_base else (2.0 if has_lightning else 5.5))
+            else (3.5 if is_zimage_base else (1.5 if has_lightning else 5.5))
         )
     )
     default_shift = (
@@ -760,9 +773,16 @@ def normalize_drawthings_knobs(
             eff_rds = True
             eff_hires = False
             eff_upscaler = None
+        elif has_dmd2:
+            eff_steps = min(eff_steps, 4)
+            eff_cfg = min(eff_cfg, 1.0)
+            if eff_sampler in ("DPM++ 2M AYS", "DPM++ 2M Karras", "DDIM Trailing", ""):
+                eff_sampler = "LCM"
         elif has_lightning:
             eff_steps = min(eff_steps, 8)
-            eff_cfg = min(eff_cfg, 2.5)
+            eff_cfg = min(eff_cfg, 1.5)
+            if eff_sampler in ("DPM++ 2M AYS", "DPM++ 2M Karras", "DDIM Trailing", ""):
+                eff_sampler = "Euler A Trailing"
         elif is_vpred_sdxl:
             if eff_sampler in ("DDIM Trailing", "DPM++ 2M AYS", "DPM++ 2M Karras", ""):
                 eff_sampler = "Euler A Trailing"
@@ -800,6 +820,7 @@ def normalize_drawthings_knobs(
         "is_zimage_turbo": is_zimage_turbo,
         "is_zimage_base": is_zimage_base,
         "has_lightning": has_lightning,
+        "has_dmd2": has_dmd2,
         "is_vpred_sdxl": is_vpred_sdxl,
     }
 
@@ -1431,56 +1452,64 @@ def probe_drawthings(
     is_wedged = bool(wedged_st.get("wedged"))
     wedged_reason = str(wedged_st.get("reason") or "")
 
-    try:
-        grpc_info = discover_drawthings_grpc_endpoint(
-            "auto",
-            host_id=norm_id,
-            engine=engine,
-            shared_secret=eff_secret,
-            timeout=timeout,
-            force_refresh=force_refresh,
-        )
-        if grpc_info.get("shared_secret_missing"):
-            secret_missing = True
-        elif grpc_info.get("host"):
-            inv = grpc_info.get("inventory") or empty_inv
-            still_models = [
-                str(m.get("file") or "").strip()
-                for m in get_still_image_models(inv)
-                if m.get("file")
-            ]
-            if not still_models:
-                for f in inv.get("files") or []:
-                    fs = str(f)
-                    if fs.lower().endswith(".ckpt") and not is_video_model_spec(fs):
-                        still_models.append(fs)
-            active = str(grpc_info.get("model") or engine.default_model or "").strip() or None
-            return EngineProbeResult(
-                engine_id=engine.id,
-                adapter=engine.adapter,
-                status="wedged" if is_wedged else "online",
-                online=True,
-                url=grpc_info.get("url"),
-                protocol="grpc",
-                active_model=active,
-                models=still_models,
-                inventory=inv,
-                samplers=list(SAMPLER_NAME_LIST),
-                shared_secret_missing=False,
-                wedged=is_wedged,
-                error=wedged_reason if is_wedged else None,
-                details={
-                    "host": grpc_info.get("host"),
-                    "port": grpc_info.get("port"),
-                    "transport": grpc_info.get("transport", "tls"),
-                    "wedged_reason": wedged_reason,
-                    "wedged_panel_id": wedged_st.get("panel_id", ""),
-                },
+    for _attempt in range(2):
+        try:
+            grpc_info = discover_drawthings_grpc_endpoint(
+                "auto",
+                host_id=norm_id,
+                engine=engine,
+                shared_secret=eff_secret,
+                timeout=timeout if _attempt == 0 else max(timeout, 2.5),
+                force_refresh=force_refresh or (_attempt > 0),
             )
-    except (DrawThingsGrpcUnavailableError, ImportError):
-        pass
-    except Exception:
-        pass
+            if grpc_info.get("shared_secret_missing"):
+                secret_missing = True
+                break
+            if grpc_info.get("host"):
+                inv = grpc_info.get("inventory") or empty_inv
+                still_models = [
+                    str(m.get("file") or "").strip()
+                    for m in get_still_image_models(inv)
+                    if m.get("file")
+                ]
+                if not still_models:
+                    for f in inv.get("files") or []:
+                        fs = str(f)
+                        if fs.lower().endswith(".ckpt") and not is_video_model_spec(fs):
+                            still_models.append(fs)
+                active = str(grpc_info.get("model") or engine.default_model or "").strip() or None
+                return EngineProbeResult(
+                    engine_id=engine.id,
+                    adapter=engine.adapter,
+                    status="wedged" if is_wedged else "online",
+                    online=True,
+                    url=grpc_info.get("url"),
+                    protocol="grpc",
+                    active_model=active,
+                    models=still_models,
+                    inventory=inv,
+                    samplers=list(SAMPLER_NAME_LIST),
+                    shared_secret_missing=False,
+                    wedged=is_wedged,
+                    error=wedged_reason if is_wedged else None,
+                    details={
+                        "host": grpc_info.get("host"),
+                        "port": grpc_info.get("port"),
+                        "transport": grpc_info.get("transport", "tls"),
+                        "wedged_reason": wedged_reason,
+                        "wedged_panel_id": wedged_st.get("panel_id", ""),
+                    },
+                )
+        except (DrawThingsGrpcUnavailableError, ImportError):
+            if _attempt == 0:
+                time.sleep(0.25)
+                continue
+            break
+        except Exception:
+            if _attempt == 0:
+                time.sleep(0.25)
+                continue
+            break
 
     try:
         http_url = discover_drawthings_http_url(engine.endpoint, engine=engine)
@@ -1899,6 +1928,30 @@ class DrawThingsGrpcAdapter(ImageEngineAdapter):
             for lora in (req.loras or [])
             if isinstance(lora, dict) and lora.get("file")
         ]
+        chosen_low = str(chosen_model or "").lower()
+        if any(tok in chosen_low for tok in ("qwen_image", "qwen-image", "z_image", "z-image")):
+            sdxl_lora_files = {
+                str(item.get("file") or "").strip().lower()
+                for item in (inv.get("loras") or [])
+                if isinstance(item, dict)
+                and "sdxl" in str(item.get("version") or "").lower()
+            }
+            eff_loras = [
+                lora
+                for lora in eff_loras
+                if str(lora.get("file") or "").strip().lower() not in sdxl_lora_files
+                and not any(
+                    tok in str(lora.get("file") or "").lower()
+                    for tok in (
+                        "fooocus_inpaint",
+                        "sdxl",
+                        "illustrious",
+                        "pony",
+                        "dmd2",
+                        "fix_hands_slider",
+                    )
+                )
+            ]
 
         knobs = normalize_drawthings_knobs(
             model=chosen_model,
@@ -2151,6 +2204,30 @@ class DrawThingsGrpcAdapter(ImageEngineAdapter):
             for lora in (req.loras or [])
             if isinstance(lora, dict) and lora.get("file")
         ]
+        chosen_low = str(chosen_model or "").lower()
+        if any(tok in chosen_low for tok in ("qwen_image", "qwen-image", "z_image", "z-image")):
+            sdxl_lora_files = {
+                str(item.get("file") or "").strip().lower()
+                for item in (inv.get("loras") or [])
+                if isinstance(item, dict)
+                and "sdxl" in str(item.get("version") or "").lower()
+            }
+            eff_loras = [
+                lora
+                for lora in eff_loras
+                if str(lora.get("file") or "").strip().lower() not in sdxl_lora_files
+                and not any(
+                    tok in str(lora.get("file") or "").lower()
+                    for tok in (
+                        "fooocus_inpaint",
+                        "sdxl",
+                        "illustrious",
+                        "pony",
+                        "dmd2",
+                        "fix_hands_slider",
+                    )
+                )
+            ]
 
         knobs = normalize_drawthings_knobs(
             model=chosen_model,
