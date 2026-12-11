@@ -3677,6 +3677,165 @@ def test_showrunner_catches_passive_lettering_recomposite_hallucination_and_hono
     assert _USER_FORBIDS_RENDER_RE.search("please render page 1 and composite it") is None
 
 
+def test_vlm_qa_prompt_explains_mid_story_wardrobe_swap_precedence(tmp_path: Path) -> None:
+    """Panel VLM QA system prompt instructs critic that explicit prompt outfit overrides default_wardrobe on swaps."""
+    from panelpress.qa_service import build_vlm_critic_messages
+
+    panel_p = tmp_path / "p_swap.png"
+    Image.new("RGB", (512, 512), (40, 60, 80)).save(panel_p)
+    proj = ProjectState(
+        slug="swap-qa-prompt",
+        pages=[{"page_number": 1, "template_id": "turning_point_4panel"}],
+        cast={"rapunzel": CastMember(id="rapunzel", name="Rapunzel", default_wardrobe="lavender gown")},
+    )
+    slot = Slot(
+        slot_id="s1",
+        panel_id="p1_s1",
+        panel_type="character",
+        character_profile_ids=["rapunzel"],
+        chunks=["Rapunzel", "charcoal technician jumpsuit", "crimping fiber", "server room"],
+    )
+    msgs, _ = build_vlm_critic_messages(panel_p, None, slot=slot, project=proj)
+    sys_content = str(msgs[0]["content"])
+    assert "Mid-Story Wardrobe Swaps" in sys_content
+    assert "Panel Prompt's requested outfit takes precedence" in sys_content
+
+
+def test_update_cover_typography_updates_scene_header_on_interior_pages() -> None:
+    """Calling update_cover_typography(cover_title=...) on a non-cover interior page updates page.scene_header."""
+    from panelpress.showrunner import _apply_state_mutation_in_place
+
+    proj = ProjectState(
+        slug="interior-header",
+        pages=[{"page_number": 1, "template_id": "climax_resolution_spread", "scene_header": "VERY LONG OLD HEADER"}],
+    )
+    res = _apply_state_mutation_in_place(
+        proj,
+        "update_cover_typography",
+        {"page_number": 1, "cover_title": "THE TWO-VIOLATION INCIDENT", "cover_role": "front"},
+    )
+    assert res["ok"] is True
+    assert proj.pages[0].scene_header == "THE TWO-VIOLATION INCIDENT"
+
+
+def test_ensure_renders_before_composite_prepends_targeted_slot_for_visual_nitpick_only(
+    tmp_path: Path,
+) -> None:
+    """Targeted visual redraw on an already-rendered slot prepends render_slot ONLY for that slot, while dialogue-only edits skip rendering."""
+    from panelpress.models import PanelRender, PlannedAction, StudioConfig
+    from panelpress.showrunner import _ensure_renders_before_composite
+
+    class _FakeCfg:
+        def load(self):
+            return StudioConfig(
+                engines=[
+                    EngineConfig(
+                        id="local-gpu",
+                        name="Mac Draw Things",
+                        role="image",
+                        adapter="draw_things_grpc",
+                        endpoint="127.0.0.1:7859",
+                        enabled=True,
+                    ),
+                    EngineConfig(
+                        id="local-npu",
+                        name="Local NPU",
+                        role="both",
+                        adapter="tiiny_ai",
+                        endpoint="http://127.0.0.1:18843",
+                        enabled=True,
+                    ),
+                ]
+            )
+
+        def get_engine(self, eid: str):
+            return next((e for e in self.load().engines if e.id == eid), None)
+
+    proj = ProjectState(
+        slug="nitpick-slot",
+        default_image_engine_id="local-npu",
+        pages=[{"page_number": 1, "template_id": "climax_resolution_spread"}],
+    )
+    for sid in ("s1", "s2", "s3", "s4"):
+        slot = proj.pages[0].slots[sid]
+        slot.chunks = [f"Hero in {sid}", "tweed coat", "standing", "rainy street"]
+        slot.renders = [
+            PanelRender(
+                render_id=f"ren_{sid}",
+                image_path=f"panels/p1_{sid}.png",
+                width=512,
+                height=512,
+                seed=1,
+                engine_id="local-npu",
+                model="zimage",
+            )
+        ]
+
+    # Case 1: Visual nitpick on s3 ONLY + "redraw just panel 3 on mac draw things" -> prepends targeted render_slot(s3, engine_id="local-gpu")
+    visual_actions = [
+        PlannedAction(
+            action_id="a1",
+            kind="edit_text_prompt",
+            target_page=1,
+            target_slot_id="s3",
+            summary="Updated p1_s3",
+            tool_name="update_panel_slot",
+            tool_args={"page_number": 1, "slot_id": "s3", "chunks": ["Chronos panicked with sonic screwdriver", "coat", "holding gadget", "wheel boot"]},
+        ),
+        PlannedAction(
+            action_id="a2",
+            kind="edit_layout",
+            target_page=1,
+            summary="Composite B5 page 1",
+            tool_name="render_and_composite",
+            tool_args={"action": "composite_page", "page_number": 1},
+        ),
+    ]
+    patched_visual = _ensure_renders_before_composite(
+        visual_actions,
+        user_text="redraw just panel 3 on mac draw things with a glowing green sonic screwdriver!",
+        working_project=proj,
+        config_manager=_FakeCfg(),
+    )
+    render_acts = [a for a in patched_visual if (a.tool_args or {}).get("action") == "render_slot"]
+    assert len(render_acts) == 1
+    assert render_acts[0].target_slot_id == "s3"
+    assert render_acts[0].tool_args["slot_id"] == "s3"
+    assert render_acts[0].tool_args["engine_id"] == "local-gpu"
+    assert render_acts[0].kind == "reroll_render"
+    # render_slot MUST appear before composite_page
+    assert patched_visual.index(render_acts[0]) < len(patched_visual) - 1
+
+    # Case 2: Dialogue-only edit on s4 (no visual chunk edits) -> ZERO render_slot prepended!
+    dialogue_actions = [
+        PlannedAction(
+            action_id="b1",
+            kind="edit_layout",
+            target_page=1,
+            target_slot_id="s4",
+            summary="Updated p1_s4 balloons",
+            tool_name="update_panel_slot",
+            tool_args={"page_number": 1, "slot_id": "s4", "balloons": [{"speaker": "Hero", "text": "New line!"}]},
+        ),
+        PlannedAction(
+            action_id="b2",
+            kind="edit_layout",
+            target_page=1,
+            summary="Composite B5 page 1",
+            tool_name="render_and_composite",
+            tool_args={"action": "composite_page", "page_number": 1},
+        ),
+    ]
+    patched_dialogue = _ensure_renders_before_composite(
+        dialogue_actions,
+        user_text="redo the dialogue on panel 4 and update page 1",
+        working_project=proj,
+        config_manager=_FakeCfg(),
+    )
+    assert [a for a in patched_dialogue if (a.tool_args or {}).get("action") == "render_slot"] == []
+
+
+
 
 
 

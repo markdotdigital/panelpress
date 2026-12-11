@@ -2548,6 +2548,12 @@ def _apply_state_mutation_in_place(
             if k in args and args[k] is not None
         }
         _apply_cover_meta_patch(target_page, cm_fields, project)
+        is_cover_page = bool(KOMA_TEMPLATES.get(target_page.template_id, {}).get("is_cover"))
+        if not is_cover_page:
+            new_header = str(args.get("scene_header") or args.get("cover_title") or "").strip()
+            if new_header:
+                target_page.scene_header = new_header
+                cm_fields["scene_header"] = new_header
         return {
             "ok": True,
             "summary": f"Updated cover typography on page {target_page.page_number}",
@@ -5469,7 +5475,7 @@ def _resolve_cast_sheet_engine_for_plan(
 
 
 _USER_WANTS_RENDER_RE = re.compile(
-    r"\b(?:render|draw|generate|illustrate|paint)\b",
+    r"\b(?:re-?render|render|re-?draw|draw|re-?roll|redo|re-?generate|generate|illustrate|paint)\b",
     re.IGNORECASE,
 )
 _USER_FORBIDS_RENDER_RE = re.compile(
@@ -5477,6 +5483,48 @@ _USER_FORBIDS_RENDER_RE = re.compile(
     r"(?:re-?render(?:ing)?|render(?:ing)?|re-?draw(?:ing)?|draw(?:ing)?|re-?generat(?:e|ing))\b",
     re.IGNORECASE,
 )
+
+_VISUAL_SLOT_EDIT_KEYS: frozenset[str] = frozenset(
+    {
+        "chunks",
+        "positive_chunks",
+        "chunk1_identity",
+        "chunk2_wardrobe",
+        "chunk3_accessories",
+        "chunk3_action",
+        "chunk4_environment",
+        "character_profile_ids",
+        "character_profile_id",
+        "panel_type",
+        "shot_scale",
+        "reference_images",
+        "append_reference_images",
+        "negative_prompt",
+        "append_negative",
+    }
+)
+
+
+def _infer_requested_engine_from_user_text(
+    user_text: str,
+    config_manager: ConfigManager,
+) -> str | None:
+    low = (user_text or "").strip().lower()
+    if not low:
+        return None
+    norm_text = re.sub(r"[^a-z0-9]+", " ", low).strip()
+    try:
+        engines = list(config_manager.load().engines)
+    except Exception:
+        return None
+    for eng in engines:
+        if not eng.enabled or eng.role not in {"image", "both"}:
+            continue
+        eid_norm = re.sub(r"[^a-z0-9]+", " ", (eng.id or "").lower()).strip()
+        ename_norm = re.sub(r"[^a-z0-9]+", " ", (eng.name or "").lower()).strip()
+        if (eid_norm and eid_norm in norm_text) or (ename_norm and ename_norm in norm_text):
+            return eng.id
+    return None
 
 
 def _ensure_renders_before_composite(
@@ -5487,25 +5535,51 @@ def _ensure_renders_before_composite(
     config_manager: ConfigManager,
 ) -> list[PlannedAction]:
     """
-    If the user asked to render AND Showrunner staged `composite_page` on a page whose scripted
-    slots have zero renders (without staging any `render_slot` for that page), automatically
-    prepend `render_slot(page_number=N, slot_id='all')` so we never composite an all-black page.
+    If the user asked to render/redraw AND Showrunner staged `composite_page`:
+      1. On a page with unrendered scripted slots (and no `render_slot` staged for that page),
+         prepend `render_slot(page_number=N, slot_id='all')`.
+      2. On a page where `update_panel_slot` mutated visual prompt fields (e.g. targeted nitpicker
+         redraw of `s3`) without staging `render_slot` for those edited slot(s), prepend targeted
+         `render_slot(page_number=N, slot_id=sid)` for ONLY those visually edited slot(s) — never
+         re-rendering untouched panels or dialogue-only edits!
     """
     if not actions or not _USER_WANTS_RENDER_RE.search(user_text or "") or _USER_FORBIDS_RENDER_RE.search(user_text or ""):
         return actions
 
-    pages_with_render: set[int] = set()
+    pages_with_full_render: set[int] = set()
+    rendered_page_slots: set[tuple[int, str]] = set()
+    visual_edited_by_page: dict[int, list[str]] = {}
+
     for act in actions:
         args = act.tool_args or {}
         if act.tool_name == "render_and_composite" and str(args.get("action") or "").strip().lower() == "render_slot":
             if args.get("all_pages"):
                 return actions
             pnum = act.target_page or args.get("page_number")
+            sid = str(args.get("slot_id") or act.target_slot_id or "all").strip().lower()
             if pnum is not None:
                 try:
-                    pages_with_render.add(int(pnum))
+                    pi = int(pnum)
+                    if sid == "all":
+                        pages_with_full_render.add(pi)
+                    else:
+                        rendered_page_slots.add((pi, sid))
                 except (TypeError, ValueError):
                     pass
+        elif act.tool_name == "update_panel_slot":
+            if any(k in args and args[k] is not None for k in _VISUAL_SLOT_EDIT_KEYS):
+                pnum = act.target_page or args.get("page_number") or 1
+                sid = str(act.target_slot_id or args.get("slot_id") or "").strip().lower()
+                try:
+                    pi = int(pnum)
+                except (TypeError, ValueError):
+                    pi = 1
+                if sid:
+                    bucket = visual_edited_by_page.setdefault(pi, [])
+                    if sid not in bucket:
+                        bucket.append(sid)
+
+    user_req_engine = _infer_requested_engine_from_user_text(user_text, config_manager)
 
     out: list[PlannedAction] = []
     for act in actions:
@@ -5523,38 +5597,85 @@ def _ensure_renders_before_composite(
                 except (TypeError, ValueError):
                     target_pnums = [1]
             for pnum in target_pnums:
-                if pnum not in pages_with_render and 1 <= pnum <= len(working_project.pages):
-                    pg = working_project.pages[pnum - 1]
-                    scripted_unrendered = [
-                        s
-                        for s in pg.slots.values()
-                        if any(str(c or "").strip() for c in (s.chunks or ()))
-                        and not (s.renders or [])
-                    ]
-                    if scripted_unrendered:
-                        eff_eid, _, req_prot = _engine_requires_human_approval(
-                            args.get("engine_id"), scripted_unrendered[0], working_project, config_manager
+                if pnum in pages_with_full_render or not (1 <= pnum <= len(working_project.pages)):
+                    continue
+                pg = working_project.pages[pnum - 1]
+                explicit_eid = args.get("engine_id") or user_req_engine
+                scripted_unrendered = [
+                    s
+                    for s in pg.slots.values()
+                    if any(str(c or "").strip() for c in (s.chunks or ()))
+                    and not (s.renders or [])
+                    and (pnum, s.slot_id.lower()) not in rendered_page_slots
+                ]
+                edited_sids = [
+                    sid
+                    for sid in visual_edited_by_page.get(pnum, [])
+                    if (pnum, sid) not in rendered_page_slots
+                    and sid in pg.slots
+                    and any(str(c or "").strip() for c in (pg.slots[sid].chunks or ()))
+                ]
+                if scripted_unrendered and not edited_sids:
+                    eff_eid, _, req_prot = _engine_requires_human_approval(
+                        explicit_eid, scripted_unrendered[0], working_project, config_manager
+                    )
+                    render_args: dict[str, Any] = {
+                        "action": "render_slot",
+                        "page_number": pnum,
+                        "slot_id": "all",
+                    }
+                    if explicit_eid:
+                        render_args["engine_id"] = explicit_eid
+                    out.append(
+                        PlannedAction(
+                            action_id=f"act_{uuid4().hex[:8]}",
+                            kind="render_empty_or_draft",
+                            target_page=pnum,
+                            target_slot_id="all",
+                            targets_locked_or_approved=False,
+                            requires_protected_node=req_prot,
+                            summary=f"Auto-render {len(scripted_unrendered)} unrendered slot(s) on page {pnum} via {eff_eid} before compositing",
+                            diff_preview={
+                                "action": "render_slot",
+                                "page_number": pnum,
+                                "slot_id": "all",
+                                "engine_id": eff_eid,
+                                "auto_prepended_before_composite": True,
+                            },
+                            tool_name="render_and_composite",
+                            tool_args=render_args,
                         )
-                        render_args: dict[str, Any] = {
+                    )
+                    pages_with_full_render.add(pnum)
+                elif edited_sids:
+                    for sid in edited_sids:
+                        target_slot = pg.slots[sid]
+                        eff_eid, _, req_prot = _engine_requires_human_approval(
+                            explicit_eid, target_slot, working_project, config_manager
+                        )
+                        render_args = {
                             "action": "render_slot",
                             "page_number": pnum,
-                            "slot_id": "all",
+                            "slot_id": sid,
                         }
-                        if args.get("engine_id"):
-                            render_args["engine_id"] = args["engine_id"]
+                        if explicit_eid:
+                            render_args["engine_id"] = explicit_eid
+                        has_prior = bool(target_slot.renders)
                         out.append(
                             PlannedAction(
                                 action_id=f"act_{uuid4().hex[:8]}",
-                                kind="render_empty_or_draft",
+                                kind="reroll_render" if has_prior else "render_empty_or_draft",
                                 target_page=pnum,
-                                target_slot_id="all",
-                                targets_locked_or_approved=False,
+                                target_slot_id=sid,
+                                targets_locked_or_approved=bool(
+                                    target_slot.locked or target_slot.approval_state == "approved"
+                                ),
                                 requires_protected_node=req_prot,
-                                summary=f"Auto-render {len(scripted_unrendered)} unrendered slot(s) on page {pnum} via {eff_eid} before compositing",
+                                summary=f"Auto-render revised slot p{pnum}_{sid} via {eff_eid} before compositing",
                                 diff_preview={
                                     "action": "render_slot",
                                     "page_number": pnum,
-                                    "slot_id": "all",
+                                    "slot_id": sid,
                                     "engine_id": eff_eid,
                                     "auto_prepended_before_composite": True,
                                 },
@@ -5562,7 +5683,7 @@ def _ensure_renders_before_composite(
                                 tool_args=render_args,
                             )
                         )
-                        pages_with_render.add(pnum)
+                        rendered_page_slots.add((pnum, sid))
         out.append(act)
     return out
 

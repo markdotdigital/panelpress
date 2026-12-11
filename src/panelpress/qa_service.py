@@ -363,7 +363,11 @@ def build_vlm_critic_messages(
         "   - Severe diffusion fry, stained-glass melting, or nuclear over-saturation corrupts the image.\n"
         "6. identity_match_ok (bool): When cast reference sheet(s) and/or Cast Bible entries are supplied, verify EVERY visible "
         "character's species, face, hairstyle, hair color, signature wardrobe colors, and asymmetric features (e.g. left-only cybernetic arm, scars, goggles) "
-        "match their cast sheet (set true for environment panels or when no reference sheet is supplied).\n\n"
+        "match their cast sheet (set true for environment panels or when no reference sheet is supplied). "
+        "IMPORTANT — Mid-Story Wardrobe Swaps: If the Panel Prompt explicitly requests a different outfit/costume/garment than the character's "
+        "Cast Bible default_wardrobe (for example, swapping a gown/apron for a jumpsuit, armor, tuxedo, or spacesuit), the Panel Prompt's requested "
+        "outfit takes precedence over the cast sheet's default outfit — verify the character wears the Panel Prompt's outfit while keeping their face, "
+        "hair, eyes, and species locked to the cast sheet (do NOT fail identity_match_ok or prompt_adherence_ok merely because an intentional wardrobe swap differs from default_wardrobe).\n\n"
         "Required JSON schema:\n"
         '{"pass": bool, "score": int, "subject_count": int, "twin_clone_detected": bool, '
         '"finger_anatomy_ok": bool, "facial_coherence_ok": bool, '
