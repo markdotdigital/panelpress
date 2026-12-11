@@ -7118,15 +7118,25 @@ def run_showrunner_turn(
                 if not is_expected_policy_pause and str(exc) and str(exc) not in final_content:
                     final_content = f"⚠️ Auto-apply failed: {exc}\n\n{final_content}".strip()
 
+        _PAUSED_BANNER_MENTION_TOKENS = (
+            "apply plan",
+            "awaiting human approval",
+            "requires human approval",
+            "plan staged",
+            "plan paused",
+            "grant approval",
+            "pending approval",
+            "protected node approval",
+        )
         if (
             plan.actions
             and plan.status == "proposed"
             and plan.requires_approval
             and plan.approval_reasons
             and not final_content.startswith(("⚠️", "⏸️"))
-            and not any(
-                tok in final_content.lower()
-                for tok in ("approval", "apply plan", "paused", "awaiting")
+            and (
+                _reply_claims_unexecuted_mutation(final_content)
+                or not any(tok in final_content.lower() for tok in _PAUSED_BANNER_MENTION_TOKENS)
             )
         ):
             reasons_txt = "; ".join(str(r) for r in plan.approval_reasons[:3])

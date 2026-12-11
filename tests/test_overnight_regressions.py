@@ -1489,3 +1489,461 @@ def test_showrunner_system_prompt_exposes_default_image_engine_and_paused_plan_b
         body = res.json()
         assert body["plan"]["status"] == "proposed"
         assert body["content"].startswith("⏸️ Plan staged & paused awaiting human approval")
+
+
+def test_kontext_crop_splits_2row_grid_to_single_top_left_figure_and_shared_helper_parity(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """
+    2-row sheets (e.g. 2x3 chubby-character grids) must crop to Row-1 Col-1 ONLY (not a 1024px tall
+    2-figure strip), Draw Things must crop defective 5-view landscape sheets, and Tiiny must apply
+    head_only cropping on real wardrobe swaps via the shared prepare_kontext_reference_images helper.
+    """
+    import contextlib
+
+    from panelpress.adapters.base import EngineProbeResult
+
+    # 1. 2-row x 3-col 1024x1024 grid crops to single top-left figure (height < 520, not 1024!)
+    p_2x3 = tmp_path / "barnaby_sheet_2x3.png"
+    im = Image.new("RGB", (1024, 1024), (255, 255, 255))
+    d = ImageDraw.Draw(im)
+    for ry in (60, 560):
+        for rx in (70, 400, 730):
+            d.rectangle([rx, ry, rx + 210, ry + 380], fill=(220, 140, 150))
+    im.save(p_2x3)
+
+    front_crop = drawthings_grpc.extract_single_subject_ref_for_kontext(
+        p_2x3, tmp_path / "cache_2x3", portrait_only=False, head_only=False
+    )
+    assert front_crop != p_2x3
+    with Image.open(front_crop) as fim:
+        assert fim.width < 360
+        assert fim.height < 520  # Must isolate Row 1 only, never 1024px tall!
+
+    bust_crop = drawthings_grpc.extract_single_subject_ref_for_kontext(
+        p_2x3, tmp_path / "cache_2x3", portrait_only=True, head_only=False
+    )
+    with Image.open(bust_crop) as bim:
+        assert bim.height < 220  # 30% of Row-1 figure height, not 30% of 2 stacked rows
+
+    # 2. 2-row x 1-col stacked sheet also crops cleanly to Row 1
+    p_2x1 = tmp_path / "stacked_sheet_2x1.png"
+    im2 = Image.new("RGB", (768, 1024), (255, 255, 255))
+    d2 = ImageDraw.Draw(im2)
+    d2.rectangle([220, 60, 540, 430], fill=(60, 90, 160))
+    d2.rectangle([220, 570, 540, 950], fill=(60, 90, 160))
+    im2.save(p_2x1)
+    row1_crop = drawthings_grpc.extract_single_subject_ref_for_kontext(
+        p_2x1, tmp_path / "cache_2x1", portrait_only=False, head_only=False
+    )
+    assert row1_crop != p_2x1
+    with Image.open(row1_crop) as r1im:
+        assert r1im.height < 520
+
+    # 3. Draw Things MUST crop defective 5-view 1344x768 landscape sheets (no blind landscape bypass)
+    bad5 = tmp_path / "deck_sheet_5view.png"
+    im5 = Image.new("RGB", (1344, 768), (255, 255, 255))
+    d5 = ImageDraw.Draw(im5)
+    for x0 in (40, 300, 560, 820, 1080):
+        d5.rectangle([x0, 70, x0 + 180, 700], fill=(40, 45, 65))
+    im5.save(bad5)
+
+    dt_refs: list[list[Path]] = []
+    monkeypatch.setattr(
+        drawthings_client,
+        "probe_drawthings",
+        lambda engine, **_kw: EngineProbeResult(
+            engine_id=engine.id,
+            adapter="draw_things_grpc",
+            status="online",
+            online=True,
+            models=["qwen_image_2.1_turbo_q8p.ckpt"],
+            inventory={"models": [{"file": "qwen_image_2.1_turbo_q8p.ckpt", "version": "qwen_image"}]},
+        ),
+    )
+
+    def _fake_dt_gen(**kwargs):
+        dt_refs.append(list(kwargs.get("reference_images") or []))
+        out_p: Path = kwargs["out_path"]
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (kwargs["width"], kwargs["height"]), (100, 110, 120)).save(out_p)
+        return {"ok": True, "path": str(out_p), "model": kwargs.get("model"), "seed": kwargs.get("seed", 1)}
+
+    monkeypatch.setattr(drawthings_client, "generate_on_drawthings_grpc", _fake_dt_gen)
+    dt_eng = EngineConfig(
+        id="dt-mac",
+        name="DT Mac",
+        role="image",
+        adapter="draw_things_grpc",
+        endpoint="127.0.0.1:7859",
+        default_model="qwen_image_2.1_turbo_q8p.ckpt",
+    )
+    drawthings_client.DrawThingsGrpcAdapter().render_panel(
+        dt_eng,
+        AdapterRenderRequest(
+            job_id="jdt5",
+            project_slug="demo",
+            page_number=1,
+            slot_id="s1",
+            panel_id="p1_s1",
+            render_id="rdt5",
+            out_path=tmp_path / "panels" / "dt_p1_s1.png",
+            width=768,
+            height=768,
+            chunks=("Detective Deck", "dark trenchcoat", "standing in rain", "neon alley"),
+            prompt="Detective Deck in dark trenchcoat standing in rain",
+            shot_scale="medium_shot",
+            model="qwen_image_2.1_turbo_q8p.ckpt",
+            reference_images=[bad5],
+            canonical_wardrobes=["dark trenchcoat"],
+        ),
+    )
+    assert dt_refs[-1][0] != bad5
+    assert "_front_" in dt_refs[-1][0].name
+
+    # 4. Tiiny Qwen-Image MUST apply head_only cropping on real wardrobe swaps (parity with Draw Things)
+    clean3 = tmp_path / "lyra_turnaround_1920.png"
+    im3 = Image.new("RGB", (1920, 1024), (255, 255, 255))
+    d3 = ImageDraw.Draw(im3)
+    d3.rectangle([150, 90, 480, 930], fill=(160, 45, 55))
+    d3.rectangle([790, 90, 1120, 930], fill=(160, 45, 55))
+    d3.rectangle([1430, 90, 1760, 930], fill=(160, 45, 55))
+    im3.save(clean3)
+
+    tiiny_refs: list[list[Path]] = []
+    monkeypatch.setattr(
+        tiiny,
+        "discover_tiiny",
+        lambda **_kw: {
+            "up": True,
+            "url": "http://127.0.0.1:18843",
+            "image_models": [tiiny.TIINY_QWEN_IMAGE_MODEL, tiiny.TIINY_ZIMAGE_MODEL],
+            "qwen_image_available": True,
+            "zimage_available": True,
+        },
+    )
+
+    @contextlib.contextmanager
+    def _noop_art(*_a, **_kw):
+        yield {}
+
+    monkeypatch.setattr(tiiny, "tiiny_art_mode", _noop_art)
+
+    def _fake_tiiny_gen(**kwargs):
+        tiiny_refs.append([Path(p) for p in (kwargs.get("reference_image_paths") or [])])
+        out_p: Path = kwargs["out_path"]
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (kwargs["width"], kwargs["height"]), (100, 100, 100)).save(out_p)
+        return {"ok": True, "render_size": [kwargs["width"], kwargs["height"]], "reference_count": 1}
+
+    monkeypatch.setattr(tiiny, "generate_tiiny_image", _fake_tiiny_gen)
+    tiiny_eng = EngineConfig(
+        id="tiiny-npu",
+        name="Tiiny NPU",
+        role="both",
+        adapter="tiiny_ai",
+        endpoint="http://127.0.0.1:18843",
+    )
+    tiiny.TiinyAdapter().render_panel(
+        tiiny_eng,
+        AdapterRenderRequest(
+            job_id="jt_swap",
+            project_slug="demo",
+            page_number=1,
+            slot_id="s2",
+            panel_id="p1_s2",
+            render_id="rt_swap",
+            out_path=tmp_path / "panels" / "t_p1_s2.png",
+            width=768,
+            height=768,
+            chunks=("Captain Lyra", "emerald gala dress", "dancing", "ballroom"),
+            prompt="Captain Lyra wearing an emerald gala dress dancing in a ballroom",
+            shot_scale="medium_shot",
+            reference_images=[clean3],
+            canonical_wardrobes=["crimson leather flight jacket, dark charcoal flightsuit"],
+        ),
+    )
+    assert tiiny_refs[-1][0] != clean3
+    assert "_head_" in tiiny_refs[-1][0].name
+
+
+def test_cast_sheet_qa_portrait_geometry_overrides_stale_turnaround_layout(tmp_path: Path) -> None:
+    """An 832x1216 1-view Hero Portrait passes QA even when stale member.sheet_layout='turnaround'."""
+    from panelpress.qa_service import _infer_cast_sheet_layout, audit_cast_sheet_image
+
+    portrait = _make_studio_png(tmp_path / "cinderella_sheet_ren_1.png", (832, 1216))
+    assert _infer_cast_sheet_layout(portrait, 832, 1216, expected_layout="turnaround") == "portrait"
+    member = CastMember(
+        id="cinderella",
+        name="Cinderella",
+        canonical_hair_lock="golden blonde messy bun",
+        default_wardrobe="sparkly blue gown",
+        sheet_layout="turnaround",
+    )
+    rep = audit_cast_sheet_image(
+        sheet_path=portrait,
+        member=member,
+        use_vlm=False,
+        expected_layout="turnaround",
+    )
+    assert rep["effective_layout"] == "portrait"
+    assert rep["layout_ok"] is True
+    assert rep["passed"] is True
+
+
+def test_drawthings_auto_reference_upgrade_works_on_cold_probe_cache_and_qa_reroll(
+    tmp_path: Path,
+) -> None:
+    """Both cold-cache render_slot and run_slot_qa auto-reroll upgrade SDXL default to Qwen before prompt compilation."""
+    from panelpress.adapters.base import AdapterRenderResult, EngineProbeResult
+    from panelpress.models import SlotQaRequest
+    from panelpress.qa_service import run_slot_qa
+
+    cfg_path = tmp_path / "studio.yaml"
+    cfg_path.write_text(
+        "engines:\n"
+        "  - id: dt-mac\n"
+        "    name: Mac Draw Things\n"
+        "    role: image\n"
+        "    adapter: draw_things_grpc\n"
+        "    endpoint: 127.0.0.1:7859\n"
+        "    default_model: nova_anime_xl_f16.ckpt\n"
+        "    enabled: true\n",
+        encoding="utf-8",
+    )
+    app = create_app(
+        config_path=cfg_path,
+        local_config_path=tmp_path / "studio.local.yaml",
+        projects_dir=tmp_path / "projects",
+    )
+    seen_calls: list[tuple[str | None, bool, str]] = []
+
+    class _FakeDT:
+        adapter_type = "draw_things_grpc"
+
+        def probe(self, engine: EngineConfig) -> EngineProbeResult:
+            return EngineProbeResult(
+                engine_id=engine.id,
+                adapter="draw_things_grpc",
+                status="online",
+                online=True,
+                models=["nova_anime_xl_f16.ckpt", "qwen_image_2.1_turbo_q8p.ckpt"],
+                inventory={
+                    "models": [
+                        {"file": "nova_anime_xl_f16.ckpt", "version": "sdxl_base_v0.9"},
+                        {"file": "qwen_image_2.1_turbo_q8p.ckpt", "version": "qwen_image"},
+                    ]
+                },
+            )
+
+        def render_panel(
+            self, eng: EngineConfig, req: AdapterRenderRequest, emit_event=None
+        ) -> AdapterRenderResult:
+            del emit_event
+            seen_calls.append((req.model, req.model_explicit, req.prompt))
+            req.out_path.parent.mkdir(parents=True, exist_ok=True)
+            # First render blank/flat to force auto-reroll; second render textured
+            if len(seen_calls) == 1:
+                Image.new("RGB", (req.width, req.height), (128, 128, 128)).save(req.out_path)
+            else:
+                im = Image.new("RGB", (req.width, req.height), (40, 55, 85))
+                dr = ImageDraw.Draw(im)
+                dr.rectangle([120, 80, 560, 620], fill=(210, 80, 90))
+                im.save(req.out_path)
+            return AdapterRenderResult(
+                render_id=req.render_id,
+                engine_id=eng.id,
+                image_path=req.out_path,
+                seed=req.seed,
+                width=req.width,
+                height=req.height,
+                model=req.model or "",
+            )
+
+    with TestClient(app) as client:
+        app.state.engine_registry.register_image_adapter("draw_things_grpc", _FakeDT())
+        # Deliberately do NOT warm cached_probe(eng) before render_slot!
+        assert (
+            client.post(
+                "/api/projects",
+                json={"slug": "cold-qwen", "title": "Cold Qwen", "default_image_engine_id": "dt-mac"},
+            ).status_code
+            == 201
+        )
+        pdir = tmp_path / "projects" / "cold-qwen"
+        _make_studio_png(pdir / "cast" / "red_sheet.png", (1344, 768))
+        assert (
+            client.patch(
+                "/api/projects/cold-qwen",
+                json={
+                    "cast": {
+                        "red": {
+                            "id": "red",
+                            "name": "Red",
+                            "canonical_hair_lock": "spunky girl with freckles",
+                            "default_wardrobe": "bright red hoodie",
+                            "sheet_paths": ["cast/red_sheet.png"],
+                        }
+                    }
+                },
+            ).status_code
+            == 200
+        )
+        assert (
+            client.patch(
+                "/api/projects/cold-qwen/pages/1",
+                json={
+                    "slots": {
+                        "s1": {
+                            "panel_type": "character",
+                            "character_profile_ids": ["red"],
+                            "chunks": ["Red", "bright red hoodie", "riding scooter", "neon street"],
+                        }
+                    }
+                },
+            ).status_code
+            == 200
+        )
+        # Cold-cache render_slot upgrades to Qwen BEFORE prompt compilation
+        r1 = client.post("/api/projects/cold-qwen/slots/s1/render?page_number=1", json={"engine_id": "dt-mac"})
+        assert r1.status_code == 200, r1.text
+        assert seen_calls[0][0] == "qwen_image_2.1_turbo_q8p.ckpt"
+        assert seen_calls[0][1] is False
+
+        # Auto-reroll via run_slot_qa ALSO upgrades to Qwen BEFORE prompt compilation
+        qa_res = run_slot_qa(
+            project_store=app.state.project_store,
+            config_manager=app.state.config_manager,
+            engine_registry=app.state.engine_registry,
+            render_service=app.state.render_service,
+            slug="cold-qwen",
+            slot_id_or_panel_id="s1",
+            req=SlotQaRequest(page_number=1, use_vlm=False, auto_reroll=True, max_rerolls=2),
+        )
+        assert qa_res["rerolled"] is True
+        assert len(seen_calls) == 2
+        assert seen_calls[1][0] == "qwen_image_2.1_turbo_q8p.ckpt"
+        assert seen_calls[1][1] is False
+
+
+def test_paused_plan_banner_not_bypassed_by_story_word_approval(tmp_path: Path) -> None:
+    """Mentioning story words like 'HOA approval' must NOT suppress the paused-plan banner."""
+    import json
+
+    from panelpress.adapters.base import EngineProbeResult
+
+    cfg_path = tmp_path / "studio.yaml"
+    cfg_path.write_text(
+        "engines:\n"
+        "  - id: mac-dt\n"
+        "    name: Mac DT\n"
+        "    role: image\n"
+        "    adapter: draw_things_grpc\n"
+        "    endpoint: 127.0.0.1:7859\n"
+        "    enabled: true\n"
+        "    guard_policy:\n"
+        "      require_human_approval: true\n"
+        "  - id: w1\n"
+        "    name: Fake Writer\n"
+        "    role: writer\n"
+        "    adapter: lm_studio\n"
+        "    endpoint: http://127.0.0.1:1234\n"
+        "    default_model: fake-writer\n"
+        "    enabled: true\n",
+        encoding="utf-8",
+    )
+    app = create_app(
+        config_path=cfg_path,
+        local_config_path=tmp_path / "studio.local.yaml",
+        projects_dir=tmp_path / "projects",
+    )
+
+    class _FakeW:
+        adapter_type = "lm_studio"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def probe(self, eng: EngineConfig) -> EngineProbeResult:
+            return EngineProbeResult(
+                engine_id=eng.id, adapter="lm_studio", status="online", online=True, models=["fake-writer"]
+            )
+
+        def chat(self, eng, messages, **kwargs):
+            del eng, messages, kwargs
+            self.calls += 1
+            if self.calls == 1:
+                return {
+                    "model": "fake-writer",
+                    "content": "",
+                    "raw_content": "",
+                    "mode": "lm_studio",
+                    "tool_calls": [
+                        {
+                            "id": "tc1",
+                            "type": "function",
+                            "function": {
+                                "name": "render_and_composite",
+                                "arguments": json.dumps(
+                                    {"action": "render_slot", "page_number": 1, "slot_id": "s1", "engine_id": "mac-dt"}
+                                ),
+                            },
+                        }
+                    ],
+                }
+            return {
+                "model": "fake-writer",
+                "content": "Done! The HOA approval comic is fully rendered!",
+                "raw_content": "Done! The HOA approval comic is fully rendered!",
+                "mode": "lm_studio",
+                "tool_calls": [],
+            }
+
+    with TestClient(app) as client:
+        app.state.engine_registry.register_writer_adapter("lm_studio", _FakeW())
+        assert (
+            client.post(
+                "/api/projects",
+                json={
+                    "slug": "hoa-banner",
+                    "title": "HOA Banner",
+                    "default_image_engine_id": "mac-dt",
+                    "default_writer_engine_id": "w1",
+                    "autonomy_level": 5,
+                },
+            ).status_code
+            == 201
+        )
+        assert (
+            client.patch(
+                "/api/projects/hoa-banner/pages/1",
+                json={"slots": {"s1": {"chunks": ["Wolf", "polo shirt", "fining pig", "cottage"]}}},
+            ).status_code
+            == 200
+        )
+        res = client.post(
+            "/api/projects/hoa-banner/showrunner/turn",
+            json={"prompt": "render s1", "engine_id": "w1", "autonomy_level": 5},
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["plan"]["status"] == "proposed"
+        assert body["content"].startswith("⏸️ Plan staged & paused awaiting human approval")
+
+
+def test_compositor_strips_markdown_emphasis_in_balloons_without_breaking_censors() -> None:
+    """Speech balloons strip markdown *italic* / **bold** / _emphasis_ without mangling f*** or snake_case."""
+    from panelpress.compositor.lettering import sanitize_comic_text
+
+    assert sanitize_comic_text("*BEEP.* **PROTOCOL 7-B** _engaged_!") == "BEEP. PROTOCOL 7-B engaged!"
+    assert sanitize_comic_text("What the f*** is protocol_7b? 2 * 3 = 6") == "What the f*** is protocol_7b? 2 * 3 = 6"
+
+
+def test_non_human_subject_handles_raccoons_rabbits_and_human_surnames() -> None:
+    """Raccoons/rabbits/creatures are detected as non-human while human surnames like Rabbit/Fox stay human."""
+    assert charsheet_kit.is_non_human_subject("Marcus Raccoon", "grumpy raccoon in a flat cap") is True
+    assert charsheet_kit.is_non_human_subject("Mr. Bunny", "white rabbit with pocket watch") is True
+    assert charsheet_kit.is_non_human_subject("Sir Barnaby Puss", "ginger tabby cat swordsman") is True
+    assert charsheet_kit.is_non_human_subject("BEEP-9", "boxy brass retro robot with one blue eye") is True
+    assert charsheet_kit.is_non_human_subject("Jessica Rabbit", "long wavy red hair, green eyes") is False
+    assert charsheet_kit.is_non_human_subject("Peter Fox", "short brown hair, hazel eyes, leather jacket") is False

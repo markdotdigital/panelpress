@@ -1902,47 +1902,18 @@ class TiinyAdapter:
                 try:
                     tiiny_ref_paths = [Path(p) for p in req.reference_images if p and Path(p).is_file()]
                     if tiiny_ref_paths and not is_cast_sheet_req:
-                        import numpy as np
-
                         from panelpress.adapters.drawthings_grpc import (
-                            extract_single_subject_ref_for_kontext,
+                            prepare_kontext_reference_images,
                         )
-                        from panelpress.qa_service import _count_studio_sheet_figures
 
-                        shot_low = str(req.shot_scale or "").strip().lower()
-                        is_closeup = any(k in shot_low for k in ("close", "head", "bust", "inset"))
                         crop_cache = req.out_path.parent.parent / "ref_crops"
-                        prepared_refs: list[Path] = []
-                        for sr in tiiny_ref_paths:
-                            should_crop = is_closeup
-                            if not should_crop:
-                                try:
-                                    with Image.open(sr) as im:
-                                        rgb = im.convert("RGB")
-                                        rw, rh = rgb.size
-                                        ratio = rw / float(max(1, rh))
-                                        arr = np.asarray(rgb, dtype=np.float32)
-                                    # Crop defective 4+/2-row turnaround sheets AND square grids so
-                                    # Qwen-Image never clones twin copies of a solo character.
-                                    counts = _count_studio_sheet_figures(arr, studio_bg_cv_ok=True)
-                                    if counts is not None and (counts[0] >= 2 or counts[1] >= 4):
-                                        should_crop = True
-                                    elif ratio < 1.45:
-                                        should_crop = True
-                                except Exception:
-                                    pass
-                            if should_crop:
-                                prepared_refs.append(
-                                    extract_single_subject_ref_for_kontext(
-                                        sr,
-                                        crop_cache,
-                                        portrait_only=is_closeup,
-                                        head_only=False,
-                                    )
-                                )
-                            else:
-                                prepared_refs.append(sr)
-                        tiiny_ref_paths = prepared_refs
+                        tiiny_ref_paths = prepare_kontext_reference_images(
+                            tiiny_ref_paths,
+                            crop_cache,
+                            shot_scale=req.shot_scale,
+                            prompt=req.prompt or " ".join(c for c in req.chunks if c),
+                            canonical_wardrobes=req.canonical_wardrobes,
+                        )
 
                     with tiiny_art_mode(
                         base_url,

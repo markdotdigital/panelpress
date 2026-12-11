@@ -18,11 +18,15 @@ from panelpress.models import Balloon, Caption, SfxItem, Slot
 from panelpress.templates_meta import INK_BORDER_COLOR
 
 _SFX_PAREN_QUALIFIER_RE = re.compile(r"\s*\([^)]{1,40}\)")
+_MD_BOLD_RE = re.compile(r"(?<!\*)\*\*(?!\s)([^\s*](?:[^*\n]*?[^\s*])?)\*\*(?!\*)")
+_MD_ITALIC_STAR_RE = re.compile(r"(?<![\w*])\*(?!\s)([^\s*](?:[^*\n]*?[^\s*])?)\*(?![\w*])")
+_MD_BOLD_UNDER_RE = re.compile(r"(?<![\w_])__(?!\s)([^\s_](?:[^_\n]*?[^\s_])?)__(?![\w_])")
+_MD_ITALIC_UNDER_RE = re.compile(r"(?<![\w_])_(?!\s)([^\s_](?:[^_\n]*?[^\s_])?)_(?![\w_])")
 
 
 def sanitize_comic_text(text: str) -> str:
-    """Sanitize characters not supported by ComicNeue/LuckiestGuy/Bangers fonts to prevent tofu boxes."""
-    return (
+    """Sanitize characters not supported by comic fonts and strip markdown emphasis (*italic* / **bold**)."""
+    cleaned = (
         str(text or "")
         .replace("♥", "!")
         .replace("♡", "!")
@@ -32,6 +36,11 @@ def sanitize_comic_text(text: str) -> str:
         .replace("”", '"')
         .replace("’", "'")
     )
+    cleaned = _MD_BOLD_RE.sub(r"\1", cleaned)
+    cleaned = _MD_ITALIC_STAR_RE.sub(r"\1", cleaned)
+    cleaned = _MD_BOLD_UNDER_RE.sub(r"\1", cleaned)
+    cleaned = _MD_ITALIC_UNDER_RE.sub(r"\1", cleaned)
+    return cleaned
 
 
 def normalize_sfx_text(text: str) -> str:

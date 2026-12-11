@@ -956,13 +956,22 @@ def run_slot_qa(
             and clamped_max_rerolls > 0
         ):
             img_engine, img_adapter = render_service._resolve_engine(image_engine_id, slot, project)
-            chosen_img_model = slot.model or img_engine.default_model
+            explicit_img_model = slot.model
+            chosen_img_model = explicit_img_model or img_engine.default_model
             if (
                 img_engine.adapter == "tiiny_ai"
                 and chosen_img_model
                 and not render_service._is_tiiny_image_model_name(chosen_img_model)
             ):
                 chosen_img_model = None
+            chosen_img_model = render_service._resolve_auto_reference_model(
+                engine=img_engine,
+                slot=slot,
+                project=project,
+                pdir=pdir,
+                chosen_model=chosen_img_model,
+                explicit_model=explicit_img_model,
+            )
             max_total_attempts = (
                 min(1 + clamped_max_rerolls, 2)
                 if is_qwen21_model(chosen_img_model)
@@ -997,6 +1006,7 @@ def run_slot_qa(
                         engine=img_engine,
                         adapter=img_adapter,
                         chosen_model=chosen_img_model,
+                        model_explicit=bool(explicit_img_model),
                         render_id=cand_render_id,
                         job_id=cand_job_id,
                         out_path=cand_panel_path,
@@ -1177,13 +1187,22 @@ def _infer_cast_sheet_layout(
     height: int,
     expected_layout: str = "auto",
 ) -> str:
-    """Resolve effective cast-sheet layout (`turnaround`, `portrait`, or `auto_square`)."""
+    """
+    Resolve effective cast-sheet layout (`turnaround`, `portrait`, or `auto_square`).
+    Unambiguous sheet geometry/filename (landscape >=1.45 or portrait h/w >=1.2) takes precedence
+    over potentially stale member metadata; `expected_layout` disambiguates near-square sheets.
+    """
     layout_clean = str(expected_layout or "auto").strip().lower()
     name_low = sheet_path.name.lower()
     ratio = width / float(max(1, height))
-    if layout_clean == "turnaround" or "turnaround" in name_low or ratio >= 1.45:
+    inv_ratio = height / float(max(1, width))
+    if "turnaround" in name_low or ratio >= 1.45:
         return "turnaround"
-    if layout_clean == "portrait" or (height / float(max(1, width))) >= 1.2:
+    if inv_ratio >= 1.2:
+        return "portrait"
+    if layout_clean == "turnaround":
+        return "turnaround"
+    if layout_clean == "portrait":
         return "portrait"
     return "auto_square"
 

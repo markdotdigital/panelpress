@@ -763,7 +763,7 @@ export function CastBibleModal({
                               const qaRes = await auditCastSheet(project.slug, member.id, {
                                 sheet_path: (refSheetByProfile[member.id] ?? "").trim() || sheets[0],
                                 use_vlm: true,
-                                sheet_layout: member.sheet_layout ?? "auto",
+                                sheet_layout: "auto",
                               });
                               setSheetQaByProfile((prev) => ({ ...prev, [member.id]: qaRes }));
                             } catch (err) {
@@ -898,6 +898,9 @@ export function CastBibleModal({
                             <div className="flex items-center justify-between gap-2 flex-wrap">
                               <span className="font-semibold">
                                 Sheet QA: {qa.passed ? "PASS" : "REROLL RECOMMENDED"} · {qa.score}/100
+                                {qa.effective_layout && qa.figure_count != null
+                                  ? ` · ${qa.effective_layout} (${qa.figure_count} fig${qa.row_count && qa.row_count > 1 ? `/${qa.row_count} rows` : ""})`
+                                  : ""}
                               </span>
                               <span className="text-[10px] font-mono opacity-80">
                                 {qa.vlm_model || qa.vlm_mode}

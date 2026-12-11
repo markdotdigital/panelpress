@@ -40,11 +40,11 @@ from panelpress.adapters.drawthings_grpc import (
     cancel_active_grpc_streams_for_host,
     discover_drawthings_grpc_endpoint,
     encode_mask_to_ccv_tensor,
-    extract_single_subject_ref_for_kontext,
     generate_on_drawthings_grpc,
     get_still_image_models,
     is_video_model_spec,
     normalize_engine_key,
+    prepare_kontext_reference_images,
 )
 from panelpress.models import UNIVERSAL_NEGATIVE, CastMember, EngineConfig
 
@@ -2001,86 +2001,14 @@ class DrawThingsGrpcAdapter(ImageEngineAdapter):
 
         ref_paths = [Path(p) for p in req.reference_images if p and Path(p).is_file()]
         if is_qwen21 and ref_paths and not is_cast_sheet_req:
-            shot_low = str(req.shot_scale or "").strip().lower()
-            pos_low = str(req.prompt or "").lower()
-            explicit_override_tokens = (
-                "bra",
-                "panties",
-                "thong",
-                "naked",
-                "nude",
-                "pajamas",
-                "lingerie",
-                "towel",
-                "bathrobe",
-                "swimsuit",
-                "bikini",
-                "bare skin",
-                "bare shoulders",
-                "exposed",
-                "topless",
-                "bralette",
-                "breasts",
-                "nipples",
-                "undressed",
-                "unclothed",
-                "sheets pooled",
-            )
-            ordinary_wardrobe_tokens = (
-                "hoodie",
-                "dress",
-                "skirt",
-                "shorts",
-                "shirt",
-                "blouse",
-                "jacket",
-                "coat",
-                "sweater",
-                "uniform",
-                "bodysuit",
-                "jeans",
-                "tank top",
-                "t-shirt",
-            )
-            canonical_blob = " ".join(str(w or "") for w in (req.canonical_wardrobes or ())).lower()
-            is_closeup = any(k in shot_low for k in ("close", "head", "bust", "inset"))
-            has_explicit_override = any(tok in pos_low for tok in explicit_override_tokens)
-            # Only treat an ordinary garment token as an attire change when canonical wardrobe is
-            # known and the prompted garment is NOT part of the character's canonical wardrobe.
-            has_wardrobe_swap = bool(canonical_blob) and any(
-                (tok in pos_low) and (tok not in canonical_blob)
-                for tok in ordinary_wardrobe_tokens
-            )
-            has_attire_change = has_explicit_override or has_wardrobe_swap
             crop_cache = req.out_path.parent.parent / "ref_crops"
-
-            def _select_kontext_ref(sr: Path) -> Path:
-                if is_closeup or has_attire_change:
-                    return extract_single_subject_ref_for_kontext(
-                        sr,
-                        crop_cache,
-                        portrait_only=is_closeup,
-                        head_only=has_attire_change,
-                    )
-                # For wide/medium canonical-wardrobe shots, preserve full single-row landscape
-                # 3-view turnarounds (e.g. 1344x768, 1920x1024) so Qwen retains 3D side/back
-                # silhouette awareness and avoids front-pose lock; still crop legacy square grids.
-                try:
-                    with Image.open(sr) as im:
-                        rw, rh = im.size
-                    ratio = rw / float(max(1, rh))
-                    if 1.5 <= ratio <= 2.35:
-                        return sr
-                except Exception:
-                    pass
-                return extract_single_subject_ref_for_kontext(
-                    sr,
-                    crop_cache,
-                    portrait_only=False,
-                    head_only=False,
-                )
-
-            ref_paths = [_select_kontext_ref(sr) for sr in ref_paths]
+            ref_paths = prepare_kontext_reference_images(
+                ref_paths,
+                crop_cache,
+                shot_scale=req.shot_scale,
+                prompt=req.prompt or " ".join(c for c in req.chunks if c),
+                canonical_wardrobes=req.canonical_wardrobes,
+            )
 
         gen_w, gen_h = req.width, req.height
         downscale_qwen = bool(engine.device_limits and engine.device_limits.downscale_qwen)

@@ -1992,11 +1992,37 @@ def extract_single_subject_ref_for_kontext(
         )
         # Threshold 28.0 ignores subtle studio divider hairlines (~RGB 230 vs 255) on stitched sheets
         ink_mask = np.max(np.abs(arr - bg_color), axis=2) > 28.0
-        # Exclude narrow top/bottom header/footer label strips when searching for vertical gutters
+        # Exclude narrow top/bottom header/footer label strips when searching for gutters
         y_band_top = int(0.055 * h) if (w / float(h)) >= 1.65 else 0
         y_band_bot = int(0.945 * h) if (w / float(h)) >= 1.65 else h
         body_ink = ink_mask[y_band_top:y_band_bot, :]
-        col_ink = body_ink.mean(axis=0) if body_ink.size else ink_mask.mean(axis=0)
+
+        # Detect multi-row studio grids (e.g. 2x3 chubby-character sheets) and isolate Row 1 first
+        row1_bot = y_band_bot
+        has_row_split = False
+        if body_ink.size:
+            row_ink = body_ink.mean(axis=1)
+            bh = body_ink.shape[0]
+            mid_lo, mid_hi = int(0.28 * bh), int(0.72 * bh)
+            empty_rows = row_ink < 0.015
+            min_gutter_h = max(8, int(0.015 * bh))
+            run = 0
+            for y in range(mid_lo, mid_hi):
+                if empty_rows[y]:
+                    run += 1
+                    if (
+                        run >= min_gutter_h
+                        and float(row_ink[: max(1, y - run + 1)].max()) > 0.08
+                        and float(row_ink[min(bh - 1, y + 1) :].max()) > 0.08
+                    ):
+                        row1_bot = y_band_top + max(1, y - run // 2)
+                        has_row_split = True
+                        break
+                else:
+                    run = 0
+
+        row1_ink = ink_mask[y_band_top:row1_bot, :]
+        col_ink = row1_ink.mean(axis=0) if row1_ink.size else ink_mask.mean(axis=0)
 
         lo = max(1, int(0.24 * w))
         hi = min(w - 2, int(0.50 * w))
@@ -2004,16 +2030,17 @@ def extract_single_subject_ref_for_kontext(
             return ref_path
         gutter_rel = int(np.argmin(col_ink[lo:hi]))
         x_split = lo + gutter_rel
-        if float(col_ink[x_split]) > 0.08:
-            return ref_path
-        if (
-            float(col_ink[:x_split].max()) < 0.08
+        has_col_split = not (
+            float(col_ink[x_split]) > 0.08
+            or float(col_ink[:x_split].max()) < 0.08
             or float(col_ink[min(w - 1, x_split + 8) :].max()) < 0.08
-        ):
+        )
+        if not has_col_split and not has_row_split:
             return ref_path
 
-        left_mask = np.zeros_like(ink_mask[:, :x_split])
-        left_mask[y_band_top:y_band_bot, :] = ink_mask[y_band_top:y_band_bot, :x_split]
+        crop_x_limit = x_split if has_col_split else w
+        left_mask = np.zeros_like(ink_mask[:, :crop_x_limit])
+        left_mask[y_band_top:row1_bot, :] = ink_mask[y_band_top:row1_bot, :crop_x_limit]
         ys, xs = np.where(left_mask)
         if len(ys) < 64 or len(xs) < 64:
             return ref_path
@@ -2055,8 +2082,8 @@ def extract_single_subject_ref_for_kontext(
         pad_y_bot = 4 if head_only else max(12, int(0.10 * crop_h))
         cx0 = max(0, x0 - pad_x)
         cy0 = max(0, y0 - pad_y_top)
-        cx1 = min(x_split, x1 + pad_x)
-        cy1 = min(h, y_end + 4) if head_only else min(h, y1 + pad_y_bot)
+        cx1 = min(crop_x_limit, x1 + pad_x)
+        cy1 = min(row1_bot, y_end + 4) if head_only else min(row1_bot, y1 + pad_y_bot)
         if (cx1 - cx0) < 64 or (cy1 - cy0) < 64:
             return ref_path
 
@@ -2066,7 +2093,7 @@ def extract_single_subject_ref_for_kontext(
         except OSError:
             mtime_ns = 0
         tag = "head" if head_only else ("portrait" if portrait_only else "front")
-        out_p = cache_dir / f"{ref_path.stem}_{tag}_{mtime_ns}.png"
+        out_p = cache_dir / f"{ref_path.stem}_{tag}_r2_{mtime_ns}.png"
         if not out_p.is_file():
             with Image.open(ref_path) as im:
                 cropped = im.convert("RGB").crop((cx0, cy0, cx1, cy1))
@@ -2074,6 +2101,123 @@ def extract_single_subject_ref_for_kontext(
         return out_p
     except Exception:
         return ref_path
+
+
+_KONTEXT_EXPLICIT_ATTIRE_OVERRIDE_TOKENS = (
+    "bra",
+    "panties",
+    "thong",
+    "naked",
+    "nude",
+    "pajamas",
+    "lingerie",
+    "towel",
+    "bathrobe",
+    "swimsuit",
+    "bikini",
+    "bare skin",
+    "bare shoulders",
+    "exposed",
+    "cleavage",
+    "midriff",
+    "topless",
+    "undressed",
+    "unclothed",
+    "sheets pooled",
+)
+
+_KONTEXT_ORDINARY_WARDROBE_TOKENS = (
+    "hoodie",
+    "dress",
+    "skirt",
+    "shorts",
+    "shirt",
+    "blouse",
+    "jacket",
+    "coat",
+    "sweater",
+    "uniform",
+    "bodysuit",
+    "jeans",
+    "tank top",
+    "t-shirt",
+)
+
+
+def prepare_kontext_reference_images(
+    ref_paths: list[Path],
+    cache_dir: Path,
+    *,
+    shot_scale: str = "",
+    prompt: str = "",
+    canonical_wardrobes: list[str] | tuple[str, ...] = (),
+) -> list[Path]:
+    """
+    Shared Kontext / Qwen-Image reference sheet preparation for both Draw Things and Tiiny:
+    - Crops close-ups (`portrait_only=True`) and real wardrobe overrides (`head_only=True`).
+    - Crops defective multi-view sheets (`>=2` rows or `>=4` figures, even at landscape aspect)
+      and square grids down to a single clean Row-1 Front figure so Qwen never clones characters.
+    - Preserves clean single-row landscape 3-view turnarounds (`1.45 <= w/h <= 2.35`, <=3 views)
+      uncropped on wide/medium canonical-wardrobe shots so Qwen retains 3D side/back silhouettes.
+    """
+    if not ref_paths:
+        return []
+    from panelpress.qa_service import _count_studio_sheet_figures
+
+    shot_low = str(shot_scale or "").strip().lower()
+    pos_low = str(prompt or "").lower()
+    canonical_blob = " ".join(str(w or "") for w in (canonical_wardrobes or ())).lower()
+    is_closeup = any(k in shot_low for k in ("close", "head", "bust", "inset"))
+    has_explicit_override = any(tok in pos_low for tok in _KONTEXT_EXPLICIT_ATTIRE_OVERRIDE_TOKENS)
+    has_wardrobe_swap = bool(canonical_blob) and any(
+        (tok in pos_low) and (tok not in canonical_blob)
+        for tok in _KONTEXT_ORDINARY_WARDROBE_TOKENS
+    )
+    has_attire_change = has_explicit_override or has_wardrobe_swap
+
+    prepared: list[Path] = []
+    for sr in ref_paths:
+        if is_closeup or has_attire_change:
+            prepared.append(
+                extract_single_subject_ref_for_kontext(
+                    sr,
+                    cache_dir,
+                    portrait_only=is_closeup,
+                    head_only=has_attire_change,
+                )
+            )
+            continue
+
+        should_crop = False
+        preserve_landscape = False
+        try:
+            with Image.open(sr) as im:
+                rgb = im.convert("RGB")
+                rw, rh = rgb.size
+                ratio = rw / float(max(1, rh))
+                arr = np.asarray(rgb, dtype=np.float32)
+            counts = _count_studio_sheet_figures(arr, studio_bg_cv_ok=True)
+            if counts is not None and (counts[0] >= 2 or counts[1] >= 4):
+                should_crop = True
+            elif 1.45 <= ratio <= 2.35:
+                preserve_landscape = True
+            else:
+                should_crop = True
+        except Exception:
+            should_crop = True
+
+        if preserve_landscape and not should_crop:
+            prepared.append(sr)
+        else:
+            prepared.append(
+                extract_single_subject_ref_for_kontext(
+                    sr,
+                    cache_dir,
+                    portrait_only=False,
+                    head_only=False,
+                )
+            )
+    return prepared
 
 
 def generate_on_drawthings_grpc(

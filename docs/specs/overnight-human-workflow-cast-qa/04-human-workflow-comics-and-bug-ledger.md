@@ -3,7 +3,7 @@
 **Branch:** `feat/overnight-human-workflow-cast-qa`  
 **Writer / VLM Engine:** Local Tiiny NPU running strictly abliterated `huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo`  
 **Image Engines Tested:** Draw Things gRPC (Model & LoRA Shootout + A/B Cast-Sheet Shootout) and Tiiny NPU (`YeiYeiArt/Z-Image-Turbo-CharacterDesignSheet`, `Qwen/Qwen-Image-2.1-Uncensored-Quantized`, `Tongyi-MAI/Z-Image-Turbo`)  
-**Regression Test Suite:** `tests/test_overnight_regressions.py` (20 backend tests) + `frontend/src/components/slice3Components.test.tsx` (Cast-Sheet QA UI button test)
+**Regression Test Suite:** `tests/test_overnight_regressions.py` (26 backend tests) + `frontend/src/components/slice3Components.test.tsx` (Cast-Sheet QA UI button test)
 
 ---
 
@@ -59,7 +59,7 @@ All test projects remain preserved in the live studio workspace for morning insp
 - **Premise:** Uptight HOA President Big Bad Wolf (navy polo, paint swatch fan, clipboard) fining Barnaby Pig (chubby pink pig, denim overalls, tiny yellow hardhat) because his brick cottage is "0.3% too warm" a shade of beige.
 - **Key Milestones Verified Live:**
   - **Wave 9 `1024×1024` Fix Verified on `marcus_wolf`:** `marcus_wolf` rendered a Pixar-grade single-row 3-view turnaround at `1024×1024` (**`96 PASS, cv=3, vlm=3`**!).
-  - **Short/Chubby Character 2-Row Failure Caught & Neutralized:** `barnaby_pig` (`1024×1024`) still stacked 2 rows of 3 chubby pigs (`6` total) — immediately caught by Cast-Sheet QA as **`58 FAIL (cv=2 rows/6 figs, vlm=2 rows/6 figs)`**, AND **neutralized automatically by Wave 9 Tiiny auto-crop**, which extracted a single clean Barnaby figure before sending to Qwen-Image!
+  - **Short/Chubby Character 2-Row Failure Caught & Fixed:** `barnaby_pig` (`1024×1024`) stacked 2 rows of 3 chubby pigs (`6` total) — immediately caught by Cast-Sheet QA as **`58 FAIL (cv=2 rows/6 figs, vlm=2 rows/6 figs)`**. Adversarial post-audit review discovered that Wave 9's `extract_single_subject_ref_for_kontext()` only split horizontally (`350×1024` vertical strip with 2 stacked pigs); Wave 12 fixed this by adding horizontal row-gutter splitting so `2×3` grids now extract only the single Row-1 Col-1 figure (`<520px` tall) across both Draw Things and Tiiny!
   - **Caught Bug #6 (Zero-Tool Render Hallucination):** On Turn 3 (*"go ahead and render page 1 and composite it!"*), Showrunner called `0` tools and confidently replied *"All 4 panels rendered and composited into a finished page."* Triggered **Wave 10 (`db1ff8e`)** expanding `_UNEXECUTED_MUTATION_CLAIM_RE` to catch `"rendered and composited"` / `"fully rendered"` zero-tool hallucinations.
   - **Wave 10 Turn 4 Live Proof:** Re-sending the exact Turn 4 prompt triggered real execution of `render_slot` (all 4 panels on Tiiny `Qwen-Image-2.1`, ~295–307s/panel, zero timeouts!) + `composite_page`.
 - **Final Result:** **10/10 composited B5 comic page!** All 4 panels passed Panel VLM QA (**92, 93, 92, 95 PASS**), zero cloning despite Barnaby's 2-row sheet, crisp consistent yellow hardhat + overalls + navy HOA polo + paint swatch fan + charming speech balloons.
@@ -72,7 +72,7 @@ All test projects remain preserved in the live studio workspace for morning insp
 - **Wave 11 Live Proof (`Turn 4`, 1439.4s, `auto_applied=True`):**
   - Sent a casual recovery turn *without* mentioning any engine ID. Showrunner read `default_image_engine` from the Wave 11 system prompt, routed cleanly to Tiiny NPU, generated **two flawless `1024×1024` 3-view turnarounds** (`kirkwood` **`96 PASS, cv=3/1, vlm=3/1`** and `beep9` **`96 PASS, cv=3/1, vlm=3/1`**), scripted all 4 panels, rendered all 4 panels on `Qwen-Image-2.1-Uncensored-Quantized` (**`92/92/92/92 PASS`**), and composited Page 1.
   - On Turn 5 (asking to render again), the Wave 10 verification check confirmed on disk that all 4 panels and `pages/page_001.png` were already rendered, avoiding a redundant 20-minute re-render.
-  - **Visual Inspection Result (10/10 Graphic Novel Showcase):** Identical messy dark hair, dark circles, gold shirt, shoulder harness, and arm patch on Captain Kirkwood across `s1` and furious close-up `s3`; identical brass domed head, antennae, blue cyclops eye, and red `"HR"` lanyard badge on BEEP-9 across `s2` and `s4`. *(Minor polish note: Showrunner emitted literal markdown `*BEEP.*` asterisks inside `s4`'s speech balloon text — a good follow-up cleanup in compositor text normalization.)*
+  - **Visual Inspection Result (10/10 Graphic Novel Showcase):** Identical messy dark hair, dark circles, gold shirt, shoulder harness, and arm patch on Captain Kirkwood across `s1` and furious close-up `s3`; identical brass domed head, antennae, blue cyclops eye, and red `"HR"` lanyard badge on BEEP-9 across `s2` and `s4`. *(Wave 12 subsequently fixed the literal markdown `*BEEP.*` asterisk rendering in `sanitize_comic_text()`.)*
 
 ### Prior Diagnostic Re-Verified Live: `midnight-ramen-cat-test`
 - Verified Cast-Sheet QA catches both broken prior sheets live (`grumpy_cat_chef` 2-row 6-cat grid → `58 FAIL`; `tired_ghost_guy` solid opaque man instead of translucent ghost → `58 FAIL`).
@@ -80,7 +80,7 @@ All test projects remain preserved in the live studio workspace for morning insp
 
 ---
 
-## 3. Complete Bug & Permanent Regression Ledger (16 Bugs Fixed, 21 Automated Regression Tests)
+## 3. Complete Bug & Permanent Regression Ledger (23 Bugs Fixed, 27 Automated Regression Tests)
 
 Every bug caught during the model/LoRA shootout, A/B cast-sheet shootout, VLM calibration, and dumb-human comic runs is locked into permanent tests (`tests/test_overnight_regressions.py` + `frontend/src/components/slice3Components.test.tsx`).
 
@@ -102,3 +102,10 @@ Every bug caught during the model/LoRA shootout, A/B cast-sheet shootout, VLM ca
 | 14 | Showrunner rejected 5+ `chunks` and called `composite_page` without `render_slot` on unrendered pages | `be377a9` | `src/panelpress/showrunner.py` | `test_showrunner_normalizes_5_chunks_and_prepends_render_before_empty_composite` |
 | 15 | Tiiny `Qwen-Image-2.1` hit 300s read timeouts with large ref images / latent tokens, and fallback used `"background art"` environment template | `9266f13` | `src/panelpress/adapters/tiiny.py` | `test_tiiny_qwen_reference_timeout_falls_back_to_zimage_and_uses_character_mode` |
 | 16 | `Z-Image-Turbo-CharacterDesignSheet` cloned 4–5 views at `1344×768`; defective multi-view sheets caused twin clones in Tiiny Qwen panels; VLM missed twin clones; Showrunner hallucinated renders with 0 tools & missed `default_image_engine` | `f447ab3`, `db1ff8e`, `321eebe` | `render_service.py`, `tiiny.py`, `qa_service.py`, `showrunner.py` | `test_zimage_charsheet_turnaround_stays_1024x1024_and_tiiny_crops_5view_ref_sheets`, `test_showrunner_catches_hallucinated_rendered_and_composited_claims`, `test_showrunner_system_prompt_exposes_default_image_engine_and_paused_plan_banner` |
+| 17 | `extract_single_subject_ref_for_kontext()` only split horizontally, leaving 2 stacked figures (`350×1024`) on `2×3` grids | Wave 12 | `src/panelpress/adapters/drawthings_grpc.py` | `test_kontext_crop_splits_2row_grid_to_single_top_left_figure_and_shared_helper_parity` |
+| 18 | Divergent Kontext ref-prep left Draw Things passing defective 5-view landscape sheets uncropped and Tiiny ignoring `canonical_wardrobes` / `head_only` attire swaps | Wave 12 | `drawthings_grpc.py`, `drawthings_client.py`, `tiiny.py` | `test_kontext_crop_splits_2row_grid_to_single_top_left_figure_and_shared_helper_parity` |
+| 19 | `_infer_cast_sheet_layout()` & `CastBibleModal` falsely failed `832×1216` Hero Portraits when stale `member.sheet_layout='turnaround'` | Wave 12 | `qa_service.py`, `CastBibleModal.tsx`, `client.ts` | `test_cast_sheet_qa_portrait_geometry_overrides_stale_turnaround_layout` |
+| 20 | Cold probe cache in `render_slot()` and `run_slot_qa()` auto-reroll skipped SDXL→Qwen upgrade before `_compile_prompts()`, feeding Danbooru tags into Qwen-Image | Wave 12 | `render_service.py`, `qa_service.py` | `test_drawthings_auto_reference_upgrade_works_on_cold_probe_cache_and_qa_reroll` |
+| 21 | Paused-plan `⏸️` banner was suppressed whenever Showrunner prose contained generic story words like `"approval"` (e.g. HOA approval) | Wave 12 | `src/panelpress/showrunner.py` | `test_paused_plan_banner_not_bypassed_by_story_word_approval` |
+| 22 | Speech balloons rendered literal markdown emphasis (`*BEEP.*`, `**STOP!**`) from Showrunner dialogue | Wave 12 | `src/panelpress/compositor/lettering.py` | `test_compositor_strips_markdown_emphasis_in_balloons_without_breaking_censors` |
+| 23 | Hardcoded test name `"jessica"` in `_FEMALE_RE` and `is_non_human_subject()` missed raccoons/rabbits (returning `False` for `Marcus Raccoon`) | Wave 12 | `src/panelpress/charsheet_kit.py` | `test_non_human_subject_handles_raccoons_rabbits_and_human_surnames` |

@@ -29,35 +29,54 @@ _COLOR_WORD_RE = re.compile(
 )
 
 _FEMALE_RE = re.compile(
-    r"\b(?:1girl|girl|woman|female|lady|queen|princess|maiden|mother|daughter|sister|wife|jessica|gown|dress|blouse|skirt)\b",
+    r"\b(?:1girl|girl|woman|female|lady|queen|princess|maiden|mother|daughter|sister|wife|gown|dress|blouse|skirt)\b",
     re.IGNORECASE,
 )
 _MALE_RE = re.compile(
     r"\b(?:1boy|boy|man|male|gentleman|king|prince|father|son|brother|husband|guy|dude|fellow|sir|mr|lord|wizard|bearded|beard|mustache|grandpa|grandfather)\b",
     re.IGNORECASE,
 )
+_NON_HUMAN_SPECIES_RE = re.compile(
+    r"\b(?:wolf|creature|monster|animal|dog|cat|tabby|feline|canine|fox|bear|dragon|beast|"
+    r"robot|droid|android|cyborg|automaton|mech|bird|owl|crow|horse|deer|stag|werewolf|"
+    r"pig|piglet|frog|toad|mouse|rat|duck|goose|lion|tiger|monkey|ape|gorilla|panda|koala|"
+    r"raccoon|rabbit|bunny|hare|squirrel|otter|badger|penguin|octopus|hamster|hedgehog|"
+    r"turtle|lizard|snake|shark|whale|dolphin|skeleton|slime|sprite|goblin|orc|troll|ogre|golem|alien)\b",
+    re.IGNORECASE,
+)
 _NON_HUMAN_RE = re.compile(
-    r"\b(?:wolf|creature|monster|animal|dog|cat|tabby|feline|canine|fox|bear|dragon|beast|robot|droid|android|mech|bird|owl|crow|horse|deer|stag|werewolf|pig|piglet|frog|toad|mouse|rat|duck|lion|tiger|monkey|goblin|orc|troll|ogre|golem|alien|anthropomorphic|no humans)\b",
+    _NON_HUMAN_SPECIES_RE.pattern + r"|\b(?:anthropomorphic|no humans)\b",
+    re.IGNORECASE,
+)
+_HUMAN_APPEARANCE_HINT_RE = re.compile(
+    r"\b(?:hair|ponytail|braid|braids|freckles|beard|mustache|eyebrow|eyebrows|woman|man|girl|boy|human)\b",
+    re.IGNORECASE,
+)
+_NON_HUMAN_FEATURE_HINT_RE = re.compile(
+    r"\b(?:fur|snout|paws|paw|tail|whiskers|feathers|scales|beak|claws|hooves|chassis|metallic|brass|antenna|antennae)\b",
     re.IGNORECASE,
 )
 
 
 def is_non_human_subject(name: str = "", canonical_hair_lock: str = "") -> bool:
     """Return True when a cast profile describes an animal, creature, robot, or non-human subject."""
-    blob = f"{name} {canonical_hair_lock}".strip()
+    clean_name = (name or "").strip()
+    clean_lock = (canonical_hair_lock or "").strip()
+    blob = f"{clean_name} {clean_lock}".strip()
     if not blob:
         return False
     if "no humans" in blob.lower() or "anthropomorphic" in blob.lower():
         return True
-    if _NON_HUMAN_RE.search(blob) and not _FEMALE_RE.search(blob) and not _MALE_RE.search(blob):
+    # Explicit animal/creature/robot species in appearance description always wins (even with "Sir"/"Mr."/"Lady")
+    if clean_lock and _NON_HUMAN_SPECIES_RE.search(clean_lock):
         return True
-    # Explicit animal species with male honorific (e.g. "Sir Barnaby Puss, ginger tabby cat") is still non-human
-    if re.search(
-        r"\b(?:tabby|cat|wolf|bear|fox|dog|pig|piglet|frog|dragon|robot|droid|mech|bird|owl|horse|goblin|orc|troll|golem)\b",
-        canonical_hair_lock or "",
-        re.IGNORECASE,
-    ):
-        return True
+    # Name matches a species token (e.g. "Wolf" or "Marcus Raccoon"), but avoid false positives on
+    # human surnames like "Jessica Rabbit" or "Peter Fox" when appearance clearly describes a human.
+    if _NON_HUMAN_RE.search(clean_name):
+        if clean_lock and _HUMAN_APPEARANCE_HINT_RE.search(clean_lock) and not _NON_HUMAN_FEATURE_HINT_RE.search(clean_lock):
+            return False
+        if not _FEMALE_RE.search(blob) and not _MALE_RE.search(blob):
+            return True
     return False
 
 # Standard COCO-18 OpenPose limb connections (0-indexed) and RGB colors.

@@ -1293,6 +1293,79 @@ class RenderService:
                         raise RenderCancelledError(str(exc)) from exc
                     raise
 
+    def _resolve_auto_reference_model(
+        self,
+        *,
+        engine: EngineConfig,
+        slot: Slot,
+        project: ProjectState,
+        pdir: Path,
+        chosen_model: str | None,
+        explicit_model: str | None,
+    ) -> str | None:
+        """
+        When the user/slot did not lock a specific model and cast reference sheets exist on a
+        Draw Things engine, automatically upgrade from non-reference SDXL defaults to an installed
+        reference-capable model (Qwen Image 2.1 / FLUX Kontext) before prompt compilation so
+        prompts match the upgraded architecture and cast sheets are actually consumed.
+        """
+        if (
+            explicit_model is not None
+            or engine.adapter != "draw_things_grpc"
+            or slot.panel_type == "environment"
+        ):
+            return chosen_model
+        ref_paths_now, _ = resolve_slot_reference_images(slot, project, pdir)
+        if not ref_paths_now:
+            return chosen_model
+        chosen_low = str(chosen_model or "").lower()
+        if any(
+            tok in chosen_low
+            for tok in ("qwen_image", "qwen-image", "kontext", "klein")
+        ):
+            return chosen_model
+        probe = self.engine_registry.cached_probe(engine)
+        has_probe_models = bool(
+            probe
+            and (
+                probe.models
+                or ((probe.inventory or {}).get("models") if isinstance(probe.inventory, dict) else None)
+            )
+        )
+        if not has_probe_models and engine.enabled:
+            try:
+                probe = self.engine_registry.probe(engine)
+            except Exception:
+                pass
+        still_files = [
+            str(m.get("file") or "").strip()
+            for m in (((probe.inventory or {}) if probe else {}).get("models") or [])
+            if isinstance(m, dict)
+            and m.get("file")
+            and not is_video_model_name(str(m.get("file")))
+        ]
+        if not still_files and probe and probe.models:
+            still_files = [
+                str(f).strip()
+                for f in probe.models
+                if f and not is_video_model_name(str(f))
+            ]
+        ref_candidate = next(
+            (f for f in still_files if f.lower() == "qwen_image_2.1_turbo_q8p.ckpt"),
+            None,
+        ) or next(
+            (
+                f
+                for f in still_files
+                if any(
+                    tok in f.lower()
+                    for tok in ("qwen_image_2.1", "qwen-image-2.1", "qwen_image", "kontext")
+                )
+            ),
+            None,
+        )
+        return ref_candidate or chosen_model
+
     def render_slot(
         self,
         slug: str,
@@ -1389,51 +1462,14 @@ class RenderService:
                     project, slot.slot_id, page_number=page.page_number
                 )
 
-        # When the user/slot did not lock a specific model and cast reference sheets exist on a
-        # Draw Things engine, automatically upgrade from non-reference SDXL defaults to an installed
-        # reference-capable model (Qwen Image 2.1 / FLUX Kontext) so cast sheets are actually used.
-        if (
-            explicit_model is None
-            and engine.adapter == "draw_things_grpc"
-            and slot.panel_type != "environment"
-        ):
-            ref_paths_now, _ = resolve_slot_reference_images(slot, project, pdir)
-            if ref_paths_now:
-                chosen_low = str(chosen_model or "").lower()
-                if not any(
-                    tok in chosen_low
-                    for tok in ("qwen_image", "qwen-image", "kontext", "klein")
-                ):
-                    probe = self.engine_registry.cached_probe(engine)
-                    still_files = [
-                        str(m.get("file") or "").strip()
-                        for m in (((probe.inventory or {}) if probe else {}).get("models") or [])
-                        if isinstance(m, dict)
-                        and m.get("file")
-                        and not is_video_model_name(str(m.get("file")))
-                    ]
-                    if not still_files and probe and probe.models:
-                        still_files = [
-                            str(f).strip()
-                            for f in probe.models
-                            if f and not is_video_model_name(str(f))
-                        ]
-                    ref_candidate = next(
-                        (f for f in still_files if f.lower() == "qwen_image_2.1_turbo_q8p.ckpt"),
-                        None,
-                    ) or next(
-                        (
-                            f
-                            for f in still_files
-                            if any(
-                                tok in f.lower()
-                                for tok in ("qwen_image_2.1", "qwen-image-2.1", "qwen_image", "kontext")
-                            )
-                        ),
-                        None,
-                    )
-                    if ref_candidate:
-                        chosen_model = ref_candidate
+        chosen_model = self._resolve_auto_reference_model(
+            engine=engine,
+            slot=slot,
+            project=project,
+            pdir=pdir,
+            chosen_model=chosen_model,
+            explicit_model=explicit_model,
+        )
 
         result = self._execute_candidate_render(
             slug=clean_slug,

@@ -866,6 +866,11 @@ export interface CastSheetQaReport {
   vlm_mode: string;
   vlm_model?: string | null;
   vlm_warning?: string | null;
+  effective_layout?: string | null;
+  figure_count?: number | null;
+  row_count?: number | null;
+  cv_figure_count?: number | null;
+  cv_row_count?: number | null;
   layout_ok: boolean;
   studio_background_ok: boolean;
   full_body_ok: boolean;
