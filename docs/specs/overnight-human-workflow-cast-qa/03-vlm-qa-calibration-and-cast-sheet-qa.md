@@ -43,6 +43,21 @@ Because a defective cast sheet poisons every downstream comic panel (proven dire
 | `starship-coffee-mutiny-v2` `kirkwood` `1024×1024` | Clean 3-view (10/10) | N/A | **96 PASS** (`layout=auto_square, cv=3, vlm=3, defects=[]`) | Verified |
 | `starship-coffee-mutiny-v2` `beep9` `1024×1024` | Clean 3-view robot (10/10) | N/A | **96 PASS** (`layout=auto_square, cv=3, vlm=3, defects=[]`) | Verified |
 
+### Round 2 Upgrade: Self-Healing Cast-Sheet QA in the Real Human Workflow (`Wave 13` + `Wave 15`)
+In Round 1, Cast-Sheet QA only ran when manually invoked, meaning broken sheets (`barnaby_pig` 2×3 6-pig grid, `detective_deck` 5-view strip) could still be saved as active cast sheets during Showrunner chat. Wave 13 wired automatic CV + VLM Cast-Sheet QA directly into `render_cast_sheet()` (`src/panelpress/render_service.py`) with bounded 1-attempt self-healing, persisted `CastMember.latest_sheet_qa` (`src/panelpress/models.py`), immediate QA & `Auto-Healed` badges in `CastBibleModal.tsx`, and `prefers_portrait_charsheet()` (`src/panelpress/charsheet_kit.py`, extended in Wave 15 for hairless droids/robots) to prevent compact non-human characters from triggering 2×3 square grid collapse.
+
+**Empirical Round 2 Self-Healing Proof (7/7 Active Sheets Passing at 95–96/100; 3/3 Defective Initial Sheets Healed Autonomously Live):**
+
+| Project & Cast Member | Initial Sheet Outcome | Automatic Self-Heal Action | Final Active Sheet QA | Visual Verdict |
+|---|---|---|---|---|
+| `beauty-beast-library-fine` `beast` | **FAILED** (2-row sheet) | Auto-fallback → `Tongyi-MAI/Z-Image-Turbo` `832×1216` Hero Portrait (deleted broken file) | **96 PASS** (`auto_healed=True`) | 10/10 crisp full-body Beast |
+| `beauty-beast-library-fine` `belle` | Passed 1st attempt | None needed | **96 PASS** (`832×1216`) | 10/10 consistent Belle |
+| `cantina-bounty-handoff` `kira_vance` | Passed 1st attempt | None needed | **96 PASS** (`1024×1024` 3-view) | 10/10 armored hunter |
+| `cantina-bounty-handoff` `zel` | Passed 1st attempt | None needed | **96 PASS** (`1024×1024` 3-view) | 10/10 green alien smuggler |
+| `cantina-bounty-handoff` `crumb-4` | **FAILED** (`cv=2 rows / 6 figs`) | Auto-fallback → `Tongyi-MAI/Z-Image-Turbo` `832×1216` Hero Portrait | **96 PASS** (`auto_healed=True`) | 10/10 dome astromech droid |
+| `cinderella-gala-infiltration` `ella` | Passed 1st attempt | None needed | **96 PASS** (`832×1216` portrait) | 10/10 blonde updo + apron |
+| `cinderella-gala-infiltration` `lady_tremaine` | **FAILED** (`non_studio_background_corners`) | Auto `reroll_seed` on `Z-Image-Turbo-CharacterDesignSheet` `832×1216` | **95 PASS** (`auto_healed=True`) | 10/10 plum velvet stepmother |
+
 ---
 
 ## 2. Panel VLM QA Calibration Upgrades (`build_vlm_critic_messages` & `audit_panel_image`)
@@ -57,6 +72,10 @@ Because a defective cast sheet poisons every downstream comic panel (proven dire
      - **Before Wave 9:** `92 PASS`, `defects=[]` (completely missed the twin clone!).
      - **After Wave 9:** **`38 FAIL`**, `adherence=False`, `duplicate_character_clone_detected` (*"Two identical detective figures standing side by side — prompt specifies 'standing alone' and cast expects a single character"*).
    - **Live Re-render after Wave 9 Auto-Crop:** **`92 PASS`** (single Detective Deck, arms crossed, looking up at neon sign).
+5. **Round 2 Multi-Speaker Face Mapping (`face_bboxes` & `speaker_face_bboxes`, Waves 13–14):**
+   - Diffusion models freely flip left/right character positions relative to pre-render balloon `position="left"`/`"right"` hints.
+   - Panel VLM QA now extracts named `speaker_face_bboxes` (`{speaker_name: [x0, y0, x1, y1]}`), remaps them through `compute_fit_crop_window()` in `koma.py`, and feeds exact per-speaker head coordinates into `lettering.py` (overriding stale opposite-side pre-render hints!).
+   - **Live Multi-Speaker Proof:** Fixed every swapped 2-speaker panel across `beauty-beast-library-fine` (`s3`, `s4`, `s5`), `cantina-bounty-handoff` (`s4`), and `cinderella-gala-infiltration` (`p1_s2`, `p2_s1`, `p2_s4`), snapping every speech tail to the true speaker's head and pushing SFX off faces (e.g., `SHIMMER` moved cleanly off Lady Tremaine's hairline on `cinderella-gala-infiltration` `p2_s1`!).
 
 ---
 

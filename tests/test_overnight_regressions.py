@@ -2457,7 +2457,7 @@ def test_speaker_face_bboxes_override_swapped_prerender_left_right_balloons(tmp_
                 width=1024,
                 height=640,
                 seed=1,
-                engine_id="piper-tiiny",
+                engine_id="tiiny-npu",
                 qa_report=rep,
             )
         ],
