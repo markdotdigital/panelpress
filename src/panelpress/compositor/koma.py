@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
 from panelpress.compositor.fonts import (
@@ -164,12 +165,49 @@ def remap_panel_faces_for_crop(
     return remapped
 
 
+def apply_bw_manga_panel_grade(rgb: Image.Image) -> Image.Image:
+    """
+    Convert a fitted RGB panel image into crisp B&W manga ink + deterministic 4x4 Bayer
+    halftone screentone shading in midtones, returning RGB (R==G==B) for canonical print.
+    """
+    gray = np.asarray(rgb.convert("L"), dtype=np.float32)
+    if gray.size == 0:
+        return rgb.convert("RGB")
+    norm = gray / 255.0
+    # Crisp ink S-curve: deepen shadows and brighten paper whites
+    curved = np.clip((norm - 0.5) * 1.28 + 0.5, 0.0, 1.0)
+    curved = curved * curved * (3.0 - 2.0 * curved)
+    luma = curved * 255.0
+
+    bayer4 = (
+        np.array(
+            [
+                [0, 8, 2, 10],
+                [12, 4, 14, 6],
+                [3, 11, 1, 9],
+                [15, 7, 13, 5],
+            ],
+            dtype=np.float32,
+        )
+        + 0.5
+    ) / 16.0
+    h, w = luma.shape
+    tiled = np.tile(bayer4, ((h + 3) // 4, (w + 3) // 4))[:h, :w] * 255.0
+    tone_dots = np.where(luma >= tiled, 245.0, 26.0)
+    mid_mask = (luma >= 52.0) & (luma <= 216.0)
+    graded = np.where(mid_mask, luma * 0.68 + tone_dots * 0.32, luma)
+    u8 = np.clip(np.rint(graded), 0, 255).astype(np.uint8)
+    rgb_arr = np.stack([u8, u8, u8], axis=2)
+    return Image.fromarray(rgb_arr, mode="RGB")
+
+
 def render_koma_panel_onto_canvas(
     canvas: Image.Image,
     slot: dict[str, Any],
     panel_data: dict[str, Any] | Slot,
     *,
     crop_window_out: list[tuple[float, float, float, float]] | None = None,
+    render_mode: str = "color",
 ) -> Image.Image:
     """
     Render a single panel (base polygon or floating inset) onto the 1280x1816 page canvas
@@ -206,6 +244,11 @@ def render_koma_panel_onto_canvas(
             raw_img.close()
     else:
         fitted = Image.new("RGB", (bw, bh), color="#1e272e")
+
+    if str(render_mode or "color").strip().lower() == "bw_manga":
+        graded = apply_bw_manga_panel_grade(fitted)
+        fitted.close()
+        fitted = graded
 
     if crop_window_out is not None:
         crop_window_out.append(crop_window)
@@ -763,6 +806,7 @@ def render_koma_page(
     dialogue_font: str | None = None,
     sfx_font: str | None = None,
     title_font: str | None = None,
+    render_mode: str = "color",
 ) -> str:
     """
     Render a single 1280x1816 B5 portrait tankobon page (interior or Front/Back Cover).
@@ -806,9 +850,16 @@ def render_koma_page(
     try:
         draw = ImageDraw.Draw(canvas)
 
+        is_bw_manga = str(render_mode or "color").strip().lower() == "bw_manga"
         if not is_cover:
-            draw.rectangle([0, 0, PAGE_W, 54], fill=HEADER_BG_COLOR)
-            draw.rectangle([0, 52, PAGE_W, 55], fill="#E5484D")
+            draw.rectangle(
+                [0, 0, PAGE_W, 54],
+                fill="#141414" if is_bw_manga else HEADER_BG_COLOR,
+            )
+            draw.rectangle(
+                [0, 52, PAGE_W, 55],
+                fill="#E6E6E6" if is_bw_manga else "#E5484D",
+            )
 
             meta_font = get_comic_font(14, bold=True, font_id=dialogue_font)
             p_num = int(spec_dict.get("page_number", 1))
@@ -843,17 +894,32 @@ def render_koma_page(
             max_scene_w = max(80.0, folio_x - scene_x - 20.0)
             fitted_scene = _ellipsize_to_width(f"•  {scene_label}", meta_font, max_scene_w)
 
-            draw.text((32, title_y), fitted_title, font=resolved_title_font, fill="#E5484D")
+            draw.text(
+                (32, title_y),
+                fitted_title,
+                font=resolved_title_font,
+                fill="#FFFFFF" if is_bw_manga else "#E5484D",
+            )
             if fitted_scene:
-                draw.text((scene_x, 19), fitted_scene, font=meta_font, fill="#dfe6e9")
-            draw.text((folio_x, 19), folio_text, font=meta_font, fill="#00cec9")
+                draw.text(
+                    (scene_x, 19),
+                    fitted_scene,
+                    font=meta_font,
+                    fill="#E0E0E0" if is_bw_manga else "#dfe6e9",
+                )
+            draw.text(
+                (folio_x, 19),
+                folio_text,
+                font=meta_font,
+                fill="#D4D4D4" if is_bw_manga else "#00cec9",
+            )
 
         # Pass 1A: Base non-inset panels
         for idx, (slot, p_data) in enumerate(zip(slots, panels, strict=False)):
             if not slot.get("is_inset", False):
                 cw_box: list[tuple[float, float, float, float]] = []
                 fitted_by_idx[idx] = render_koma_panel_onto_canvas(
-                    canvas, slot, p_data, crop_window_out=cw_box
+                    canvas, slot, p_data, crop_window_out=cw_box, render_mode=render_mode
                 )
                 if cw_box:
                     crop_windows_by_idx[idx] = cw_box[0]
@@ -866,7 +932,7 @@ def render_koma_page(
                     continue
                 cw_box = []
                 fitted_by_idx[idx] = render_koma_panel_onto_canvas(
-                    canvas, slot, p_data, crop_window_out=cw_box
+                    canvas, slot, p_data, crop_window_out=cw_box, render_mode=render_mode
                 )
                 if cw_box:
                     crop_windows_by_idx[idx] = cw_box[0]

@@ -172,6 +172,77 @@ function statusBadgeClasses(status: string): string {
   }
 }
 
+export interface FilterCatalogOptions {
+  isDrawThings: boolean;
+  modelTab: "installed" | "loras" | "catalog" | "support";
+  catalogKind: "models" | "loras";
+  catalogStyleFilter: "recommended" | "cast_adherence" | "bw_manga" | "anime" | "photoreal" | "all";
+  showLegacyCatalog: boolean;
+  compatibleLorasOnly: boolean;
+  query: string;
+  allCheckpoints: EngineModelEntry[];
+  allLoras: EngineModelEntry[];
+}
+
+export function filterEngineModelPool(
+  sourcePool: EngineModelEntry[],
+  opts: FilterCatalogOptions
+): EngineModelEntry[] {
+  const q = opts.query.trim().toLowerCase();
+  const hasCompatibleCatalogLoras = opts.allLoras.some(
+    (m) => !m.installed && m.compatible_with_installed !== false
+  );
+  const hasRecommended = opts.allCheckpoints.some(
+    (item) => !item.installed && item.tier === "recommended"
+  );
+
+  return sourcePool.filter((m) => {
+    if (q) {
+      return (
+        m.file.toLowerCase().includes(q) ||
+        m.name.toLowerCase().includes(q) ||
+        m.family.toLowerCase().includes(q) ||
+        String(m.recommended_for || "").toLowerCase().includes(q) ||
+        (m.style_tags ?? []).some((t) => t.toLowerCase().includes(q)) ||
+        String(m.description || "").toLowerCase().includes(q)
+      );
+    }
+    if (opts.isDrawThings && opts.modelTab === "catalog") {
+      if (opts.catalogKind === "loras") {
+        if (
+          opts.compatibleLorasOnly &&
+          hasCompatibleCatalogLoras &&
+          m.compatible_with_installed === false
+        ) {
+          return false;
+        }
+        return true;
+      }
+      if (opts.catalogStyleFilter === "recommended") {
+        return hasRecommended ? m.tier === "recommended" : m.tier !== "legacy";
+      }
+      if (opts.catalogStyleFilter === "cast_adherence") {
+        if (m.tier === "legacy") return false;
+        return Boolean(
+          m.supports_reference || (m.style_tags ?? []).includes("cast_adherence")
+        );
+      }
+      if (
+        opts.catalogStyleFilter === "bw_manga" ||
+        opts.catalogStyleFilter === "anime" ||
+        opts.catalogStyleFilter === "photoreal"
+      ) {
+        if (m.tier === "legacy") return false;
+        return (m.style_tags ?? []).includes(opts.catalogStyleFilter);
+      }
+      if (!opts.showLegacyCatalog && m.tier === "legacy") {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
 export function EnginesDrawer({
   open,
   onClose,
@@ -205,6 +276,11 @@ export function EnginesDrawer({
     defaultModelTab
   );
   const [catalogKind, setCatalogKind] = useState<"models" | "loras">("models");
+  const [catalogStyleFilter, setCatalogStyleFilter] = useState<
+    "recommended" | "cast_adherence" | "bw_manga" | "anime" | "photoreal" | "all"
+  >("recommended");
+  const [showLegacyCatalog, setShowLegacyCatalog] = useState(false);
+  const [compatibleLorasOnly, setCompatibleLorasOnly] = useState(true);
   const [modelFilter, setModelFilter] = useState("");
   const [modelBusyKey, setModelBusyKey] = useState<string | null>(null);
 
@@ -950,15 +1026,19 @@ export function EnginesDrawer({
                           }
                         }
 
-                        const q = modelFilter.trim().toLowerCase();
-                        const filtered = sourcePool.filter((m) => {
-                          if (!q) return true;
-                          return (
-                            m.file.toLowerCase().includes(q) ||
-                            m.name.toLowerCase().includes(q) ||
-                            m.family.toLowerCase().includes(q) ||
-                            String(m.description || "").toLowerCase().includes(q)
-                          );
+                        const legacyCatalogCount = allCheckpoints.filter(
+                          (m) => !m.installed && m.tier === "legacy"
+                        ).length;
+                        const filtered = filterEngineModelPool(sourcePool, {
+                          isDrawThings,
+                          modelTab,
+                          catalogKind,
+                          catalogStyleFilter,
+                          showLegacyCatalog,
+                          compatibleLorasOnly,
+                          query: modelFilter,
+                          allCheckpoints,
+                          allLoras,
                         });
 
                         const triggerDownload = async (modelEntry: EngineModelEntry) => {
@@ -1085,52 +1165,115 @@ export function EnginesDrawer({
                             </div>
 
                             {isDrawThings && modelTab === "catalog" && (
-                              <div className="flex items-center justify-between gap-2 text-[10px]">
-                                <div className="flex items-center gap-1">
-                                  <button
-                                    type="button"
-                                    data-testid={`catalog-kind-models-${eng.id}`}
-                                    onClick={() => setCatalogKind("models")}
-                                    className={`px-2 py-1 rounded border cursor-pointer ${
-                                      catalogKind === "models"
-                                        ? "bg-[#E5484D]/15 border-[#E5484D]/50 text-[#E6E8EC]"
-                                        : "bg-[#181B22] border-white/[0.08] text-[#8C93A3]"
-                                    }`}
-                                  >
-                                    Models ({catalogModelsCount})
-                                  </button>
-                                  <button
-                                    type="button"
-                                    data-testid={`catalog-kind-loras-${eng.id}`}
-                                    onClick={() => setCatalogKind("loras")}
-                                    className={`px-2 py-1 rounded border cursor-pointer ${
-                                      catalogKind === "loras"
-                                        ? "bg-[#E5484D]/15 border-[#E5484D]/50 text-[#E6E8EC]"
-                                        : "bg-[#181B22] border-white/[0.08] text-[#8C93A3]"
-                                    }`}
-                                  >
-                                    LoRAs ({catalogLorasCount})
-                                  </button>
-                                </div>
-                                <div className="flex items-center gap-1.5 text-[#8C93A3]">
-                                  {resp?.catalog_source === "fallback" && (
-                                    <span className="text-amber-300">Offline fallback</span>
-                                  )}
-                                  <button
-                                    type="button"
-                                    data-testid={`refresh-catalog-${eng.id}`}
-                                    disabled={modelsLoadingId === eng.id}
-                                    onClick={() => void loadModelsList(eng.id, true)}
-                                    className="px-2 py-1 rounded bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[#E6E8EC] flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                                  >
-                                    <RefreshCw
-                                      className={`w-2.5 h-2.5 ${
-                                        modelsLoadingId === eng.id ? "animate-spin" : ""
+                              <div className="space-y-1.5 text-[10px]">
+                                <div className="flex items-center justify-between gap-2">
+                                  <div className="flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      data-testid={`catalog-kind-models-${eng.id}`}
+                                      onClick={() => setCatalogKind("models")}
+                                      className={`px-2 py-1 rounded border cursor-pointer ${
+                                        catalogKind === "models"
+                                          ? "bg-[#E5484D]/15 border-[#E5484D]/50 text-[#E6E8EC]"
+                                          : "bg-[#181B22] border-white/[0.08] text-[#8C93A3]"
                                       }`}
-                                    />
-                                    <span>Refresh</span>
-                                  </button>
+                                    >
+                                      Models ({catalogModelsCount})
+                                    </button>
+                                    <button
+                                      type="button"
+                                      data-testid={`catalog-kind-loras-${eng.id}`}
+                                      onClick={() => setCatalogKind("loras")}
+                                      className={`px-2 py-1 rounded border cursor-pointer ${
+                                        catalogKind === "loras"
+                                          ? "bg-[#E5484D]/15 border-[#E5484D]/50 text-[#E6E8EC]"
+                                          : "bg-[#181B22] border-white/[0.08] text-[#8C93A3]"
+                                      }`}
+                                    >
+                                      LoRAs ({catalogLorasCount})
+                                    </button>
+                                  </div>
+                                  <div className="flex items-center gap-1.5 text-[#8C93A3]">
+                                    {resp?.catalog_source === "fallback" && (
+                                      <span className="text-amber-300">Offline fallback</span>
+                                    )}
+                                    <button
+                                      type="button"
+                                      data-testid={`refresh-catalog-${eng.id}`}
+                                      disabled={modelsLoadingId === eng.id}
+                                      onClick={() => void loadModelsList(eng.id, true)}
+                                      className="px-2 py-1 rounded bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[#E6E8EC] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                    >
+                                      <RefreshCw
+                                        className={`w-2.5 h-2.5 ${
+                                          modelsLoadingId === eng.id ? "animate-spin" : ""
+                                        }`}
+                                      />
+                                      <span>Refresh</span>
+                                    </button>
+                                  </div>
                                 </div>
+
+                                {catalogKind === "models" ? (
+                                  <div className="flex items-center gap-1 flex-wrap">
+                                    {(
+                                      [
+                                        ["recommended", "Recommended"],
+                                        ["cast_adherence", "Cast Sheets"],
+                                        ["bw_manga", "B&W Manga"],
+                                        ["anime", "Anime"],
+                                        ["photoreal", "Photoreal"],
+                                        ["all", "All Modern"],
+                                      ] as const
+                                    ).map(([key, label]) => (
+                                      <button
+                                        key={key}
+                                        type="button"
+                                        data-testid={`catalog-style-${key}-${eng.id}`}
+                                        onClick={() => setCatalogStyleFilter(key)}
+                                        className={`px-2 py-0.5 rounded border cursor-pointer ${
+                                          catalogStyleFilter === key
+                                            ? "bg-emerald-500/15 border-emerald-500/45 text-emerald-200"
+                                            : "bg-[#181B22] border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC]"
+                                        }`}
+                                      >
+                                        {label}
+                                      </button>
+                                    ))}
+                                    {catalogStyleFilter === "all" && legacyCatalogCount > 0 && (
+                                      <button
+                                        type="button"
+                                        data-testid={`catalog-toggle-legacy-${eng.id}`}
+                                        onClick={() => setShowLegacyCatalog((prev) => !prev)}
+                                        className={`px-2 py-0.5 rounded border cursor-pointer ${
+                                          showLegacyCatalog
+                                            ? "bg-amber-500/15 border-amber-500/40 text-amber-200"
+                                            : "bg-[#181B22] border-white/[0.08] text-[#8C93A3]"
+                                        }`}
+                                      >
+                                        {showLegacyCatalog
+                                          ? `Hide legacy (${legacyCatalogCount})`
+                                          : `Show legacy SD 1.5 / 2.x (${legacyCatalogCount})`}
+                                      </button>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <div className="flex items-center justify-between gap-2 text-[#8C93A3]">
+                                    <span>Showing LoRAs ranked by architecture match</span>
+                                    <button
+                                      type="button"
+                                      data-testid={`catalog-compatible-loras-${eng.id}`}
+                                      onClick={() => setCompatibleLorasOnly((prev) => !prev)}
+                                      className={`px-2 py-0.5 rounded border cursor-pointer ${
+                                        compatibleLorasOnly
+                                          ? "bg-emerald-500/15 border-emerald-500/45 text-emerald-200"
+                                          : "bg-[#181B22] border-white/[0.08] text-[#8C93A3]"
+                                      }`}
+                                    >
+                                      {compatibleLorasOnly ? "Compatible only: ON" : "Compatible only: OFF"}
+                                    </button>
+                                  </div>
+                                )}
                               </div>
                             )}
 
@@ -1147,7 +1290,7 @@ export function EnginesDrawer({
                                 No matching models.
                               </div>
                             ) : (
-                              <div className="space-y-1.5 max-h-60 overflow-y-auto pr-0.5">
+                              <div className="space-y-1.5 max-h-72 overflow-y-auto pr-0.5">
                                 {filtered.map((m) => {
                                   const dlKey = `${eng.id}:${m.file}`;
                                   const isBusy = modelBusyKey === dlKey;
@@ -1155,6 +1298,11 @@ export function EnginesDrawer({
                                   const isNonPrimaryDrawThings =
                                     isDrawThings && kind !== "checkpoint";
                                   const missingComps = m.missing_companions ?? [];
+                                  const totalRamGb = headroom?.total_ram_gb;
+                                  const fitsRam =
+                                    totalRamGb != null && m.ram_gb != null
+                                      ? m.ram_gb <= totalRamGb
+                                      : null;
                                   return (
                                     <div
                                       key={m.file}
@@ -1162,20 +1310,60 @@ export function EnginesDrawer({
                                     >
                                       <div className="flex items-center justify-between gap-2 min-w-0">
                                         <div className="min-w-0">
-                                          <div className="text-xs font-medium text-[#E6E8EC] truncate">
-                                            {m.name}
+                                          <div className="flex items-center gap-1.5 flex-wrap">
+                                            <span className="text-xs font-medium text-[#E6E8EC] truncate">
+                                              {m.name}
+                                            </span>
+                                            {m.tier === "recommended" && (
+                                              <span className="px-1.5 py-0.2 rounded bg-emerald-500/15 border border-emerald-500/35 text-[9px] font-mono text-emerald-300">
+                                                Recommended
+                                              </span>
+                                            )}
+                                            {m.supports_reference && (
+                                              <span className="px-1.5 py-0.2 rounded bg-sky-500/15 border border-sky-500/35 text-[9px] font-mono text-sky-300">
+                                                Ref-Capable
+                                              </span>
+                                            )}
+                                            {m.tier === "legacy" && (
+                                              <span className="px-1.5 py-0.2 rounded bg-white/[0.06] border border-white/[0.1] text-[9px] font-mono text-[#8C93A3]">
+                                                Legacy
+                                              </span>
+                                            )}
+                                            {kind === "lora" && m.compatible_with_installed === false && (
+                                              <span className="px-1.5 py-0.2 rounded bg-amber-500/15 border border-amber-500/35 text-[9px] font-mono text-amber-200">
+                                                Incompatible arch
+                                              </span>
+                                            )}
+                                            {fitsRam !== null && m.ram_gb != null && (
+                                              <span
+                                                className={`px-1.5 py-0.2 rounded border text-[9px] font-mono ${
+                                                  fitsRam
+                                                    ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                                                    : "bg-amber-500/15 border-amber-500/40 text-amber-200"
+                                                }`}
+                                              >
+                                                {fitsRam
+                                                  ? `Fits ${totalRamGb}GB`
+                                                  : `Needs ~${m.ram_gb}GB`}
+                                              </span>
+                                            )}
                                           </div>
                                           <div className="text-[10px] font-mono text-[#8C93A3] truncate">
                                             {m.file} · {m.family}
                                             {m.size_gb != null ? ` · ${m.size_gb} GB` : ""}
                                             {m.npu_pct != null ? ` · ${m.npu_pct}% NPU` : ""}
                                           </div>
+                                          {m.recommended_for && !m.installed && (
+                                            <div className="text-[10px] text-[#B8C0CC] truncate">
+                                              {m.recommended_for}
+                                            </div>
+                                          )}
                                           {m.prefix && (
                                             <div className="text-[10px] text-[#8C93A3] truncate">
                                               Trigger: <span className="font-mono text-[#E6E8EC]">{m.prefix}</span>
                                             </div>
                                           )}
-                                          {m.description && !m.installed && (
+                                          {m.description && !m.installed && !m.recommended_for && (
                                             <div className="text-[10px] text-[#8C93A3] line-clamp-2 mt-0.5">
                                               {m.description}
                                             </div>

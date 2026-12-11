@@ -38,6 +38,7 @@ from panelpress.approval_gate import (
     HeadroomIneligibleError,
 )
 from panelpress.charsheet_kit import (
+    apply_bw_manga_prompt_directives,
     classify_charsheet_model,
     craft_charsheet_prompts,
     detect_charsheet_warnings,
@@ -852,7 +853,7 @@ class RenderService:
 
         if engine.adapter == "draw_things_grpc":
             speakers = [b.speaker for b in slot.balloons if b.speaker]
-            return compile_drawthings_prompt(
+            pos_out, neg_out = compile_drawthings_prompt(
                 positive=raw_pos,
                 negative=raw_neg,
                 panel_type=slot.panel_type,
@@ -863,7 +864,12 @@ class RenderService:
                 has_references=bool(ref_labels),
                 reference_labels=ref_labels,
             )
-        return raw_pos, raw_neg
+        else:
+            pos_out, neg_out = raw_pos, raw_neg
+
+        if project.render_mode == "bw_manga":
+            pos_out, neg_out = apply_bw_manga_prompt_directives(pos_out, neg_out)
+        return pos_out, neg_out
 
     def _finalize_and_persist(
         self,
@@ -1038,6 +1044,7 @@ class RenderService:
                     dialogue_font=proj.dialogue_font,
                     sfx_font=proj.sfx_font,
                     title_font=proj.title_font,
+                    render_mode=proj.render_mode,
                 )
                 rel_composite = f"pages/{page_out.name}"
                 page.composite_path = rel_composite
@@ -2056,6 +2063,8 @@ class RenderService:
         has_custom_prompt = bool(custom_prompt is not None and custom_prompt.strip())
         pos_prompt = str(custom_prompt).strip() if has_custom_prompt else crafted_pos
         neg_prompt = crafted_neg
+        if project.render_mode == "bw_manga":
+            pos_prompt, neg_prompt = apply_bw_manga_prompt_directives(pos_prompt, neg_prompt)
         # Send crafted prompts verbatim through adapters so Inspect Prompt matches runtime 100%
         raw_prompt_override = True
 

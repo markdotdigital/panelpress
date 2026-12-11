@@ -34,6 +34,7 @@ KomaTemplateId = Literal[
 ]
 
 PanelType = Literal["character", "environment"]
+RenderMode = Literal["color", "bw_manga"]
 CastSheetLayout = Literal["auto", "portrait", "square", "turnaround"]
 CastSheetPosePreset = Literal["a_pose", "relaxed_standing", "dynamic"]
 ShotScale = Literal[
@@ -667,6 +668,7 @@ class ProjectState(BaseModel):
     cast: dict[str, CastMember] = Field(default_factory=dict)
     pages: list[Page] = Field(min_length=1)
     director_notes: str = ""
+    render_mode: RenderMode = "color"
     telemetry_enabled: bool = True
     dialogue_font: str = "comic_neue"
     sfx_font: str = "luckiest_guy"
@@ -980,6 +982,7 @@ class ProjectCreateRequest(BaseModel):
     initial_template: str = "escalation_hero_insets"
     page_count: int = Field(default=1, ge=1, le=64)
     include_covers: bool = False
+    render_mode: RenderMode = "color"
     telemetry_enabled: bool = True
     dialogue_font: str = "comic_neue"
     sfx_font: str = "luckiest_guy"
@@ -1022,6 +1025,7 @@ class ProjectPatchRequest(BaseModel):
     default_writer_engine_id: str | None = None
     cast: dict[str, CastMember] | None = None
     director_notes: str | None = None
+    render_mode: RenderMode | None = None
     telemetry_enabled: bool | None = None
     dialogue_font: str | None = None
     sfx_font: str | None = None

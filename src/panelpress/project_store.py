@@ -280,6 +280,7 @@ class ProjectStore:
         initial_template: str = "escalation_hero_insets",
         page_count: int = 1,
         include_covers: bool = False,
+        render_mode: str = "color",
         telemetry_enabled: bool = True,
         dialogue_font: str = "comic_neue",
         sfx_font: str = "luckiest_guy",
@@ -343,6 +344,7 @@ class ProjectStore:
                 autonomy_level=autonomy_level,  # type: ignore[arg-type]
                 default_image_engine_id=resolved_image_engine,
                 default_writer_engine_id=default_writer_engine_id,
+                render_mode=render_mode,  # type: ignore[arg-type]
                 telemetry_enabled=telemetry_enabled,
                 dialogue_font=dialogue_font,
                 sfx_font=sfx_font,
@@ -377,6 +379,7 @@ class ProjectStore:
             "synopsis",
             "autonomy_level",
             "cast",
+            "render_mode",
             "telemetry_enabled",
             "dialogue_font",
             "sfx_font",
@@ -403,6 +406,7 @@ class ProjectStore:
                 "default_writer_engine_id",
                 "cast",
                 "director_notes",
+                "render_mode",
                 "telemetry_enabled",
                 "dialogue_font",
                 "sfx_font",

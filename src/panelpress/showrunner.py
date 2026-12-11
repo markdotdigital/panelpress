@@ -36,6 +36,7 @@ from panelpress.model_manager import (
     download_engine_model,
     list_engine_models,
     load_engine_model,
+    summarize_installed_style_capabilities,
     unload_engine_model,
     validate_model_filename,
 )
@@ -224,6 +225,7 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                     "issue_badge": {"type": "string"},
                     "synopsis": {"type": "string"},
                     "autonomy_level": {"type": "integer", "minimum": 1, "maximum": 5},
+                    "render_mode": {"type": "string", "enum": ["color", "bw_manga"]},
                     "sync_covers": {"type": "boolean", "default": True},
                 },
                 "required": [],
@@ -1898,6 +1900,12 @@ def _apply_state_mutation_in_place(
             )
             project.autonomy_level = lvl  # type: ignore[assignment]
             changed["autonomy_level"] = lvl
+        if "render_mode" in args and args["render_mode"] is not None:
+            rmode = str(args["render_mode"]).strip().lower()
+            if rmode not in {"color", "bw_manga"}:
+                raise ValueError("render_mode must be 'color' or 'bw_manga'")
+            project.render_mode = rmode  # type: ignore[assignment]
+            changed["render_mode"] = rmode
 
         if args.get("sync_covers", True):
             _sync_cover_pages_metadata(
@@ -4419,6 +4427,10 @@ def _composite_single_page(
             str(page_out),
             comic_title=project.title,
             project_root=pdir,
+            dialogue_font=project.dialogue_font,
+            sfx_font=project.sfx_font,
+            title_font=project.title_font,
+            render_mode=project.render_mode,
         )
         rel_comp = f"pages/{page_out.name}"
         page.composite_path = rel_comp
@@ -4454,6 +4466,10 @@ def _export_pdf_all(
                 str(page_out),
                 comic_title=project.title,
                 project_root=pdir,
+                dialogue_font=project.dialogue_font,
+                sfx_font=project.sfx_font,
+                title_font=project.title_font,
+                render_mode=project.render_mode,
             )
             rel_comp = f"pages/{page_out.name}"
             page.composite_path = rel_comp
@@ -6498,6 +6514,7 @@ def _build_system_prompt(
     active_slot: str | None,
     installed_loras: list[str] | None = None,
     vision_label: str | None = None,
+    style_capabilities: str | None = None,
 ) -> str:
     notes = (project.director_notes or "").strip()
     notes_block = f"\nDirector Notes (persistent creative rules):\n{notes}\n" if notes else ""
@@ -6512,13 +6529,19 @@ def _build_system_prompt(
         lora_line = f"Installed Image LoRAs: {', '.join(installed_loras)}"
     else:
         lora_line = "Installed Image LoRAs: none — ALWAYS leave lora_name null; never invent LoRA names."
+    caps_block = (
+        f"Installed Image Style Capabilities:\n{style_capabilities}\n"
+        if style_capabilities
+        else ""
+    )
     return (
         "You are the PanelPress Comic Showrunner.\n"
         f"Project: {project.title!r} (slug={project.slug}, pages={len(project.pages)}, autonomy=L{autonomy}, "
-        f"default_image_engine={project.default_image_engine_id or 'auto'}).\n"
+        f"default_image_engine={project.default_image_engine_id or 'auto'}, render_mode={project.render_mode}).\n"
         f"Active focus: page={active_page or 1}, slot={active_slot or 'auto'}.\n"
         f"{active_slot_block}"
         f"{story_block}\n"
+        f"{caps_block}"
         f"{lora_line}\n"
         f"Koma-Wari Layout Guide:\n{layout_catalog}\n"
         f"{notes_block}\n"
@@ -6532,7 +6555,11 @@ def _build_system_prompt(
         "Respect the user's pace and engine choice: if they ask to set up characters, generate character sheets, and write Page 1 WITHOUT "
         "asking to render the panels yet, do NOT sneak `render_slot` / `render_page` into that same turn (keep turns responsive and let the "
         "user review cast sheets first); and if they name an engine (e.g. 'on mac draw things'), explicitly pass that exact `engine_id` to "
-        "`render_and_composite` — otherwise use the project's `default_image_engine` (leave `engine_id` unset so it routes cleanly without hitting a paused engine).\n"
+        "`render_and_composite` — otherwise use the project's `default_image_engine` (leave `engine_id` unset so it routes cleanly without hitting a paused engine). "
+        "Style honesty & B&W Manga mode: If the user asks for black-and-white manga / monochrome ink / screentones, set `render_mode='bw_manga'` via "
+        "`update_project_metadata` (works deterministically with any strong local linework checkpoint). If the user asks for a visual style poorly served by "
+        "the Installed Image Style Capabilities above (e.g. photoreal / hyperreal cyberpunk when only anime SDXL checkpoints are installed), tell them honestly "
+        "in Turn 1 and offer to either use the closest installed model or stage a human-approved `manage_engine_models(action='download_model', ...)` from the catalog.\n"
         "1. Story-First: When starting a new story or blank project (empty synopsis and no rendered pages) "
         "and the user asks to build it, establish and save the story arc via update_project_metadata(synopsis=...), plan_issue_pages, "
         "and manage_character_profile(action='upsert', art_style=..., sheet_layout='portrait'|'turnaround') — NEVER invent fake `sheet_paths` "
@@ -6723,6 +6750,9 @@ def run_showrunner_turn(
                 vision_label = resolved_vlabel
                 vision_attached = True
 
+        style_capabilities = summarize_installed_style_capabilities(
+            config_manager.load().engines, engine_registry
+        )
         system_msg = {
             "role": "system",
             "content": _build_system_prompt(
@@ -6732,6 +6762,7 @@ def run_showrunner_turn(
                 req.active_slot_id,
                 installed_loras=installed_loras,
                 vision_label=vision_label,
+                style_capabilities=style_capabilities,
             ),
         }
         base_history: list[dict[str, Any]] = [system_msg]

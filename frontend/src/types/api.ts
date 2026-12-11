@@ -773,6 +773,12 @@ export interface EngineModelEntry {
   protected?: boolean;
   npu_pct?: number | null;
   description?: string;
+  tier?: "recommended" | "modern" | "legacy" | string;
+  rank_score?: number;
+  style_tags?: string[];
+  recommended_for?: string;
+  supports_reference?: boolean;
+  compatible_with_installed?: boolean;
 }
 
 export interface EngineModelDownloadEvent {

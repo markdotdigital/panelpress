@@ -4,12 +4,13 @@ import { reduceModelDownloadEvent } from "../hooks/useProjectStream";
 import { B5Canvas } from "./B5Canvas";
 import { CanvasToolbar } from "./CanvasToolbar";
 import { DirectorChatPane } from "./DirectorChatPane";
-import { EnginesDrawer, resolveAdapterSelectionDefaults } from "./EnginesDrawer";
+import { EnginesDrawer, filterEngineModelPool, resolveAdapterSelectionDefaults } from "./EnginesDrawer";
 import { RenderStatusBanner } from "./RenderStatusBanner";
 import { TopBar } from "./TopBar";
 import type {
   ActionPlan,
   EngineEntry,
+  EngineModelEntry,
   EngineModelsResponse,
   KomaTemplateMeta,
   ProjectState,
@@ -959,5 +960,183 @@ describe("Slice 4 UI & SSE components", () => {
     expect(guardedHtml).toContain("Batch 240m");
     expect(guardedHtml).toContain("Window 60m");
     expect(guardedHtml).toContain("Revoke");
+  });
+
+  it("defaults EnginesDrawer Catalog to Recommended (hiding legacy v1) and filters by style & compatible LoRAs", () => {
+    const engines = makeEngines();
+    const recCkpt: EngineModelEntry = {
+      file: "flux_1_kontext_dev_q8p.ckpt",
+      name: "FLUX.1 Kontext [dev]",
+      family: "kontext",
+      version: "flux1",
+      asset_kind: "checkpoint",
+      media_type: "image",
+      installed: false,
+      loaded: false,
+      source: "catalog",
+      ram_gb: 20,
+      tier: "recommended",
+      supports_reference: true,
+      style_tags: ["cast_adherence", "photoreal", "cyberpunk"],
+      recommended_for: "Cyberpunk / photoreal + reference editing",
+    };
+    const bwCkpt: EngineModelEntry = {
+      file: "wai_shuffle_noob_f16.ckpt",
+      name: "WAI-SHUFFLE-NOOB",
+      family: "sdxl",
+      version: "sdxl_base_v0.9",
+      asset_kind: "checkpoint",
+      media_type: "image",
+      installed: false,
+      loaded: false,
+      source: "catalog",
+      ram_gb: 8,
+      tier: "recommended",
+      supports_reference: false,
+      style_tags: ["anime", "bw_manga"],
+      recommended_for: "High-precision anime & B&W manga linework",
+    };
+    const legacyCkpt: EngineModelEntry = {
+      file: "redshift_v1.ckpt",
+      name: "3D Model (Redshift v1)",
+      family: "other",
+      version: "v1",
+      asset_kind: "checkpoint",
+      media_type: "image",
+      installed: false,
+      loaded: false,
+      source: "catalog",
+      tier: "legacy",
+      style_tags: ["graphic_novel"],
+      recommended_for: "Legacy SD 1.5 / 2.x model",
+    };
+    const qwenLora: EngineModelEntry = {
+      file: "qwen_edit_2509_anything2real_lora_f16.ckpt",
+      name: "Qwen Edit 2509 Anything2Real",
+      family: "qwen",
+      version: "qwen_image",
+      asset_kind: "lora",
+      media_type: "image",
+      installed: false,
+      loaded: false,
+      source: "catalog",
+      tier: "recommended",
+      compatible_with_installed: true,
+    };
+    const v1Lora: EngineModelEntry = {
+      file: "adams_artwork_v1_lora_f16.ckpt",
+      name: "Adam's Artwork Style v.1",
+      family: "other",
+      version: "v1",
+      asset_kind: "lora",
+      media_type: "image",
+      installed: false,
+      loaded: false,
+      source: "catalog",
+      tier: "legacy",
+      compatible_with_installed: false,
+    };
+
+    const modelsResp: EngineModelsResponse = {
+      ok: true,
+      engine_id: "dt-workstation",
+      adapter: "draw_things_grpc",
+      status: "online",
+      online: true,
+      active_model: "nova_anime_xl_f16.ckpt",
+      default_model: "nova_anime_xl_f16.ckpt",
+      node_agent_configured: false,
+      installed_count: 0,
+      catalog_count: 3,
+      lora_installed_count: 0,
+      lora_catalog_count: 2,
+      support_count: 0,
+      catalog_source: "remote",
+      active_downloads: [],
+      models: [recCkpt, bwCkpt, legacyCkpt],
+      loras: [qwenLora, v1Lora],
+    };
+
+    const html = renderToStaticMarkup(
+      <EnginesDrawer
+        open={true}
+        onClose={() => {}}
+        engines={engines}
+        defaultExpandedModelsId="dt-workstation"
+        defaultModelTab="catalog"
+        initialModelsByEngine={{ "dt-workstation": modelsResp }}
+        onProbeEngine={async () => {}}
+        onToggleEnabled={async () => {}}
+        onDeleteEngine={async () => {}}
+        onCreateEngine={async () => {}}
+        onApproveEngine={async () => {}}
+        onRevokeApproval={async () => {}}
+      />
+    );
+
+    expect(html).toContain('data-testid="catalog-style-recommended-dt-workstation"');
+    expect(html).toContain('data-testid="catalog-style-bw_manga-dt-workstation"');
+    expect(html).toContain('data-testid="catalog-style-photoreal-dt-workstation"');
+    expect(html).toContain("FLUX.1 Kontext [dev]");
+    expect(html).toContain("Ref-Capable");
+    expect(html).toContain("Recommended");
+    expect(html).not.toContain("3D Model (Redshift v1)");
+
+    // Filter behavior: B&W Manga, Cast Sheets, All Modern (legacy off/on), search override, compatible LoRAs
+    expect(
+      filterEngineModelPool([recCkpt, bwCkpt, legacyCkpt], {
+        isDrawThings: true,
+        modelTab: "catalog",
+        catalogKind: "models",
+        catalogStyleFilter: "bw_manga",
+        showLegacyCatalog: false,
+        compatibleLorasOnly: true,
+        query: "",
+        allCheckpoints: [recCkpt, bwCkpt, legacyCkpt],
+        allLoras: [qwenLora, v1Lora],
+      }).map((m) => m.file)
+    ).toEqual(["wai_shuffle_noob_f16.ckpt"]);
+
+    expect(
+      filterEngineModelPool([recCkpt, bwCkpt, legacyCkpt], {
+        isDrawThings: true,
+        modelTab: "catalog",
+        catalogKind: "models",
+        catalogStyleFilter: "cast_adherence",
+        showLegacyCatalog: false,
+        compatibleLorasOnly: true,
+        query: "",
+        allCheckpoints: [recCkpt, bwCkpt, legacyCkpt],
+        allLoras: [qwenLora, v1Lora],
+      }).map((m) => m.file)
+    ).toEqual(["flux_1_kontext_dev_q8p.ckpt"]);
+
+    expect(
+      filterEngineModelPool([recCkpt, bwCkpt, legacyCkpt], {
+        isDrawThings: true,
+        modelTab: "catalog",
+        catalogKind: "models",
+        catalogStyleFilter: "all",
+        showLegacyCatalog: false,
+        compatibleLorasOnly: true,
+        query: "redshift",
+        allCheckpoints: [recCkpt, bwCkpt, legacyCkpt],
+        allLoras: [qwenLora, v1Lora],
+      }).map((m) => m.file)
+    ).toEqual(["redshift_v1.ckpt"]);
+
+    expect(
+      filterEngineModelPool([qwenLora, v1Lora], {
+        isDrawThings: true,
+        modelTab: "catalog",
+        catalogKind: "loras",
+        catalogStyleFilter: "recommended",
+        showLegacyCatalog: false,
+        compatibleLorasOnly: true,
+        query: "",
+        allCheckpoints: [recCkpt, bwCkpt, legacyCkpt],
+        allLoras: [qwenLora, v1Lora],
+      }).map((m) => m.file)
+    ).toEqual(["qwen_edit_2509_anything2real_lora_f16.ckpt"]);
   });
 });

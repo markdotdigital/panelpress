@@ -27,6 +27,46 @@ _COLOR_WORD_RE = re.compile(
     r"\b(?:red|blue|green|purple|violet|pink|blonde|blond|gold|golden|silver|yellow|orange|crimson|emerald|scarlet|magenta|teal|cyan|ruby|indigo)\b",
     re.IGNORECASE,
 )
+_BW_COLOR_PHRASE_RE = re.compile(
+    r"\b(?:(?:bright|deep|dark|light|pale|vivid|neon|midnight|shimmering|warm)\s+)?"
+    r"(?:red|blue|green|purple|violet|pink|blonde|blond|gold|golden|silver|yellow|orange|"
+    r"crimson|emerald|scarlet|magenta|teal|cyan|ruby|indigo|cobalt|mustard|lavender|sapphire|navy)"
+    r"(?:-(?:red|blue|green|purple|violet|pink|blonde|blond|gold|golden|silver|yellow|orange|"
+    r"crimson|emerald|scarlet|magenta|teal|cyan|ruby|indigo|streaked|rimmed|tinted))?\b",
+    re.IGNORECASE,
+)
+
+
+def strip_color_adjectives_for_bw_manga(text: str) -> str:
+    """Strip explicit hue words while keeping silhouettes, fabrics, and props intact for B&W manga."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    cleaned = _BW_COLOR_PHRASE_RE.sub("", raw)
+    cleaned = re.sub(r"\bfull[\s-]+color\b", "monochrome", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*,\s*,+", ", ", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
+    return cleaned.strip(" ,")
+
+
+def apply_bw_manga_prompt_directives(positive: str, negative: str) -> tuple[str, str]:
+    """Strip conflicting colors and enforce crisp B&W manga ink + halftone screentone directives."""
+    pos_clean = strip_color_adjectives_for_bw_manga(positive)
+    pos_low = pos_clean.lower()
+    bw_pos = (
+        "black and white manga ink, high contrast crisp black ink linework, "
+        "halftone screentone shading, monochrome, no color"
+    )
+    if "monochrome" not in pos_low and "black and white" not in pos_low:
+        pos_out = f"{pos_clean}, {bw_pos}" if pos_clean else bw_pos
+    else:
+        pos_out = f"{pos_clean}, halftone screentone shading, no color"
+
+    neg_clean = strip_color_adjectives_for_bw_manga(negative)
+    bw_neg = "color, colorful, full color, chromatic, watercolor, selective color"
+    neg_out = f"{neg_clean}, {bw_neg}" if neg_clean else bw_neg
+    return pos_out, neg_out
 
 _FEMALE_RE = re.compile(
     r"\b(?:1girl|girl|woman|female|lady|queen|princess|maiden|mother|daughter|sister|wife|gown|dress|blouse|skirt)\b",

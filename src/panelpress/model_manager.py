@@ -106,6 +106,137 @@ _VIDEO_VERSION_PREFIXES: tuple[str, ...] = (
     "mochi",
     "cogvideo",
 )
+_LEGACY_MODEL_VERSIONS: frozenset[str] = frozenset(
+    {"v1", "v2", "ssd_1b", "wurstchen_v3.0_stage_c"}
+)
+
+# Curated recommended checkpoints: (rank_score, style_tags, recommended_for)
+_RECOMMENDED_CHECKPOINT_SPECS: dict[str, tuple[int, tuple[str, ...], str]] = {
+    "qwen_image_2.1_turbo_q8p.ckpt": (
+        10,
+        ("cast_adherence", "graphic_novel", "anime", "bw_manga", "photoreal", "cyberpunk", "fast_turbo"),
+        "Best all-around cast consistency & multi-style",
+    ),
+    "flux_1_kontext_dev_q8p.ckpt": (
+        20,
+        ("cast_adherence", "photoreal", "cyberpunk", "graphic_novel"),
+        "Cyberpunk / photoreal + reference editing",
+    ),
+    "z_image_turbo_1.0_q8p.ckpt": (
+        30,
+        ("photoreal", "cyberpunk", "graphic_novel", "anime", "bw_manga", "fast_turbo"),
+        "Fast sharp scenes, cyberpunk & environments",
+    ),
+    "juggernaut_xl_ragnarok_f16.ckpt": (
+        40,
+        ("photoreal", "cyberpunk", "graphic_novel"),
+        "Photoreal / cinematic SDXL",
+    ),
+    "wai_shuffle_noob_f16.ckpt": (
+        50,
+        ("anime", "bw_manga", "graphic_novel"),
+        "High-precision anime & B&W manga linework",
+    ),
+    "nova_anime_xl_il_v6_q8p.ckpt": (
+        54,
+        ("anime", "bw_manga", "graphic_novel"),
+        "Illustrious anime & B&W manga linework",
+    ),
+    "nova_anime_xl_f16.ckpt": (
+        55,
+        ("anime", "bw_manga", "graphic_novel"),
+        "Illustrious anime & B&W manga linework",
+    ),
+    "flux_1_krea_dev_q8p.ckpt": (
+        60,
+        ("photoreal", "cyberpunk", "graphic_novel"),
+        "Crisp photoreal & cinematic lighting",
+    ),
+    "flux_1_dev_q8p.ckpt": (
+        65,
+        ("photoreal", "cyberpunk", "graphic_novel"),
+        "High-detail FLUX.1 foundation model",
+    ),
+    "chroma_1_hd_r0.1_q8p.ckpt": (
+        70,
+        ("anime", "graphic_novel", "photoreal", "bw_manga"),
+        "Versatile CFG-steerable anime & comic style",
+    ),
+    "pony_diffusion_v6_xl_q8p.ckpt": (
+        75,
+        ("anime", "graphic_novel"),
+        "Expressive stylized character SDXL",
+    ),
+    "flux_1_schnell_q8p.ckpt": (
+        80,
+        ("photoreal", "cyberpunk", "fast_turbo"),
+        "4-step fast FLUX.1 drafts",
+    ),
+}
+
+# Curated recommended LoRAs: (rank_score, style_tags, recommended_for)
+_RECOMMENDED_LORA_SPECS: dict[str, tuple[int, tuple[str, ...], str]] = {
+    "qwen_edit_2509_anything2real_lora_f16.ckpt": (
+        15,
+        ("photoreal", "cyberpunk"),
+        "Converts stylized renders toward photoreal",
+    ),
+    "qwen_edit_2509_relight_lora_f16.ckpt": (
+        20,
+        ("photoreal", "cyberpunk", "graphic_novel"),
+        "Dramatic cyberpunk & noir scene relighting",
+    ),
+    "qwen_edit_2509_multiple_angles_lora_f16.ckpt": (
+        25,
+        ("cast_adherence", "utility"),
+        "Multi-angle character camera control",
+    ),
+    "qwen_image_2512_lightning_4_step_v1.0_lora_f16.ckpt": (
+        30,
+        ("fast_turbo", "utility"),
+        "4-step acceleration for Qwen Image",
+    ),
+    "qwen_image_1.0_lightning_8_step_v2.0_lora_f16.ckpt": (
+        35,
+        ("fast_turbo", "utility"),
+        "8-step acceleration for Qwen Image",
+    ),
+    "fix_hands_slider_lora_f16.ckpt": (
+        40,
+        ("utility", "anime", "photoreal"),
+        "Cleaner SDXL finger & hand anatomy",
+    ),
+    "dmd2_sdxl_4_step_lora_f16.ckpt": (
+        45,
+        ("fast_turbo", "utility"),
+        "4-step SDXL speed LoRA (LCM / CFG 1.0)",
+    ),
+    "sdxl_lightning_8_step_lora_f16.ckpt": (
+        50,
+        ("fast_turbo", "utility"),
+        "8-step SDXL speed LoRA",
+    ),
+    "fooocus_inpaint_v2.6_lora_q8p.ckpt": (
+        55,
+        ("utility",),
+        "Targeted SDXL inpaint repair",
+    ),
+    "amateur_photography_v3.5__dev__lora_f16.ckpt": (
+        60,
+        ("photoreal", "cyberpunk"),
+        "Naturalistic candid photography look (FLUX)",
+    ),
+    "boring_reality_v2_lora_f16.ckpt": (
+        65,
+        ("photoreal", "cyberpunk"),
+        "Anti-gloss grounded realism (FLUX)",
+    ),
+    "flux_2_dev_turbo_lora_f16.ckpt": (
+        70,
+        ("fast_turbo", "utility"),
+        "Distilled turbo LoRA for FLUX.2 dev",
+    ),
+}
 
 CURATED_DRAWTHINGS_CATALOG: list[dict[str, Any]] = [
     {
@@ -320,6 +451,227 @@ def validate_download_url(url: str) -> str:
     raise ValueError(
         f"Download URL must use https:// (or http://localhost for local tests), got {url!r}"
     )
+
+
+def _normalize_arch_group(version: str, family: str, filename: str) -> str:
+    ver = str(version or "").strip().lower()
+    fam = str(family or "").strip().lower()
+    low = str(filename or "").strip().lower()
+    if ver in {"qwen_image", "qwen_image_2.1"} or "qwen" in fam or "qwen" in low:
+        return "qwen_image"
+    if ver in {"flux1"} or ("kontext" in fam and "flux" in low) or "flux_1" in low or "flux1" in low:
+        return "flux1"
+    if ver in {"flux2", "flux2_4b", "flux2_9b"} or "flux_2" in low:
+        return "flux2"
+    if ver in {"flux3_5b"} or "flux_3" in low:
+        return "flux3"
+    if ver == "z_image" or fam == "z_image" or "z_image" in low or "z-image" in low:
+        return "z_image"
+    if ver.startswith("sdxl") or fam == "sdxl":
+        return "sdxl"
+    if ver in _LEGACY_MODEL_VERSIONS or fam == "sd15":
+        return f"legacy_{ver or 'sd15'}"
+    return ver or fam or "other"
+
+
+def _infer_style_tags_and_purpose(
+    *,
+    filename: str,
+    name: str,
+    family: str,
+    version: str,
+    asset_kind: str,
+    description: str,
+    supports_reference: bool,
+) -> tuple[list[str], str]:
+    blob = f"{filename} {name} {description}".lower()
+    tags: list[str] = []
+    if supports_reference:
+        tags.append("cast_adherence")
+    if any(tok in blob for tok in ("anime", "illustrious", "noob", "pony", "wai_", "nova_anime", "animagine")):
+        tags.extend(["anime", "bw_manga", "graphic_novel"])
+    if any(tok in blob for tok in ("manga", "lineart", "line art", "ink", "screentone", "comic")):
+        tags.extend(["bw_manga", "graphic_novel"])
+    if any(tok in blob for tok in ("photo", "real", "juggernaut", "realvis", "reality", "krea", "chroma")):
+        tags.append("photoreal")
+    if any(tok in blob for tok in ("cyber", "neon", "noir", "scifi", "sci-fi", "relight")):
+        tags.append("cyberpunk")
+    if any(tok in blob for tok in ("turbo", "schnell", "lightning", "dmd2")):
+        tags.append("fast_turbo")
+    if family in {"qwen", "kontext", "z_image", "flux"} and "photoreal" not in tags:
+        tags.append("photoreal")
+    if family in {"qwen", "kontext", "z_image"} and "cyberpunk" not in tags:
+        tags.append("cyberpunk")
+    if family in {"qwen", "z_image"} and "bw_manga" not in tags:
+        tags.extend(["bw_manga", "graphic_novel"])
+    if not tags:
+        tags.append("utility" if asset_kind == "lora" else "graphic_novel")
+    deduped = list(dict.fromkeys(tags))
+
+    if version in _LEGACY_MODEL_VERSIONS or family == "sd15":
+        purpose = "Legacy SD 1.5 / 2.x model"
+    elif supports_reference:
+        purpose = "Reference-capable cast consistency & scene rendering"
+    elif "photoreal" in deduped and "anime" in deduped:
+        purpose = "Versatile anime, B&W manga & photoreal"
+    elif "photoreal" in deduped:
+        purpose = "Photoreal, cyberpunk & cinematic scenes"
+    elif "anime" in deduped:
+        purpose = "Anime & B&W manga linework"
+    elif "fast_turbo" in deduped:
+        purpose = "Fast turbo draft rendering"
+    else:
+        purpose = str(description or "").strip()[:72] or "General image asset"
+    return deduped, purpose
+
+
+def annotate_model_catalog_entry(
+    entry: dict[str, Any],
+    *,
+    installed_arch_groups: set[str] | None = None,
+) -> dict[str, Any]:
+    """Attach smart rank, style tags, tier (`recommended`/`modern`/`legacy`), and LoRA compatibility."""
+    fname = str(entry.get("file") or "").strip()
+    name = str(entry.get("name") or fname).strip()
+    family = str(entry.get("family") or classify_model_family(fname, str(entry.get("version") or ""))).strip().lower()
+    version = str(entry.get("version") or "").strip().lower()
+    asset_kind = str(entry.get("asset_kind") or "checkpoint").strip().lower()
+    description = str(entry.get("description") or "").strip()
+    low_f = fname.lower()
+    low_name = name.lower()
+
+    supports_reference = bool(
+        family in {"qwen", "kontext"}
+        or any(tok in low_f for tok in ("qwen_image", "qwen-image", "kontext", "klein"))
+    )
+    is_legacy = bool(version in _LEGACY_MODEL_VERSIONS or family == "sd15")
+    arch_group = _normalize_arch_group(version, family, fname)
+
+    if asset_kind == "lora":
+        compat = (
+            True
+            if not installed_arch_groups
+            else (arch_group in installed_arch_groups)
+        )
+    else:
+        compat = True
+
+    rec_spec = (
+        _RECOMMENDED_LORA_SPECS.get(low_f)
+        if asset_kind == "lora"
+        else _RECOMMENDED_CHECKPOINT_SPECS.get(low_f)
+    )
+    if rec_spec is not None:
+        rank_score, rec_tags, rec_for = rec_spec
+        tier = "recommended"
+        style_tags = list(rec_tags)
+        recommended_for = rec_for
+    else:
+        style_tags, recommended_for = _infer_style_tags_and_purpose(
+            filename=fname,
+            name=name,
+            family=family,
+            version=version,
+            asset_kind=asset_kind,
+            description=description,
+            supports_reference=supports_reference,
+        )
+        if is_legacy:
+            tier = "legacy"
+            rank_score = 900
+        else:
+            tier = "modern"
+            if asset_kind == "lora":
+                base_rank = 210 if arch_group in {"qwen_image", "sdxl", "flux1"} else 280
+                if any(tok in low_f for tok in ("lightning", "turbo", "dmd2", "hand", "inpaint")):
+                    base_rank -= 25
+            else:
+                if arch_group == "qwen_image":
+                    base_rank = 200
+                elif arch_group == "z_image":
+                    base_rank = 220
+                elif arch_group in {"flux1", "flux2", "flux3"}:
+                    base_rank = 240
+                elif arch_group == "sdxl":
+                    base_rank = 260
+                else:
+                    base_rank = 300
+                if "edit" in low_f or "canny" in low_f or "depth" in low_f or "fill" in low_f:
+                    base_rank += 35
+            if "(5-bit)" in low_name or "q5p" in low_f or "(exact)" in low_name:
+                base_rank += 40
+            rank_score = base_rank
+
+    entry["tier"] = tier
+    entry["rank_score"] = int(rank_score)
+    entry["style_tags"] = style_tags
+    entry["recommended_for"] = recommended_for
+    entry["supports_reference"] = supports_reference
+    entry["compatible_with_installed"] = compat
+    return entry
+
+
+def summarize_installed_style_capabilities(
+    engines: list[EngineConfig],
+    registry: EngineRegistry,
+) -> str:
+    """Build a compact 2-4 line summary of installed image models and style coverage for Showrunner."""
+    lines: list[str] = []
+    for eng in engines:
+        if not eng.enabled or eng.role not in {"image", "both"} or eng.adapter == "blueprint":
+            continue
+        pr = registry.cached_probe(eng)
+        inv_models = (pr.inventory or {}).get("models") or [] if isinstance(pr.inventory, dict) else []
+        model_names: list[str] = []
+        style_set: set[str] = set()
+        if inv_models:
+            for item in inv_models:
+                if not isinstance(item, dict):
+                    continue
+                fname = str(item.get("file") or item.get("name") or "").strip()
+                if not fname or is_video_model_spec(item):
+                    continue
+                ann = annotate_model_catalog_entry(
+                    {
+                        "file": fname,
+                        "name": str(item.get("name") or fname),
+                        "version": str(item.get("version") or ""),
+                        "family": classify_model_family(fname, str(item.get("version") or "")),
+                        "asset_kind": "checkpoint",
+                        "description": str(item.get("note") or ""),
+                    }
+                )
+                model_names.append(fname)
+                style_set.update(ann.get("style_tags") or [])
+        else:
+            raw_list = list(pr.models or [])
+            if not raw_list and eng.default_model:
+                raw_list = [eng.default_model]
+            for fname in raw_list:
+                clean = str(fname or "").strip()
+                if not clean or is_video_model_spec(clean):
+                    continue
+                if eng.adapter == "tiiny_ai" and not any(
+                    tok in clean.lower()
+                    for tok in ("characterdesignsheet", "z-image", "z_image", "qwen-image", "qwen_image")
+                ):
+                    continue
+                ann = annotate_model_catalog_entry(
+                    {
+                        "file": clean,
+                        "name": clean,
+                        "family": classify_model_family(clean),
+                        "asset_kind": "checkpoint",
+                    }
+                )
+                model_names.append(clean)
+                style_set.update(ann.get("style_tags") or [])
+        if model_names:
+            tags_str = ", ".join(sorted(style_set)) or "general"
+            lines.append(
+                f"- {eng.id} ({eng.adapter}): installed=[{', '.join(model_names[:6])}] | styles=[{tags_str}]"
+            )
+    return "\n".join(lines) if lines else "- No non-blueprint image checkpoints probed yet."
 
 
 def _is_support_asset_filename(fname: str) -> bool:
@@ -1099,6 +1451,22 @@ def list_engine_models(
         else:
             entry["missing_companions"] = []
 
+    installed_arch_groups: set[str] = set()
+    for cp in checkpoint_entries.values():
+        if cp.get("installed") and not cp.get("protected"):
+            installed_arch_groups.add(
+                _normalize_arch_group(
+                    str(cp.get("version") or ""),
+                    str(cp.get("family") or ""),
+                    str(cp.get("file") or ""),
+                )
+            )
+
+    for cp in checkpoint_entries.values():
+        annotate_model_catalog_entry(cp, installed_arch_groups=installed_arch_groups)
+    for lr in lora_entries.values():
+        annotate_model_catalog_entry(lr, installed_arch_groups=installed_arch_groups)
+
     models_list = [
         item
         for item in checkpoint_entries.values()
@@ -1108,6 +1476,7 @@ def list_engine_models(
         key=lambda m: (
             0 if m.get("loaded") else (1 if m.get("installed") else 2),
             1 if m.get("protected") else 0,
+            int(m.get("rank_score") if m.get("rank_score") is not None else 500),
             str(m.get("name") or m.get("file") or "").lower(),
         )
     )
@@ -1121,6 +1490,8 @@ def list_engine_models(
     loras_list.sort(
         key=lambda m: (
             0 if m.get("installed") else 1,
+            0 if m.get("compatible_with_installed", True) else 1,
+            int(m.get("rank_score") if m.get("rank_score") is not None else 500),
             str(m.get("name") or m.get("file") or "").lower(),
         )
     )

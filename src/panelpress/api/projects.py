@@ -149,6 +149,7 @@ def create_project(request: Request, body: ProjectCreateRequest) -> dict[str, An
             initial_template=body.initial_template,
             page_count=body.page_count,
             include_covers=body.include_covers,
+            render_mode=body.render_mode,
             telemetry_enabled=body.telemetry_enabled,
             dialogue_font=body.dialogue_font,
             sfx_font=body.sfx_font,
