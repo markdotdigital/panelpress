@@ -1056,6 +1056,9 @@ def pin_or_generate_cast_sheet(
                 width=body.width,
                 height=body.height,
                 reference_image_path=body.reference_image_path,
+                auto_qa=body.auto_qa,
+                auto_heal=body.auto_heal,
+                use_vlm_qa=body.use_vlm_qa,
             )
         except ApprovalRequiredError as exc:
             return _approval_required_response(exc)
@@ -1133,8 +1136,15 @@ def delete_cast_sheet(
                 member.sheet_paths = [
                     sp for sp in (member.sheet_paths or []) if sp.lstrip("/") != target
                 ]
+                if (
+                    member.latest_sheet_qa is not None
+                    and member.latest_sheet_qa.sheet_path
+                    and member.latest_sheet_qa.sheet_path.lstrip("/") == target
+                ):
+                    member.latest_sheet_qa = None
             else:
                 member.sheet_paths = []
+                member.latest_sheet_qa = None
             saved = store.save_project(fresh)
             saved_member = saved.cast[profile_id]
     except ValueError as exc:
@@ -1202,6 +1212,25 @@ def audit_cast_sheet_endpoint(
             vlm_engine_id=payload.get("engine_id"),
             expected_layout=str(payload.get("sheet_layout") or "auto"),
         )
+        rel_sheet_path = str(resolved.resolve().relative_to(pdir.resolve()))
+        from panelpress.models import CastSheetQaReport
+
+        qa_model = CastSheetQaReport.model_validate(
+            {**report, "sheet_path": rel_sheet_path}
+        )
+        with store.get_lock(clean_slug):
+            fresh = store.get_project(clean_slug)
+            fresh_member = fresh.cast.get(profile_id)
+            if fresh_member is not None and (
+                not fresh_member.sheet_paths
+                or fresh_member.sheet_paths[0].lstrip("/") == rel_sheet_path.lstrip("/")
+            ):
+                fresh_member.latest_sheet_qa = qa_model
+                saved = store.save_project(fresh)
+                saved_member = saved.cast[profile_id]
+            else:
+                saved = fresh
+                saved_member = fresh_member or member
     except HTTPException:
         raise
     except QaImageValidationError as exc:
@@ -1214,7 +1243,9 @@ def audit_cast_sheet_endpoint(
     return {
         "ok": True,
         "profile_id": profile_id,
-        "sheet_path": str(resolved.resolve().relative_to(pdir.resolve())),
-        "qa_report": report,
+        "sheet_path": rel_sheet_path,
+        "qa_report": qa_model.model_dump(mode="json"),
+        "cast_member": saved_member.model_dump(mode="json"),
+        "project": saved.model_dump(mode="json"),
     }
 

@@ -1403,4 +1403,68 @@ describe("Slice 3 components SSR rendering", () => {
     expect(html).toContain('data-testid="cast-modal-audit-lyra"');
     expect(html).toContain("Audit Sheet");
   });
+
+  it("displays persisted latest_sheet_qa verdict and Auto-Healed badge immediately in CastBibleModal", () => {
+    const projectWithPersistedQa = makeProject({
+      cast: {
+        barnaby: {
+          id: "barnaby",
+          name: "Barnaby Pig",
+          canonical_hair_lock: "plump pink piglet",
+          default_wardrobe: "blue overalls",
+          accessories: "yellow hard hat",
+          negative_hair_bans: [],
+          art_style: "graphic novel",
+          sheet_layout: "portrait",
+          sheet_pose: "a_pose",
+          sheet_notes: "",
+          lora_name: null,
+          lora_strength: 0.7,
+          sheet_paths: ["cast/barnaby_sheet_healed.png"],
+          variant_sheets: {},
+          sheet_generation_count: 1,
+          latest_sheet_qa: {
+            passed: true,
+            score: 94,
+            vlm_mode: "tiiny_vlm",
+            vlm_model: "abliterated-vlm",
+            effective_layout: "portrait",
+            figure_count: 1,
+            row_count: 1,
+            layout_ok: true,
+            studio_background_ok: true,
+            full_body_ok: true,
+            trait_adherence_ok: true,
+            view_consistency_ok: true,
+            art_quality_ok: true,
+            width: 832,
+            height: 1216,
+            studio_bg_cv_ok: true,
+            defects: [],
+            reroll_recommended: false,
+            notes: "Clean single full-body portrait on pure white studio backdrop.",
+            sheet_path: "cast/barnaby_sheet_healed.png",
+            auto_healed: true,
+            heal_action: "fallback_portrait (replaced failed initial 2x3 grid)",
+          },
+        },
+      },
+    });
+    const html = renderToStaticMarkup(
+      <CastBibleModal
+        open={true}
+        onClose={() => {}}
+        project={projectWithPersistedQa}
+        cacheBust={1}
+        onSaveCast={async () => {}}
+        onGenerateCastSheet={async () => {}}
+        onRemoveCastSheet={async () => {}}
+      />
+    );
+    expect(html).toContain('data-testid="cast-sheet-qa-barnaby"');
+    expect(html).toContain('data-testid="cast-sheet-healed-barnaby"');
+    expect(html).toContain("Auto-Healed");
+    expect(html).toContain("94/100");
+    expect(html).toContain("fallback_portrait");
+  });
 });

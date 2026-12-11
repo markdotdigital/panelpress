@@ -315,8 +315,8 @@ def build_vlm_critic_messages(
         "Inspect the provided panel images critically across all 6 checkpoints and respond ONLY with a single JSON object:\n"
         "1. finger_anatomy_ok (bool): Check hands and fingers for extra/fused/missing/deformed digits or mangled grips.\n"
         "2. facial_coherence_ok (bool): Check eyes, pupils, nose, mouth alignment, and expression.\n"
-        "3. face_bbox ([x0, y0, x1, y1] | null): Normalized 0..1 bounding box of the primary character face "
-        "in Image 1 (or null for pure environment / no-human scenes).\n"
+        "3. face_bbox ([x0, y0, x1, y1] | null) and face_bboxes ([[x0, y0, x1, y1], ...]): Normalized 0..1 bounding box of the primary character face "
+        "AND all visible character faces ordered left-to-right in Image 1 (empty list / null for pure environment / no-character scenes).\n"
         "4. style & visual quality (score 0..100, defects list[str]): Calibrated scoring bands:\n"
         "   - 90..100: Print-ready comic panel with crisp linework, clean anatomy, zero artifacts, exact prompt & cast match.\n"
         "   - 75..89: Good usable panel with only minor cosmetic quirks.\n"
@@ -338,7 +338,7 @@ def build_vlm_critic_messages(
         '{"pass": bool, "score": int, "subject_count": int, "twin_clone_detected": bool, '
         '"finger_anatomy_ok": bool, "facial_coherence_ok": bool, '
         '"prompt_adherence_ok": bool, "identity_match_ok": bool, '
-        '"face_bbox": [x0, y0, x1, y1] | null, "defects": [str], '
+        '"face_bbox": [x0, y0, x1, y1] | null, "face_bboxes": [[x0, y0, x1, y1]], "defects": [str], '
         '"reroll_recommended": bool, "notes": str}'
     )
 
@@ -755,19 +755,54 @@ def audit_panel_image(
 
                     raw_vlm_fb = parsed_vlm.get("face_bbox")
                     valid_vlm_fb = _parse_valid_norm_rect(raw_vlm_fb)
-                    if valid_vlm_fb is not None:
+                    raw_vlm_fbs = parsed_vlm.get("face_bboxes") or parsed_vlm.get("all_face_bboxes")
+                    valid_vlm_fbs: list[tuple[float, float, float, float]] = []
+                    if isinstance(raw_vlm_fbs, list):
+                        for item in raw_vlm_fbs:
+                            parsed_r = _parse_valid_norm_rect(item)
+                            if parsed_r is not None and parsed_r not in valid_vlm_fbs:
+                                valid_vlm_fbs.append(parsed_r)
+                    if valid_vlm_fb is not None and valid_vlm_fb not in valid_vlm_fbs:
+                        valid_vlm_fbs.insert(0, valid_vlm_fb)
+                    # On multi-character panels, preserve non-overlapping secondary CV faces if VLM only returned 1 face
+                    if (
+                        len(valid_vlm_fbs) == 1
+                        and slot is not None
+                        and len(slot.character_profile_ids) >= 2
+                        and len(all_face_bboxes) >= 2
+                    ):
+                        primary_fb = valid_vlm_fbs[0]
+                        for cv_fb in all_face_bboxes:
+                            ix0 = max(primary_fb[0], cv_fb[0])
+                            iy0 = max(primary_fb[1], cv_fb[1])
+                            ix1 = min(primary_fb[2], cv_fb[2])
+                            iy1 = min(primary_fb[3], cv_fb[3])
+                            inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+                            cv_area = max(1e-6, (cv_fb[2] - cv_fb[0]) * (cv_fb[3] - cv_fb[1]))
+                            if inter / cv_area < 0.25:
+                                valid_vlm_fbs.append(cv_fb)
+                                if len(valid_vlm_fbs) >= len(slot.character_profile_ids):
+                                    break
+
+                    if valid_vlm_fbs:
                         try:
                             with Image.open(image_path) as im:
                                 rgb = im.convert("RGB")
                             try:
-                                vlm_det = _detect_faces_rgb(rgb, {"face_bbox": list(valid_vlm_fb)})
+                                vlm_det = _detect_faces_rgb(
+                                    rgb,
+                                    {
+                                        "face_bbox": list(valid_vlm_fbs[0]),
+                                        "face_bboxes": [list(r) for r in valid_vlm_fbs],
+                                    },
+                                )
                             finally:
                                 rgb.close()
-                            face_bbox = _parse_valid_norm_rect(vlm_det.get("face_bbox")) or valid_vlm_fb
+                            face_bbox = _parse_valid_norm_rect(vlm_det.get("face_bbox")) or valid_vlm_fbs[0]
                             eye_band_bbox = _parse_valid_norm_rect(vlm_det.get("eye_band_bbox"))
                             all_face_bboxes = [
                                 r
-                                for item in (vlm_det.get("all_face_bboxes") or [face_bbox])
+                                for item in (vlm_det.get("all_face_bboxes") or valid_vlm_fbs)
                                 if (r := _parse_valid_norm_rect(item)) is not None
                             ]
                             all_eye_band_bboxes = [

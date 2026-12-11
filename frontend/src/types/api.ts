@@ -213,6 +213,35 @@ export interface Page {
 export type CastSheetLayout = "auto" | "portrait" | "square" | "turnaround";
 export type CastSheetPosePreset = "a_pose" | "relaxed_standing" | "dynamic";
 
+export interface CastSheetQaReport {
+  passed: boolean;
+  score: number;
+  vlm_mode: string;
+  vlm_model?: string | null;
+  vlm_warning?: string | null;
+  effective_layout?: string | null;
+  figure_count?: number | null;
+  row_count?: number | null;
+  cv_figure_count?: number | null;
+  cv_row_count?: number | null;
+  layout_ok: boolean;
+  studio_background_ok: boolean;
+  full_body_ok: boolean;
+  trait_adherence_ok: boolean;
+  view_consistency_ok: boolean;
+  art_quality_ok: boolean;
+  width: number;
+  height: number;
+  studio_bg_cv_ok: boolean;
+  defects: string[];
+  reroll_recommended: boolean;
+  notes: string;
+  sheet_path?: string | null;
+  auto_healed?: boolean;
+  heal_action?: string | null;
+  created_at?: string;
+}
+
 export interface CastMember {
   id: string;
   name: string;
@@ -229,6 +258,7 @@ export interface CastMember {
   sheet_generation_count?: number;
   sheet_paths: string[];
   variant_sheets: Record<string, string[]>;
+  latest_sheet_qa?: CastSheetQaReport | null;
 }
 
 export interface ToolTraceEntry {

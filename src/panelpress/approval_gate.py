@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
+import os
 import socket
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 from panelpress.adapters.base import EngineProbeResult
@@ -222,13 +226,135 @@ def _is_truthy_header(val: str | None) -> bool:
 class ProtectedNodeGate:
     """Per-engine Protected Node policy evaluator, human lease store, and <50ms abort controller."""
 
-    def __init__(self) -> None:
+    def __init__(self, state_path: str | Path | None = None) -> None:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
+        self._state_path: Path | None = Path(state_path) if state_path is not None else None
         self._states: dict[str, dict[str, Any]] = {}
         self._revoke_events: dict[str, threading.Event] = {}
         self._active_cancel_events: dict[str, set[threading.Event]] = {}
         self._expiry_timers: dict[str, threading.Timer] = {}
+        self._load_persisted_unlocked()
+
+    def _load_persisted_unlocked(self) -> None:
+        """Load unexpired human-granted approval leases from disk; reject & purge expired/invalid entries."""
+        if self._state_path is None or not self._state_path.is_file():
+            return
+        try:
+            raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(raw, dict):
+            return
+        engines_map = raw.get("engines")
+        if not isinstance(engines_map, dict):
+            return
+        now_t = time.time()
+        dirty = False
+        for engine_id, entry in engines_map.items():
+            eid = str(engine_id or "").strip()
+            if not eid or not isinstance(entry, dict):
+                dirty = True
+                continue
+            if not bool(entry.get("approved")):
+                dirty = True
+                continue
+            scope = str(entry.get("scope") or "").strip().lower()
+            if scope not in ("panel", "batch", "window"):
+                dirty = True
+                continue
+            granted_by = str(entry.get("granted_by") or "").strip()
+            if not granted_by or granted_by.lower() in _FORBIDDEN_AGENT_SOURCES:
+                dirty = True
+                continue
+            raw_exp = entry.get("expires_at")
+            if raw_exp is None or isinstance(raw_exp, bool):
+                dirty = True
+                continue
+            try:
+                exp = float(raw_exp)
+            except (TypeError, ValueError):
+                dirty = True
+                continue
+            if not math.isfinite(exp) or exp <= now_t:
+                dirty = True
+                continue
+            raw_granted = entry.get("granted_at")
+            try:
+                granted_at = (
+                    float(raw_granted)
+                    if (raw_granted is not None and not isinstance(raw_granted, bool) and math.isfinite(float(raw_granted)))
+                    else None
+                )
+            except (TypeError, ValueError):
+                granted_at = None
+            self._states[eid] = {
+                "approved": True,
+                "scope": scope,
+                "panel_id": (str(entry.get("panel_id")).strip() or None) if (scope == "panel" and entry.get("panel_id")) else None,
+                "job_id": (str(entry.get("job_id")).strip() or None) if (scope == "batch" and entry.get("job_id")) else None,
+                "expires_at": round(exp, 3),
+                "granted_at": round(granted_at, 3) if granted_at is not None else None,
+                "granted_by": granted_by,
+                "revoked_at": None,
+                "revoked_reason": "",
+            }
+        if dirty:
+            self._persist_unlocked()
+
+    def _persist_unlocked(self) -> None:
+        """Atomically persist active, unexpired human-granted leases to disk."""
+        if self._state_path is None:
+            return
+        now_t = time.time()
+        active_engines: dict[str, dict[str, Any]] = {}
+        for eid, st in self._states.items():
+            if not st or not st.get("approved"):
+                continue
+            scope = str(st.get("scope") or "").strip().lower()
+            if scope not in ("panel", "batch", "window"):
+                continue
+            granted_by = str(st.get("granted_by") or "").strip()
+            if not granted_by or granted_by.lower() in _FORBIDDEN_AGENT_SOURCES:
+                continue
+            exp = st.get("expires_at")
+            if exp is None or not math.isfinite(float(exp)) or float(exp) <= now_t:
+                continue
+            active_engines[eid] = {
+                "approved": True,
+                "scope": scope,
+                "panel_id": st.get("panel_id") if scope == "panel" else None,
+                "job_id": st.get("job_id") if scope == "batch" else None,
+                "expires_at": round(float(exp), 3),
+                "granted_at": st.get("granted_at"),
+                "granted_by": granted_by,
+            }
+        payload = {"version": 1, "engines": active_engines}
+        tmp_path: Path | None = None
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".approvals_", suffix=".tmp", dir=str(self._state_path.parent)
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh, indent=2, sort_keys=True)
+                    fh.write("\n")
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
+                os.replace(tmp_path, self._state_path)
+                tmp_path = None
+            finally:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
 
     def _default_state_dict(self) -> dict[str, Any]:
         return {
@@ -255,6 +381,7 @@ class ProtectedNodeGate:
             st["panel_id"] = None
             st["job_id"] = None
             st["expires_at"] = None
+            self._persist_unlocked()
 
     def _to_approval_state_unlocked(
         self,
@@ -355,6 +482,7 @@ class ProtectedNodeGate:
                 st["panel_id"] = None
                 st["job_id"] = None
                 st["expires_at"] = None
+                self._persist_unlocked()
                 self._cond.notify_all()
 
     def consume_batch_approval(self, engine_id: str, job_id: str | None = None) -> None:
@@ -372,6 +500,7 @@ class ProtectedNodeGate:
                 st["panel_id"] = None
                 st["job_id"] = None
                 st["expires_at"] = None
+                self._persist_unlocked()
                 self._cond.notify_all()
 
     def grant_approval(
@@ -461,6 +590,7 @@ class ProtectedNodeGate:
             st["granted_by"] = str(granted_by or "human_ui")
             st["revoked_at"] = None
             st["revoked_reason"] = ""
+            self._persist_unlocked()
             self._cond.notify_all()
             return self._to_approval_state_unlocked(engine_id)
 
@@ -521,6 +651,7 @@ class ProtectedNodeGate:
             st["expires_at"] = None
             st["revoked_at"] = round(time.time(), 3)
             st["revoked_reason"] = str(reason or "Revoked by user")[:200]
+            self._persist_unlocked()
             self._cond.notify_all()
 
         cancelled_streams = 0

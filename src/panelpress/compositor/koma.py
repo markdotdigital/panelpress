@@ -60,10 +60,106 @@ def expand_polygon(
     return out
 
 
+def compute_fit_crop_window(
+    src_size: tuple[int, int],
+    dst_size: tuple[int, int],
+    crop_center: tuple[float, float] = (0.5, 0.35),
+) -> tuple[float, float, float, float]:
+    """
+    Compute the visible normalized sub-rectangle `(u0, v0, u1, v1)` in `[0..1]`
+    of `src_size` retained by `ImageOps.fit(..., dst_size, centering=crop_center)`.
+    """
+    iw, ih = max(1, int(src_size[0])), max(1, int(src_size[1]))
+    bw, bh = max(1, int(dst_size[0])), max(1, int(dst_size[1]))
+    src_ar = iw / float(ih)
+    dst_ar = bw / float(bh)
+    if abs(src_ar - dst_ar) <= 0.015:
+        return (0.0, 0.0, 1.0, 1.0)
+    cx = max(0.0, min(1.0, float(crop_center[0])))
+    cy = max(0.0, min(1.0, float(crop_center[1])))
+    if src_ar > dst_ar:
+        vis_w = max(1e-4, min(1.0, dst_ar / src_ar))
+        u0 = cx * (1.0 - vis_w)
+        return (u0, 0.0, u0 + vis_w, 1.0)
+    vis_h = max(1e-4, min(1.0, src_ar / dst_ar))
+    v0 = cy * (1.0 - vis_h)
+    return (0.0, v0, 1.0, v0 + vis_h)
+
+
+def _remap_norm_rect_for_crop(
+    rect: list[Any] | tuple[Any, ...] | None,
+    crop_window: tuple[float, float, float, float],
+) -> list[float] | None:
+    if not isinstance(rect, (list, tuple)) or len(rect) != 4:
+        return None
+    try:
+        x0, y0, x1, y1 = (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
+    except (TypeError, ValueError):
+        return None
+    if max(abs(x0), abs(y0), abs(x1), abs(y1)) > 1.5:
+        return list(rect)  # Pixel-space explicit rect; leave untouched
+    u0, v0, u1, v1 = crop_window
+    uw = max(1e-4, u1 - u0)
+    vh = max(1e-4, v1 - v0)
+    nx0 = max(0.0, min(1.0, (x0 - u0) / uw))
+    ny0 = max(0.0, min(1.0, (y0 - v0) / vh))
+    nx1 = max(0.0, min(1.0, (x1 - u0) / uw))
+    ny1 = max(0.0, min(1.0, (y1 - v0) / vh))
+    if (nx1 - nx0) < 0.03 or (ny1 - ny0) < 0.03:
+        return None
+    return [round(nx0, 4), round(ny0, 4), round(nx1, 4), round(ny1, 4)]
+
+
+def remap_panel_faces_for_crop(
+    panel_data: dict[str, Any] | Slot,
+    crop_window: tuple[float, float, float, float],
+) -> dict[str, Any]:
+    """Return normalized panel dict with face/eye bboxes mapped into the fitted slot viewport."""
+    pdata = normalize_panel_data(panel_data)
+    if crop_window == (0.0, 0.0, 1.0, 1.0):
+        return pdata
+    remapped = dict(pdata)
+    if isinstance(pdata.get("face_bboxes"), list):
+        mapped_list = [
+            m
+            for fb in pdata["face_bboxes"]
+            if (m := _remap_norm_rect_for_crop(fb, crop_window)) is not None
+        ]
+        if mapped_list:
+            remapped["face_bboxes"] = mapped_list
+        else:
+            remapped.pop("face_bboxes", None)
+    if pdata.get("face_bbox") is not None:
+        m_fb = _remap_norm_rect_for_crop(pdata["face_bbox"], crop_window)
+        if m_fb is not None:
+            remapped["face_bbox"] = m_fb
+        else:
+            remapped.pop("face_bbox", None)
+    if isinstance(pdata.get("eye_band_bboxes"), list):
+        mapped_eb = [
+            m
+            for eb in pdata["eye_band_bboxes"]
+            if (m := _remap_norm_rect_for_crop(eb, crop_window)) is not None
+        ]
+        if mapped_eb:
+            remapped["eye_band_bboxes"] = mapped_eb
+        else:
+            remapped.pop("eye_band_bboxes", None)
+    if pdata.get("eye_band_bbox") is not None:
+        m_eb = _remap_norm_rect_for_crop(pdata["eye_band_bbox"], crop_window)
+        if m_eb is not None:
+            remapped["eye_band_bbox"] = m_eb
+        else:
+            remapped.pop("eye_band_bbox", None)
+    return remapped
+
+
 def render_koma_panel_onto_canvas(
     canvas: Image.Image,
     slot: dict[str, Any],
     panel_data: dict[str, Any] | Slot,
+    *,
+    crop_window_out: list[tuple[float, float, float, float]] | None = None,
 ) -> Image.Image:
     """
     Render a single panel (base polygon or floating inset) onto the 1280x1816 page canvas
@@ -79,12 +175,14 @@ def render_koma_panel_onto_canvas(
     img_path = pdata.get("image_path")
     raw_cc = pdata.get("crop_center") or [0.5, 0.35]
     crop_center = (float(raw_cc[0]), float(raw_cc[1]))
+    crop_window = (0.0, 0.0, 1.0, 1.0)
 
     if img_path and os.path.exists(str(img_path)):
         with Image.open(str(img_path)) as src_raw:
             raw_img = src_raw.convert("RGB")
         try:
             iw, ih = raw_img.size
+            crop_window = compute_fit_crop_window((iw, ih), (bw, bh), crop_center)
             if ih and abs((iw / ih) - (bw / bh)) > 0.015:
                 fitted = ImageOps.fit(
                     raw_img,
@@ -98,6 +196,9 @@ def render_koma_panel_onto_canvas(
             raw_img.close()
     else:
         fitted = Image.new("RGB", (bw, bh), color="#1e272e")
+
+    if crop_window_out is not None:
+        crop_window_out.append(crop_window)
 
     draw = ImageDraw.Draw(canvas)
     if is_inset:
@@ -691,6 +792,7 @@ def render_koma_page(
     out_str = str(output_path)
     canvas = Image.new("RGB", (PAGE_W, PAGE_H), color=GUTTER_COLOR)
     fitted_by_idx: dict[int, Image.Image] = {}
+    crop_windows_by_idx: dict[int, tuple[float, float, float, float]] = {}
     try:
         draw = ImageDraw.Draw(canvas)
 
@@ -739,7 +841,12 @@ def render_koma_page(
         # Pass 1A: Base non-inset panels
         for idx, (slot, p_data) in enumerate(zip(slots, panels, strict=False)):
             if not slot.get("is_inset", False):
-                fitted_by_idx[idx] = render_koma_panel_onto_canvas(canvas, slot, p_data)
+                cw_box: list[tuple[float, float, float, float]] = []
+                fitted_by_idx[idx] = render_koma_panel_onto_canvas(
+                    canvas, slot, p_data, crop_window_out=cw_box
+                )
+                if cw_box:
+                    crop_windows_by_idx[idx] = cw_box[0]
 
         # Pass 1B: Floating inset panels
         inset_matte_boxes: list[tuple[float, float, float, float]] = []
@@ -747,7 +854,12 @@ def render_koma_page(
             if slot.get("is_inset", False):
                 if hide_inset:
                     continue
-                fitted_by_idx[idx] = render_koma_panel_onto_canvas(canvas, slot, p_data)
+                cw_box = []
+                fitted_by_idx[idx] = render_koma_panel_onto_canvas(
+                    canvas, slot, p_data, crop_window_out=cw_box
+                )
+                if cw_box:
+                    crop_windows_by_idx[idx] = cw_box[0]
                 ix0, iy0, ix1, iy1 = slot["bbox"]
                 inset_matte_boxes.append(
                     (float(ix0 - 10), float(iy0 - 10), float(ix1 + 10), float(iy1 + 10))
@@ -780,16 +892,24 @@ def render_koma_page(
                 if slot.get("is_inset", False)
                 else (inset_matte_boxes + cover_occluders)
             )
+            cw = crop_windows_by_idx.get(idx, (0.0, 0.0, 1.0, 1.0))
+            letter_pdata = (
+                remap_panel_faces_for_crop(p_data, cw)
+                if cw != (0.0, 0.0, 1.0, 1.0)
+                else p_data
+            )
             letter_res = render_panel_lettering(
                 canvas,
                 slot,
-                p_data,
+                letter_pdata,
                 slot_rgb_override=fitted_by_idx.get(idx),
                 occluding_canvas_boxes=occluders,
                 page_placed_canvas_boxes=page_placed_canvas_boxes,
                 dialogue_font=dialogue_font,
                 sfx_font=sfx_font,
             )
+            if isinstance(p_data, dict) and letter_pdata is not p_data:
+                p_data.update(letter_res)
             p_norm = normalize_panel_data(p_data)
             panel_lettering_out.append(
                 {

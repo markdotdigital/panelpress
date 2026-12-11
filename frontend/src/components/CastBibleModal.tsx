@@ -884,8 +884,13 @@ export function CastBibleModal({
                           {sheetQaErrorByProfile[member.id]}
                         </div>
                       )}
-                      {sheetQaByProfile[member.id] && (() => {
-                        const qa = sheetQaByProfile[member.id].qa_report;
+                      {(() => {
+                        const manualQa = sheetQaByProfile[member.id];
+                        const qa =
+                          manualQa && (!sheets[0] || manualQa.sheet_path === sheets[0])
+                            ? manualQa.qa_report
+                            : member.latest_sheet_qa ?? null;
+                        if (!qa) return null;
                         return (
                           <div
                             data-testid={`cast-sheet-qa-${member.id}`}
@@ -896,16 +901,31 @@ export function CastBibleModal({
                             }`}
                           >
                             <div className="flex items-center justify-between gap-2 flex-wrap">
-                              <span className="font-semibold">
-                                Sheet QA: {qa.passed ? "PASS" : "REROLL RECOMMENDED"} · {qa.score}/100
-                                {qa.effective_layout && qa.figure_count != null
-                                  ? ` · ${qa.effective_layout} (${qa.figure_count} fig${qa.row_count && qa.row_count > 1 ? `/${qa.row_count} rows` : ""})`
-                                  : ""}
+                              <span className="font-semibold flex items-center gap-1.5 flex-wrap">
+                                <span>
+                                  Sheet QA: {qa.passed ? "PASS" : "REROLL RECOMMENDED"} · {qa.score}/100
+                                  {qa.effective_layout && qa.figure_count != null
+                                    ? ` · ${qa.effective_layout} (${qa.figure_count} fig${qa.row_count && qa.row_count > 1 ? `/${qa.row_count} rows` : ""})`
+                                    : ""}
+                                </span>
+                                {qa.auto_healed && (
+                                  <span
+                                    data-testid={`cast-sheet-healed-${member.id}`}
+                                    className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-200 text-[9px] font-bold uppercase tracking-wide"
+                                  >
+                                    Auto-Healed
+                                  </span>
+                                )}
                               </span>
                               <span className="text-[10px] font-mono opacity-80">
                                 {qa.vlm_model || qa.vlm_mode}
                               </span>
                             </div>
+                            {qa.heal_action && (
+                              <p className="text-[10px] text-amber-200/90">
+                                Repair: {qa.heal_action}
+                              </p>
+                            )}
                             {qa.notes && <p className="text-[11px] opacity-90">{qa.notes}</p>}
                             {qa.defects.length > 0 && (
                               <ul className="list-disc pl-4 space-y-0.5 text-[10px] opacity-90">

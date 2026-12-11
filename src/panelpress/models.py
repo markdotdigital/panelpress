@@ -510,6 +510,37 @@ class Page(BaseModel):
         return self
 
 
+class CastSheetQaReport(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    passed: bool = True
+    score: int = Field(default=90, ge=0, le=100)
+    vlm_mode: str = "deterministic_local"
+    vlm_model: str | None = None
+    vlm_warning: str | None = None
+    effective_layout: str | None = None
+    figure_count: int | None = None
+    row_count: int | None = None
+    cv_figure_count: int | None = None
+    cv_row_count: int | None = None
+    layout_ok: bool = True
+    studio_background_ok: bool = True
+    full_body_ok: bool = True
+    trait_adherence_ok: bool = True
+    view_consistency_ok: bool = True
+    art_quality_ok: bool = True
+    width: int = Field(default=512, ge=64)
+    height: int = Field(default=512, ge=64)
+    studio_bg_cv_ok: bool = True
+    defects: list[str] = Field(default_factory=list)
+    reroll_recommended: bool = False
+    notes: str = ""
+    sheet_path: str | None = None
+    auto_healed: bool = False
+    heal_action: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
 class CastMember(BaseModel):
     id: str
     name: str = Field(min_length=1)
@@ -526,6 +557,7 @@ class CastMember(BaseModel):
     sheet_generation_count: int = Field(default=0, ge=0)
     sheet_paths: list[str] = Field(default_factory=list)
     variant_sheets: dict[str, list[str]] = Field(default_factory=dict)
+    latest_sheet_qa: CastSheetQaReport | None = None
 
     @field_validator("id")
     @classmethod
@@ -1230,6 +1262,9 @@ class CastSheetRequest(BaseModel):
     height: int | None = Field(default=None, ge=512, le=1536)
     reference_image_path: str | None = None
     member_override: dict[str, Any] | None = None
+    auto_qa: bool = True
+    auto_heal: bool = True
+    use_vlm_qa: bool = True
 
     @field_validator("width", "height")
     @classmethod

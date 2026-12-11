@@ -222,10 +222,15 @@ def draw_manga_balloon(
     bx = cx + rx * math.cos(angle)
     by = cy + ry * math.sin(angle)
 
-    # Clamp tail protrusion to max 26px outside balloon and avoid all eye guards
-    max_protrusion = 26.0 if draw_tail else 0.0
+    # Clamp tail protrusion cleanly toward speaker mouth/cheek while avoiding all eye guards
+    edge_dist = math.hypot(tx - bx, ty - by)
+    desired_protrusion = min(36.0, max(14.0, edge_dist * 0.45)) if draw_tail else 0.0
+    max_protrusion = desired_protrusion if draw_tail else 0.0
     if draw_tail and guard_list:
-        for cand_len in (26.0, 18.0, 12.0, 6.0, 0.0):
+        cand_lens = [desired_protrusion, 26.0, 18.0, 12.0, 6.0, 0.0]
+        for cand_len in cand_lens:
+            if cand_len > desired_protrusion + 0.1:
+                continue
             cand_tip = (bx + (dx / dist) * cand_len, by + (dy / dist) * cand_len)
             cand_mid = (bx + (dx / dist) * (cand_len * 0.5), by + (dy / dist) * (cand_len * 0.5))
             if all(
@@ -396,7 +401,7 @@ def _score_corner_collision(
     gy = float(np.mean(np.abs(np.diff(arr, axis=0)))) if arr.shape[0] > 1 else 0.0
     edge_score = (gx + gy) / 255.0
 
-    upper_weight = 4.5 if by0 < sh * 0.45 else 2.2
+    upper_weight = 2.4 if by0 < sh * 0.45 else 2.0
     return skin_ratio * upper_weight + edge_score * 0.65
 
 
@@ -801,6 +806,8 @@ def detect_face_and_eye_regions(
         & (g >= 50)
         & (b >= 34)
         & (r > g * 1.04)
+        & (r <= g * 1.95)
+        & ((r - g) <= 95)
         & (g >= b * 0.82)
         & ((r - b) >= 14)
         & ((r + g + b) >= 180)
@@ -848,8 +855,20 @@ def detect_face_and_eye_regions(
                 min_c = min(c[1] for c in cells)
                 max_c = max(c[1] for c in cells) + 1
                 cy_norm = ((min_r + max_r) * 0.5) / float(gh)
-                upper_bonus = 1.45 if cy_norm < 0.52 else (1.0 if cy_norm < 0.72 else 0.55)
-                score = total_mass * upper_bonus
+                comp_w = (max_c - min_c) / float(gw)
+                comp_h = (max_r - min_r) / float(gh)
+                aspect = comp_w / max(0.03, comp_h)
+                upper_bonus = (
+                    2.2
+                    if cy_norm < 0.42
+                    else (1.5 if cy_norm < 0.54 else (0.75 if cy_norm < 0.72 else 0.35))
+                )
+                shape_bonus = (
+                    1.35
+                    if (0.45 <= aspect <= 1.75 and comp_w <= 0.45)
+                    else (0.45 if aspect > 2.1 else 1.0)
+                )
+                score = total_mass * upper_bonus * shape_bonus
                 scored_comps.append(
                     (score, min_c / float(gw), min_r / float(gh), max_c / float(gw), max_r / float(gh), total_mass)
                 )
@@ -987,6 +1006,16 @@ def detect_face_and_eye_regions(
     return _pack_faces([], [], [], "fallback", 0.0)
 
 
+def _box_point_distance(
+    box: tuple[float, float, float, float],
+    pt: tuple[float, float],
+) -> float:
+    """Euclidean distance from point `pt` to the nearest edge of `box` (0 if inside)."""
+    dx = max(0.0, max(box[0] - pt[0], pt[0] - box[2]))
+    dy = max(0.0, max(box[1] - pt[1], pt[1] - box[3]))
+    return math.hypot(dx, dy)
+
+
 def resolve_balloon_placement(
     slot_rgb: Image.Image,
     bw: float,
@@ -1000,10 +1029,13 @@ def resolve_balloon_placement(
     slot_polygon_local: list[tuple[float, float]] | None = None,
     text: str = "",
     dialogue_font: str | None = None,
+    target_face_px: tuple[float, float, float, float] | None = None,
+    target_tail_px: tuple[float, float] | None = None,
 ) -> tuple[str, tuple[float, float, float, float]]:
     """
     Resolve a `(bx0, by0, bx1, by1)` box (slot-local `[0..pw, 0..ph]`) avoiding ALL
-    eye bands, floating inset occluders, prior balloons, and slanted-gutter cutoffs.
+    eye bands, floating inset occluders, prior balloons, and slanted-gutter cutoffs
+    while keeping speech balloons close to their target speaker's head.
     """
     pw, ph = slot_rgb.size
     pad = 12.0
@@ -1058,9 +1090,27 @@ def resolve_balloon_placement(
         "mid_center": ((pw - bw) / 2.0, (ph - bh) / 2.0, (pw + bw) / 2.0, (ph + bh) / 2.0),
     }
 
-    anchor_guard = faces_px[0] if faces_px else (eye_guards_px[0] if eye_guards_px else None)
+    anchor_guard = (
+        target_face_px
+        if target_face_px is not None
+        else (faces_px[0] if faces_px else (eye_guards_px[0] if eye_guards_px else None))
+    )
     if anchor_guard is not None:
         gx0, gy0, gx1, gy1 = anchor_guard
+        gh = max(24.0, gy1 - gy0)
+        head_y0 = max(pad, min(ph - bh - pad, gy0 - 0.12 * gh))
+
+        # Head-adjacent speech balloon candidates (beside & above speaker's head)
+        if not is_caption:
+            if gx0 - 14.0 - bw >= pad:
+                bx0 = max(pad, gx0 - 14.0 - bw)
+                candidates["beside_head_left"] = (bx0, head_y0, bx0 + bw, head_y0 + bh)
+                candidates["above_head_left"] = (bx0, pad, bx0 + bw, pad + bh)
+            if gx1 + 14.0 + bw <= pw - pad:
+                bx0 = min(pw - pad - bw, gx1 + 14.0)
+                candidates["beside_head_right"] = (bx0, head_y0, bx0 + bw, head_y0 + bh)
+                candidates["above_head_right"] = (bx0, pad, bx0 + bw, pad + bh)
+
         below_space = ph - (gy1 + 8.0) - 8.0
         if below_space >= bh:
             candidates["below_face_left"] = (8.0, ph - bh - 8.0, 8.0 + bw, ph - 8.0)
@@ -1082,11 +1132,21 @@ def resolve_balloon_placement(
             req_h = min(ph - 20.0, max(bh, _needed_height_for_width(avail_w)))
             if req_h <= ph - 20.0:
                 candidates["left_of_face"] = (8.0, ph - req_h - 10.0, 8.0 + avail_w, ph - 10.0)
+                side_y0 = max(pad, min(ph - req_h - pad, head_y0))
+                candidates["beside_face_narrow_left"] = (
+                    max(pad, gx0 - 12.0 - avail_w),
+                    side_y0,
+                    max(pad, gx0 - 12.0 - avail_w) + avail_w,
+                    side_y0 + req_h,
+                )
         if pw - (gx1 + 16.0) >= 128.0:
             avail_w = min(bw, pw - gx1 - 16.0)
             req_h = min(ph - 20.0, max(bh, _needed_height_for_width(avail_w)))
             if req_h <= ph - 20.0:
                 candidates["right_of_face"] = (pw - avail_w - 8.0, ph - req_h - 10.0, pw - 8.0, ph - 10.0)
+                side_y0 = max(pad, min(ph - req_h - pad, head_y0))
+                rx0 = min(pw - pad - avail_w, gx1 + 12.0)
+                candidates["beside_face_narrow_right"] = (rx0, side_y0, rx0 + avail_w, side_y0 + req_h)
 
     for occ_idx, occ in enumerate(occluders_px[:3]):
         ox0, oy0, ox1, _oy1 = occ
@@ -1110,6 +1170,13 @@ def resolve_balloon_placement(
             )
 
     req_norm = _normalize_pos_token(requested_pos)
+    diag = max(1.0, math.hypot(float(pw), float(ph)))
+    speaker_anchor_pt: tuple[float, float] | None = target_tail_px
+    if speaker_anchor_pt is None and anchor_guard is not None:
+        speaker_anchor_pt = (
+            (anchor_guard[0] + anchor_guard[2]) * 0.5,
+            anchor_guard[1] + 0.72 * (anchor_guard[3] - anchor_guard[1]),
+        )
 
     def _candidate_cost(name: str, box: tuple[float, float, float, float]) -> float:
         b_area = _rect_area(box)
@@ -1170,35 +1237,57 @@ def resolve_balloon_placement(
             "top_center",
             "above_face_left",
             "above_face_right",
+            "above_head_left",
+            "above_head_right",
         ):
             if not faces_px or ((faces_px[0][1] + faces_px[0][3]) * 0.5) < ph * 0.58:
                 cost += 25.0
 
         cost += _score_corner_collision(slot_rgb, (int(box[0]), int(box[1]), int(box[2]), int(box[3])))
 
+        # Keep speech balloons visually anchored near their speaker's head instead of far corners or knees
+        if not is_caption and speaker_anchor_pt is not None:
+            norm_dist = _box_point_distance(box, speaker_anchor_pt) / diag
+            cost += 9.0 * norm_dist
+            if not is_closeup and anchor_guard is not None:
+                # Strongly discourage parking a speech balloon far below the speaker's head/torso
+                if box[1] > anchor_guard[3] + 0.22 * ph:
+                    cost += 4.5
+
+        clean_slot = (
+            max_eye_ov == 0.0
+            and max_occ_ov == 0.0
+            and max_placed_ov == 0.0
+            and max_face_ov < 0.08
+        )
         if req_norm not in ("", "auto"):
-            if (
-                name == req_norm
-                and max_eye_ov == 0.0
-                and max_occ_ov == 0.0
-                and max_placed_ov == 0.0
-                and max_face_ov < 0.08
-            ):
+            if name == req_norm and clean_slot:
                 cost -= 2.5
+            elif clean_slot and not is_caption:
+                if req_norm in ("top_center", "top_left", "top_right") and (
+                    name.startswith(("top_", "above_", "beside_head_", "beside_face_"))
+                ):
+                    cost -= 1.2
+                elif req_norm in ("bottom_center", "bottom_left", "bottom_right") and (
+                    name.startswith(("bottom_", "below_"))
+                ):
+                    cost -= 1.0
+                elif req_norm.endswith("_left") and name.endswith("_left"):
+                    cost -= 0.8
+                elif req_norm.endswith("_right") and name.endswith("_right"):
+                    cost -= 0.8
+                else:
+                    cost += 0.35
             elif name != req_norm:
                 cost += 0.35
         else:
-            if (
-                is_caption
-                and name == "top_left"
-                and max_eye_ov == 0.0
-                and max_occ_ov == 0.0
-                and max_placed_ov == 0.0
-                and max_face_ov < 0.08
-            ):
+            if is_caption and name == "top_left" and clean_slot:
                 cost -= 1.2
-            elif not is_caption and name in ("bottom_left", "bottom_right"):
-                cost -= 0.15
+            elif not is_caption and clean_slot:
+                if is_closeup and name in ("bottom_left", "bottom_right", "below_face_left", "below_face_right"):
+                    cost -= 0.25
+                elif not is_closeup and name.startswith(("beside_head_", "above_head_", "top_left", "top_right")):
+                    cost -= 0.55
 
         return cost
 
@@ -1273,7 +1362,73 @@ def render_panel_lettering(
                 )
 
         slot_poly_local = [(float(px - x0), float(py - y0)) for px, py in (slot.get("polygon") or [])]
-        all_tails = face_info.get("all_tail_targets") or [face_info["tail_target"]]
+        raw_all_faces = face_info.get("all_face_bboxes") or (
+            [face_info["face_bbox"]] if face_info.get("face_bbox") else []
+        )
+        raw_all_tails = face_info.get("all_tail_targets") or [face_info["tail_target"]]
+        # Pair faces & tails and sort left-to-right so multi-speaker panels assign distinct speakers cleanly
+        paired_faces_tails: list[tuple[list[float] | None, list[float]]] = []
+        if raw_all_faces:
+            for idx_f, fb in enumerate(raw_all_faces):
+                tr = raw_all_tails[idx_f] if idx_f < len(raw_all_tails) else _derive_eye_and_tail_from_face(fb)[1]
+                paired_faces_tails.append((fb, tr))
+            paired_faces_tails.sort(key=lambda item: float(item[1][0]))
+        else:
+            for tr in raw_all_tails:
+                paired_faces_tails.append((None, tr))
+
+        speaker_to_face_idx: dict[str, int] = {}
+        used_face_indices: set[int] = set()
+
+        def _assign_speaker_target(
+            spk_name: str,
+            req_pos_raw: str,
+            explicit_tail_raw: Any,
+            cur_speech_idx: int,
+        ) -> tuple[tuple[float, float, float, float] | None, list[float]]:
+            if explicit_tail_raw is not None and len(explicit_tail_raw) == 2:
+                et = [float(explicit_tail_raw[0]), float(explicit_tail_raw[1])]
+                nearest_fb: tuple[float, float, float, float] | None = None
+                if paired_faces_tails and any(p[0] is not None for p in paired_faces_tails):
+                    best_p = min(
+                        (p for p in paired_faces_tails if p[0] is not None),
+                        key=lambda p: math.hypot(p[1][0] - et[0], p[1][1] - et[1]),
+                    )
+                    if best_p[0] is not None:
+                        nearest_fb = (
+                            best_p[0][0] * pw,
+                            best_p[0][1] * ph,
+                            best_p[0][2] * pw,
+                            best_p[0][3] * ph,
+                        )
+                return nearest_fb, et
+
+            if not paired_faces_tails:
+                return None, list(face_info["tail_target"])
+            if len(paired_faces_tails) == 1:
+                fb0, tr0 = paired_faces_tails[0]
+                fb_px = (fb0[0] * pw, fb0[1] * ph, fb0[2] * pw, fb0[3] * ph) if fb0 else None
+                return fb_px, list(tr0)
+
+            spk_key = spk_name.strip().lower() or f"_speech_{cur_speech_idx}"
+            if spk_key in speaker_to_face_idx:
+                f_idx = speaker_to_face_idx[spk_key]
+            else:
+                norm_p = _normalize_pos_token(req_pos_raw)
+                avail = [i for i in range(len(paired_faces_tails)) if i not in used_face_indices]
+                if not avail:
+                    avail = list(range(len(paired_faces_tails)))
+                if norm_p.endswith("_left") or norm_p == "left":
+                    f_idx = avail[0]
+                elif norm_p.endswith("_right") or norm_p == "right":
+                    f_idx = avail[-1]
+                else:
+                    f_idx = avail[0]
+                speaker_to_face_idx[spk_key] = f_idx
+                used_face_indices.add(f_idx)
+            fb_sel, tr_sel = paired_faces_tails[f_idx]
+            fb_px = (fb_sel[0] * pw, fb_sel[1] * ph, fb_sel[2] * pw, fb_sel[3] * ph) if fb_sel else None
+            return fb_px, list(tr_sel)
 
         used_corners: set[str] = set()
         placed_local_boxes: list[tuple[float, float, float, float]] = []
@@ -1302,6 +1457,17 @@ def render_panel_lettering(
                 continue
             is_caption = speaker.lower() in ("narrator", "caption", "system")
             pos = str(bubble.get("position", "auto") or "auto")
+            explicit_tail = bubble.get("tail_target")
+
+            target_face_px: tuple[float, float, float, float] | None = None
+            tail_rel: list[float] = list(face_info["tail_target"])
+            if not is_caption:
+                target_face_px, tail_rel = _assign_speaker_target(
+                    speaker, pos, explicit_tail, speech_idx
+                )
+            elif explicit_tail is not None and len(explicit_tail) == 2:
+                tail_rel = [float(explicit_tail[0]), float(explicit_tail[1])]
+            target_tail_local = (float(tail_rel[0]) * pw, float(tail_rel[1]) * ph)
 
             if is_caption:
                 bw = _positive_dim_or(bubble.get("width"), min(390, int(pw * 0.78)))
@@ -1361,6 +1527,8 @@ def render_panel_lettering(
                     slot_polygon_local=slot_poly_local,
                     text=text,
                     dialogue_font=dialogue_font,
+                    target_face_px=target_face_px,
+                    target_tail_px=target_tail_local if not is_caption else None,
                 )
                 used_corners.add(resolved_pos)
                 placed_local_boxes.append(local_box)
@@ -1377,15 +1545,6 @@ def render_panel_lettering(
             placed_canvas_boxes.append(canvas_box)
             if page_placed_canvas_boxes is not None:
                 page_placed_canvas_boxes.append(canvas_box)
-
-            explicit_tail = bubble.get("tail_target")
-            if explicit_tail is not None and len(explicit_tail) == 2:
-                tail_rel = [float(explicit_tail[0]), float(explicit_tail[1])]
-            elif not is_caption and len(all_tails) >= 2:
-                bcx_rel = ((local_box[0] + local_box[2]) * 0.5) / max(1.0, float(pw))
-                tail_rel = min(all_tails, key=lambda tr: abs(tr[0] - bcx_rel))
-            else:
-                tail_rel = all_tails[speech_idx % len(all_tails)] if all_tails else face_info["tail_target"]
 
             if not is_caption:
                 speech_idx += 1
@@ -1411,6 +1570,8 @@ def render_panel_lettering(
                     "requested_position": pos,
                     "resolved_position": resolved_pos,
                     "draw_tail": draw_tail,
+                    "tail_target_norm": [round(float(tail_rel[0]), 3), round(float(tail_rel[1]), 3)],
+                    "tail_target_canvas": [round(tx, 1), round(ty, 1)],
                     "local_bbox": [round(v, 1) for v in local_box],
                     "canvas_bbox": [round(v, 1) for v in canvas_box],
                 }

@@ -4237,14 +4237,28 @@ def _execute_single_action(
                 sheet_notes=args.get("sheet_notes"),
                 cancel_event=cancel_event,
             )
+            qa_rep = sheet_res.get("qa_report")
+            auto_healed = bool(sheet_res.get("auto_healed"))
+            heal_action = sheet_res.get("heal_action")
+            summary_parts = [f"Generated cast sheet for {pid}"]
+            if isinstance(qa_rep, dict):
+                verdict = "PASS" if qa_rep.get("passed") else "FAIL"
+                score_val = qa_rep.get("score")
+                lay = qa_rep.get("effective_layout") or sheet_res.get("sheet_layout") or ""
+                summary_parts.append(f"QA {verdict} {score_val}/100 ({lay})")
+            if auto_healed:
+                summary_parts.append(f"auto-healed: {heal_action or 'repaired'}")
             return {
                 "action_id": act.action_id,
                 "tool_name": tool,
                 "kind": act.kind,
                 "ok": True,
-                "summary": f"Generated cast sheet for {pid}",
+                "summary": " · ".join(summary_parts),
                 "profile_id": pid,
                 "sheet_path": sheet_res.get("sheet_path"),
+                "qa_report": qa_rep,
+                "auto_healed": auto_healed,
+                "heal_action": heal_action,
             }
 
         if sub == "build_turnaround":

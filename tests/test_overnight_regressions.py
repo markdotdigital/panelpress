@@ -1947,3 +1947,376 @@ def test_non_human_subject_handles_raccoons_rabbits_and_human_surnames() -> None
     assert charsheet_kit.is_non_human_subject("BEEP-9", "boxy brass retro robot with one blue eye") is True
     assert charsheet_kit.is_non_human_subject("Jessica Rabbit", "long wavy red hair, green eyes") is False
     assert charsheet_kit.is_non_human_subject("Peter Fox", "short brown hair, hazel eyes, leather jacket") is False
+
+
+def test_prefers_portrait_charsheet_auto_selects_portrait_for_compact_non_humans(
+    tmp_path: Path,
+) -> None:
+    """Compact/short non-humans auto-select 1-view portrait on zimage_charsheet to avoid 2x3 grid collapse."""
+    assert charsheet_kit.prefers_portrait_charsheet("Barnaby Pig", "plump pink piglet in overalls") is True
+    assert charsheet_kit.prefers_portrait_charsheet("BEEP-9", "stubby yellow brass droid with blue eye") is True
+    assert charsheet_kit.prefers_portrait_charsheet("Whiskers", "ginger tabby cat with scarf") is True
+    # Tall bipedal non-humans and humans keep turnaround default
+    assert charsheet_kit.prefers_portrait_charsheet("Marcus Wolf", "tall lean grey wolf in HOA polo") is False
+    assert charsheet_kit.prefers_portrait_charsheet("Papa Bear", "tall brown grizzly bear") is False
+    assert charsheet_kit.prefers_portrait_charsheet("Cinderella", "blonde woman in blue gown") is False
+
+    cfg_path = tmp_path / "studio.yaml"
+    cfg_path.write_text(
+        "version: 1\nengines:\n"
+        "  - id: blueprint-local\n"
+        "    name: Blueprint Local\n"
+        "    role: image\n"
+        "    adapter: blueprint\n"
+        "    enabled: true\n"
+        "  - id: npu-box\n"
+        "    name: Local NPU\n"
+        "    role: both\n"
+        "    adapter: tiiny_ai\n"
+        "    endpoint: http://127.0.0.1:18843\n"
+        "    enabled: true\n",
+        encoding="utf-8",
+    )
+    app = create_app(
+        config_path=cfg_path,
+        local_config_path=tmp_path / "studio.local.yaml",
+        projects_dir=tmp_path / "projects",
+    )
+
+    class _FakeTiinyPreview:
+        adapter_type = "tiiny_ai"
+
+        def resolve_charsheet_model(self, _eng: EngineConfig) -> str:
+            return tiiny.TIINY_CHARSHEET_MODEL
+
+    app.state.engine_registry.register_image_adapter("tiiny_ai", _FakeTiinyPreview())
+    with TestClient(app) as client:
+        assert client.post(
+            "/api/projects",
+            json={"slug": "pig-portrait", "title": "Pig Portrait", "default_image_engine_id": "npu-box"},
+        ).status_code == 201
+        assert client.patch(
+            "/api/projects/pig-portrait",
+            json={
+                "cast": {
+                    "barnaby_pig": {
+                        "id": "barnaby_pig",
+                        "name": "Barnaby Pig",
+                        "canonical_hair_lock": "plump cheerful pink piglet",
+                        "default_wardrobe": "blue overalls, yellow hard hat",
+                    },
+                    "marcus_wolf": {
+                        "id": "marcus_wolf",
+                        "name": "Marcus Wolf",
+                        "canonical_hair_lock": "tall lean grey wolf",
+                        "default_wardrobe": "navy HOA polo shirt",
+                    },
+                }
+            },
+        ).status_code == 200
+
+        pig_prev = client.post(
+            "/api/projects/pig-portrait/cast/barnaby_pig/sheet/preview",
+            json={"engine_id": "npu-box"},
+        )
+        assert pig_prev.status_code == 200, pig_prev.text
+        pb = pig_prev.json()
+        assert pb["sheet_layout"] == "portrait"
+        assert pb["width"] == 832 and pb["height"] == 1216
+        assert pb["model"] == tiiny.TIINY_ZIMAGE_MODEL
+        assert any("2x3" in w.lower() for w in pb["warnings"])
+
+        wolf_prev = client.post(
+            "/api/projects/pig-portrait/cast/marcus_wolf/sheet/preview",
+            json={"engine_id": "npu-box"},
+        )
+        assert wolf_prev.status_code == 200
+        wb = wolf_prev.json()
+        assert wb["model"] == tiiny.TIINY_CHARSHEET_MODEL
+        assert wb["width"] == 1024 and wb["height"] == 1024
+
+
+def test_render_cast_sheet_auto_qa_self_heals_broken_2x3_grid_and_persists_report(
+    tmp_path: Path,
+) -> None:
+    """When render_cast_sheet emits a 2x3 6-figure grid, auto-QA catches it, falls back to portrait, replaces active sheet, and persists latest_sheet_qa."""
+    cfg_path = tmp_path / "studio.yaml"
+    cfg_path.write_text(
+        "version: 1\nengines:\n"
+        "  - id: blueprint-local\n"
+        "    name: Blueprint Local\n"
+        "    role: image\n"
+        "    adapter: blueprint\n"
+        "    enabled: true\n"
+        "  - id: npu-box\n"
+        "    name: Local NPU\n"
+        "    role: both\n"
+        "    adapter: tiiny_ai\n"
+        "    endpoint: http://127.0.0.1:18843\n"
+        "    enabled: true\n",
+        encoding="utf-8",
+    )
+    app = create_app(
+        config_path=cfg_path,
+        local_config_path=tmp_path / "studio.local.yaml",
+        projects_dir=tmp_path / "projects",
+    )
+    seen_reqs: list[AdapterRenderRequest] = []
+
+    class _FakeSelfHealTiiny:
+        adapter_type = "tiiny_ai"
+
+        def resolve_charsheet_model(self, _eng: EngineConfig) -> str:
+            return tiiny.TIINY_CHARSHEET_MODEL
+
+        def render_panel(self, eng: EngineConfig, req: AdapterRenderRequest, emit_event=None):
+            del emit_event
+            seen_reqs.append(req)
+            req.out_path.parent.mkdir(parents=True, exist_ok=True)
+            im = Image.new("RGB", (req.width, req.height), (252, 252, 252))
+            draw = ImageDraw.Draw(im)
+            if len(seen_reqs) == 1:
+                # Broken 2x3 6-figure grid on studio white
+                for row_y0, row_y1 in ((40, 440), (580, 980)):
+                    for col_x0, col_x1 in ((60, 260), (400, 600), (740, 940)):
+                        draw.rectangle([col_x0, row_y0, col_x1, row_y1], fill=(55, 95, 160))
+            else:
+                # Clean 1-view Hero Portrait
+                cx = req.width // 2
+                draw.rectangle([cx - 120, 120, cx + 120, req.height - 120], fill=(60, 110, 170))
+            im.save(req.out_path, format="PNG")
+            from panelpress.adapters.base import AdapterRenderResult
+
+            return AdapterRenderResult(
+                render_id=req.render_id,
+                engine_id=eng.id,
+                image_path=req.out_path,
+                seed=req.seed,
+                width=req.width,
+                height=req.height,
+                model=req.model,
+            )
+
+    app.state.engine_registry.register_image_adapter("tiiny_ai", _FakeSelfHealTiiny())
+    with TestClient(app) as client:
+        assert client.post(
+            "/api/projects",
+            json={"slug": "heal-sheet", "title": "Heal Sheet", "default_image_engine_id": "npu-box"},
+        ).status_code == 201
+        assert client.patch(
+            "/api/projects/heal-sheet",
+            json={
+                "cast": {
+                    "deck": {
+                        "id": "deck",
+                        "name": "Detective Deck",
+                        "canonical_hair_lock": "tall weathered detective with dark trenchcoat",
+                        "default_wardrobe": "charcoal trenchcoat",
+                    }
+                }
+            },
+        ).status_code == 200
+
+        res = client.post(
+            "/api/projects/heal-sheet/cast/deck/sheet",
+            json={"generate": True, "engine_id": "npu-box", "use_vlm_qa": False},
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert len(seen_reqs) == 2
+        # Attempt 1 was 1024x1024 charsheet; Attempt 2 auto-healed to 832x1216 portrait on Z-Image-Turbo
+        assert seen_reqs[0].width == 1024 and seen_reqs[0].height == 1024
+        assert seen_reqs[1].width == 832 and seen_reqs[1].height == 1216
+        assert seen_reqs[1].model == tiiny.TIINY_ZIMAGE_MODEL
+        assert body["auto_healed"] is True
+        assert body["heal_action"] and "fallback_portrait" in body["heal_action"]
+        assert body["qa_report"]["passed"] is True
+        assert body["qa_report"]["auto_healed"] is True
+        assert body["sheet_layout"] == "portrait"
+        # Broken initial file was removed and only clean healed sheet is active
+        assert len(body["cast_member"]["sheet_paths"]) == 1
+        assert body["cast_member"]["latest_sheet_qa"]["passed"] is True
+        assert body["cast_member"]["latest_sheet_qa"]["auto_healed"] is True
+
+        # Persists on reload & clears when active sheet is deleted
+        proj_reload = client.get("/api/projects/heal-sheet").json()["project"]
+        assert proj_reload["cast"]["deck"]["latest_sheet_qa"]["auto_healed"] is True
+        del_r = client.delete(
+            f"/api/projects/heal-sheet/cast/deck/sheet?image_path={body['sheet_path']}"
+        )
+        assert del_r.status_code == 200
+        assert del_r.json()["cast_member"]["latest_sheet_qa"] is None
+
+
+def test_balloon_placement_stays_near_speaker_head_and_separates_two_speakers() -> None:
+    """Speech balloons stay near the speaker's head (never knees/far corner) and assign distinct tails in 2-speaker panels."""
+    from panelpress.compositor.koma import compute_fit_crop_window, remap_panel_faces_for_crop
+    from panelpress.compositor.lettering import render_panel_lettering
+    from panelpress.models import Balloon
+
+    # 1. Full-body character with head near top (reproduces Wolf HOA p1_s2)
+    wolf_canvas = Image.new("RGB", (660, 920), (80, 145, 220))
+    # Dark pants in lower half (low visual edge energy that previously lured balloons to bottom_center!)
+    d_w = ImageDraw.Draw(wolf_canvas)
+    d_w.rectangle([160, 500, 500, 910], fill=(22, 28, 44))
+    wolf_slot = {
+        "bbox": [0, 0, 660, 920],
+        "polygon": [[0, 0], [660, 0], [660, 920], [0, 920]],
+    }
+    wolf_res = render_panel_lettering(
+        wolf_canvas,
+        wolf_slot,
+        {
+            "panel_type": "character",
+            "shot_scale": "medium_shot",
+            "face_bbox": [0.39, 0.02, 0.63, 0.33],
+            "dialogue": [
+                {
+                    "speaker": "Marcus",
+                    "text": "HOA inspection. Step aside. This property is under my scrutiny.",
+                    "position": "top",
+                }
+            ],
+        },
+    )
+    wb = wolf_res["resolved_balloons"][0]["local_bbox"]
+    assert wb[3] < 920 * 0.55, f"Wolf balloon dropped too low (knees bug): {wb}"
+
+    # 2. Wide panel with centered-right face (reproduces Cinderella p1_s1)
+    cind_canvas = Image.new("RGB", (1200, 640), (45, 52, 72))
+    cind_slot = {
+        "bbox": [0, 0, 1200, 640],
+        "polygon": [[0, 0], [1200, 0], [1200, 640], [0, 640]],
+    }
+    cind_res = render_panel_lettering(
+        cind_canvas,
+        cind_slot,
+        {
+            "panel_type": "character",
+            "shot_scale": "medium_shot",
+            "face_bbox": [0.40, 0.05, 0.72, 0.42],
+            "dialogue": [
+                {"speaker": "Cinderella", "text": "Pick up, pick up, pick up...", "position": "top"}
+            ],
+        },
+    )
+    cb = cind_res["resolved_balloons"][0]["local_bbox"]
+    assert cb[3] < 640 * 0.60, f"Cinderella balloon dropped to far bottom corner: {cb}"
+
+    # 3. 2-speaker shared panel assigns Speaker A to left face and Speaker B to right face with distinct tails
+    duo_canvas = Image.new("RGB", (1024, 640), (40, 48, 66))
+    duo_slot = {
+        "bbox": [0, 0, 1024, 640],
+        "polygon": [[0, 0], [1024, 0], [1024, 640], [0, 640]],
+    }
+    duo_res = render_panel_lettering(
+        duo_canvas,
+        duo_slot,
+        Slot(
+            slot_id="s1",
+            panel_id="p1_s1",
+            panel_type="character",
+            shot_scale="medium_shot",
+            balloons=[
+                Balloon(speaker="Hansel", text="That chimney smells like burnt sugar!", position="auto"),
+                Balloon(speaker="Gretel", text="Don't touch the frosting yet!", position="auto"),
+            ],
+        ).model_dump()
+        | {
+            "face_bboxes": [[0.18, 0.14, 0.36, 0.44], [0.64, 0.14, 0.82, 0.44]],
+        },
+    )
+    b_left, b_right = duo_res["resolved_balloons"]
+    assert b_left["tail_target_norm"][0] < 0.40
+    assert b_right["tail_target_norm"][0] > 0.60
+    # Each balloon sits on its own speaker's side
+    cx_left = (b_left["local_bbox"][0] + b_left["local_bbox"][2]) * 0.5
+    cx_right = (b_right["local_bbox"][0] + b_right["local_bbox"][2]) * 0.5
+    assert cx_left < cx_right
+
+    # 4. Crop-window remapping accurately translates raw face_bbox through ImageOps.fit vertical crop
+    cw = compute_fit_crop_window((1024, 1024), (1232, 680), (0.5, 0.35))
+    assert cw[0] == 0.0 and cw[2] == 1.0 and cw[1] > 0.1 and cw[3] < 0.8
+    remapped = remap_panel_faces_for_crop({"face_bbox": [0.40, 0.25, 0.60, 0.50]}, cw)
+    # y=0.25 in raw image shifts upward in the vertically cropped slot viewport
+    assert remapped["face_bbox"][1] < 0.25
+
+
+def test_vlm_panel_qa_preserves_multi_character_face_bboxes(tmp_path: Path) -> None:
+    """audit_panel_image parses VLM face_bboxes array so 2-character panels retain both faces."""
+    panel_p = tmp_path / "duo.png"
+    _make_studio_png(panel_p, size=(1024, 640), bg=(40, 48, 66))
+
+    class _FakeCfg:
+        def load(self):
+            from panelpress.models import StudioConfig
+
+            return StudioConfig(
+                engines=[
+                    EngineConfig(
+                        id="w-vlm",
+                        name="Fake VLM",
+                        role="writer",
+                        adapter="lm_studio",
+                        endpoint="http://127.0.0.1:1234",
+                        default_model="abliterated-vlm",
+                        enabled=True,
+                    )
+                ]
+            )
+
+        def get_engine(self, eid: str):
+            return self.load().engines[0] if eid == "w-vlm" else None
+
+    class _FakeWriter:
+        def chat(self, *_a, **_kw):
+            return {
+                "model": "abliterated-vlm",
+                "content": json.dumps(
+                    {
+                        "pass": True,
+                        "score": 91,
+                        "subject_count": 2,
+                        "twin_clone_detected": False,
+                        "finger_anatomy_ok": True,
+                        "facial_coherence_ok": True,
+                        "prompt_adherence_ok": True,
+                        "identity_match_ok": True,
+                        "face_bbox": [0.18, 0.12, 0.34, 0.40],
+                        "face_bboxes": [
+                            [0.18, 0.12, 0.34, 0.40],
+                            [0.64, 0.14, 0.82, 0.42],
+                        ],
+                        "defects": [],
+                        "reroll_recommended": False,
+                        "notes": "Two distinct speakers framed cleanly.",
+                    }
+                ),
+            }
+
+    class _FakeReg:
+        def get_writer_adapter(self, _name: str):
+            return _FakeWriter()
+
+        def probe(self, eng: EngineConfig):
+            return EngineProbeResult(
+                engine_id=eng.id,
+                adapter=eng.adapter,
+                status="online",
+                online=True,
+                vlm_models=["abliterated-vlm"],
+                loaded_models=["abliterated-vlm"],
+            )
+
+    rep = audit_panel_image(
+        image_path=panel_p,
+        slot=Slot(slot_id="s1", panel_id="p1_s1", character_profile_ids=["a", "b"]),
+        config_manager=_FakeCfg(),  # type: ignore[arg-type]
+        engine_registry=_FakeReg(),  # type: ignore[arg-type]
+        use_vlm=True,
+    )
+    assert rep.passed is True
+    assert len(rep.all_face_bboxes) == 2
+    assert rep.all_face_bboxes[0][0] < 0.25
+    assert rep.all_face_bboxes[1][0] > 0.60
+

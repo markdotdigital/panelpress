@@ -12,6 +12,7 @@ build/
 
 # Local config overrides & secrets
 studio.local.yaml
+approvals.json
 config/
 .env*
 *.safetensors

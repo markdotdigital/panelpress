@@ -188,7 +188,7 @@ class _BuiltinBlueprintProbeAdapter:
 class EngineRegistry:
     """Thread-safe registry of image/writer adapters, ProtectedNodeGate, and cached probe snapshots."""
 
-    def __init__(self) -> None:
+    def __init__(self, approval_state_path: str | Path | None = None) -> None:
         self._lock = threading.RLock()
         self._image_adapters: dict[str, ImageEngineAdapter] = {}
         self._writer_adapters: dict[str, WriterEngineAdapter] = {}
@@ -196,7 +196,7 @@ class EngineRegistry:
         self._active_renders: dict[str, dict[str, Any]] = {}
         self._approval_provider: Callable[[EngineConfig], ApprovalState | None] | None = None
 
-        self.approval_gate = ProtectedNodeGate()
+        self.approval_gate = ProtectedNodeGate(state_path=approval_state_path)
         self.set_approval_provider(self.approval_gate.get_approval_state)
 
         # Blueprint: prefer M2 BlueprintAdapter when available, else built-in fallback

@@ -40,7 +40,8 @@ def create_app(
 
     project_store = ProjectStore(cfg.server.projects_dir)
     sse_bus = SSEBus()
-    engine_registry = EngineRegistry()
+    approval_state_path = config_manager.local_path.parent / "approvals.json"
+    engine_registry = EngineRegistry(approval_state_path=approval_state_path)
 
     app = FastAPI(
         title="PanelPress",

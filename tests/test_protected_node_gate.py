@@ -1111,3 +1111,122 @@ def test_headroom_cache_and_drawthings_process_detection(monkeypatch) -> None:
     assert snap["drawthings_port_open"] is False
     assert snap["drawthings_running"] is True
 
+
+def test_approval_lease_persistence_expiry_purge_and_agent_boundary_integrity(
+    tmp_path: Path,
+) -> None:
+    """Human-only Protected Node leases persist across restarts, purge expired/tampered entries, and keep 403 boundary."""
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    base_cfg = cfg_dir / "studio.yaml"
+    local_cfg = cfg_dir / "studio.local.yaml"
+    proj_dir = tmp_path / "projects"
+
+    base_cfg.write_text(
+        "version: 1\nengines:\n"
+        "  - id: blueprint-local\n"
+        "    name: Blueprint Local\n"
+        "    role: image\n"
+        "    adapter: blueprint\n"
+        "    enabled: true\n"
+        "  - id: protected-dt\n"
+        "    name: Protected Workstation\n"
+        "    role: image\n"
+        "    adapter: draw_things_grpc\n"
+        "    endpoint: workstation.local:7859\n"
+        "    enabled: true\n"
+        "    guard_policy:\n"
+        "      headroom_url: http://workstation.local:7865/status\n"
+        "      require_human_approval: true\n"
+        "      max_lease_minutes: 120\n",
+        encoding="utf-8",
+    )
+
+    approvals_file = cfg_dir / "approvals.json"
+
+    # 1. Agent/tool callers receive 403 and NEVER create or write approvals.json
+    app1 = create_app(config_path=base_cfg, local_config_path=local_cfg, projects_dir=proj_dir)
+    with TestClient(app1) as c1:
+        for bad_payload, bad_headers in (
+            ({"scope": "window", "source": "showrunner"}, {}),
+            ({"scope": "window", "from_tool": True}, {}),
+            ({"scope": "window", "human_confirmed": False}, {}),
+            ({"scope": "window"}, {"X-Agent-Caller": "1"}),
+            ({"scope": "window"}, {"X-Tool-Caller": "1"}),
+        ):
+            r403 = c1.post("/api/engines/protected-dt/approval", json=bad_payload, headers=bad_headers)
+            assert r403.status_code == 403
+        assert not approvals_file.exists()
+
+        # 2. Human grant persists to approvals.json
+        r_ok = c1.post(
+            "/api/engines/protected-dt/approval",
+            json={"scope": "window", "duration_minutes": 45, "granted_by": "human_ui"},
+        )
+        assert r_ok.status_code == 200, r_ok.text
+        assert r_ok.json()["approval"]["approved"] is True
+        assert approvals_file.is_file()
+
+    # 3. Simulated container restart reloads the unexpired human lease
+    app2 = create_app(config_path=base_cfg, local_config_path=local_cfg, projects_dir=proj_dir)
+    with TestClient(app2) as c2:
+        eng_list = c2.get("/api/engines").json()["engines"]
+        prot = next(e for e in eng_list if e["id"] == "protected-dt")
+        assert prot["approval"]["approved"] is True
+        assert prot["approval"]["scope"] == "window"
+        assert prot["approval"]["granted_by"] == "human_ui"
+
+        # 4. Human revocation clears approvals.json so restart stays locked
+        r_rev = c2.delete("/api/engines/protected-dt/approval")
+        assert r_rev.status_code == 200
+        assert r_rev.json()["approval"]["approved"] is False
+
+    app3 = create_app(config_path=base_cfg, local_config_path=local_cfg, projects_dir=proj_dir)
+    with TestClient(app3) as c3:
+        prot3 = next(e for e in c3.get("/api/engines").json()["engines"] if e["id"] == "protected-dt")
+        assert prot3["approval"]["approved"] is False
+
+    # 5. Expired leases and tampered agent granted_by on disk are rejected & purged on startup
+    approvals_file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "engines": {
+                    "protected-dt": {
+                        "approved": True,
+                        "scope": "window",
+                        "expires_at": time.time() - 60.0,
+                        "granted_at": time.time() - 3600.0,
+                        "granted_by": "human_ui",
+                    },
+                    "tampered-agent": {
+                        "approved": True,
+                        "scope": "window",
+                        "expires_at": time.time() + 3600.0,
+                        "granted_at": time.time(),
+                        "granted_by": "showrunner",
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    gate_reload = ProtectedNodeGate(state_path=approvals_file)
+    assert gate_reload.is_approved("protected-dt") is False
+    assert gate_reload.is_approved("tampered-agent") is False
+    cleaned_disk = json.loads(approvals_file.read_text(encoding="utf-8"))
+    assert cleaned_disk["engines"] == {}
+
+    # 6. Consuming a panel lease purges it from disk
+    gate_reload.grant_approval("protected-dt", scope="panel", panel_id="p1_s1", duration_minutes=15)
+    assert gate_reload.is_approved("protected-dt", panel_id="p1_s1") is True
+    gate_reload.consume_panel_approval("protected-dt", "p1_s1")
+    gate_after_consume = ProtectedNodeGate(state_path=approvals_file)
+    assert gate_after_consume.is_approved("protected-dt", panel_id="p1_s1") is False
+
+    # 7. Corrupted JSON fails closed without crashing
+    approvals_file.write_text("{not valid json", encoding="utf-8")
+    gate_corrupt = ProtectedNodeGate(state_path=approvals_file)
+    assert gate_corrupt.is_approved("protected-dt") is False
+
+

@@ -42,6 +42,7 @@ from panelpress.charsheet_kit import (
     craft_charsheet_prompts,
     detect_charsheet_warnings,
     is_non_human_subject,
+    prefers_portrait_charsheet,
     render_openpose_sheet_guide,
     stitch_turnaround_sheet,
 )
@@ -50,6 +51,7 @@ from panelpress.models import (
     CastMember,
     CastSheetLayout,
     CastSheetPosePreset,
+    CastSheetQaReport,
     EngineConfig,
     InpaintRequest,
     Page,
@@ -1918,6 +1920,35 @@ class RenderService:
         ).strip()
 
         is_dedicated_charsheet = family == "zimage_charsheet"
+        auto_portrait_warning: str | None = None
+        if (
+            effective_layout == "auto"
+            and is_dedicated_charsheet
+            and view_angle == "sheet"
+            and not ref_paths
+            and prefers_portrait_charsheet(
+                member.name,
+                member.canonical_hair_lock,
+                member.default_wardrobe,
+                effective_notes,
+            )
+        ):
+            effective_layout = "portrait"
+            if engine.adapter == "tiiny_ai" and model is None:
+                chosen_model = TIINY_ZIMAGE_MODEL
+                capabilities = classify_charsheet_model(
+                    chosen_model,
+                    engine.adapter,
+                    probe_inventory=probe_inventory,
+                    probe_models=probe_models,
+                )
+                family = str(capabilities["family"])
+                is_dedicated_charsheet = family == "zimage_charsheet"
+            auto_portrait_warning = (
+                "Auto-selected 1-View Hero Portrait (832x1216) for compact non-human character "
+                "to prevent 2x3 turnaround grid collapse."
+            )
+
         is_turnaround = effective_layout == "turnaround" or (
             effective_layout == "auto" and is_dedicated_charsheet
         )
@@ -2001,6 +2032,8 @@ class RenderService:
             sheet_layout="turnaround" if is_turnaround else effective_layout,
             has_reference=bool(ref_paths),
         )
+        if auto_portrait_warning and auto_portrait_warning not in warnings:
+            warnings.insert(0, auto_portrait_warning)
 
         cast_slot = cast_slot_stub.model_copy(
             update={"chunks": chunks, "negative_prompt": neg_prompt}
@@ -2141,9 +2174,12 @@ class RenderService:
         width: int | None = None,
         height: int | None = None,
         reference_image_path: str | None = None,
+        auto_qa: bool = True,
+        auto_heal: bool = True,
+        use_vlm_qa: bool = True,
         cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
-        """Generate a character sheet (auto-preferring dedicated turnaround models) and prepend it to `member.sheet_paths`."""
+        """Generate a character sheet with automatic Cast-Sheet QA and bounded self-healing."""
         spec = self.build_cast_sheet_spec(
             slug,
             profile_id,
@@ -2166,50 +2202,19 @@ class RenderService:
         pdir: Path = spec["pdir"]
         engine: EngineConfig = spec["engine"]
         adapter = spec["adapter"]
-        chosen_model: str | None = spec["model"]
-        sheet_width: int = spec["width"]
-        sheet_height: int = spec["height"]
-        eff_seed: int = spec["seed"]
-        chunks: tuple[str, str, str, str] = spec["chunks"]
-        cast_slot: Slot = spec["cast_slot"]
-        cast_slot_id: str = spec["cast_slot_id"]
         panel_id: str = spec["panel_id"]
-        pos_prompt: str = spec["positive_prompt"]
-        neg_prompt: str = spec["negative_prompt"]
-        raw_prompt_override: bool = spec["raw_prompt_override"]
-        effective_layout: CastSheetLayout = spec["sheet_layout"]
-        effective_pose: CastSheetPosePreset = spec["pose_preset"]
-        effective_art_style: str = spec["art_style"]
-        ref_paths: list[Path] = spec["reference_images"]
-        ref_labels: list[str] = spec["reference_labels"]
-        pose_cn_file: str | None = spec["pose_controlnet_file"]
-        use_pose_cn: bool = bool(spec["use_pose_controlnet"] and pose_cn_file)
 
         job_id = f"cast_{uuid4().hex[:8]}"
-        render_id = f"ren_{uuid4().hex[:10]}"
-        out_path = pdir / "cast" / f"{profile_id}_sheet_{render_id}.png"
-
         self._check_protected_node(
             engine=engine,
             adapter=adapter,
-            model_name=chosen_model,
+            model_name=spec["model"],
             panel_id=panel_id,
             job_id=job_id,
             slug=clean_slug,
-            slot_id=cast_slot_id,
+            slot_id=spec["cast_slot_id"],
             page_number=1,
         )
-
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        pose_guide_path: Path | None = None
-        if use_pose_cn and pose_cn_file:
-            pose_guide_path = render_openpose_sheet_guide(
-                pdir / "cast" / f"{profile_id}_pose_{render_id}.png",
-                width=sheet_width,
-                height=sheet_height,
-                layout="turnaround" if effective_layout == "turnaround" else "portrait",
-                pose_preset=effective_pose,
-            )
 
         eff_loras = (
             [{"file": member.lora_name, "weight": member.lora_strength, "mode": "all"}]
@@ -2217,72 +2222,93 @@ class RenderService:
             else []
         )
 
-        eng_lock = self._get_engine_lock(engine)
-        lock_ctx = (
-            acquire_drawthings_render_lock(
-                engine,
-                panel_id,
-                cancel_event=cancel_event,
-                model=chosen_model,
-            )
-            if engine.adapter == "draw_things_grpc"
-            else eng_lock
-        )
+        def _render_candidate(cand_spec: dict[str, Any], cand_render_id: str) -> AdapterRenderResult:
+            cand_engine: EngineConfig = cand_spec["engine"]
+            cand_adapter = cand_spec["adapter"]
+            cand_model: str | None = cand_spec["model"]
+            cand_w: int = cand_spec["width"]
+            cand_h: int = cand_spec["height"]
+            cand_layout: CastSheetLayout = cand_spec["sheet_layout"]
+            cand_pose: CastSheetPosePreset = cand_spec["pose_preset"]
+            cand_pose_cn: str | None = cand_spec["pose_controlnet_file"]
+            cand_use_pose_cn: bool = bool(cand_spec["use_pose_controlnet"] and cand_pose_cn)
+            cand_out = pdir / "cast" / f"{profile_id}_sheet_{cand_render_id}.png"
+            cand_out.parent.mkdir(parents=True, exist_ok=True)
+            cand_pose_guide: Path | None = None
+            if cand_use_pose_cn and cand_pose_cn:
+                cand_pose_guide = render_openpose_sheet_guide(
+                    pdir / "cast" / f"{profile_id}_pose_{cand_render_id}.png",
+                    width=cand_w,
+                    height=cand_h,
+                    layout="turnaround" if cand_layout == "turnaround" else "portrait",
+                    pose_preset=cand_pose,
+                )
 
-        try:
+            eng_lock = self._get_engine_lock(cand_engine)
+            lock_ctx = (
+                acquire_drawthings_render_lock(
+                    cand_engine,
+                    panel_id,
+                    cancel_event=cancel_event,
+                    model=cand_model,
+                )
+                if cand_engine.adapter == "draw_things_grpc"
+                else eng_lock
+            )
             with lock_ctx:
                 self._reverify_protected_node_in_lock(
-                    engine=engine,
-                    model_name=chosen_model,
+                    engine=cand_engine,
+                    model_name=cand_model,
                     panel_id=panel_id,
                     job_id=job_id,
                     slug=clean_slug,
                 )
                 with self.engine_registry.approval_gate.render_cancel_scope(
-                    engine.id, cancel_event
+                    cand_engine.id, cancel_event
                 ) as eff_cancel:
                     adapter_req = AdapterRenderRequest(
                         job_id=job_id,
                         project_slug=clean_slug,
                         page_number=1,
-                        slot_id=cast_slot_id,
+                        slot_id=cand_spec["cast_slot_id"],
                         panel_id=panel_id,
-                        render_id=render_id,
-                        out_path=out_path,
-                        width=sheet_width,
-                        height=sheet_height,
-                        chunks=chunks,
-                        prompt=pos_prompt,
-                        negative_prompt=neg_prompt,
+                        render_id=cand_render_id,
+                        out_path=cand_out,
+                        width=cand_w,
+                        height=cand_h,
+                        chunks=cand_spec["chunks"],
+                        prompt=cand_spec["positive_prompt"],
+                        negative_prompt=cand_spec["negative_prompt"],
                         panel_type="character",
                         shot_scale="medium_shot",
-                        seed=eff_seed,
-                        model=chosen_model,
+                        seed=cand_spec["seed"],
+                        model=cand_model,
                         loras=eff_loras,
-                        reference_images=ref_paths,
-                        reference_labels=ref_labels,
-                        art_style=effective_art_style or None,
-                        sheet_layout=effective_layout,
-                        raw_prompt_override=raw_prompt_override,
-                        pose_image_path=pose_guide_path,
-                        pose_controlnet_file=pose_cn_file if use_pose_cn else None,
-                        pose_preset=effective_pose,
+                        reference_images=cand_spec["reference_images"],
+                        reference_labels=cand_spec["reference_labels"],
+                        art_style=cand_spec["art_style"] or None,
+                        sheet_layout=cand_layout,
+                        raw_prompt_override=cand_spec["raw_prompt_override"],
+                        pose_image_path=cand_pose_guide,
+                        pose_controlnet_file=cand_pose_cn if cand_use_pose_cn else None,
+                        pose_preset=cand_pose,
                         cancel_event=eff_cancel,
                     )
                     try:
                         with self._track_active_render(
-                            engine_id=engine.id,
+                            engine_id=cand_engine.id,
                             job_id=job_id,
                             slug=clean_slug,
                             page_number=1,
-                            slot=cast_slot,
-                            model=chosen_model,
+                            slot=cand_spec["cast_slot"],
+                            model=cand_model,
                             kind="cast_sheet",
                             profile_id=profile_id,
                             profile_name=member.name,
                         ):
-                            result = adapter.render_panel(engine, adapter_req)
-                        self.engine_registry.clear_wedged(engine.id)
+                            res = cand_adapter.render_panel(cand_engine, adapter_req)
+                        self.engine_registry.clear_wedged(cand_engine.id)
+                        return res
                     except Exception as exc:
                         wedged = is_drawthings_wedge_error(exc)
                         is_cancelled = eff_cancel.is_set() or (
@@ -2290,12 +2316,12 @@ class RenderService:
                         )
                         if wedged and not is_cancelled:
                             self.engine_registry.mark_wedged(
-                                engine.id, str(exc), panel_id=panel_id
+                                cand_engine.id, str(exc), panel_id=panel_id
                             )
                             self.sse_bus.publish_all(
                                 "engine.status",
                                 {
-                                    "engine_id": engine.id,
+                                    "engine_id": cand_engine.id,
                                     "status": "wedged",
                                     "summary": str(exc)[:200],
                                 },
@@ -2303,6 +2329,164 @@ class RenderService:
                         if is_cancelled:
                             raise RenderCancelledError(str(exc)) from exc
                         raise
+
+        def _should_auto_heal(qa_dict: dict[str, Any]) -> tuple[bool, bool]:
+            """Return `(should_heal, prefer_portrait_fallback)`."""
+            defects = list(qa_dict.get("defects") or [])
+            vlm_mode = str(qa_dict.get("vlm_mode") or "deterministic_local")
+            real_vlm = vlm_mode in {"tiiny_vlm", "lmstudio_vlm", "ollama_vlm", "openai_compat_vlm"}
+            layout_broken = (
+                (not bool(qa_dict.get("layout_ok", True)))
+                or ((qa_dict.get("row_count") or 0) >= 2)
+                or ((qa_dict.get("cv_row_count") or 0) >= 2)
+                or ((qa_dict.get("cv_figure_count") or 0) >= 4)
+                or ((qa_dict.get("figure_count") or 0) >= 4)
+            )
+            bg_broken = (not bool(qa_dict.get("studio_bg_cv_ok", True))) and (
+                "blank_or_flat_canvas" not in defects
+            )
+            vlm_failed = real_vlm and (not bool(qa_dict.get("passed", True)))
+            if not (layout_broken or bg_broken or vlm_failed):
+                return False, False
+            prefer_portrait = bool(
+                layout_broken
+                and (
+                    spec["model_family"] == "zimage_charsheet"
+                    or spec["sheet_layout"] in ("auto", "turnaround")
+                )
+            ) or bool(
+                vlm_failed
+                and spec["model_family"] == "zimage_charsheet"
+                and (
+                    not bool(qa_dict.get("view_consistency_ok", True))
+                    or not bool(qa_dict.get("trait_adherence_ok", True))
+                )
+            )
+            return True, prefer_portrait
+
+        def _qa_rank(qa_dict: dict[str, Any]) -> tuple[int, int, int, int]:
+            return (
+                int(bool(qa_dict.get("passed", False))),
+                int(bool(qa_dict.get("layout_ok", False))),
+                int(bool(qa_dict.get("studio_background_ok", False))),
+                int(qa_dict.get("score") or 0),
+            )
+
+        qa_report_model: CastSheetQaReport | None = None
+        auto_healed = False
+        heal_action: str | None = None
+        active_spec = spec
+
+        try:
+            init_render_id = f"ren_{uuid4().hex[:10]}"
+            result = _render_candidate(spec, init_render_id)
+
+            if auto_qa and engine.adapter != "blueprint":
+                from panelpress.qa_service import audit_cast_sheet_image
+
+                try:
+                    init_qa = audit_cast_sheet_image(
+                        sheet_path=result.image_path,
+                        member=member,
+                        config_manager=self.config_manager,
+                        engine_registry=self.engine_registry,
+                        use_vlm=use_vlm_qa,
+                        expected_layout=spec["sheet_layout"],
+                    )
+                except Exception:
+                    init_qa = None
+
+                best_qa = init_qa
+                if init_qa is not None and auto_heal:
+                    need_heal, prefer_portrait = _should_auto_heal(init_qa)
+                    if need_heal and (cancel_event is None or not cancel_event.is_set()):
+                        heal_seed = int(spec["seed"]) + 137
+                        heal_layout: CastSheetLayout = (
+                            "portrait" if prefer_portrait else spec["sheet_layout"]
+                        )
+                        heal_model = model
+                        if (
+                            prefer_portrait
+                            and engine.adapter == "tiiny_ai"
+                            and spec["model_family"] == "zimage_charsheet"
+                            and model is None
+                        ):
+                            heal_model = TIINY_ZIMAGE_MODEL
+                        heal_spec = self.build_cast_sheet_spec(
+                            slug,
+                            profile_id,
+                            engine_id=engine.id,
+                            model=heal_model,
+                            seed=heal_seed,
+                            sheet_layout=heal_layout,
+                            pose_preset=pose_preset,
+                            use_pose_controlnet=use_pose_controlnet,
+                            art_style=art_style,
+                            sheet_notes=sheet_notes,
+                            custom_prompt=None if prefer_portrait else custom_prompt,
+                            custom_negative=custom_negative,
+                            width=None if prefer_portrait else width,
+                            height=None if prefer_portrait else height,
+                            reference_image_path=reference_image_path,
+                        )
+                        heal_render_id = f"ren_{uuid4().hex[:10]}"
+                        reason_tag = (
+                            ", ".join(str(d) for d in (init_qa.get("defects") or [])[:2])
+                            or f"score={init_qa.get('score')}/100"
+                        )
+                        try:
+                            heal_result = _render_candidate(heal_spec, heal_render_id)
+                            heal_qa = audit_cast_sheet_image(
+                                sheet_path=heal_result.image_path,
+                                member=member,
+                                config_manager=self.config_manager,
+                                engine_registry=self.engine_registry,
+                                use_vlm=use_vlm_qa,
+                                expected_layout=heal_spec["sheet_layout"],
+                            )
+                            if _qa_rank(heal_qa) >= _qa_rank(init_qa):
+                                old_path = result.image_path
+                                result = heal_result
+                                active_spec = heal_spec
+                                best_qa = heal_qa
+                                auto_healed = True
+                                action_verb = (
+                                    "fallback_portrait" if prefer_portrait else "reroll_seed"
+                                )
+                                heal_action = (
+                                    f"{action_verb} ({heal_spec['model'] or engine.id} "
+                                    f"{heal_spec['width']}x{heal_spec['height']}; "
+                                    f"replaced failed initial sheet: {reason_tag})"
+                                )
+                                try:
+                                    if old_path.resolve() != result.image_path.resolve():
+                                        old_path.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                            else:
+                                heal_action = (
+                                    f"attempted_{'portrait' if prefer_portrait else 'reroll'}_kept_initial"
+                                )
+                                try:
+                                    if heal_result.image_path.resolve() != result.image_path.resolve():
+                                        heal_result.image_path.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                        except RenderCancelledError:
+                            raise
+                        except Exception as heal_exc:
+                            heal_action = f"auto_heal_skipped ({str(heal_exc)[:120]})"
+
+                if best_qa is not None:
+                    rel_for_qa = str(result.image_path.resolve().relative_to(pdir.resolve()))
+                    qa_report_model = CastSheetQaReport.model_validate(
+                        {
+                            **best_qa,
+                            "sheet_path": rel_for_qa,
+                            "auto_healed": auto_healed,
+                            "heal_action": heal_action,
+                        }
+                    )
 
             rel_path = str(result.image_path.resolve().relative_to(pdir.resolve()))
             with self.project_store.get_lock(clean_slug):
@@ -2319,11 +2503,25 @@ class RenderService:
                     *[sp for sp in (fresh_member.sheet_paths or []) if sp != rel_path],
                 ]
                 fresh_member.sheet_generation_count = prior_count + 1
+                if qa_report_model is not None:
+                    fresh_member.latest_sheet_qa = qa_report_model
                 saved = self.project_store.save_project(fresh)
                 saved_member = saved.cast[profile_id]
         finally:
             if engine.guard_policy and engine.guard_policy.require_human_approval:
                 self.engine_registry.approval_gate.consume_panel_approval(engine.id, panel_id)
+
+        chosen_model = active_spec["model"]
+        sheet_width = active_spec["width"]
+        sheet_height = active_spec["height"]
+        eff_seed = active_spec["seed"]
+        effective_layout = active_spec["sheet_layout"]
+        effective_pose = active_spec["pose_preset"]
+        effective_art_style = active_spec["art_style"]
+        pos_prompt = active_spec["positive_prompt"]
+        neg_prompt = active_spec["negative_prompt"]
+        pose_cn_file = active_spec["pose_controlnet_file"]
+        use_pose_cn = bool(active_spec["use_pose_controlnet"] and pose_cn_file)
 
         log_studio_event(
             "cast_sheet.generated",
@@ -2336,6 +2534,9 @@ class RenderService:
             width=sheet_width,
             height=sheet_height,
             sheet_path=rel_path,
+            qa_passed=qa_report_model.passed if qa_report_model else None,
+            qa_score=qa_report_model.score if qa_report_model else None,
+            auto_healed=auto_healed,
         )
         self.sse_bus.publish(
             clean_slug,
@@ -2347,6 +2548,9 @@ class RenderService:
                 "engine_id": engine.id,
                 "model": chosen_model,
                 "sheet_path": rel_path,
+                "qa_passed": qa_report_model.passed if qa_report_model else None,
+                "qa_score": qa_report_model.score if qa_report_model else None,
+                "auto_healed": auto_healed,
             },
         )
 
@@ -2355,12 +2559,12 @@ class RenderService:
             "profile_id": profile_id,
             "engine_id": engine.id,
             "model": chosen_model,
-            "model_family": spec["model_family"],
-            "sufficiency": spec["sufficiency"],
-            "sufficiency_reason": spec["sufficiency_reason"],
+            "model_family": active_spec["model_family"],
+            "sufficiency": active_spec["sufficiency"],
+            "sufficiency_reason": active_spec["sufficiency_reason"],
             "pose_preset": effective_pose,
             "pose_controlnet_used": pose_cn_file if use_pose_cn else None,
-            "warnings": spec["warnings"],
+            "warnings": active_spec["warnings"],
             "width": sheet_width,
             "height": sheet_height,
             "seed": eff_seed,
@@ -2369,6 +2573,9 @@ class RenderService:
             "positive_prompt": pos_prompt,
             "negative_prompt": neg_prompt,
             "sheet_path": rel_path,
+            "qa_report": qa_report_model.model_dump(mode="json") if qa_report_model else None,
+            "auto_healed": auto_healed,
+            "heal_action": heal_action,
             "cast_member": saved_member.model_dump(mode="json"),
             "project": saved.model_dump(mode="json"),
         }

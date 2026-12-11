@@ -860,36 +860,15 @@ export interface CastTurnaroundPayload {
   allow_insufficient_override?: boolean;
 }
 
-export interface CastSheetQaReport {
-  passed: boolean;
-  score: number;
-  vlm_mode: string;
-  vlm_model?: string | null;
-  vlm_warning?: string | null;
-  effective_layout?: string | null;
-  figure_count?: number | null;
-  row_count?: number | null;
-  cv_figure_count?: number | null;
-  cv_row_count?: number | null;
-  layout_ok: boolean;
-  studio_background_ok: boolean;
-  full_body_ok: boolean;
-  trait_adherence_ok: boolean;
-  view_consistency_ok: boolean;
-  art_quality_ok: boolean;
-  width: number;
-  height: number;
-  studio_bg_cv_ok: boolean;
-  defects: string[];
-  reroll_recommended: boolean;
-  notes: string;
-}
+export type { CastSheetQaReport } from "../types/api";
 
 export interface CastSheetQaResponse {
   ok: boolean;
   profile_id: string;
   sheet_path: string;
-  qa_report: CastSheetQaReport;
+  qa_report: import("../types/api").CastSheetQaReport;
+  cast_member?: CastMember;
+  project?: ProjectState;
 }
 
 export async function auditCastSheet(
