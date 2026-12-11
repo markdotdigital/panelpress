@@ -2632,3 +2632,34 @@ def test_multichar_missing_cast_injected_and_tiiny_multiref_budget_scales(
     assert ((w_sent // 16) * (h_sent // 16)) <= 6144
 
 
+def test_compact_panel_balloon_never_overlaps_caption_text() -> None:
+    """In compact ~468x406 panels with a face + bottom caption + speech balloon, balloon never covers caption text."""
+    from panelpress.compositor.lettering import _rect_intersection_area, render_panel_lettering
+    from panelpress.models import Balloon, Caption
+
+    canvas = Image.new("RGB", (468, 406), (32, 36, 48))
+    slot_obj = Slot(
+        slot_id="s3",
+        panel_id="p1_s3",
+        panel_type="character",
+        shot_scale="close_up",
+        captions=[Caption(text="Kira's hand drifts to her blaster. The air goes still.", position="bottom")],
+        balloons=[
+            Balloon(
+                speaker="Kira Vance",
+                text="One wrong move, smuggler. I peel that helmet off you myself.",
+                position="top",
+            )
+        ],
+    )
+    summary = render_panel_lettering(
+        canvas,
+        {"bbox": [0, 0, 468, 406], "polygon": [[0, 0], [468, 0], [468, 406], [0, 406]]},
+        slot_obj.model_dump() | {"face_bbox": [0.22, 0.04, 0.72, 0.48]},
+    )
+    cap_box = tuple(summary["resolved_balloons"][0]["canvas_bbox"])
+    bal_box = tuple(summary["resolved_balloons"][1]["canvas_bbox"])
+    assert _rect_intersection_area(cap_box, bal_box) == 0.0
+
+
+

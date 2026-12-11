@@ -1237,11 +1237,11 @@ def resolve_balloon_placement(
             if raw_inter > 0.0:
                 p_ov = raw_inter / max(1.0, min(b_area, _rect_area(prev)))
                 max_placed_ov = max(max_placed_ov, p_ov)
-                cost += 5000.0 * p_ov + 220.0
+                cost += 14000.0 * p_ov + 700.0
             elif pad_inter > 0.0:
                 g_ov = pad_inter / max(1.0, min(b_area, _rect_area(padded_prev)))
                 max_placed_ov = max(max_placed_ov, g_ov)
-                cost += 1200.0 * g_ov + 80.0
+                cost += 1600.0 * g_ov + 100.0
 
         max_face_ov = 0.0
         for fp in faces_px:
@@ -1552,7 +1552,8 @@ def render_panel_lettering(
             target_tail_local = (float(tail_rel[0]) * pw, float(tail_rel[1]) * ph)
 
             if is_caption:
-                bw = _positive_dim_or(bubble.get("width"), min(390, int(pw * 0.78)))
+                cap_max_w = min(300, int(pw * 0.68)) if pw < 520 else min(390, int(pw * 0.78))
+                bw = _positive_dim_or(bubble.get("width"), cap_max_w)
                 cap_font = get_comic_font(14, bold=True, font_id=dialogue_font)
                 lines = wrap_vertical_manga_text(text, cap_font, max(60, int(bw) - 28))
                 bh = _positive_dim_or(bubble.get("height"), max(46, len(lines) * 18 + 20))
