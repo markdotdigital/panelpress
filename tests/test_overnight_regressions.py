@@ -84,7 +84,7 @@ def test_tiiny_dual_role_never_sends_chat_model_to_image_endpoint(
     monkeypatch.setattr(tiiny, "generate_tiiny_image", _fake_gen)
 
     eng = EngineConfig(
-        id="piper-tiiny",
+        id="tiiny-npu",
         name="Tiiny NPU",
         role="both",
         adapter="tiiny_ai",
@@ -168,7 +168,7 @@ def test_tiiny_chat_prefers_abliterated_default_model(monkeypatch) -> None:
     monkeypatch.setattr(tiiny, "call_tiiny_chat", _fake_chat)
 
     eng = EngineConfig(
-        id="piper-tiiny",
+        id="tiiny-npu",
         name="Tiiny NPU",
         role="both",
         adapter="tiiny_ai",
@@ -1086,8 +1086,8 @@ def test_showrunner_normalizes_5_chunks_and_prepends_render_before_empty_composi
     cfg_path = tmp_path / "studio.yaml"
     cfg_path.write_text(
         "engines:\n"
-        "  - id: piper-tiiny\n"
-        "    name: Piper Tiiny\n"
+        "  - id: tiiny-npu\n"
+        "    name: Tiiny NPU\n"
         "    role: both\n"
         "    adapter: tiiny_ai\n"
         "    endpoint: http://127.0.0.1:18843\n"
@@ -1101,7 +1101,7 @@ def test_showrunner_normalizes_5_chunks_and_prepends_render_before_empty_composi
     )
     proj = ProjectState(
         slug="render-before-comp",
-        default_image_engine_id="piper-tiiny",
+        default_image_engine_id="tiiny-npu",
         pages=[{"page_number": 1, "template_id": "turning_point_4panel"}],
     )
 
@@ -1194,8 +1194,8 @@ def test_tiiny_qwen_reference_timeout_falls_back_to_zimage_and_uses_character_mo
     monkeypatch.setattr(tiiny, "generate_tiiny_image", _fake_gen)
 
     eng = EngineConfig(
-        id="piper-tiiny",
-        name="Piper Tiiny",
+        id="tiiny-npu",
+        name="Tiiny NPU",
         role="both",
         adapter="tiiny_ai",
         endpoint="http://127.0.0.1:18843",
@@ -1241,8 +1241,8 @@ def test_zimage_charsheet_turnaround_stays_1024x1024_and_tiiny_crops_5view_ref_s
     cfg_path = tmp_path / "studio.yaml"
     cfg_path.write_text(
         "engines:\n"
-        "  - id: piper-tiiny\n"
-        "    name: Piper Tiiny\n"
+        "  - id: tiiny-npu\n"
+        "    name: Tiiny NPU\n"
         "    role: both\n"
         "    adapter: tiiny_ai\n"
         "    endpoint: http://127.0.0.1:18843\n"
@@ -1258,7 +1258,7 @@ def test_zimage_charsheet_turnaround_stays_1024x1024_and_tiiny_crops_5view_ref_s
         assert (
             client.post(
                 "/api/projects",
-                json={"slug": "zimg-dim", "title": "ZImg Dim", "default_image_engine_id": "piper-tiiny"},
+                json={"slug": "zimg-dim", "title": "ZImg Dim", "default_image_engine_id": "tiiny-npu"},
             ).status_code
             == 201
         )
@@ -1282,7 +1282,7 @@ def test_zimage_charsheet_turnaround_stays_1024x1024_and_tiiny_crops_5view_ref_s
         prev = client.post(
             "/api/projects/zimg-dim/cast/deck/sheet/preview",
             json={
-                "engine_id": "piper-tiiny",
+                "engine_id": "tiiny-npu",
                 "model": tiiny.TIINY_CHARSHEET_MODEL,
                 "sheet_layout": "turnaround",
             },
@@ -1328,8 +1328,8 @@ def test_zimage_charsheet_turnaround_stays_1024x1024_and_tiiny_crops_5view_ref_s
     monkeypatch.setattr(tiiny, "generate_tiiny_image", _fake_gen)
 
     eng = EngineConfig(
-        id="piper-tiiny",
-        name="Piper Tiiny",
+        id="tiiny-npu",
+        name="Tiiny NPU",
         role="both",
         adapter="tiiny_ai",
         endpoint="http://127.0.0.1:18843",
@@ -1386,11 +1386,11 @@ def test_showrunner_system_prompt_exposes_default_image_engine_and_paused_plan_b
     proj = ProjectState(
         slug="coffee-eng",
         title="Starship Coffee",
-        default_image_engine_id="piper-tiiny",
+        default_image_engine_id="tiiny-npu",
         pages=[{"page_number": 1, "template_id": "turning_point_4panel"}],
     )
     prompt_txt = _build_system_prompt(proj, autonomy=5, active_page=1, active_slot="s1")
-    assert "default_image_engine=piper-tiiny" in prompt_txt
+    assert "default_image_engine=tiiny-npu" in prompt_txt
 
     cfg_path = tmp_path / "studio.yaml"
     cfg_path.write_text(
