@@ -541,6 +541,10 @@ def normalize_panel_data(panel_or_slot: Slot | dict[str, Any] | None) -> dict[st
                     out["eye_band_bboxes"] = [list(b) for b in qa.all_eye_band_bboxes]
                 if qa.eye_band_bbox is not None:
                     out["eye_band_bbox"] = list(qa.eye_band_bbox)
+                if qa.speaker_face_bboxes:
+                    out["speaker_face_bboxes"] = {
+                        str(k): list(v) for k, v in qa.speaker_face_bboxes.items()
+                    }
         return out
 
     # Dict input (could be legacy panel dict or Slot.model_dump())
@@ -1410,13 +1414,39 @@ def render_panel_lettering(
 
         speaker_to_face_idx: dict[str, int] = {}
         used_face_indices: set[int] = set()
+        explicit_speaker_faces: dict[str, list[float]] = {}
+        raw_spk_map = pdata.get("speaker_face_bboxes")
+        if isinstance(raw_spk_map, dict):
+            for sk, sv in raw_spk_map.items():
+                nb = _normalize_bbox_list(sv, pw, ph)
+                clean_sk = str(sk or "").strip().lower()
+                if clean_sk and nb is not None:
+                    explicit_speaker_faces[clean_sk] = nb
+
+        def _match_explicit_speaker_face(spk_name: str) -> list[float] | None:
+            if not explicit_speaker_faces:
+                return None
+            low = spk_name.strip().lower()
+            if not low:
+                return None
+            if low in explicit_speaker_faces:
+                return explicit_speaker_faces[low]
+            # Token / substring match (e.g. "Beast" <-> "the beast", "Captain Kirkwood" <-> "kirkwood")
+            spk_tokens = {tok for tok in re.findall(r"[a-z0-9]+", low) if len(tok) >= 3}
+            for k, rect in explicit_speaker_faces.items():
+                if low in k or k in low:
+                    return rect
+                k_tokens = {tok for tok in re.findall(r"[a-z0-9]+", k) if len(tok) >= 3}
+                if spk_tokens and k_tokens and (spk_tokens & k_tokens):
+                    return rect
+            return None
 
         def _assign_speaker_target(
             spk_name: str,
             req_pos_raw: str,
             explicit_tail_raw: Any,
             cur_speech_idx: int,
-        ) -> tuple[tuple[float, float, float, float] | None, list[float]]:
+        ) -> tuple[tuple[float, float, float, float] | None, list[float], bool]:
             if explicit_tail_raw is not None and len(explicit_tail_raw) == 2:
                 et = [float(explicit_tail_raw[0]), float(explicit_tail_raw[1])]
                 nearest_fb: tuple[float, float, float, float] | None = None
@@ -1432,14 +1462,25 @@ def render_panel_lettering(
                             best_p[0][2] * pw,
                             best_p[0][3] * ph,
                         )
-                return nearest_fb, et
+                return nearest_fb, et, False
+
+            matched_spk_fb = _match_explicit_speaker_face(spk_name)
+            if matched_spk_fb is not None:
+                _, tr_matched = _derive_eye_and_tail_from_face(matched_spk_fb)
+                fb_px = (
+                    matched_spk_fb[0] * pw,
+                    matched_spk_fb[1] * ph,
+                    matched_spk_fb[2] * pw,
+                    matched_spk_fb[3] * ph,
+                )
+                return fb_px, tr_matched, True
 
             if not paired_faces_tails:
-                return None, list(face_info["tail_target"])
+                return None, list(face_info["tail_target"]), False
             if len(paired_faces_tails) == 1:
                 fb0, tr0 = paired_faces_tails[0]
                 fb_px = (fb0[0] * pw, fb0[1] * ph, fb0[2] * pw, fb0[3] * ph) if fb0 else None
-                return fb_px, list(tr0)
+                return fb_px, list(tr0), False
 
             spk_key = spk_name.strip().lower() or f"_speech_{cur_speech_idx}"
             if spk_key in speaker_to_face_idx:
@@ -1459,7 +1500,7 @@ def render_panel_lettering(
                 used_face_indices.add(f_idx)
             fb_sel, tr_sel = paired_faces_tails[f_idx]
             fb_px = (fb_sel[0] * pw, fb_sel[1] * ph, fb_sel[2] * pw, fb_sel[3] * ph) if fb_sel else None
-            return fb_px, list(tr_sel)
+            return fb_px, list(tr_sel), False
 
         used_corners: set[str] = set()
         placed_local_boxes: list[tuple[float, float, float, float]] = []
@@ -1492,10 +1533,20 @@ def render_panel_lettering(
 
             target_face_px: tuple[float, float, float, float] | None = None
             tail_rel: list[float] = list(face_info["tail_target"])
+            matched_explicit_spk = False
             if not is_caption:
-                target_face_px, tail_rel = _assign_speaker_target(
+                target_face_px, tail_rel, matched_explicit_spk = _assign_speaker_target(
                     speaker, pos, explicit_tail, speech_idx
                 )
+                # Override stale pre-render left/right side hints when VLM speaker_face_bboxes
+                # proves the character actually rendered on the opposite horizontal side!
+                if matched_explicit_spk and len(explicit_speaker_faces) >= 2:
+                    norm_p = _normalize_pos_token(pos)
+                    spk_cx = float(tail_rel[0])
+                    if norm_p.endswith("_left") and spk_cx >= 0.56:
+                        pos = norm_p[:-5] + "_right"
+                    elif norm_p.endswith("_right") and spk_cx <= 0.44:
+                        pos = norm_p[:-6] + "_left"
             elif explicit_tail is not None and len(explicit_tail) == 2:
                 tail_rel = [float(explicit_tail[0]), float(explicit_tail[1])]
             target_tail_local = (float(tail_rel[0]) * pw, float(tail_rel[1]) * ph)

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import inspect
 import io
 import json
 import math
+import os
 import re
 import threading
 import time
@@ -393,7 +395,9 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
             "name": "write_page_panels",
             "description": (
                 "Write or batch-update panel prompts, dialogue balloons, captions, SFX, "
-                "shot scales, and scene header for a page."
+                "shot scales, and scene header for a page. When a panel has 2+ character_profile_ids "
+                "(shared multi-character scene), chunks[0] MUST explicitly describe ALL listed characters "
+                "and their spatial placement in frame."
             ),
             "parameters": {
                 "type": "object",
@@ -4160,24 +4164,76 @@ def _execute_single_action(
                     require_match=True,
                 )
             rendered_ids: list[str] = []
-            for target_pnum, target_slot in targets:
-                req = RenderRequest(
-                    page_number=target_pnum,
-                    engine_id=args.get("engine_id"),
-                    model=args.get("model"),
-                    seed=args.get("seed"),
-                    steps=args.get("steps"),
-                    cfg_scale=args.get("cfg_scale"),
-                    sampler=args.get("sampler"),
-                    run_qa=bool(args.get("run_qa", False)),
-                    override_locked=override_locked,
-                )
-                ren_res = render_service.render_slot(
-                    slug, target_slot.slot_id, req, cancel_event=cancel_event
-                )
-                rid = (ren_res.get("render") or {}).get("render_id")
-                if rid:
-                    rendered_ids.append(rid)
+            run_qa_flag = bool(args.get("run_qa", False))
+            batch_ctx: Any = contextlib.nullcontext()
+            # Batch Tiiny Qwen-Image Art Mode once across multi-slot renders (avoids N-1 ~75s LLM<->Qwen swaps!)
+            if len(targets) >= 2 and not run_qa_flag:
+                try:
+                    eng_id_cand = args.get("engine_id") or proj.default_image_engine_id
+                    batch_eng = config_manager.get_engine(eng_id_cand) if eng_id_cand else None
+                    if (
+                        batch_eng is not None
+                        and batch_eng.enabled
+                        and batch_eng.adapter == "tiiny_ai"
+                        and (batch_eng.endpoint or "").strip()
+                    ):
+                        from panelpress.adapters.tiiny import (
+                            TIINY_QWEN_IMAGE_MODEL,
+                            TiinyAdapter,
+                            tiiny_art_mode,
+                        )
+
+                        adp_inst = engine_registry.get_image_adapter("tiiny_ai")
+                        if isinstance(adp_inst, TiinyAdapter):
+                            pdir_batch = project_store.project_dir(slug)
+                            needs_qwen_batch = False
+                            explicit_m = str(args.get("model") or "").strip().lower()
+                            if "qwen" in explicit_m:
+                                needs_qwen_batch = True
+                            elif not explicit_m:
+                                from panelpress.render_service import resolve_slot_reference_images
+
+                                for _tpnum, tslot in targets:
+                                    rpaths, _ = resolve_slot_reference_images(tslot, proj, pdir_batch)
+                                    if rpaths:
+                                        needs_qwen_batch = True
+                                        break
+                            if needs_qwen_batch:
+                                api_key = (
+                                    os.environ.get(batch_eng.api_key_env)
+                                    if batch_eng.api_key_env
+                                    else None
+                                )
+                                caller = str((batch_eng.extra or {}).get("caller") or "panelpress")
+                                batch_ctx = tiiny_art_mode(
+                                    str(batch_eng.endpoint).strip().rstrip("/"),
+                                    TIINY_QWEN_IMAGE_MODEL,
+                                    npu_cap=batch_eng.npu_cap_pct,
+                                    api_key=api_key,
+                                    caller=caller,
+                                )
+                except Exception:
+                    batch_ctx = contextlib.nullcontext()
+
+            with batch_ctx:
+                for target_pnum, target_slot in targets:
+                    req = RenderRequest(
+                        page_number=target_pnum,
+                        engine_id=args.get("engine_id"),
+                        model=args.get("model"),
+                        seed=args.get("seed"),
+                        steps=args.get("steps"),
+                        cfg_scale=args.get("cfg_scale"),
+                        sampler=args.get("sampler"),
+                        run_qa=run_qa_flag,
+                        override_locked=override_locked,
+                    )
+                    ren_res = render_service.render_slot(
+                        slug, target_slot.slot_id, req, cancel_event=cancel_event
+                    )
+                    rid = (ren_res.get("render") or {}).get("render_id")
+                    if rid:
+                        rendered_ids.append(rid)
             p_desc = "all" if args.get("all_pages") else str(_coerce_page_number(args.get("page_number")))
             s_desc = str(args.get("slot_id") or ("all" if args.get("all_pages") else "s1"))
             return {

@@ -2351,3 +2351,279 @@ def test_vlm_panel_qa_preserves_multi_character_face_bboxes(tmp_path: Path) -> N
     assert rep.all_face_bboxes[0][0] < 0.25
     assert rep.all_face_bboxes[1][0] > 0.60
 
+
+def test_speaker_face_bboxes_override_swapped_prerender_left_right_balloons(tmp_path: Path) -> None:
+    """When Beast renders on the LEFT and Belle on the RIGHT, VLM speaker_face_bboxes overrides stale pre-render left/right guesses."""
+    from panelpress.compositor.lettering import render_panel_lettering
+    from panelpress.models import Balloon
+
+    panel_p = tmp_path / "beast_belle.png"
+    _make_studio_png(panel_p, size=(1024, 640), bg=(35, 40, 55))
+
+    class _FakeCfg:
+        def load(self):
+            from panelpress.models import StudioConfig
+
+            return StudioConfig(
+                engines=[
+                    EngineConfig(
+                        id="w-vlm",
+                        name="Fake VLM",
+                        role="writer",
+                        adapter="lm_studio",
+                        endpoint="http://127.0.0.1:1234",
+                        default_model="abliterated-vlm",
+                        enabled=True,
+                    )
+                ]
+            )
+
+        def get_engine(self, eid: str):
+            return self.load().engines[0] if eid == "w-vlm" else None
+
+    class _FakeWriter:
+        def chat(self, *_a, **_kw):
+            return {
+                "model": "abliterated-vlm",
+                "content": json.dumps(
+                    {
+                        "pass": True,
+                        "score": 94,
+                        "subject_count": 2,
+                        "twin_clone_detected": False,
+                        "finger_anatomy_ok": True,
+                        "facial_coherence_ok": True,
+                        "prompt_adherence_ok": True,
+                        "identity_match_ok": True,
+                        "face_bbox": [0.08, 0.08, 0.40, 0.48],
+                        "face_bboxes": [
+                            [0.08, 0.08, 0.40, 0.48],
+                            [0.62, 0.12, 0.90, 0.44],
+                        ],
+                        "speaker_faces": {
+                            "Beast": [0.08, 0.08, 0.40, 0.48],
+                            "Belle": [0.62, 0.12, 0.90, 0.44],
+                        },
+                        "defects": [],
+                        "reroll_recommended": False,
+                        "notes": "Beast on left, Belle on right.",
+                    }
+                ),
+            }
+
+    class _FakeReg:
+        def get_writer_adapter(self, _name: str):
+            return _FakeWriter()
+
+        def probe(self, eng: EngineConfig):
+            return EngineProbeResult(
+                engine_id=eng.id,
+                adapter=eng.adapter,
+                status="online",
+                online=True,
+                vlm_models=["abliterated-vlm"],
+                loaded_models=["abliterated-vlm"],
+            )
+
+    rep = audit_panel_image(
+        image_path=panel_p,
+        slot=Slot(slot_id="s3", panel_id="p1_s3", character_profile_ids=["beast", "belle"]),
+        config_manager=_FakeCfg(),  # type: ignore[arg-type]
+        engine_registry=_FakeReg(),  # type: ignore[arg-type]
+        use_vlm=True,
+    )
+    assert rep.speaker_face_bboxes["Beast"][0] < 0.15
+    assert rep.speaker_face_bboxes["Belle"][0] > 0.55
+
+    # Showrunner pre-guessed Belle="left" and Beast="right" BEFORE seeing Beast rendered on the left!
+    from panelpress.models import PanelRender
+
+    slot_obj = Slot(
+        slot_id="s3",
+        panel_id="p1_s3",
+        panel_type="character",
+        shot_scale="medium_close_up",
+        character_profile_ids=["beast", "belle"],
+        active_render_id="r_qa",
+        renders=[
+            PanelRender(
+                render_id="r_qa",
+                image_path="panels/p1_s3.png",
+                width=1024,
+                height=640,
+                seed=1,
+                engine_id="piper-tiiny",
+                qa_report=rep,
+            )
+        ],
+        balloons=[
+            Balloon(speaker="Belle", text="It's a novel, Beast!", position="left"),
+            Balloon(speaker="Beast", text="Eighty gold coins.", position="right"),
+        ],
+    )
+    canvas = Image.new("RGB", (1024, 640), (35, 40, 55))
+    summary = render_panel_lettering(
+        canvas,
+        {"bbox": [0, 0, 1024, 640], "polygon": [[0, 0], [1024, 0], [1024, 640], [0, 640]]},
+        slot_obj,
+    )
+    by_spk = {b["speaker"]: b for b in summary["resolved_balloons"]}
+    # Belle's tail MUST point RIGHT (> 0.60) and Beast's tail MUST point LEFT (< 0.40)!
+    assert by_spk["Belle"]["tail_target_norm"][0] > 0.60
+    assert by_spk["Beast"]["tail_target_norm"][0] < 0.40
+    belle_cx = (by_spk["Belle"]["local_bbox"][0] + by_spk["Belle"]["local_bbox"][2]) * 0.5
+    beast_cx = (by_spk["Beast"]["local_bbox"][0] + by_spk["Beast"]["local_bbox"][2]) * 0.5
+    assert belle_cx > beast_cx
+
+
+def test_multichar_missing_cast_injected_and_tiiny_multiref_budget_scales(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Multi-character slots inject missing cast members into chunks, and Tiiny scales ref_max_dim & tokens for 2-3 refs."""
+    from panelpress.adapters.base import AdapterRenderResult
+
+    cfg_path = tmp_path / "studio.yaml"
+    cfg_path.write_text(
+        "version: 1\nengines:\n"
+        "  - id: blueprint-local\n"
+        "    name: Blueprint Local\n"
+        "    role: image\n"
+        "    adapter: blueprint\n"
+        "    enabled: true\n"
+        "  - id: npu-box\n"
+        "    name: Local NPU\n"
+        "    role: both\n"
+        "    adapter: tiiny_ai\n"
+        "    endpoint: http://127.0.0.1:18843\n"
+        "    enabled: true\n",
+        encoding="utf-8",
+    )
+    app = create_app(
+        config_path=cfg_path,
+        local_config_path=tmp_path / "studio.local.yaml",
+        projects_dir=tmp_path / "projects",
+    )
+    captured_reqs: list[AdapterRenderRequest] = []
+
+    class _CapAdapter:
+        adapter_type = "tiiny_ai"
+
+        def render_panel(self, eng: EngineConfig, req: AdapterRenderRequest, emit_event=None):
+            del emit_event
+            captured_reqs.append(req)
+            req.out_path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (req.width, req.height), (60, 80, 100)).save(req.out_path)
+            return AdapterRenderResult(
+                render_id=req.render_id,
+                engine_id=eng.id,
+                image_path=req.out_path,
+                seed=req.seed,
+                width=req.width,
+                height=req.height,
+                model=req.model or tiiny.TIINY_QWEN_IMAGE_MODEL,
+            )
+
+    app.state.engine_registry.register_image_adapter("tiiny_ai", _CapAdapter())
+    with TestClient(app) as client:
+        assert client.post(
+            "/api/projects",
+            json={"slug": "mc-guard", "title": "MC Guard", "default_image_engine_id": "npu-box"},
+        ).status_code == 201
+        pdir = app.state.project_store.project_dir("mc-guard")
+        _make_studio_png(pdir / "cast" / "belle.png")
+        _make_studio_png(pdir / "cast" / "beast.png")
+        assert client.patch(
+            "/api/projects/mc-guard",
+            json={
+                "cast": {
+                    "belle": {
+                        "id": "belle",
+                        "name": "Belle",
+                        "canonical_hair_lock": "brown ponytail with blue ribbon",
+                        "default_wardrobe": "blue village dress",
+                        "sheet_paths": ["cast/belle.png"],
+                    },
+                    "beast": {
+                        "id": "beast",
+                        "name": "Beast",
+                        "canonical_hair_lock": "horned shaggy brown beast",
+                        "default_wardrobe": "burgundy velvet smoking jacket",
+                        "sheet_paths": ["cast/beast.png"],
+                    },
+                }
+            },
+        ).status_code == 200
+        # Slot lists BOTH belle and beast, but chunks ONLY describe Belle!
+        assert client.patch(
+            "/api/projects/mc-guard/pages/1",
+            json={
+                "slots": {
+                    "s1": {
+                        "character_profile_ids": ["belle", "beast"],
+                        "chunks": [
+                            "Belle slamming her hands on the library desk",
+                            "blue village dress",
+                            "outraged expression",
+                            "candlelit castle library",
+                        ],
+                    }
+                }
+            },
+        ).status_code == 200
+        r = client.post("/api/projects/mc-guard/slots/p1_s1/render", json={"engine_id": "npu-box"})
+        assert r.status_code == 200, r.text
+        assert len(captured_reqs) == 1
+        assert "beast" in captured_reqs[0].chunks[0].lower()
+        assert "burgundy velvet smoking jacket" in captured_reqs[0].chunks[0].lower()
+
+    # Verify Tiiny multi-ref Qwen prompt explicitly reinforces keeping ALL characters distinct
+    multi_prompt = tiiny.adapt_chunks_to_qwen_image_prompt(
+        ["Belle and Beast arguing across a desk", "library"],
+        reference_labels=["Belle", "Beast"],
+        panel_type="character",
+        shot_scale="medium_shot",
+    )
+    assert "show all 2 characters together" in multi_prompt.lower()
+    assert "never omit a referenced character" in multi_prompt.lower()
+
+    # Verify Tiiny multi-ref ref_max_dim and token scaling for 3 refs (384px / 6144 tokens)
+    r1 = _make_studio_png(tmp_path / "r1.png", size=(832, 1216))
+    r2 = _make_studio_png(tmp_path / "r2.png", size=(832, 1216))
+    r3 = _make_studio_png(tmp_path / "r3.png", size=(832, 1216))
+    captured_dims: list[int] = []
+    captured_sizes: list[str] = []
+
+    orig_enc = tiiny._encode_reference_image_data_uri
+
+    def _spy_enc(path: Path, max_dim: int = 1024) -> str:
+        captured_dims.append(max_dim)
+        return orig_enc(path, max_dim=max_dim)
+
+    monkeypatch.setattr(tiiny, "_encode_reference_image_data_uri", _spy_enc)
+
+    def _fake_http(method: str, url: str, payload=None, **_kw):
+        del method, url
+        captured_sizes.append(str((payload or {}).get("size")))
+        import base64
+        import io
+
+        buf = io.BytesIO()
+        Image.new("RGB", (512, 512), (90, 100, 120)).save(buf, format="PNG")
+        return {"data": [{"b64_json": base64.b64encode(buf.getvalue()).decode()}]}
+
+    monkeypatch.setattr(tiiny, "_http_json", _fake_http)
+    tiiny.generate_tiiny_image(
+        base_url="http://127.0.0.1:18843",
+        prompt="three characters in cantina",
+        out_path=tmp_path / "out_3ref.png",
+        model_id=tiiny.TIINY_QWEN_IMAGE_MODEL,
+        width=1024,
+        height=768,
+        reference_image_paths=[r1, r2, r3],
+        ensure_loaded=False,
+    )
+    assert captured_dims == [384, 384, 384]
+    w_sent, h_sent = (int(v) for v in captured_sizes[0].split("x"))
+    assert ((w_sent // 16) * (h_sent // 16)) <= 6144
+
+

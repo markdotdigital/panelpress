@@ -151,6 +151,16 @@ def remap_panel_faces_for_crop(
             remapped["eye_band_bbox"] = m_eb
         else:
             remapped.pop("eye_band_bbox", None)
+    if isinstance(pdata.get("speaker_face_bboxes"), dict):
+        mapped_spk: dict[str, list[float]] = {}
+        for sk, srect in pdata["speaker_face_bboxes"].items():
+            m_sr = _remap_norm_rect_for_crop(srect, crop_window)
+            if m_sr is not None:
+                mapped_spk[str(sk)] = m_sr
+        if mapped_spk:
+            remapped["speaker_face_bboxes"] = mapped_spk
+        else:
+            remapped.pop("speaker_face_bboxes", None)
     return remapped
 
 

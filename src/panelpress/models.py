@@ -226,6 +226,7 @@ class VlmQaReport(BaseModel):
     eye_band_bbox: tuple[float, float, float, float] | None = None
     all_face_bboxes: list[tuple[float, float, float, float]] = Field(default_factory=list)
     all_eye_band_bboxes: list[tuple[float, float, float, float]] = Field(default_factory=list)
+    speaker_face_bboxes: dict[str, tuple[float, float, float, float]] = Field(default_factory=dict)
     tail_target: tuple[float, float] | None = None
     face_detection_method: str | None = None
     face_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -246,6 +247,18 @@ class VlmQaReport(BaseModel):
     @classmethod
     def _check_rect_list(cls, v: list[Any]) -> list[tuple[float, float, float, float]]:
         return [_validate_norm_rect(item) for item in v]
+
+    @field_validator("speaker_face_bboxes")
+    @classmethod
+    def _check_speaker_rect_map(
+        cls, v: dict[str, Any]
+    ) -> dict[str, tuple[float, float, float, float]]:
+        out: dict[str, tuple[float, float, float, float]] = {}
+        for k, raw_rect in (v or {}).items():
+            clean_k = str(k or "").strip()
+            if clean_k:
+                out[clean_k] = _validate_norm_rect(raw_rect)
+        return out
 
     @field_validator("tail_target")
     @classmethod

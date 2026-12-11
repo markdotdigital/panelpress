@@ -1382,7 +1382,8 @@ def adapt_chunks_to_qwen_image_prompt(
             joined_refs = ", ".join(ref_phrases[:-1]) + f" and {ref_phrases[-1]}"
             ref_intro = (
                 f"Using the exact character designs, faces, hair, eyes, and outfits from {joined_refs}, "
-                f"compose a {scale_label} {clean_style} comic panel: "
+                f"show ALL {len(ref_phrases)} characters together in one unified shared {scale_label} {clean_style} comic panel "
+                f"(keep every character visually distinct with their own exact species, face, and outfit — never omit a referenced character or blend traits between characters): "
             )
         return (
             f"{ref_intro}{prose_body}. "
@@ -1500,14 +1501,19 @@ def generate_tiiny_image(
         raise RuntimeError("Tiiny image render cancelled.")
 
     is_qwen_model = "qwen-image" in (model_id or "").lower() or "qwen_image" in (model_id or "").lower()
-    has_refs = bool(reference_image_paths)
-    # On NPU, Qwen-Image with reference images needs a tighter latent budget (9216 tokens ≈ 768x512–768x768)
-    # and 512px reference images to finish reliably inside the HTTP read window without timing out.
-    resolved_tokens = (
-        int(max_ceil32_tokens)
-        if max_ceil32_tokens is not None
-        else (9216 if (is_qwen_model and has_refs) else (16896 if is_qwen_model else 9216))
-    )
+    valid_ref_count = sum(1 for r in (reference_image_paths or []) if r and Path(r).is_file())
+    has_refs = valid_ref_count > 0
+    # On NPU, Qwen-Image with reference images needs tighter latent & ref budgets as ref count grows
+    # (1 ref: 9216 tokens / 512px; 2 refs: 7680 / 448px; 3+ refs: 6144 / 384px) so multi-character panels
+    # finish reliably without timing out on the HTTP read window.
+    if max_ceil32_tokens is not None:
+        resolved_tokens = int(max_ceil32_tokens)
+    elif is_qwen_model and has_refs:
+        resolved_tokens = 9216 if valid_ref_count <= 1 else (7680 if valid_ref_count == 2 else 6144)
+    elif is_qwen_model:
+        resolved_tokens = 16896
+    else:
+        resolved_tokens = 9216
     render_w, render_h = _clamp_zimage_dimensions(
         width, height, max_ceil32_tokens=resolved_tokens
     )
@@ -1551,7 +1557,10 @@ def generate_tiiny_image(
         payload["steps"] = int(steps)
 
     encoded_refs: list[str] = []
-    ref_max_dim = 512 if is_qwen_model else 1024
+    if is_qwen_model:
+        ref_max_dim = 512 if valid_ref_count <= 1 else (448 if valid_ref_count == 2 else 384)
+    else:
+        ref_max_dim = 1024
     if reference_image_paths:
         for ref_item in reference_image_paths:
             if len(encoded_refs) >= 10:
@@ -1936,6 +1945,7 @@ class TiinyAdapter:
                                     "stage": "art_mode_ready",
                                 },
                             )
+                        qwen_timeout = 540.0 if len(tiiny_ref_paths) >= 2 else 420.0
                         gen_res = generate_tiiny_image(
                             base_url=base_url,
                             prompt=qwen_prompt,
@@ -1944,7 +1954,7 @@ class TiinyAdapter:
                             width=req.width,
                             height=req.height,
                             priority=req.priority,
-                            timeout=420.0,
+                            timeout=qwen_timeout,
                             npu_cap=engine.npu_cap_pct,
                             negative_prompt=req.negative_prompt,
                             seed=req.seed,

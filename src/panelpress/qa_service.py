@@ -315,8 +315,10 @@ def build_vlm_critic_messages(
         "Inspect the provided panel images critically across all 6 checkpoints and respond ONLY with a single JSON object:\n"
         "1. finger_anatomy_ok (bool): Check hands and fingers for extra/fused/missing/deformed digits or mangled grips.\n"
         "2. facial_coherence_ok (bool): Check eyes, pupils, nose, mouth alignment, and expression.\n"
-        "3. face_bbox ([x0, y0, x1, y1] | null) and face_bboxes ([[x0, y0, x1, y1], ...]): Normalized 0..1 bounding box of the primary character face "
-        "AND all visible character faces ordered left-to-right in Image 1 (empty list / null for pure environment / no-character scenes).\n"
+        "3. face_bbox ([x0, y0, x1, y1] | null), face_bboxes ([[x0, y0, x1, y1], ...]), and speaker_faces ({name: [x0, y0, x1, y1]}): "
+        "Normalized 0..1 bounding box of the primary character face, ALL visible character faces ordered left-to-right in Image 1, "
+        "AND a map from each visible character's name (matching the Cast Bible / Balloon speakers) to their exact face [x0, y0, x1, y1] "
+        "(empty object / null for pure environment / no-character scenes).\n"
         "4. style & visual quality (score 0..100, defects list[str]): Calibrated scoring bands:\n"
         "   - 90..100: Print-ready comic panel with crisp linework, clean anatomy, zero artifacts, exact prompt & cast match.\n"
         "   - 75..89: Good usable panel with only minor cosmetic quirks.\n"
@@ -338,7 +340,7 @@ def build_vlm_critic_messages(
         '{"pass": bool, "score": int, "subject_count": int, "twin_clone_detected": bool, '
         '"finger_anatomy_ok": bool, "facial_coherence_ok": bool, '
         '"prompt_adherence_ok": bool, "identity_match_ok": bool, '
-        '"face_bbox": [x0, y0, x1, y1] | null, "face_bboxes": [[x0, y0, x1, y1]], "defects": [str], '
+        '"face_bbox": [x0, y0, x1, y1] | null, "face_bboxes": [[x0, y0, x1, y1]], "speaker_faces": {"CharacterName": [x0, y0, x1, y1]}, "defects": [str], '
         '"reroll_recommended": bool, "notes": str}'
     )
 
@@ -613,6 +615,7 @@ def audit_panel_image(
     eye_band_bbox = cv["eye_band_bbox"]
     all_face_bboxes = cv["all_face_bboxes"]
     all_eye_band_bboxes = cv["all_eye_band_bboxes"]
+    speaker_face_bboxes: dict[str, tuple[float, float, float, float]] = {}
     tail_target = cv["tail_target"]
     face_method = cv["face_detection_method"]
     face_confidence = cv["face_confidence"]
@@ -762,6 +765,15 @@ def audit_panel_image(
                             parsed_r = _parse_valid_norm_rect(item)
                             if parsed_r is not None and parsed_r not in valid_vlm_fbs:
                                 valid_vlm_fbs.append(parsed_r)
+                    raw_spk_faces = parsed_vlm.get("speaker_faces") or parsed_vlm.get("speaker_face_bboxes")
+                    if isinstance(raw_spk_faces, dict):
+                        for spk_k, spk_v in raw_spk_faces.items():
+                            clean_sk = str(spk_k or "").strip()
+                            parsed_sr = _parse_valid_norm_rect(spk_v)
+                            if clean_sk and parsed_sr is not None:
+                                speaker_face_bboxes[clean_sk] = parsed_sr
+                                if parsed_sr not in valid_vlm_fbs:
+                                    valid_vlm_fbs.append(parsed_sr)
                     if valid_vlm_fb is not None and valid_vlm_fb not in valid_vlm_fbs:
                         valid_vlm_fbs.insert(0, valid_vlm_fb)
                     # On multi-character panels, preserve non-overlapping secondary CV faces if VLM only returned 1 face
@@ -847,6 +859,7 @@ def audit_panel_image(
         eye_band_bbox=eye_band_bbox,
         all_face_bboxes=all_face_bboxes,
         all_eye_band_bboxes=all_eye_band_bboxes,
+        speaker_face_bboxes=speaker_face_bboxes,
         tail_target=tail_target,
         face_detection_method=face_method,
         face_confidence=face_confidence,

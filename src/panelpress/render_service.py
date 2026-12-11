@@ -1136,9 +1136,47 @@ class RenderService:
             for m in resolved_cast_members
             if (m.default_wardrobe or m.accessories)
         ]
+        effective_chunks = list(slot.chunks)
+        while len(effective_chunks) < 4:
+            effective_chunks.append("")
+        # Multi-character guardrail: if a slot lists 2+ cast members in character_profile_ids
+        # but the prompt chunks omitted one of them, append their concise Cast Bible identity
+        # so multi-reference Qwen/Kontext renders never silently drop Character 2/3.
+        if slot.panel_type != "environment" and len(resolved_cast_members) >= 2:
+            chunks_blob = " ".join(c for c in effective_chunks if c).lower()
+            missing_descs: list[str] = []
+            for m in resolved_cast_members:
+                name_low = m.name.strip().lower()
+                id_low = m.id.strip().lower().replace("_", " ").replace("-", " ")
+                first_tok = name_low.split()[0] if name_low else ""
+                mentioned = (
+                    (name_low and name_low in chunks_blob)
+                    or (id_low and id_low in chunks_blob)
+                    or (len(first_tok) >= 3 and first_tok in chunks_blob)
+                )
+                if not mentioned:
+                    brief = ", ".join(
+                        p
+                        for p in (m.canonical_hair_lock, m.default_wardrobe, m.accessories)
+                        if p and p.strip()
+                    )
+                    missing_descs.append(f"{m.name} ({brief})" if brief else m.name)
+            if missing_descs:
+                add_clause = "Also in frame sharing the scene: " + "; ".join(missing_descs)
+                effective_chunks[0] = (
+                    f"{effective_chunks[0].strip()}, {add_clause}"
+                    if effective_chunks[0].strip()
+                    else add_clause
+                )
+
+        slot_for_prompt = (
+            slot.model_copy(update={"chunks": effective_chunks[:4]})
+            if effective_chunks[:4] != list(slot.chunks)
+            else slot
+        )
         pos_prompt, neg_prompt = self._compile_prompts(
             engine=engine,
-            slot=slot,
+            slot=slot_for_prompt,
             project=project,
             model_name=chosen_model,
             ref_labels=ref_labels,
@@ -1220,10 +1258,10 @@ class RenderService:
                     width=width,
                     height=height,
                     chunks=(
-                        slot.chunks[0],
-                        slot.chunks[1],
-                        slot.chunks[2],
-                        slot.chunks[3],
+                        effective_chunks[0],
+                        effective_chunks[1],
+                        effective_chunks[2],
+                        effective_chunks[3],
                     ),
                     prompt=pos_prompt,
                     negative_prompt=neg_prompt,
