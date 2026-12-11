@@ -748,9 +748,36 @@ def detect_face_and_eye_regions(
         fy0_raw: float,
         fx1_raw: float,
         fy1_raw: float,
+        mask_2d: np.ndarray | None = None,
     ) -> tuple[list[float], list[float], list[float]] | None:
         fw = fx1_raw - fx0_raw
         fh = fy1_raw - fy0_raw
+        is_cu = pdata.get("shot_scale") in ("close_up", "extreme_close_up")
+        # If a skin/warm-clothing cluster spans head + shoulders + arms on a non-closeup shot,
+        # isolate the upper head peak rather than treating the whole torso/uniform as a face.
+        if not is_cu and (fw > 0.46 or fh > 0.56):
+            cap_h = min(0.42, max(0.24, fh * 0.42))
+            fy1_raw = min(1.0, fy0_raw + cap_h)
+            if mask_2d is not None:
+                sy0 = max(0, int(fy0_raw * sh))
+                sy1 = max(sy0 + 2, min(sh, int(fy1_raw * sh)))
+                sx0 = max(0, int(fx0_raw * sw))
+                sx1 = max(sx0 + 2, min(sw, int(fx1_raw * sw)))
+                sub = mask_2d[sy0:sy1, sx0:sx1]
+                ys, xs = np.where(sub)
+                if xs.size >= 16:
+                    x_lo = (sx0 + float(np.percentile(xs, 12))) / max(1.0, float(sw))
+                    x_hi = (sx0 + float(np.percentile(xs, 88))) / max(1.0, float(sw))
+                    y_lo = (sy0 + float(np.percentile(ys, 5))) / max(1.0, float(sh))
+                    y_hi = (sy0 + float(np.percentile(ys, 95))) / max(1.0, float(sh))
+                    if (x_hi - x_lo) > 0.34:
+                        cx_m = (sx0 + float(np.median(xs))) / max(1.0, float(sw))
+                        x_lo = max(fx0_raw, cx_m - 0.14)
+                        x_hi = min(fx1_raw, cx_m + 0.14)
+                    fx0_raw, fx1_raw = x_lo, max(x_lo + 0.08, x_hi)
+                    fy0_raw, fy1_raw = y_lo, max(y_lo + 0.10, y_hi)
+            fw = fx1_raw - fx0_raw
+            fh = fy1_raw - fy0_raw
         if fh > fw * 1.32:
             fy1_raw = min(1.0, fy0_raw + max(0.18, fw * 1.25))
             fh = fy1_raw - fy0_raw
@@ -885,7 +912,7 @@ def detect_face_and_eye_regions(
                 break
             if len(skin_faces) >= 1 and sc_val < top_score * 0.28:
                 continue
-            refined = _refine_component_face(fx0_c, fy0_c, fx1_c, fy1_c)
+            refined = _refine_component_face(fx0_c, fy0_c, fx1_c, fy1_c, mask_2d=skin_mask)
             if refined is None:
                 continue
             fb_c, eb_c, tr_c = refined
@@ -977,7 +1004,7 @@ def detect_face_and_eye_regions(
     if cool_cands:
         cool_cands.sort(key=lambda item: item[0], reverse=True)
         for _, fx0_c, fy0_c, fx1_c, fy1_c in cool_cands[:4]:
-            refined = _refine_component_face(fx0_c, fy0_c, fx1_c, fy1_c)
+            refined = _refine_component_face(fx0_c, fy0_c, fx1_c, fy1_c, mask_2d=fg_mid_mask)
             if refined is not None:
                 fb_c, eb_c, tr_c = refined
                 if not any(
@@ -1214,9 +1241,13 @@ def resolve_balloon_placement(
 
         max_face_ov = 0.0
         for fp in faces_px:
-            f_inter = _rect_intersection_area(box, fp)
+            # Extend head guard upward so balloons never sit on top of hats, hair crowns, ears, or tiaras
+            fh_fp = max(16.0, fp[3] - fp[1])
+            crown_pad = min(0.16 * ph, 0.38 * fh_fp) if not is_caption else 0.0
+            guarded_fp = (fp[0], max(0.0, fp[1] - crown_pad), fp[2], fp[3])
+            f_inter = _rect_intersection_area(box, guarded_fp)
             if f_inter > 0.0:
-                f_ov = f_inter / max(1.0, min(b_area, _rect_area(fp)))
+                f_ov = f_inter / max(1.0, min(b_area, _rect_area(guarded_fp)))
                 max_face_ov = max(max_face_ov, f_ov)
                 cost += 800.0 * f_ov + (40.0 if not is_caption else 15.0)
 

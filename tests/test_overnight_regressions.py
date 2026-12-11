@@ -2241,6 +2241,37 @@ def test_balloon_placement_stays_near_speaker_head_and_separates_two_speakers() 
     # y=0.25 in raw image shifts upward in the vertically cropped slot viewport
     assert remapped["face_bbox"][1] < 0.25
 
+    # 5. Head-crown guard prevents balloon from sitting directly on top of a character's hat/crown
+    pig_canvas = Image.new("RGB", (1200, 740), (140, 175, 130))
+    pig_slot = {"bbox": [0, 0, 1200, 740], "polygon": [[0, 0], [1200, 0], [1200, 740], [0, 740]]}
+    pig_res = render_panel_lettering(
+        pig_canvas,
+        pig_slot,
+        {
+            "panel_type": "character",
+            "shot_scale": "medium_shot",
+            "face_bbox": [0.30, 0.20, 0.70, 0.62],
+            "dialogue": [{"speaker": "Barnaby", "text": "This cottage is finally done!", "position": "top"}],
+        },
+    )
+    pb = pig_res["resolved_balloons"][0]["local_bbox"]
+    pb_cx = (pb[0] + pb[2]) * 0.5
+    # Balloon moves beside the head rather than stamped dead-center on top of his hard hat (x=360..840)
+    assert pb_cx < 380 or pb_cx > 820, f"Balloon landed on character hat/crown: {pb}"
+
+    # 6. Merged skin+gold-shirt blob on a medium shot isolates the upper head instead of covering full torso
+    from panelpress.compositor.lettering import detect_face_and_eye_regions
+
+    shirt_im = Image.new("RGB", (1024, 640), (18, 22, 34))
+    ds = ImageDraw.Draw(shirt_im)
+    # Face at top center (x=420..580, y=50..230) connected to wide gold uniform + arms (x=220..920, y=220..580)
+    ds.ellipse([420, 50, 580, 230], fill=(215, 165, 130))
+    ds.rectangle([220, 220, 920, 580], fill=(182, 138, 86))
+    s_det = detect_face_and_eye_regions(shirt_im, {"panel_type": "character", "shot_scale": "medium_shot"})
+    assert s_det["face_bbox"] is not None
+    assert s_det["face_bbox"][3] < 0.58, f"Torso/shirt merged into face_bbox: {s_det['face_bbox']}"
+    assert (s_det["face_bbox"][2] - s_det["face_bbox"][0]) < 0.45
+
 
 def test_vlm_panel_qa_preserves_multi_character_face_bboxes(tmp_path: Path) -> None:
     """audit_panel_image parses VLM face_bboxes array so 2-character panels retain both faces."""
