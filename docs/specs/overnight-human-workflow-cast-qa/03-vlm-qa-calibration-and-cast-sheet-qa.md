@@ -57,6 +57,10 @@ In Round 1, Cast-Sheet QA only ran when manually invoked, meaning broken sheets 
 | `cantina-bounty-handoff` `crumb-4` | **FAILED** (`cv=2 rows / 6 figs`) | Auto-fallback → `Tongyi-MAI/Z-Image-Turbo` `832×1216` Hero Portrait | **96 PASS** (`auto_healed=True`) | 10/10 dome astromech droid |
 | `cinderella-gala-infiltration` `ella` | Passed 1st attempt | None needed | **96 PASS** (`832×1216` portrait) | 10/10 blonde updo + apron |
 | `cinderella-gala-infiltration` `lady_tremaine` | **FAILED** (`non_studio_background_corners`) | Auto `reroll_seed` on `Z-Image-Turbo-CharacterDesignSheet` `832×1216` | **95 PASS** (`auto_healed=True`) | 10/10 plum velvet stepmother |
+| `timebooth-parking-ticket` `professor_chronos` | Passed 1st attempt | None needed (`1024×1024` 3-view on Tiiny) | **96 PASS** (`cv=3/1, vlm=3/1`) | 10/10 wild white hair + scarf |
+| `timebooth-parking-ticket` `officer_meter-9` | Passed 1st attempt | None needed (`1024×1024` 3-view on Tiiny) | **96 PASS** (`cv=3/1, vlm=3/1`) | 10/10 chrome/navy robot cop |
+| `rapunzel-wifi-repair` `rapunzel` | Passed 1st attempt | None needed (`1344×768` 3-view on Draw Things `qwen_image_2.1_turbo`) | **96 PASS** (`cv=3/1, vlm=3/1`) | 10/10 Pixar-grade 3-view |
+| `rapunzel-wifi-repair` `brix_gnome` | Passed 1st attempt | None needed (`832×1216` portrait on Draw Things `qwen_image_2.1_turbo`) | **96 PASS** (`cv=1/1, vlm=1/1`) | 10/10 goblin tech in hi-vis vest |
 
 ---
 
@@ -72,10 +76,14 @@ In Round 1, Cast-Sheet QA only ran when manually invoked, meaning broken sheets 
      - **Before Wave 9:** `92 PASS`, `defects=[]` (completely missed the twin clone!).
      - **After Wave 9:** **`38 FAIL`**, `adherence=False`, `duplicate_character_clone_detected` (*"Two identical detective figures standing side by side — prompt specifies 'standing alone' and cast expects a single character"*).
    - **Live Re-render after Wave 9 Auto-Crop:** **`92 PASS`** (single Detective Deck, arms crossed, looking up at neon sign).
-5. **Round 2 Multi-Speaker Face Mapping (`face_bboxes` & `speaker_face_bboxes`, Waves 13–14):**
+5. **Round 2 & 3 Multi-Speaker Face Mapping (`face_bboxes`, Qwen3-VL `0..1000` Normalization, & `speaker_face_bboxes`, Waves 13–14, 24):**
    - Diffusion models freely flip left/right character positions relative to pre-render balloon `position="left"`/`"right"` hints.
-   - Panel VLM QA now extracts named `speaker_face_bboxes` (`{speaker_name: [x0, y0, x1, y1]}`), remaps them through `compute_fit_crop_window()` in `koma.py`, and feeds exact per-speaker head coordinates into `lettering.py` (overriding stale opposite-side pre-render hints!).
-   - **Live Multi-Speaker Proof:** Fixed every swapped 2-speaker panel across `beauty-beast-library-fine` (`s3`, `s4`, `s5`), `cantina-bounty-handoff` (`s4`), and `cinderella-gala-infiltration` (`p1_s2`, `p2_s1`, `p2_s4`), snapping every speech tail to the true speaker's head and pushing SFX off faces (e.g., `SHIMMER` moved cleanly off Lady Tremaine's hairline on `cinderella-gala-infiltration` `p2_s1`!).
+   - Panel VLM QA extracts named `speaker_face_bboxes` (`{speaker_name: [x0, y0, x1, y1]}`), normalizes Qwen3-VL native `0..1000` (and `0..100` / pixel) coordinates in `_parse_valid_norm_rect()` (Wave 24), retries missing multi-character `speaker_faces` even when unnamed `face_bboxes` were emitted (Wave 24), remaps them through `compute_fit_crop_window()` in `koma.py`, and feeds exact per-speaker head coordinates into `lettering.py` (overriding stale opposite-side pre-render hints!).
+   - **Live Multi-Speaker Proof:** Fixed every swapped 2-speaker panel across `beauty-beast-library-fine` (`s3`, `s4`, `s5`), `cantina-bounty-handoff` (`s4`), `cinderella-gala-infiltration` (`p1_s2`, `p2_s1`, `p2_s4`), `timebooth-parking-ticket` (`p1_s4` flipped from false-positive `blueprint_reticle` on a pink neon sign → exact `vlm_critic` faces for `Professor Chronos` `[0.062, 0.052, 0.332, 0.418]` and `Officer Meter-9` `[0.638, 0.052, 0.828, 0.438]`), and `rapunzel-wifi-repair` (`p2_s4` exact faces for `Rapunzel` `[0.29, 0.22, 0.52, 0.52]` and `Brix` `[0.61, 0.31, 0.82, 0.58]`).
+6. **Round 3 Mid-Story Wardrobe-Swap Precedence in Panel VLM QA (Wave 25):**
+   - Previously, Panel VLM QA compared panel outfits strictly against cast-sheet default attire, causing false failures when a character intentionally changed outfits mid-story (`rapunzel-wifi-repair` `p2_s4`: `45 FAIL` penalizing Rapunzel's dark charcoal technician jumpsuit vs her cast sheet lavender gown).
+   - Wave 25 added explicit **Mid-Story Wardrobe-Swap** precedence instructions to `build_vlm_critic_messages()`: when the panel prompt explicitly specifies different clothing for a character, the critic MUST judge clothing against the panel prompt while still enforcing face, hair, species, and silhouette identity against the cast sheet.
+   - **Live Before/After Proof on `rapunzel-wifi-repair` `p2_s4`:** Re-auditing the exact same rendered PNG flipped from **`45 FAIL`** → **`92 PASS`** (`identity_match_ok=True`, `prompt_adherence_ok=True`, exact `speaker_face_bboxes`), explicitly noting *"Wardrobe swap correctly applied: Rapunzel wears the requested dark charcoal technician jumpsuit with cyan tool belt (overriding cast default purple gown), while Brix matches his cast sheet exactly."*
 
 ---
 
