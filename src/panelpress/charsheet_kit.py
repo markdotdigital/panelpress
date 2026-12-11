@@ -494,26 +494,33 @@ def craft_charsheet_prompts(
             pos = (
                 f"CharacterDesignIZT, character reference turnaround sheet of {clean_name}, {clean_style}, "
                 f"clean solid pure white studio background. Appearance and outfit: {details}. "
-                f"Strictly 3 consistent full-body views arranged horizontally in a clean row at identical height: "
+                f"Strictly 3 consistent full-body views arranged horizontally in ONE single clean row at identical height: "
                 f"(1) front view, (2) 90-degree side profile view, (3) back view, all in a {pose_prose}, "
                 f"100% identical outfit, colors, hair, and proportions across all 3 views. "
-                f"NO floating heads, NO expression inset grid, NO color palette swatches, NO outfit variations, no text, no watermarks."
+                f"SINGLE ROW ONLY — NO second row, NO 2x3 grid, NO duplicate rows, NO floating heads, "
+                f"NO expression inset grid, NO color palette swatches, NO outfit variations, no text, no watermarks."
             )
             neg = _join_nonempty(
                 _sheet_negative_base(),
                 bans,
-                "floating heads, expression sheet, headshot grid, color palette, color swatches, "
-                "outfit change, different outfits, cropped legs, text, watermark, blurry",
+                "two rows, second row, 2x3 grid, 6 views, duplicate row, floating heads, expression sheet, "
+                "headshot grid, color palette, color swatches, outfit change, different outfits, "
+                "cropped legs, text, watermark, blurry",
             )
         return pos, neg
 
     # 3. Natural-language prose models (Qwen 2.1, FLUX Kontext/Klein, Z-Image Base, Cloud Image, SDXL General)
     style_clause = f"Style: {style}." if style else ""
+    feet_phrase = (
+        ("feet and boots" if has_footwear else "feet and paws")
+        if non_human
+        else "feet and shoes"
+    )
 
     if has_reference and angle == "side":
         pos = (
             f"Character turnaround view of {clean_name} based on Reference Image 1, clean solid pure white studio background. "
-            f"Render a single centered full-body 90-degree side profile view facing left, head-to-toe with feet and shoes clearly visible, "
+            f"Render a single centered full-body 90-degree side profile view facing left, head-to-toe with {feet_phrase} clearly visible, "
             f"in a {pose_prose}. Maintain 100% identical face, hair, outfit, accessories, colors, proportions, height, and art style "
             f"from Reference Image 1. Details: {details}. {style_clause} "
             f"Flat even studio lighting, no cropped limbs, no extra views, no text, no watermarks."
@@ -521,8 +528,8 @@ def craft_charsheet_prompts(
     elif has_reference and angle == "back":
         pos = (
             f"Character turnaround view of {clean_name} based on Reference Image 1, clean solid pure white studio background. "
-            f"Render a single centered full-body 180-degree rear back view facing straight away from the camera, head-to-toe with feet and shoes clearly visible, "
-            f"in a {pose_prose}. Maintain 100% identical hair length and back silhouette, outfit back, gloves, accessories, colors, proportions, height, and art style "
+            f"Render a single centered full-body 180-degree rear back view facing straight away from the camera, head-to-toe with {feet_phrase} clearly visible, "
+            f"in a {pose_prose}. Maintain 100% identical hair length and back silhouette, outfit back, accessories, colors, proportions, height, and art style "
             f"from Reference Image 1. Details: {details}. {style_clause} "
             f"Flat even studio lighting, no cropped limbs, no extra views, no text, no watermarks."
         ).strip()
@@ -547,7 +554,7 @@ def craft_charsheet_prompts(
             f"Professional character turnaround model sheet of {clean_name}, clean solid pure white studio background. "
             f"{style_clause} Appearance and outfit: {details}. "
             f"Display strictly 3 full-body views arranged horizontally in a clean row at identical height: "
-            f"1) front view, 2) 90-degree side profile view, 3) back view, all in a {pose_prose} with generous margin above head and below shoes. "
+            f"1) front view, 2) 90-degree side profile view, 3) back view, all in a {pose_prose} with generous margin above head and below {feet_phrase}. "
             f"100% identical face, hair, outfit, accessories, colors, and proportions across every view. "
             f"Flat even studio lighting, NO floating heads, NO expression insets, NO color swatches, no text, no watermarks."
         ).strip()
@@ -556,7 +563,7 @@ def craft_charsheet_prompts(
             f"Full-body character reference sheet portrait of {clean_name}, clean solid pure white studio background. "
             f"{style_clause} Appearance and outfit: {details}. "
             f"Single centered head-to-toe front view facing straight toward the camera in a {pose_prose}, "
-            f"with full legs, feet, and shoes completely visible inside the frame and clean white margin above the head and below the feet. "
+            f"with full legs and {feet_phrase} completely visible inside the frame and clean white margin above the head and below the feet. "
             f"Flat even studio lighting, no cropped limbs, no dark shadows, no text, no watermarks."
         ).strip()
 

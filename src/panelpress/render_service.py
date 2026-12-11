@@ -1082,6 +1082,7 @@ class RenderService:
         engine: EngineConfig,
         adapter: Any,
         chosen_model: str | None,
+        model_explicit: bool = False,
         render_id: str,
         job_id: str,
         out_path: Path,
@@ -1127,6 +1128,12 @@ class RenderService:
 
         width, height = self._slot_native_dims(page, slot)
         ref_paths, ref_labels = resolve_slot_reference_images(slot, project, pdir)
+        resolved_cast_members = resolve_slot_cast_members(slot, project)
+        canonical_wardrobes = [
+            " ".join(p for p in (m.default_wardrobe, m.accessories) if p and p.strip())
+            for m in resolved_cast_members
+            if (m.default_wardrobe or m.accessories)
+        ]
         pos_prompt, neg_prompt = self._compile_prompts(
             engine=engine,
             slot=slot,
@@ -1222,6 +1229,7 @@ class RenderService:
                     shot_scale=slot.shot_scale,
                     seed=int(seed),
                     model=chosen_model,
+                    model_explicit=model_explicit,
                     sampler=sampler or slot.sampler or "DPM++ 2M AYS",
                     steps=int(steps if steps is not None else (slot.steps if slot.steps is not None else 24)),
                     cfg_scale=float(cfg_scale if cfg_scale is not None else (slot.cfg_scale if slot.cfg_scale is not None else 5.5)),
@@ -1232,6 +1240,7 @@ class RenderService:
                     loras=eff_loras,
                     reference_images=ref_paths,
                     reference_labels=ref_labels,
+                    canonical_wardrobes=canonical_wardrobes,
                     crop_center=slot.crop_center,
                     priority=priority,
                     force_raw_knobs=force_raw_knobs,
@@ -1303,7 +1312,8 @@ class RenderService:
             )
 
         engine, adapter = self._resolve_engine(req.engine_id, slot, project)
-        chosen_model = req.model or slot.model or engine.default_model
+        explicit_model = req.model or slot.model
+        chosen_model = explicit_model or engine.default_model
         if engine.adapter == "tiiny_ai" and chosen_model and not self._is_tiiny_image_model_name(chosen_model):
             chosen_model = None
         if is_video_model_name(chosen_model):
@@ -1379,6 +1389,52 @@ class RenderService:
                     project, slot.slot_id, page_number=page.page_number
                 )
 
+        # When the user/slot did not lock a specific model and cast reference sheets exist on a
+        # Draw Things engine, automatically upgrade from non-reference SDXL defaults to an installed
+        # reference-capable model (Qwen Image 2.1 / FLUX Kontext) so cast sheets are actually used.
+        if (
+            explicit_model is None
+            and engine.adapter == "draw_things_grpc"
+            and slot.panel_type != "environment"
+        ):
+            ref_paths_now, _ = resolve_slot_reference_images(slot, project, pdir)
+            if ref_paths_now:
+                chosen_low = str(chosen_model or "").lower()
+                if not any(
+                    tok in chosen_low
+                    for tok in ("qwen_image", "qwen-image", "kontext", "klein")
+                ):
+                    probe = self.engine_registry.cached_probe(engine)
+                    still_files = [
+                        str(m.get("file") or "").strip()
+                        for m in (((probe.inventory or {}) if probe else {}).get("models") or [])
+                        if isinstance(m, dict)
+                        and m.get("file")
+                        and not is_video_model_name(str(m.get("file")))
+                    ]
+                    if not still_files and probe and probe.models:
+                        still_files = [
+                            str(f).strip()
+                            for f in probe.models
+                            if f and not is_video_model_name(str(f))
+                        ]
+                    ref_candidate = next(
+                        (f for f in still_files if f.lower() == "qwen_image_2.1_turbo_q8p.ckpt"),
+                        None,
+                    ) or next(
+                        (
+                            f
+                            for f in still_files
+                            if any(
+                                tok in f.lower()
+                                for tok in ("qwen_image_2.1", "qwen-image-2.1", "qwen_image", "kontext")
+                            )
+                        ),
+                        None,
+                    )
+                    if ref_candidate:
+                        chosen_model = ref_candidate
+
         result = self._execute_candidate_render(
             slug=clean_slug,
             page=page,
@@ -1388,6 +1444,7 @@ class RenderService:
             engine=engine,
             adapter=adapter,
             chosen_model=chosen_model,
+            model_explicit=bool(explicit_model),
             render_id=render_id,
             job_id=job_id,
             out_path=out_path,
@@ -1491,7 +1548,8 @@ class RenderService:
         )
 
         engine, adapter = self._resolve_engine(req.engine_id, slot, project)
-        chosen_model = req.model or slot.model or engine.default_model
+        explicit_model = req.model or slot.model
+        chosen_model = explicit_model or engine.default_model
         if engine.adapter == "tiiny_ai" and chosen_model and not self._is_tiiny_image_model_name(chosen_model):
             chosen_model = None
         if is_video_model_name(chosen_model):

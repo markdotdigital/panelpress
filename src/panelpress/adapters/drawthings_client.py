@@ -1891,6 +1891,7 @@ class DrawThingsGrpcAdapter(ImageEngineAdapter):
             if m.get("file")
         ]
 
+        is_cast_sheet_req = str(req.panel_id or "").startswith("cast_")
         chosen_model = str(req.model or engine.default_model or "").strip() or None
         if chosen_model and ("/" in chosen_model or chosen_model.lower().endswith(".safetensors")):
             chosen_model = remap_hf_model_id(chosen_model, inv)
@@ -1903,6 +1904,34 @@ class DrawThingsGrpcAdapter(ImageEngineAdapter):
             and "qwen" in chosen_model.lower()
         ):
             chosen_model = None
+        if (
+            not req.model_explicit
+            and not is_cast_sheet_req
+            and req.panel_type != "environment"
+            and req.reference_images
+            and chosen_model
+            and not any(
+                tok in chosen_model.lower()
+                for tok in ("qwen_image", "qwen-image", "kontext", "klein")
+            )
+            and still_models
+        ):
+            ref_upgrade = next(
+                (f for f in still_models if f.lower() == "qwen_image_2.1_turbo_q8p.ckpt"),
+                None,
+            ) or next(
+                (
+                    f
+                    for f in still_models
+                    if any(
+                        tok in f.lower()
+                        for tok in ("qwen_image_2.1", "qwen-image-2.1", "qwen_image", "kontext")
+                    )
+                ),
+                None,
+            )
+            if ref_upgrade:
+                chosen_model = ref_upgrade
         if not chosen_model:
             if req.panel_type == "environment":
                 non_qwen = [f for f in still_models if "qwen" not in f.lower()]
@@ -1971,34 +2000,21 @@ class DrawThingsGrpcAdapter(ImageEngineAdapter):
         eff_upscaler = knobs["upscaler"]
 
         ref_paths = [Path(p) for p in req.reference_images if p and Path(p).is_file()]
-        is_cast_sheet_req = str(req.panel_id or "").startswith("cast_")
         if is_qwen21 and ref_paths and not is_cast_sheet_req:
             shot_low = str(req.shot_scale or "").strip().lower()
             pos_low = str(req.prompt or "").lower()
-            attire_change_tokens = (
-                "wearing ",
-                "hoodie",
-                "dress",
-                "skirt",
-                "shorts",
-                "shirt",
-                "blouse",
-                "jacket",
-                "coat",
-                "sweater",
-                "uniform",
+            explicit_override_tokens = (
                 "bra",
                 "panties",
                 "thong",
                 "naked",
                 "nude",
-                "bodysuit",
-                "jeans",
-                "tank top",
-                "t-shirt",
                 "pajamas",
                 "lingerie",
                 "towel",
+                "bathrobe",
+                "swimsuit",
+                "bikini",
                 "bare skin",
                 "bare shoulders",
                 "exposed",
@@ -2010,18 +2026,61 @@ class DrawThingsGrpcAdapter(ImageEngineAdapter):
                 "unclothed",
                 "sheets pooled",
             )
+            ordinary_wardrobe_tokens = (
+                "hoodie",
+                "dress",
+                "skirt",
+                "shorts",
+                "shirt",
+                "blouse",
+                "jacket",
+                "coat",
+                "sweater",
+                "uniform",
+                "bodysuit",
+                "jeans",
+                "tank top",
+                "t-shirt",
+            )
+            canonical_blob = " ".join(str(w or "") for w in (req.canonical_wardrobes or ())).lower()
             is_closeup = any(k in shot_low for k in ("close", "head", "bust", "inset"))
-            has_attire_change = any(tok in pos_low for tok in attire_change_tokens)
+            has_explicit_override = any(tok in pos_low for tok in explicit_override_tokens)
+            # Only treat an ordinary garment token as an attire change when canonical wardrobe is
+            # known and the prompted garment is NOT part of the character's canonical wardrobe.
+            has_wardrobe_swap = bool(canonical_blob) and any(
+                (tok in pos_low) and (tok not in canonical_blob)
+                for tok in ordinary_wardrobe_tokens
+            )
+            has_attire_change = has_explicit_override or has_wardrobe_swap
             crop_cache = req.out_path.parent.parent / "ref_crops"
-            ref_paths = [
-                extract_single_subject_ref_for_kontext(
+
+            def _select_kontext_ref(sr: Path) -> Path:
+                if is_closeup or has_attire_change:
+                    return extract_single_subject_ref_for_kontext(
+                        sr,
+                        crop_cache,
+                        portrait_only=is_closeup,
+                        head_only=has_attire_change,
+                    )
+                # For wide/medium canonical-wardrobe shots, preserve full single-row landscape
+                # 3-view turnarounds (e.g. 1344x768, 1920x1024) so Qwen retains 3D side/back
+                # silhouette awareness and avoids front-pose lock; still crop legacy square grids.
+                try:
+                    with Image.open(sr) as im:
+                        rw, rh = im.size
+                    ratio = rw / float(max(1, rh))
+                    if 1.5 <= ratio <= 2.35:
+                        return sr
+                except Exception:
+                    pass
+                return extract_single_subject_ref_for_kontext(
                     sr,
                     crop_cache,
-                    portrait_only=is_closeup,
-                    head_only=has_attire_change,
+                    portrait_only=False,
+                    head_only=False,
                 )
-                for sr in ref_paths
-            ]
+
+            ref_paths = [_select_kontext_ref(sr) for sr in ref_paths]
 
         gen_w, gen_h = req.width, req.height
         downscale_qwen = bool(engine.device_limits and engine.device_limits.downscale_qwen)

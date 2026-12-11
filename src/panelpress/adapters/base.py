@@ -95,6 +95,7 @@ class AdapterRenderRequest(BaseModel):
     shot_scale: str = "medium_shot"
     seed: int = 888201
     model: str | None = None
+    model_explicit: bool = False
     sampler: str = "DPM++ 2M AYS"
     steps: int = Field(default=24, ge=1, le=150)
     cfg_scale: float = Field(default=5.5, ge=0.0, le=30.0)
@@ -105,6 +106,7 @@ class AdapterRenderRequest(BaseModel):
     loras: list[dict[str, Any]] = Field(default_factory=list)
     reference_images: list[Path] = Field(default_factory=list)
     reference_labels: list[str] = Field(default_factory=list)
+    canonical_wardrobes: list[str] = Field(default_factory=list)
     crop_center: tuple[float, float] = (0.5, 0.35)
     priority: Literal["interactive", "background"] = "interactive"
     force_raw_knobs: bool = False

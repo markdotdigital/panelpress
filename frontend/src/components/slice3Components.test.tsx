@@ -1366,4 +1366,41 @@ describe("Slice 3 components SSR rendering", () => {
     expect(ssHtml).toContain("BLUEPRINT");
     expect(ssHtml).not.toContain("92/100");
   });
+
+  it("renders Audit Sheet VLM QA button in CastBibleModal when a cast member has a reference sheet", () => {
+    const projectWithCast = makeProject({
+      cast: {
+        lyra: {
+          id: "lyra",
+          name: "Captain Lyra",
+          canonical_hair_lock: "auburn ponytail, green eyes",
+          default_wardrobe: "crimson pilot jacket",
+          accessories: "cybernetic left arm",
+          negative_hair_bans: [],
+          art_style: "graphic novel",
+          sheet_layout: "turnaround",
+          sheet_pose: "a_pose",
+          sheet_notes: "",
+          lora_name: null,
+          lora_strength: 0.7,
+          sheet_paths: ["cast/lyra_turnaround.png"],
+          variant_sheets: {},
+          sheet_generation_count: 1,
+        },
+      },
+    });
+    const html = renderToStaticMarkup(
+      <CastBibleModal
+        open={true}
+        onClose={() => {}}
+        project={projectWithCast}
+        cacheBust={1}
+        onSaveCast={async () => {}}
+        onGenerateCastSheet={async () => {}}
+        onRemoveCastSheet={async () => {}}
+      />
+    );
+    expect(html).toContain('data-testid="cast-modal-audit-lyra"');
+    expect(html).toContain("Audit Sheet");
+  });
 });

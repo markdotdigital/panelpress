@@ -625,3 +625,370 @@ def test_showrunner_partial_chunks_and_phantom_sheet_guard(tmp_path: Path) -> No
         and (a.tool_args or {}).get("profile_id") == "mira"
         for a in ordered
     )
+
+
+def test_kontext_ref_preserves_3view_turnaround_for_canonical_wardrobe_and_crops_real_overrides(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Wide/medium canonical-outfit shots keep full 3-view turnarounds; close-ups & real swaps crop cleanly."""
+    from panelpress.adapters.base import AdapterRenderRequest, EngineProbeResult
+
+    # Build a synthetic 1920x1024 3-view stitched turnaround sheet
+    stitched_path = tmp_path / "lyra_turnaround_1920.png"
+    sheet = Image.new("RGB", (1920, 1024), (255, 255, 255))
+    dr = ImageDraw.Draw(sheet)
+    dr.rectangle([150, 90, 480, 930], fill=(160, 45, 55))
+    dr.rectangle([790, 90, 1120, 930], fill=(160, 45, 55))
+    dr.rectangle([1430, 90, 1760, 930], fill=(160, 45, 55))
+    sheet.save(stitched_path)
+
+    # Also build a legacy 1024x1024 square turnaround sheet
+    sq_path = tmp_path / "cat_sheet_1024.png"
+    sq = Image.new("RGB", (1024, 1024), (255, 255, 255))
+    dr2 = ImageDraw.Draw(sq)
+    dr2.rectangle([70, 90, 260, 920], fill=(180, 110, 40))
+    dr2.rectangle([420, 90, 610, 920], fill=(180, 110, 40))
+    dr2.rectangle([760, 90, 950, 920], fill=(180, 110, 40))
+    sq.save(sq_path)
+
+    captured_refs: list[list[Path]] = []
+
+    monkeypatch.setattr(
+        drawthings_client,
+        "probe_drawthings",
+        lambda engine, **_kw: EngineProbeResult(
+            engine_id=engine.id,
+            adapter="draw_things_grpc",
+            status="online",
+            online=True,
+            models=["qwen_image_2.1_turbo_q8p.ckpt"],
+            inventory={
+                "models": [
+                    {"file": "qwen_image_2.1_turbo_q8p.ckpt", "version": "qwen_image"}
+                ]
+            },
+        ),
+    )
+
+    def _fake_grpc_gen(**kwargs):
+        captured_refs.append(list(kwargs.get("reference_images") or []))
+        out_p: Path = kwargs["out_path"]
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (kwargs["width"], kwargs["height"]), (100, 110, 120)).save(out_p)
+        return {"ok": True, "path": str(out_p), "model": kwargs.get("model"), "seed": kwargs.get("seed", 1)}
+
+    monkeypatch.setattr(drawthings_client, "generate_on_drawthings_grpc", _fake_grpc_gen)
+
+    eng = EngineConfig(
+        id="dt-mac",
+        name="DT Mac",
+        role="image",
+        adapter="draw_things_grpc",
+        endpoint="127.0.0.1:7859",
+        default_model="qwen_image_2.1_turbo_q8p.ckpt",
+    )
+    adapter = drawthings_client.DrawThingsGrpcAdapter()
+
+    # 1. Medium shot mentioning canonical "jacket" MUST keep the full 1920x1024 turnaround uncropped
+    adapter.render_panel(
+        eng,
+        AdapterRenderRequest(
+            job_id="j1",
+            project_slug="demo",
+            page_number=1,
+            slot_id="s1",
+            panel_id="p1_s1",
+            render_id="r1",
+            out_path=tmp_path / "panels" / "p1_s1.png",
+            width=768,
+            height=768,
+            chunks=("Captain Lyra", "crimson leather flight jacket", "facing right", "hangar"),
+            prompt="Captain Lyra wearing her crimson leather flight jacket facing right in hangar",
+            shot_scale="medium_shot",
+            model="qwen_image_2.1_turbo_q8p.ckpt",
+            reference_images=[stitched_path],
+            canonical_wardrobes=["crimson leather flight jacket, dark charcoal flightsuit"],
+        ),
+    )
+    assert captured_refs[-1] == [stitched_path]
+
+    # 2. Close-up shot crops the 1920x1024 turnaround to upper-bust portrait
+    adapter.render_panel(
+        eng,
+        AdapterRenderRequest(
+            job_id="j2",
+            project_slug="demo",
+            page_number=1,
+            slot_id="s2",
+            panel_id="p1_s2",
+            render_id="r2",
+            out_path=tmp_path / "panels" / "p1_s2.png",
+            width=768,
+            height=768,
+            chunks=("Captain Lyra", "crimson leather flight jacket", "smirking", "hangar"),
+            prompt="Captain Lyra wearing her crimson leather flight jacket smirking",
+            shot_scale="close_up",
+            model="qwen_image_2.1_turbo_q8p.ckpt",
+            reference_images=[stitched_path],
+            canonical_wardrobes=["crimson leather flight jacket, dark charcoal flightsuit"],
+        ),
+    )
+    assert captured_refs[-1][0] != stitched_path
+    assert "_portrait_" in captured_refs[-1][0].name
+
+    # 3. Genuine outfit swap ("dress" not in canonical jacket/flightsuit) crops to head_only
+    adapter.render_panel(
+        eng,
+        AdapterRenderRequest(
+            job_id="j3",
+            project_slug="demo",
+            page_number=1,
+            slot_id="s3",
+            panel_id="p1_s3",
+            render_id="r3",
+            out_path=tmp_path / "panels" / "p1_s3.png",
+            width=768,
+            height=768,
+            chunks=("Captain Lyra", "emerald gala dress", "dancing", "ballroom"),
+            prompt="Captain Lyra in an emerald gala dress dancing in a ballroom",
+            shot_scale="medium_shot",
+            model="qwen_image_2.1_turbo_q8p.ckpt",
+            reference_images=[stitched_path],
+            canonical_wardrobes=["crimson leather flight jacket, dark charcoal flightsuit"],
+        ),
+    )
+    assert captured_refs[-1][0] != stitched_path
+    assert "_head_" in captured_refs[-1][0].name
+
+    # 4. Legacy 1024x1024 square sheet still crops to single front figure on medium shot
+    adapter.render_panel(
+        eng,
+        AdapterRenderRequest(
+            job_id="j4",
+            project_slug="demo",
+            page_number=1,
+            slot_id="s4",
+            panel_id="p1_s4",
+            render_id="r4",
+            out_path=tmp_path / "panels" / "p1_s4.png",
+            width=768,
+            height=768,
+            chunks=("Barnaby Cat", "emerald cape", "walking", "tavern"),
+            prompt="Barnaby Cat walking in tavern",
+            shot_scale="medium_shot",
+            model="qwen_image_2.1_turbo_q8p.ckpt",
+            reference_images=[sq_path],
+            canonical_wardrobes=["emerald cape"],
+        ),
+    )
+    assert captured_refs[-1][0] != sq_path
+    assert "_front_" in captured_refs[-1][0].name
+
+
+def test_render_slot_auto_upgrades_sdxl_default_to_qwen_when_cast_sheets_exist(
+    tmp_path: Path,
+) -> None:
+    """Character slots with cast sheets on Draw Things auto-upgrade from SDXL default to Qwen 2.1."""
+    from panelpress.adapters.base import AdapterRenderResult, EngineProbeResult
+
+    cfg_path = tmp_path / "studio.yaml"
+    cfg_path.write_text(
+        "engines:\n"
+        "  - id: dt-mac\n"
+        "    name: Mac Draw Things\n"
+        "    role: image\n"
+        "    adapter: draw_things_grpc\n"
+        "    endpoint: 127.0.0.1:7859\n"
+        "    default_model: nova_anime_xl_f16.ckpt\n"
+        "    enabled: true\n",
+        encoding="utf-8",
+    )
+    app = create_app(
+        config_path=cfg_path,
+        local_config_path=tmp_path / "studio.local.yaml",
+        projects_dir=tmp_path / "projects",
+    )
+    seen_models: list[str | None] = []
+
+    class _FakeDT:
+        adapter_type = "draw_things_grpc"
+
+        def probe(self, engine: EngineConfig) -> EngineProbeResult:
+            return EngineProbeResult(
+                engine_id=engine.id,
+                adapter="draw_things_grpc",
+                status="online",
+                online=True,
+                models=["nova_anime_xl_f16.ckpt", "qwen_image_2.1_turbo_q8p.ckpt"],
+                inventory={
+                    "models": [
+                        {"file": "nova_anime_xl_f16.ckpt", "version": "sdxl_base_v0.9"},
+                        {"file": "qwen_image_2.1_turbo_q8p.ckpt", "version": "qwen_image"},
+                    ]
+                },
+            )
+
+        def render_panel(
+            self, eng: EngineConfig, req: AdapterRenderRequest, emit_event=None
+        ) -> AdapterRenderResult:
+            del emit_event
+            seen_models.append(req.model)
+            req.out_path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (req.width, req.height), (120, 120, 120)).save(req.out_path)
+            return AdapterRenderResult(
+                render_id=req.render_id,
+                engine_id=eng.id,
+                image_path=req.out_path,
+                seed=req.seed,
+                width=req.width,
+                height=req.height,
+                model=req.model or "",
+            )
+
+    with TestClient(app) as client:
+        app.state.engine_registry.register_image_adapter("draw_things_grpc", _FakeDT())
+        # Populate cached probe with both SDXL default and installed Qwen 2.1 Turbo
+        eng = app.state.config_manager.load().engines[0]
+        app.state.engine_registry.probe(eng)
+
+        assert (
+            client.post(
+                "/api/projects",
+                json={
+                    "slug": "auto-ref-upgrade",
+                    "title": "Auto Ref Upgrade",
+                    "default_image_engine_id": "dt-mac",
+                },
+            ).status_code
+            == 201
+        )
+        pdir = tmp_path / "projects" / "auto-ref-upgrade"
+        _make_studio_png(pdir / "cast" / "red_sheet.png", (1344, 768))
+        assert (
+            client.patch(
+                "/api/projects/auto-ref-upgrade",
+                json={
+                    "cast": {
+                        "red": {
+                            "id": "red",
+                            "name": "Red",
+                            "canonical_hair_lock": "spunky girl with freckles",
+                            "default_wardrobe": "bright red hoodie",
+                            "sheet_paths": ["cast/red_sheet.png"],
+                        }
+                    }
+                },
+            ).status_code
+            == 200
+        )
+        assert (
+            client.patch(
+                "/api/projects/auto-ref-upgrade/pages/1",
+                json={
+                    "slots": {
+                        "s1": {
+                            "panel_type": "character",
+                            "character_profile_ids": ["red"],
+                            "chunks": ["Red", "bright red hoodie", "riding scooter", "neon street"],
+                        }
+                    }
+                },
+            ).status_code
+            == 200
+        )
+
+        # 1. Implicit model -> automatically upgrades from nova_anime_xl_f16.ckpt to qwen_image_2.1_turbo_q8p.ckpt
+        r_auto = client.post(
+            "/api/projects/auto-ref-upgrade/slots/s1/render?page_number=1",
+            json={"engine_id": "dt-mac"},
+        )
+        assert r_auto.status_code == 200, r_auto.text
+        assert seen_models[-1] == "qwen_image_2.1_turbo_q8p.ckpt"
+
+        # 2. Explicit model request MUST still be respected verbatim
+        r_explicit = client.post(
+            "/api/projects/auto-ref-upgrade/slots/s1/render?page_number=1",
+            json={"engine_id": "dt-mac", "model": "nova_anime_xl_f16.ckpt"},
+        )
+        assert r_explicit.status_code == 200, r_explicit.text
+        assert seen_models[-1] == "nova_anime_xl_f16.ckpt"
+
+
+def test_zimage_charsheet_single_row_and_nonhuman_prose_paws() -> None:
+    """Z-Image turnaround bans 2x3 grids and barefoot non-human prose views say paws, not shoes."""
+    zi_pos, zi_neg = charsheet_kit.craft_charsheet_prompts(
+        name="Mochi Cat",
+        canonical_hair_lock="chubby ginger tabby cat chef",
+        default_wardrobe="white apron",
+        family="zimage_charsheet",
+        sheet_layout="turnaround",
+    )
+    assert "single row only" in zi_pos.lower()
+    assert "2x3 grid" in zi_neg.lower()
+
+    side_pos, _ = charsheet_kit.craft_charsheet_prompts(
+        name="Wolf Inspector",
+        canonical_hair_lock="scruffy grey wolf",
+        default_wardrobe="hi-vis safety vest",
+        family="qwen_image",
+        sheet_layout="portrait",
+        view_angle="side",
+        has_reference=True,
+    )
+    assert "feet and paws" in side_pos.lower()
+    assert "shoes" not in side_pos.lower()
+
+
+def test_manage_character_profile_rejects_phantom_sheet_paths_and_preserves_real_sheets(
+    tmp_path: Path,
+) -> None:
+    """When project_dir is passed, invented non-existent sheet_paths are ignored instead of causing 404s or wiping real sheets."""
+    from panelpress.showrunner import _apply_state_mutation_in_place
+
+    pdir = tmp_path / "proj"
+    _make_studio_png(pdir / "cast" / "red_real.png", (512, 768))
+
+    proj = ProjectState(
+        slug="phantom-reject",
+        pages=[{"page_number": 1, "template_id": "turning_point_4panel"}],
+        cast={
+            "red": CastMember(
+                id="red",
+                name="Red",
+                canonical_hair_lock="spunky girl with freckles",
+                default_wardrobe="bright red hoodie",
+                sheet_paths=["cast/red_real.png"],
+            )
+        },
+    )
+    res = _apply_state_mutation_in_place(
+        proj,
+        "manage_character_profile",
+        {
+            "action": "upsert",
+            "profile_id": "red",
+            "sheet_paths": ["cast/red.png"],  # invented phantom path!
+        },
+        project_dir=pdir,
+    )
+    assert res["ok"] is True
+    assert proj.cast["red"].sheet_paths == ["cast/red_real.png"]
+    assert res["diff_preview"]["phantom_sheets_ignored"] == ["cast/red.png"]
+
+    # New cast member with only phantom path gets empty sheet_paths + missing_cast_sheet hint
+    res_wolf = _apply_state_mutation_in_place(
+        proj,
+        "manage_character_profile",
+        {
+            "action": "upsert",
+            "profile_id": "wolf",
+            "name": "Wolf",
+            "canonical_hair_lock": "scruffy grey wolf",
+            "sheet_paths": ["cast/wolf.png"],
+        },
+        project_dir=pdir,
+    )
+    assert res_wolf["ok"] is True
+    assert proj.cast["wolf"].sheet_paths == []
+    assert res_wolf["missing_cast_sheet"] is True
+    assert res_wolf["diff_preview"]["phantom_sheets_ignored"] == ["cast/wolf.png"]

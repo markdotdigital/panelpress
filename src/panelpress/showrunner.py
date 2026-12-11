@@ -1845,6 +1845,7 @@ def _apply_state_mutation_in_place(
     *,
     config_manager: ConfigManager | None = None,
     installed_loras: list[str] | None = None,
+    project_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Mutate `project` in place for non-GPU state-mutation tools. Returns result dict."""
     if tool_name == "update_project_metadata":
@@ -1969,6 +1970,7 @@ def _apply_state_mutation_in_place(
                 data["lora_strength"] = _coerce_strict_float(
                     args["lora_strength"], field_name="lora_strength"
                 )
+            phantom_sheets_ignored: list[str] = []
             if "sheet_paths" in args and args["sheet_paths"] is not None:
                 raw_sheets = args["sheet_paths"]
                 if not isinstance(raw_sheets, (list, tuple)):
@@ -1981,9 +1983,16 @@ def _apply_state_mutation_in_place(
                     rel_parts = Path(rel).parts
                     if Path(rel).is_absolute() or ".." in rel_parts:
                         raise ValueError(f"Invalid sheet_paths entry {item!r}: escapes project root")
+                    if project_dir is not None:
+                        resolved_sheet = resolve_safe_repo_path(rel, project_dir)
+                        if resolved_sheet is None or not resolved_sheet.is_file():
+                            phantom_sheets_ignored.append(rel)
+                            continue
                     if rel not in cleaned_sheets:
                         cleaned_sheets.append(rel)
-                data["sheet_paths"] = cleaned_sheets
+                if cleaned_sheets or not phantom_sheets_ignored:
+                    data["sheet_paths"] = cleaned_sheets
+                # If all supplied sheet_paths were phantom/non-existent, preserve any existing valid sheet_paths!
 
             member = CastMember.model_validate(data)
             project.cast[pid] = member
@@ -1998,6 +2007,8 @@ def _apply_state_mutation_in_place(
             }
             if lora_ignored_reason:
                 diff_prev["lora_ignored"] = lora_ignored_reason
+            if phantom_sheets_ignored:
+                diff_prev["phantom_sheets_ignored"] = phantom_sheets_ignored
             out: dict[str, Any] = {
                 "ok": True,
                 "summary": f"Upserted cast profile {member.name} ({pid})",
@@ -3270,6 +3281,7 @@ def _stage_action_from_tool(
     persisted_project: ProjectState,
     config_manager: ConfigManager,
     engine_registry: EngineRegistry | None = None,
+    project_dir: Path | None = None,
 ) -> tuple[PlannedAction, dict[str, Any]]:
     """Validate and stage a PlannedAction onto `working_project` (never persisting to disk)."""
     action_id = f"act_{uuid4().hex[:8]}"
@@ -3580,6 +3592,7 @@ def _stage_action_from_tool(
         args,
         config_manager=config_manager,
         installed_loras=installed_loras,
+        project_dir=project_dir,
     )
 
     kind, target_page, target_slot_id, locked_flag = _classify_staged_mutation(
@@ -3989,6 +4002,7 @@ def _execute_single_action(
                 args,
                 config_manager=config_manager,
                 installed_loras=installed_loras,
+                project_dir=project_store.project_dir(slug),
             )
             saved = project_store.save_project(proj)
 
@@ -4446,7 +4460,11 @@ def _prevalidate_actions_before_apply(
         ):
             try:
                 _apply_state_mutation_in_place(
-                    sim_project, tool, args, config_manager=config_manager
+                    sim_project,
+                    tool,
+                    args,
+                    config_manager=config_manager,
+                    project_dir=project_store.project_dir(slug),
                 )
             except Exception:
                 pass
@@ -6106,7 +6124,11 @@ def _build_system_prompt(
         "with a punchy concept + 1–2 quick creative choices (character look, visual style, comedic twist) instead of dumping internal jargon "
         "(`chunks`, `template_id`, `ActionPlan`, `total_project_slots`). When the user gives the green light ('go ahead', 'love it, set it up', "
         "'make X funnier'), translate their casual phrasing directly into rich Cast Bible profiles (including `art_style` and distinctive "
-        "wardrobe/accessories) and full panels in minimal tool calls — never stall or burn steps on redundant slot-by-slot edits.\n"
+        "wardrobe/accessories) and full panels in minimal tool calls — never stall or burn steps on redundant slot-by-slot edits. "
+        "Respect the user's pace and engine choice: if they ask to set up characters, generate character sheets, and write Page 1 WITHOUT "
+        "asking to render the panels yet, do NOT sneak `render_slot` / `render_page` into that same turn (keep turns responsive and let the "
+        "user review cast sheets first); and if they name an engine (e.g. 'on mac draw things'), explicitly pass that exact `engine_id` to "
+        "`render_and_composite` instead of leaving `engine_id` unset.\n"
         "1. Story-First: When starting a new story or blank project (empty synopsis and no rendered pages) "
         "and the user asks to build it, establish and save the story arc via update_project_metadata(synopsis=...), plan_issue_pages, "
         "and manage_character_profile(action='upsert', art_style=..., sheet_layout='portrait'|'turnaround') — NEVER invent fake `sheet_paths` "
@@ -6124,6 +6146,8 @@ def _build_system_prompt(
         "4. Coherent visual storytelling, character sheets & accurate cast scoping: Comics depend on rendering the same characters "
         "consistently across time. Whenever cast members have `sheets=MISSING` in the Cast Bible, ALWAYS stage "
         "`render_and_composite(action='render_cast_sheet', profile_id=...)` BEFORE staging `render_slot` on any page or panel where they appear. "
+        "Do NOT pass made-up `sheet_paths` filenames to `manage_character_profile`, and do NOT re-render cast sheets for characters that "
+        "already have `sheets>=1` unless the user explicitly asks to change THAT character's look or re-roll their sheet. "
         "Advance beats cleanly across pages (establishing -> encounter -> deception -> climax). When calling manage_character_profile(action='apply'), "
         "target ONLY the specific target_pages and target_slots where that character actually appears in frame; "
         "for two-shots, include both characters cleanly. Never invent non-installed lora_name values.\n"
@@ -6736,6 +6760,7 @@ def run_showrunner_turn(
                                     persisted_project=persisted_project,
                                     config_manager=config_manager,
                                     engine_registry=engine_registry,
+                                    project_dir=project_store.project_dir(clean_slug),
                                 )
                                 staged_actions.append(planned_action)
                                 staged_kind = planned_action.kind
