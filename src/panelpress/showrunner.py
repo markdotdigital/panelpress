@@ -442,7 +442,7 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                                 },
                                 "negative_prompt": {
                                     "type": "string",
-                                    "description": "Never include 'no humans' on character panels.",
+                                    "description": "Optional defect exclusions (leave omitted to use studio defaults).",
                                 },
                                 "balloons": {
                                     "type": "array",
@@ -482,6 +482,7 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                                     },
                                 },
                             },
+                            "required": ["chunks"],
                         },
                     },
                 },

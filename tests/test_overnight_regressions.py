@@ -2751,5 +2751,17 @@ def test_showrunner_write_page_panels_flags_empty_chunks_and_breaks_duplicate_lo
         assert calls["n"] <= 5
 
 
+def test_write_page_panels_schema_requires_chunks_and_avoids_negative_prompt_quoting() -> None:
+    """write_page_panels schema marks chunks required and avoids quoting 'no humans' in negative_prompt docs."""
+    from panelpress.showrunner import SHOWRUNNER_TOOLS
+
+    tool = next(t for t in SHOWRUNNER_TOOLS if t["function"]["name"] == "write_page_panels")
+    panel_schema = tool["function"]["parameters"]["properties"]["panels"]["additionalProperties"]
+    assert "chunks" in panel_schema.get("required", [])
+    neg_desc = panel_schema["properties"]["negative_prompt"]["description"].lower()
+    assert "no humans" not in neg_desc
+
+
+
 
 
