@@ -2787,15 +2787,29 @@ def test_per_character_wardrobe_swap_crops_only_swapping_character_to_head_only(
     )
     assert "_head_" in out_solo[0].name
 
-    # 2. Word-boundary check: "suitable" in prompt must NOT trigger "suit" wardrobe swap
+    # 2. Word-boundary checks: "suitable" must NOT trigger "suit", and
+    #    "vibrant / braided / brass / library" must NOT trigger "bra" explicit override!
     out_word = prepare_kontext_reference_images(
         [ella_sheet],
         cache,
         shot_scale="medium_shot",
-        prompt="Ella in brown linen apron over beige blouse looking for a suitable hiding spot",
+        prompt=(
+            "Ella with golden-blonde braided updo in brown linen apron over beige blouse, "
+            "vibrant graphic novel style in a brass library looking for a suitable hiding spot"
+        ),
         canonical_wardrobes=[ella_w],
     )
     assert "_head_" not in out_word[0].name
+
+    # 2b. Genuine standalone explicit override ("lacy bra") MUST still trigger head_only
+    out_explicit = prepare_kontext_reference_images(
+        [ella_sheet],
+        cache,
+        shot_scale="medium_shot",
+        prompt="Ella in a lacy black bra in a dimly lit dressing room",
+        canonical_wardrobes=[ella_w],
+    )
+    assert "_head_" in out_explicit[0].name
 
     # 3. 2-char non-swap (Page 1): both in canonical attire -> NEITHER cropped to head_only
     out_p1 = prepare_kontext_reference_images(

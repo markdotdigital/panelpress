@@ -2191,7 +2191,9 @@ def prepare_kontext_reference_images(
     per_ref_wardrobes = [str(w or "").lower() for w in (canonical_wardrobes or ())]
     canonical_blob = " ".join(w for w in per_ref_wardrobes if w).strip()
     is_closeup = any(k in shot_low for k in ("close", "head", "bust", "inset"))
-    has_explicit_override = any(tok in pos_low for tok in _KONTEXT_EXPLICIT_ATTIRE_OVERRIDE_TOKENS)
+    has_explicit_override = any(
+        _has_wardrobe_token(pos_low, tok) for tok in _KONTEXT_EXPLICIT_ATTIRE_OVERRIDE_TOKENS
+    )
     prompt_garments = [
         tok for tok in _KONTEXT_ORDINARY_WARDROBE_TOKENS if _has_wardrobe_token(pos_low, tok)
     ]
