@@ -1502,6 +1502,14 @@ def _apply_slot_patch_to_slot(
             kept_balloons: list[dict[str, Any]] = []
             for bdict in cur.get("balloons") or []:
                 btext = str(bdict.get("text") or "").strip()
+                bspeaker = str(bdict.get("speaker") or "").strip().lower()
+                if bspeaker in {"caption", "narrator", "narration", "voiceover", "voice-over"}:
+                    if btext:
+                        pos = str(bdict.get("position") or "top-left")
+                        stage_captions.append(
+                            Caption(text=btext, style="narration", position=pos).model_dump(mode="python")
+                        )
+                    continue
                 match = _STAGE_DIRECTION_BALLOON_RE.match(btext)
                 if match:
                     inner = (match.group(1) or match.group(2) or "").strip()

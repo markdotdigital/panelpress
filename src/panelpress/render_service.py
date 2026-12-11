@@ -1131,11 +1131,29 @@ class RenderService:
         width, height = self._slot_native_dims(page, slot)
         ref_paths, ref_labels = resolve_slot_reference_images(slot, project, pdir)
         resolved_cast_members = resolve_slot_cast_members(slot, project)
-        canonical_wardrobes = [
-            " ".join(p for p in (m.default_wardrobe, m.accessories) if p and p.strip())
-            for m in resolved_cast_members
-            if (m.default_wardrobe or m.accessories)
-        ]
+        # Align canonical_wardrobes 1:1 with ref_paths so multi-character panels can detect
+        # per-character wardrobe swaps (cropping head_only ONLY for the swapping character).
+        member_by_label = {m.name.strip().lower(): m for m in resolved_cast_members if m.name}
+        member_by_sheet: dict[Path, CastMember] = {}
+        for m in project.cast.values():
+            for sp in m.sheet_paths or []:
+                rp = resolve_safe_repo_path(sp, pdir)
+                if rp is not None:
+                    member_by_sheet[rp] = m
+            for vlist in (m.variant_sheets or {}).values():
+                for sp in vlist or []:
+                    rp = resolve_safe_repo_path(sp, pdir)
+                    if rp is not None:
+                        member_by_sheet[rp] = m
+        canonical_wardrobes: list[str] = []
+        for rp, rlbl in zip(ref_paths, ref_labels, strict=False):
+            owner = member_by_sheet.get(rp) or member_by_label.get(str(rlbl or "").strip().lower())
+            if owner is not None:
+                canonical_wardrobes.append(
+                    " ".join(p for p in (owner.default_wardrobe, owner.accessories) if p and p.strip())
+                )
+            else:
+                canonical_wardrobes.append("")
         effective_chunks = list(slot.chunks)
         while len(effective_chunks) < 4:
             effective_chunks.append("")

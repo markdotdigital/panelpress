@@ -2762,6 +2762,103 @@ def test_write_page_panels_schema_requires_chunks_and_avoids_negative_prompt_quo
     assert "no humans" not in neg_desc
 
 
+def test_per_character_wardrobe_swap_crops_only_swapping_character_to_head_only(tmp_path: Path) -> None:
+    """Mid-story gown/apron swaps trigger head_only only for the character changing outfits, never false-matching 'suitable'."""
+    from panelpress.adapters.drawthings_grpc import prepare_kontext_reference_images
+
+    ella_sheet = tmp_path / "ella_sheet.png"
+    tremaine_sheet = tmp_path / "tremaine_sheet.png"
+    for p, col in ((ella_sheet, (140, 90, 50)), (tremaine_sheet, (95, 35, 95))):
+        im = Image.new("RGB", (832, 1216), (255, 255, 255))
+        ImageDraw.Draw(im).rectangle([260, 120, 570, 1100], fill=col)
+        im.save(p)
+
+    cache = tmp_path / "cache"
+    ella_w = "soot-smudged brown linen kitchen work apron over patched beige peasant blouse"
+    tremaine_w = "plum velvet Victorian floor-length gown with high collar, emerald brooch"
+
+    # 1. Solo Ella swapping from apron -> evening gown MUST trigger head_only crop
+    out_solo = prepare_kontext_reference_images(
+        [ella_sheet],
+        cache,
+        shot_scale="medium_shot",
+        prompt="Ella in a shimmering midnight-silver evening gown with sapphire sash",
+        canonical_wardrobes=[ella_w],
+    )
+    assert "_head_" in out_solo[0].name
+
+    # 2. Word-boundary check: "suitable" in prompt must NOT trigger "suit" wardrobe swap
+    out_word = prepare_kontext_reference_images(
+        [ella_sheet],
+        cache,
+        shot_scale="medium_shot",
+        prompt="Ella in brown linen apron over beige blouse looking for a suitable hiding spot",
+        canonical_wardrobes=[ella_w],
+    )
+    assert "_head_" not in out_word[0].name
+
+    # 3. 2-char non-swap (Page 1): both in canonical attire -> NEITHER cropped to head_only
+    out_p1 = prepare_kontext_reference_images(
+        [ella_sheet, tremaine_sheet],
+        cache,
+        shot_scale="medium_shot",
+        prompt="Ella in soot-smudged brown linen apron facing Lady Tremaine in plum velvet Victorian gown",
+        canonical_wardrobes=[ella_w, tremaine_w],
+    )
+    assert "_head_" not in out_p1[0].name
+    assert "_head_" not in out_p1[1].name
+
+    # 4. 2-char mid-story swap (Page 2): Ella swaps to evening gown while Lady Tremaine keeps plum gown
+    # -> ONLY Ella gets head_only crop; Lady Tremaine retains full-body gown reference!
+    out_p2 = prepare_kontext_reference_images(
+        [ella_sheet, tremaine_sheet],
+        cache,
+        shot_scale="medium_shot",
+        prompt="Ella in shimmering midnight-silver evening gown confronting Lady Tremaine in plum velvet Victorian gown",
+        canonical_wardrobes=[ella_w, tremaine_w],
+    )
+    assert "_head_" in out_p2[0].name
+    assert "_head_" not in out_p2[1].name
+
+
+def test_showrunner_routes_caption_and_narrator_speaker_balloons_to_captions() -> None:
+    """Balloons with speaker='Caption' or 'Narrator' are automatically converted into narration captions."""
+    from panelpress.showrunner import _apply_state_mutation_in_place
+
+    proj = ProjectState(
+        slug="caption-speaker-test",
+        pages=[{"page_number": 1, "template_id": "turning_point_4panel"}],
+    )
+    res = _apply_state_mutation_in_place(
+        proj,
+        "write_page_panels",
+        {
+            "page_number": 1,
+            "panels": {
+                "s1": {
+                    "chunks": ["Ella", "brown apron", "creeping down hall", "shadowy mansion"],
+                    "balloons": [
+                        {"speaker": "Caption", "text": "The mansion was asleep. Or close enough."},
+                        {"speaker": "Ella", "text": "Almost there."},
+                    ],
+                },
+                "s2": {
+                    "chunks": ["Ella", "silver gown", "entering ballroom", "golden chandeliers"],
+                    "balloons": [{"speaker": "Narrator", "text": "At the stroke of midnight..."}],
+                },
+            },
+        },
+    )
+    assert res["ok"] is True
+    s1 = proj.pages[0].slots["s1"]
+    assert [b.speaker for b in s1.balloons] == ["Ella"]
+    assert [c.text for c in s1.captions] == ["The mansion was asleep. Or close enough."]
+    s2 = proj.pages[0].slots["s2"]
+    assert s2.balloons == []
+    assert [c.text for c in s2.captions] == ["At the stroke of midnight..."]
+
+
+
 
 
 

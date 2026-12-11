@@ -18,6 +18,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import struct
 import threading
 import time
@@ -1963,8 +1964,8 @@ def extract_single_subject_ref_for_kontext(
         with Image.open(ref_path) as im:
             rgb = im.convert("RGB")
             w, h = rgb.size
-            # Support 1024x1024 (1.0), 1344x768 (1.75), and 1920x1024 stitched (1.875) turnaround sheets
-            if w < 256 or h < 256 or not (0.75 <= (w / float(h)) <= 2.35):
+            # Support 832x1216 (0.68) portraits, 1024x1024 (1.0), 1344x768 (1.75), and 1920x1024 (1.875) sheets
+            if w < 256 or h < 256 or not (0.50 <= (w / float(h)) <= 2.35):
                 return ref_path
             arr = np.asarray(rgb, dtype=np.float32)
 
@@ -2035,7 +2036,7 @@ def extract_single_subject_ref_for_kontext(
             or float(col_ink[:x_split].max()) < 0.08
             or float(col_ink[min(w - 1, x_split + 8) :].max()) < 0.08
         )
-        if not has_col_split and not has_row_split:
+        if not has_col_split and not has_row_split and not head_only and not portrait_only:
             return ref_path
 
         crop_x_limit = x_split if has_col_split else w
@@ -2129,6 +2130,8 @@ _KONTEXT_EXPLICIT_ATTIRE_OVERRIDE_TOKENS = (
 _KONTEXT_ORDINARY_WARDROBE_TOKENS = (
     "hoodie",
     "dress",
+    "gown",
+    "ballgown",
     "skirt",
     "shorts",
     "shirt",
@@ -2138,10 +2141,27 @@ _KONTEXT_ORDINARY_WARDROBE_TOKENS = (
     "sweater",
     "uniform",
     "bodysuit",
+    "jumpsuit",
+    "flightsuit",
+    "spacesuit",
+    "suit",
+    "tuxedo",
     "jeans",
     "tank top",
     "t-shirt",
+    "apron",
+    "overalls",
+    "armor",
+    "robe",
+    "kimono",
+    "cloak",
+    "cape",
+    "vest",
 )
+
+
+def _has_wardrobe_token(text: str, token: str) -> bool:
+    return bool(re.search(rf"\b{re.escape(token)}s?\b", text))
 
 
 def prepare_kontext_reference_images(
@@ -2154,7 +2174,9 @@ def prepare_kontext_reference_images(
 ) -> list[Path]:
     """
     Shared Kontext / Qwen-Image reference sheet preparation for both Draw Things and Tiiny:
-    - Crops close-ups (`portrait_only=True`) and real wardrobe overrides (`head_only=True`).
+    - Crops close-ups (`portrait_only=True`) and real wardrobe overrides (`head_only=True`),
+      evaluating wardrobe swaps per reference character on multi-character scenes so only
+      the character changing outfits is cropped to `head_only=True`.
     - Crops defective multi-view sheets (`>=2` rows or `>=4` figures, even at landscape aspect)
       and square grids down to a single clean Row-1 Front figure so Qwen never clones characters.
     - Preserves clean single-row landscape 3-view turnarounds (`1.45 <= w/h <= 2.35`, <=3 views)
@@ -2166,24 +2188,44 @@ def prepare_kontext_reference_images(
 
     shot_low = str(shot_scale or "").strip().lower()
     pos_low = str(prompt or "").lower()
-    canonical_blob = " ".join(str(w or "") for w in (canonical_wardrobes or ())).lower()
+    per_ref_wardrobes = [str(w or "").lower() for w in (canonical_wardrobes or ())]
+    canonical_blob = " ".join(w for w in per_ref_wardrobes if w).strip()
     is_closeup = any(k in shot_low for k in ("close", "head", "bust", "inset"))
     has_explicit_override = any(tok in pos_low for tok in _KONTEXT_EXPLICIT_ATTIRE_OVERRIDE_TOKENS)
-    has_wardrobe_swap = bool(canonical_blob) and any(
-        (tok in pos_low) and (tok not in canonical_blob)
-        for tok in _KONTEXT_ORDINARY_WARDROBE_TOKENS
+    prompt_garments = [
+        tok for tok in _KONTEXT_ORDINARY_WARDROBE_TOKENS if _has_wardrobe_token(pos_low, tok)
+    ]
+    global_wardrobe_swap = bool(canonical_blob) and any(
+        not _has_wardrobe_token(canonical_blob, tok) for tok in prompt_garments
     )
-    has_attire_change = has_explicit_override or has_wardrobe_swap
 
     prepared: list[Path] = []
-    for sr in ref_paths:
-        if is_closeup or has_attire_change:
+    for idx, sr in enumerate(ref_paths):
+        if has_explicit_override:
+            ref_head_only = True
+        elif len(ref_paths) == 1:
+            ref_head_only = global_wardrobe_swap
+        elif len(per_ref_wardrobes) == len(ref_paths) and per_ref_wardrobes[idx]:
+            w_i = per_ref_wardrobes[idx]
+            char_garments = [
+                tok for tok in _KONTEXT_ORDINARY_WARDROBE_TOKENS if _has_wardrobe_token(w_i, tok)
+            ]
+            if char_garments and prompt_garments:
+                # Character's canonical garments disappeared from the prompt while another
+                # garment is described -> this character swapped outfits!
+                ref_head_only = not any(tok in prompt_garments for tok in char_garments)
+            else:
+                ref_head_only = global_wardrobe_swap
+        else:
+            ref_head_only = global_wardrobe_swap
+
+        if is_closeup or ref_head_only:
             prepared.append(
                 extract_single_subject_ref_for_kontext(
                     sr,
                     cache_dir,
                     portrait_only=is_closeup,
-                    head_only=has_attire_change,
+                    head_only=ref_head_only,
                 )
             )
             continue
