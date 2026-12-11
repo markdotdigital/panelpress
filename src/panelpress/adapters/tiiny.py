@@ -1283,6 +1283,13 @@ def adapt_chunks_to_zimage_prompt(
             f"NO floating heads, NO expression inset grid, NO color palette swatches, no text, no watermarks."
         )
 
+    if mode == "character":
+        return (
+            f"{clean_style} comic panel illustration: {prose_body}. "
+            f"Expressive character acting, coherent hands and facial features, cohesive cinematic lighting, "
+            f"clean ink linework, no text, no speech bubbles, no watermarks."
+        )
+
     suffix = (
         " Empty architectural environment with zero people or human figures visible."
         if is_no_humans
@@ -1492,10 +1499,14 @@ def generate_tiiny_image(
     if cancel_event is not None and cancel_event.is_set():
         raise RuntimeError("Tiiny image render cancelled.")
 
+    is_qwen_model = "qwen-image" in (model_id or "").lower() or "qwen_image" in (model_id or "").lower()
+    has_refs = bool(reference_image_paths)
+    # On NPU, Qwen-Image with reference images needs a tighter latent budget (9216 tokens ≈ 768x512–768x768)
+    # and 512px reference images to finish reliably inside the HTTP read window without timing out.
     resolved_tokens = (
         int(max_ceil32_tokens)
         if max_ceil32_tokens is not None
-        else (16896 if "qwen-image" in (model_id or "").lower() else 9216)
+        else (9216 if (is_qwen_model and has_refs) else (16896 if is_qwen_model else 9216))
     )
     render_w, render_h = _clamp_zimage_dimensions(
         width, height, max_ceil32_tokens=resolved_tokens
@@ -1540,13 +1551,14 @@ def generate_tiiny_image(
         payload["steps"] = int(steps)
 
     encoded_refs: list[str] = []
+    ref_max_dim = 512 if is_qwen_model else 1024
     if reference_image_paths:
         for ref_item in reference_image_paths:
             if len(encoded_refs) >= 10:
                 break
             p_ref = Path(ref_item)
             if p_ref.is_file():
-                encoded_refs.append(_encode_reference_image_data_uri(p_ref))
+                encoded_refs.append(_encode_reference_image_data_uri(p_ref, max_dim=ref_max_dim))
         if encoded_refs:
             payload["images"] = encoded_refs
 
@@ -1822,10 +1834,8 @@ class TiinyAdapter:
         if not chosen:
             if is_cast_sheet_req and info.get("charsheet_available"):
                 chosen = TIINY_CHARSHEET_MODEL
-            elif req.panel_type != "environment" and (
-                req.reference_images or info.get("qwen_image_available")
-            ):
-                chosen = TIINY_QWEN_IMAGE_MODEL if info.get("qwen_image_available") else TIINY_ZIMAGE_MODEL
+            elif req.panel_type != "environment" and req.reference_images and info.get("qwen_image_available"):
+                chosen = TIINY_QWEN_IMAGE_MODEL
             else:
                 chosen = TIINY_ZIMAGE_MODEL
 
@@ -1889,46 +1899,81 @@ class TiinyAdapter:
                         panel_type=req.panel_type,
                         shot_scale=req.shot_scale,
                     )
-                with tiiny_art_mode(
-                    base_url,
-                    chosen,
-                    npu_cap=engine.npu_cap_pct,
-                    api_key=api_key,
-                    caller=caller,
-                ):
-                    if emit_event is not None:
-                        emit_event(
-                            "render.signpost",
-                            {
-                                "job_id": req.job_id,
-                                "slot_id": req.slot_id,
-                                "panel_id": req.panel_id,
-                                "page_number": req.page_number,
-                                "step": max(1, req.steps // 2),
-                                "total_steps": req.steps,
-                                "pct": 45,
-                                "stage": "art_mode_ready",
-                            },
-                        )
-                    gen_res = generate_tiiny_image(
-                        base_url=base_url,
-                        prompt=qwen_prompt,
-                        out_path=req.out_path,
-                        model_id=chosen,
-                        width=req.width,
-                        height=req.height,
-                        priority=req.priority,
-                        timeout=300.0,
+                try:
+                    with tiiny_art_mode(
+                        base_url,
+                        chosen,
                         npu_cap=engine.npu_cap_pct,
-                        negative_prompt=req.negative_prompt,
-                        seed=req.seed,
-                        reference_image_paths=list(req.reference_images),
-                        ensure_loaded=False,
                         api_key=api_key,
                         caller=caller,
-                        cancel_event=cancel_ev,
-                        crop_center=req.crop_center,
-                    )
+                    ):
+                        if emit_event is not None:
+                            emit_event(
+                                "render.signpost",
+                                {
+                                    "job_id": req.job_id,
+                                    "slot_id": req.slot_id,
+                                    "panel_id": req.panel_id,
+                                    "page_number": req.page_number,
+                                    "step": max(1, req.steps // 2),
+                                    "total_steps": req.steps,
+                                    "pct": 45,
+                                    "stage": "art_mode_ready",
+                                },
+                            )
+                        gen_res = generate_tiiny_image(
+                            base_url=base_url,
+                            prompt=qwen_prompt,
+                            out_path=req.out_path,
+                            model_id=chosen,
+                            width=req.width,
+                            height=req.height,
+                            priority=req.priority,
+                            timeout=420.0,
+                            npu_cap=engine.npu_cap_pct,
+                            negative_prompt=req.negative_prompt,
+                            seed=req.seed,
+                            reference_image_paths=list(req.reference_images),
+                            ensure_loaded=False,
+                            api_key=api_key,
+                            caller=caller,
+                            cancel_event=cancel_ev,
+                            crop_center=req.crop_center,
+                        )
+                except Exception as qwen_exc:
+                    if (
+                        not req.model_explicit
+                        and not is_cast_sheet_req
+                        and info.get("zimage_available")
+                        and not cancel_ev.is_set()
+                        and ("timed out" in str(qwen_exc).lower() or "timeout" in str(qwen_exc).lower())
+                    ):
+                        chosen = TIINY_ZIMAGE_MODEL
+                        z_fallback_prompt = adapt_chunks_to_zimage_prompt(
+                            prompt_src,
+                            mode="character" if req.panel_type != "environment" else "environment",
+                            art_style=req.art_style or "crisp full-color anime illustration",
+                        )
+                        gen_res = generate_tiiny_image(
+                            base_url=base_url,
+                            prompt=z_fallback_prompt,
+                            out_path=req.out_path,
+                            model_id=chosen,
+                            width=req.width,
+                            height=req.height,
+                            priority=req.priority,
+                            timeout=240.0,
+                            npu_cap=engine.npu_cap_pct,
+                            negative_prompt=req.negative_prompt,
+                            seed=req.seed,
+                            ensure_loaded=True,
+                            api_key=api_key,
+                            caller=caller,
+                            cancel_event=cancel_ev,
+                            crop_center=req.crop_center,
+                        )
+                    else:
+                        raise
             else:
                 is_charsheet_model = "characterdesignsheet" in chosen.lower() or (
                     is_cast_sheet_req and chosen.lower() == TIINY_CHARSHEET_MODEL.lower()
@@ -1991,7 +2036,11 @@ class TiinyAdapter:
                             sheet_layout=req.sheet_layout or "portrait",
                         )
                     else:
-                        z_prompt = adapt_chunks_to_zimage_prompt(prompt_src, mode="environment")
+                        z_prompt = adapt_chunks_to_zimage_prompt(
+                            prompt_src,
+                            mode="character" if req.panel_type != "environment" else "environment",
+                            art_style=req.art_style or "crisp full-color anime illustration",
+                        )
                     gen_res = generate_tiiny_image(
                         base_url=base_url,
                         prompt=z_prompt,

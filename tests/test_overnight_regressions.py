@@ -111,7 +111,30 @@ def test_tiiny_dual_role_never_sends_chat_model_to_image_endpoint(
     assert res.image_path.is_file()
     assert len(captured_models) == 1
     assert "Huihui-Ornith" not in captured_models[0]
-    assert captured_models[0] == tiiny.TIINY_QWEN_IMAGE_MODEL
+    # Without reference images, Tiiny prefers fast Z-Image-Turbo over heavy Qwen-Image
+    assert captured_models[0] == tiiny.TIINY_ZIMAGE_MODEL
+
+    # With reference images, Tiiny routes to reference-capable Qwen-Image (still never chat LLM)
+    ref_sheet = _make_studio_png(tmp_path / "cat_ref.png", (512, 768))
+    res_ref = adapter.render_panel(
+        eng,
+        AdapterRenderRequest(
+            job_id="j2",
+            project_slug="demo",
+            page_number=1,
+            slot_id="s2",
+            panel_id="p1_s2",
+            render_id="ren2",
+            out_path=tmp_path / "p1_s2.png",
+            width=768,
+            height=896,
+            chunks=("Grumpy orange tabby cat", "white apron", "whisking broth", "ramen stand"),
+            model="huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo",
+            reference_images=[ref_sheet],
+        ),
+    )
+    assert res_ref.image_path.is_file()
+    assert captured_models[-1] == tiiny.TIINY_QWEN_IMAGE_MODEL
 
 
 def test_tiiny_chat_prefers_abliterated_default_model(monkeypatch) -> None:
@@ -1127,3 +1150,80 @@ def test_showrunner_normalizes_5_chunks_and_prepends_render_before_empty_composi
         config_manager=app.state.config_manager,
     )
     assert len(out_no) == 1
+
+
+def test_tiiny_qwen_reference_timeout_falls_back_to_zimage_and_uses_character_mode(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """When Qwen-Image times out on implicit Tiiny render, TiinyAdapter falls back to Z-Image-Turbo in character mode."""
+    import contextlib
+
+    from panelpress.adapters.base import AdapterRenderRequest
+
+    ref_img = _make_studio_png(tmp_path / "cinderella_sheet.png", (832, 1216))
+    calls: list[dict[str, object]] = []
+
+    monkeypatch.setattr(
+        tiiny,
+        "discover_tiiny",
+        lambda **_kw: {
+            "up": True,
+            "url": "http://127.0.0.1:18843",
+            "image_models": [tiiny.TIINY_QWEN_IMAGE_MODEL, tiiny.TIINY_ZIMAGE_MODEL],
+            "qwen_image_available": True,
+            "zimage_available": True,
+            "charsheet_available": True,
+        },
+    )
+
+    @contextlib.contextmanager
+    def _noop_art(*_a, **_kw):
+        yield {}
+
+    monkeypatch.setattr(tiiny, "tiiny_art_mode", _noop_art)
+
+    def _fake_gen(**kwargs):
+        calls.append({"model_id": kwargs["model_id"], "prompt": kwargs["prompt"], "timeout": kwargs.get("timeout")})
+        if kwargs["model_id"] == tiiny.TIINY_QWEN_IMAGE_MODEL:
+            raise RuntimeError("Tiiny image connection error: The read operation timed out")
+        out_p: Path = kwargs["out_path"]
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (kwargs["width"], kwargs["height"]), (180, 200, 220)).save(out_p)
+        return {"ok": True, "render_size": [kwargs["width"], kwargs["height"]], "reference_count": 0}
+
+    monkeypatch.setattr(tiiny, "generate_tiiny_image", _fake_gen)
+
+    eng = EngineConfig(
+        id="piper-tiiny",
+        name="Piper Tiiny",
+        role="both",
+        adapter="tiiny_ai",
+        endpoint="http://127.0.0.1:18843",
+        default_model="huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo",
+    )
+    res = tiiny.TiinyAdapter().render_panel(
+        eng,
+        AdapterRenderRequest(
+            job_id="j_fb",
+            project_slug="demo",
+            page_number=1,
+            slot_id="s1",
+            panel_id="p1_s1",
+            render_id="r_fb",
+            out_path=tmp_path / "p1_s1.png",
+            width=768,
+            height=768,
+            chunks=("Cinderella", "blue gown", "tapping smartphone", "midnight hall"),
+            panel_type="character",
+            model=None,
+            model_explicit=False,
+            reference_images=[ref_img],
+        ),
+    )
+    assert len(calls) == 2
+    assert calls[0]["model_id"] == tiiny.TIINY_QWEN_IMAGE_MODEL
+    assert calls[0]["timeout"] == 420.0
+    assert calls[1]["model_id"] == tiiny.TIINY_ZIMAGE_MODEL
+    assert "comic panel illustration" in str(calls[1]["prompt"]).lower()
+    assert "background art" not in str(calls[1]["prompt"]).lower()
+    assert res.model == tiiny.TIINY_ZIMAGE_MODEL
