@@ -94,7 +94,10 @@ def _crop_center_from_bbox(face_bbox: list[float] | tuple[float, ...]) -> tuple[
     )
 
 
-def _parse_valid_norm_rect(raw: Any) -> tuple[float, float, float, float] | None:
+def _parse_valid_norm_rect(
+    raw: Any,
+    img_size: tuple[int, int] | None = None,
+) -> tuple[float, float, float, float] | None:
     if not isinstance(raw, (list, tuple)) or len(raw) != 4:
         return None
     try:
@@ -102,6 +105,30 @@ def _parse_valid_norm_rect(raw: Any) -> tuple[float, float, float, float] | None
     except (TypeError, ValueError):
         return None
     if not all(math.isfinite(v) for v in (x0, y0, x1, y1)):
+        return None
+    if x0 < 0.0 or y0 < 0.0 or x0 >= x1 or y0 >= y1:
+        return None
+    max_val = max(x0, y0, x1, y1)
+    if max_val <= 1.0:
+        pass
+    elif max_val > 100.0 and max_val <= 1000.0:
+        # Qwen-VL / Huihui-Ornith native 0..1000 normalized bounding boxes
+        x0, y0, x1, y1 = x0 / 1000.0, y0 / 1000.0, x1 / 1000.0, y1 / 1000.0
+    elif max_val > 1.5 and max_val <= 100.0:
+        # Percentage-space 0..100 boxes
+        x0, y0, x1, y1 = x0 / 100.0, y0 / 100.0, x1 / 100.0, y1 / 100.0
+    elif img_size is not None and img_size[0] > 0 and img_size[1] > 0:
+        iw, ih = float(img_size[0]), float(img_size[1])
+        if x1 <= iw * 1.02 and y1 <= ih * 1.02:
+            x0, y0, x1, y1 = (
+                min(1.0, x0 / iw),
+                min(1.0, y0 / ih),
+                min(1.0, x1 / iw),
+                min(1.0, y1 / ih),
+            )
+        else:
+            return None
+    else:
         return None
     if not (0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0):
         return None
@@ -776,20 +803,21 @@ def audit_panel_image(
                     raw_notes = parsed_vlm.get("notes")
                     notes = "" if raw_notes is None else str(raw_notes).strip()
 
+                    panel_img_size = (int(cv.get("width") or 0), int(cv.get("height") or 0))
                     raw_vlm_fb = parsed_vlm.get("face_bbox")
-                    valid_vlm_fb = _parse_valid_norm_rect(raw_vlm_fb)
+                    valid_vlm_fb = _parse_valid_norm_rect(raw_vlm_fb, img_size=panel_img_size)
                     raw_vlm_fbs = parsed_vlm.get("face_bboxes") or parsed_vlm.get("all_face_bboxes")
                     valid_vlm_fbs: list[tuple[float, float, float, float]] = []
                     if isinstance(raw_vlm_fbs, list):
                         for item in raw_vlm_fbs:
-                            parsed_r = _parse_valid_norm_rect(item)
+                            parsed_r = _parse_valid_norm_rect(item, img_size=panel_img_size)
                             if parsed_r is not None and parsed_r not in valid_vlm_fbs:
                                 valid_vlm_fbs.append(parsed_r)
                     raw_spk_faces = parsed_vlm.get("speaker_faces") or parsed_vlm.get("speaker_face_bboxes")
                     if isinstance(raw_spk_faces, dict):
                         for spk_k, spk_v in raw_spk_faces.items():
                             clean_sk = str(spk_k or "").strip()
-                            parsed_sr = _parse_valid_norm_rect(spk_v)
+                            parsed_sr = _parse_valid_norm_rect(spk_v, img_size=panel_img_size)
                             if clean_sk and parsed_sr is not None:
                                 speaker_face_bboxes[clean_sk] = parsed_sr
                                 if parsed_sr not in valid_vlm_fbs:
@@ -797,13 +825,12 @@ def audit_panel_image(
                     if valid_vlm_fb is not None and valid_vlm_fb not in valid_vlm_fbs:
                         valid_vlm_fbs.insert(0, valid_vlm_fb)
 
-                    # Targeted 1-retry when a multi-character VLM audit omits speaker_faces AND misses a face
+                    # Targeted 1-retry when a multi-character VLM audit omits speaker_faces or misses a face
                     if (
                         slot is not None
                         and slot.panel_type != "environment"
                         and len(slot.character_profile_ids) >= 2
-                        and not speaker_face_bboxes
-                        and len(valid_vlm_fbs) < len(slot.character_profile_ids)
+                        and (not speaker_face_bboxes or len(valid_vlm_fbs) < len(slot.character_profile_ids))
                         and used_engine is not None
                         and used_model_id is not None
                         and not (used_engine.adapter == "tiiny_ai" and is_tiiny_art_mode_active())
@@ -862,7 +889,7 @@ def audit_panel_image(
                                     if isinstance(r_spk, dict):
                                         for sk, sv in r_spk.items():
                                             clean_sk = str(sk or "").strip()
-                                            pr = _parse_valid_norm_rect(sv)
+                                            pr = _parse_valid_norm_rect(sv, img_size=panel_img_size)
                                             if clean_sk and pr is not None:
                                                 speaker_face_bboxes[clean_sk] = pr
                                                 if pr not in valid_vlm_fbs:
@@ -870,7 +897,7 @@ def audit_panel_image(
                                     r_fbs = retry_parsed.get("face_bboxes") or retry_parsed.get("all_face_bboxes")
                                     if isinstance(r_fbs, list):
                                         for item in r_fbs:
-                                            pr = _parse_valid_norm_rect(item)
+                                            pr = _parse_valid_norm_rect(item, img_size=panel_img_size)
                                             if pr is not None and pr not in valid_vlm_fbs:
                                                 valid_vlm_fbs.append(pr)
                             except Exception:

@@ -5473,7 +5473,8 @@ _USER_WANTS_RENDER_RE = re.compile(
     re.IGNORECASE,
 )
 _USER_FORBIDS_RENDER_RE = re.compile(
-    r"\b(?:don'?t|do\s+not|dont|skip|hold\s+off\s+on|no)\s+(?:render|rendering|draw|drawing)\b",
+    r"\b(?:don'?t|do\s+not|dont|skip|hold\s+off\s+on|no|without)\s+"
+    r"(?:re-?render(?:ing)?|render(?:ing)?|re-?draw(?:ing)?|draw(?:ing)?|re-?generat(?:e|ing))\b",
     re.IGNORECASE,
 )
 
@@ -5733,16 +5734,22 @@ _STEP_LIMIT_FALLBACK_RE = re.compile(
 )
 
 _UNEXECUTED_MUTATION_CLAIM_RE = re.compile(
-    r"(?:\b(?:i(?:'|’)?ve|i\s+have)\s+(?:staged|updated|rewritten|applied|fixed|bound|pinned|rerolled|rendered|composited|generated|created|scripted)\b"
+    r"(?:\b(?:i(?:'|’)?ve|i\s+have)\s+(?:staged|updated|rewritten|applied|fixed|bound|pinned|rerolled|rendered|re-?composited|composited|generated|created|scripted|shortened|changed)\b"
     r"|\bwhat\s+i(?:'|’)?ve\s+staged\b"
     r"|\bstaged\s+(?:a\s+)?(?:reroll|fix|render|update|action|cast\s+sheet)\b"
     r"|\bstaged\s+\d+\s+actions?\b"
     r"|\bchanges\s+have\s+been\s+applied\b"
     r"|\bapplied\s+the\s+(?:changes|fix|updates?)\b"
     r"|\bpanel\s+now\s+renders\s+correctly\b"
-    r"|\b(?:all\s+\d+\s+)?(?:panels?|slots?|pages?|sheets?)\s+(?:are\s+|have\s+been\s+)?(?:fully\s+)?(?:rendered|composited|generated)\b"
+    r"|\b(?:all\s+\d+\s+)?(?:panels?|slots?|pages?|sheets?)\s+(?:are\s+|have\s+been\s+)?(?:fully\s+)?(?:re-?rendered|rendered|re-?composited|composited|generated)\b"
+    r"|\b(?:the\s+)?(?:page|panel|slot|header|balloons?|dialogue|lettering)\s+(?:has|have)\s+been\s+(?:re-?composited|re-?rendered|updated|changed|shortened|fixed|revised|edited)\b"
+    r"|\b(?:fixes?|edits?|updates?|changes?|tweaks?|lettering)\s+(?:are|is)\s+(?:done|complete|updated|applied|saved)\b"
+    r"|\b(?:panel|slot|page)\s+\d+\s*[—–:-]\s*(?:updated|fixed|revised|re-?rendered|re-?composited)\b"
+    r"|\b(?:then|and)\s+re-?composited\b"
+    r"|\bscene\s+header\b[^.\n]{0,40}\b(?:shortened|updated|changed)\s+to\b"
+    r"|\bonly\s+the\s+(?:balloons?|dialogue|lettering|header|text)\b[^.\n]{0,40}\b(?:changed|updated|edited)\b"
     r"|\brendered\s+(?:and|&)\s+composited\b"
-    r"|\bpage\s+\d+\s+(?:is\s+)?(?:fully\s+)?(?:rendered|composited)\b"
+    r"|\bpage\s+\d+\s+(?:is\s+)?(?:fully\s+)?(?:rendered|re-?composited|composited)\b"
     r"|\brewrote\s+the\s+prompt\b"
     r"|\bbound\s+all\b"
     r"|\bpinned\s+the\b"

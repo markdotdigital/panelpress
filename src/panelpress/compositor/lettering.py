@@ -728,24 +728,42 @@ def detect_face_and_eye_regions(
     except Exception:
         pass
 
-    # Tier 4: Blueprint synthetic test-card reticle (`#00cec9` cyan + `#e84393` magenta target rings)
+    # Tier 4: Blueprint synthetic test-card reticle (`#00cec9` cyan + `#e84393` magenta concentric rings)
+    # Require tight RGB tolerance around exact Blueprint palette colors PLUS concentric enclosure so
+    # full-color neon/cyberpunk artwork with separate cyan and magenta lights never false-triggers.
     y_lo = min(sh - 1, max(16, int(sh * 0.10)))
     y_hi = max(y_lo + 1, min(sh, sh - int(sh * 0.12)))
     mid_r = r[y_lo:y_hi, :]
     mid_g = g[y_lo:y_hi, :]
     mid_b = b[y_lo:y_hi, :]
-    cyan_ring = (mid_r < 45) & (mid_g > 175) & (mid_b > 175)
-    pink_ring = (mid_r > 200) & (mid_g < 105) & (mid_b > 120)
+    cyan_ring = (mid_r <= 24) & (mid_g >= 184) & (mid_g <= 228) & (mid_b >= 179) & (mid_b <= 223)
+    pink_ring = (mid_r >= 208) & (mid_r <= 252) & (mid_g >= 45) & (mid_g <= 90) & (mid_b >= 124) & (mid_b <= 170)
     if int(np.sum(cyan_ring)) >= 25 and int(np.sum(pink_ring)) >= 15:
-        ry_pts, rx_pts = np.where(pink_ring | cyan_ring)
-        rcx = float(np.median(rx_pts)) / max(1.0, float(sw))
-        rcy = (float(np.median(ry_pts)) + y_lo) / max(1.0, float(sh))
-        rx_rad = min(0.24, 110.0 / max(1.0, float(sw)))
-        ry_rad = min(0.24, 110.0 / max(1.0, float(sh)))
-        face_bbox = _normalize_bbox_list([rcx - rx_rad, rcy - ry_rad, rcx + rx_rad, rcy + ry_rad], sw, sh)
-        if face_bbox is not None:
-            eye_bbox, tail_rel = _derive_eye_and_tail_from_face(face_bbox)
-            return _pack_faces([face_bbox], [eye_bbox], [tail_rel], "blueprint_reticle", 0.85)
+        cy_pts, cx_pts = np.where(cyan_ring)
+        py_pts, px_pts = np.where(pink_ring)
+        cyan_cx = float(np.median(cx_pts))
+        cyan_cy = float(np.median(cy_pts))
+        pink_cx = float(np.median(px_pts))
+        pink_cy = float(np.median(py_pts))
+        cyan_span_x = float(np.percentile(cx_pts, 95) - np.percentile(cx_pts, 5))
+        cyan_span_y = float(np.percentile(cy_pts, 95) - np.percentile(cy_pts, 5))
+        pink_span_x = float(np.percentile(px_pts, 95) - np.percentile(px_pts, 5))
+        pink_span_y = float(np.percentile(py_pts, 95) - np.percentile(py_pts, 5))
+        is_concentric = (
+            abs(cyan_cx - pink_cx) <= max(12.0, 0.06 * float(sw))
+            and abs(cyan_cy - pink_cy) <= max(12.0, 0.06 * float(sh))
+            and cyan_span_x > max(16.0, pink_span_x * 1.15)
+            and cyan_span_y > max(16.0, pink_span_y * 1.15)
+        )
+        if is_concentric:
+            rcx = pink_cx / max(1.0, float(sw))
+            rcy = (pink_cy + y_lo) / max(1.0, float(sh))
+            rx_rad = min(0.24, 110.0 / max(1.0, float(sw)))
+            ry_rad = min(0.24, 110.0 / max(1.0, float(sh)))
+            face_bbox = _normalize_bbox_list([rcx - rx_rad, rcy - ry_rad, rcx + rx_rad, rcy + ry_rad], sw, sh)
+            if face_bbox is not None:
+                eye_bbox, tail_rel = _derive_eye_and_tail_from_face(face_bbox)
+                return _pack_faces([face_bbox], [eye_bbox], [tail_rel], "blueprint_reticle", 0.85)
 
     def _refine_component_face(
         fx0_raw: float,

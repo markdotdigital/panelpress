@@ -3490,6 +3490,194 @@ def test_tiiny_model_list_classifies_router_and_chat_separately_and_honors_extra
     assert eng.default_model == "huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo"
 
 
+def test_blueprint_reticle_detector_ignores_cyberpunk_neon_signs_and_still_detects_real_blueprint(
+    tmp_path: Path,
+) -> None:
+    """Neon cyan + pink signs in real comic panels must never trigger blueprint_reticle, while real Blueprint cards still match."""
+    from PIL import ImageDraw
+
+    from panelpress.adapters.blueprint import BlueprintAdapter
+    from panelpress.compositor.lettering import detect_face_and_eye_regions
+
+    # 1. Cyberpunk neon panel: glowing cyan box near center + hot-pink neon sign on far right + warm face on left
+    neon_img = Image.new("RGB", (896, 896), (14, 20, 34))
+    drw = ImageDraw.Draw(neon_img)
+    drw.rectangle([420, 220, 560, 620], fill=(10, 210, 215))  # cyan booth light
+    drw.rectangle([820, 180, 880, 360], fill=(235, 65, 145))  # magenta neon wall sign
+    drw.ellipse([180, 160, 320, 330], fill=(225, 175, 145))   # human face on left
+    det_neon = detect_face_and_eye_regions(neon_img, {"panel_type": "character", "shot_scale": "medium_shot"})
+    assert det_neon["method"] != "blueprint_reticle"
+    assert det_neon["face_bbox"] is not None
+    # Must NOT anchor onto the far-right neon sign (x > 0.80)
+    assert det_neon["face_bbox"][0] < 0.5
+
+    # 2. Genuine Blueprint placeholder card still triggers blueprint_reticle accurately
+    bp_out = tmp_path / "bp.png"
+    eng = EngineConfig(id="blueprint-local", name="Blueprint", role="image", adapter="blueprint", enabled=True)
+    BlueprintAdapter().render_panel(
+        eng,
+        AdapterRenderRequest(
+            job_id="job_bp",
+            project_slug="bp-demo",
+            render_id="ren_bp",
+            slot_id="s1",
+            panel_id="p1_s1",
+            page_number=1,
+            chunks=["Hero", "coat", "standing", "street"],
+            prompt="Hero standing",
+            width=768,
+            height=768,
+            out_path=bp_out,
+        ),
+    )
+    with Image.open(bp_out) as bp_im:
+        det_bp = detect_face_and_eye_regions(bp_im.convert("RGB"), {"panel_type": "character"})
+    assert det_bp["method"] == "blueprint_reticle"
+
+
+def test_vlm_norm_rect_parses_qwen_1000_scale_percent_and_pixel_coords_and_retries_missing_speaker_faces(
+    tmp_path: Path,
+) -> None:
+    """_parse_valid_norm_rect handles 0..1, 0..100, 0..1000 (Qwen-VL), and pixel boxes, and 2-char VLM QA retries empty speaker_faces."""
+    from panelpress.adapters.registry import EngineRegistry
+    from panelpress.models import StudioConfig
+    from panelpress.qa_service import _parse_valid_norm_rect, audit_panel_image
+
+    assert _parse_valid_norm_rect([0.1, 0.2, 0.4, 0.5]) == (0.1, 0.2, 0.4, 0.5)
+    assert _parse_valid_norm_rect([150, 90, 380, 350]) == (0.15, 0.09, 0.38, 0.35)
+    assert _parse_valid_norm_rect([15, 10, 40, 45]) == (0.15, 0.1, 0.4, 0.45)
+    assert _parse_valid_norm_rect([1200, 100, 1600, 500], img_size=(2000, 1000)) == (0.6, 0.1, 0.8, 0.5)
+    assert _parse_valid_norm_rect([-10, 0, 50, 50]) is None
+    assert _parse_valid_norm_rect([500, 500, 400, 600]) is None
+
+    panel_p = tmp_path / "p_qwen_scale.png"
+    Image.new("RGB", (896, 896), (30, 40, 60)).save(panel_p)
+
+    class _FakeCfg:
+        def load(self):
+            return StudioConfig(
+                engines=[
+                    EngineConfig(
+                        id="w-vlm",
+                        name="Fake VLM",
+                        role="writer",
+                        adapter="lm_studio",
+                        endpoint="http://127.0.0.1:1234",
+                        default_model="abliterated-vlm",
+                        enabled=True,
+                    )
+                ]
+            )
+
+        def get_engine(self, eid: str):
+            return self.load().engines[0] if eid == "w-vlm" else None
+
+    calls = {"n": 0}
+
+    class _QwenScaleWriter:
+        def probe(self, eng: EngineConfig) -> EngineProbeResult:
+            return EngineProbeResult(
+                engine_id=eng.id,
+                adapter=eng.adapter,
+                status="online",
+                online=True,
+                models=["abliterated-vlm"],
+                vlm_models=["abliterated-vlm"],
+            )
+
+        def chat(self, *_a, **_kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                # 2 unnamed faces in Qwen-VL 0..1000 scale, empty speaker_faces -> must trigger retry!
+                return {
+                    "model": "abliterated-vlm",
+                    "content": json.dumps(
+                        {
+                            "pass": True,
+                            "score": 92,
+                            "subject_count": 2,
+                            "twin_clone_detected": False,
+                            "finger_anatomy_ok": True,
+                            "facial_coherence_ok": True,
+                            "prompt_adherence_ok": True,
+                            "identity_match_ok": True,
+                            "face_bboxes": [[150, 120, 360, 380], [640, 110, 860, 370]],
+                            "speaker_faces": {},
+                            "defects": [],
+                            "reroll_recommended": False,
+                            "notes": "Two characters.",
+                        }
+                    ),
+                }
+            return {
+                "model": "abliterated-vlm",
+                "content": json.dumps(
+                    {
+                        "speaker_faces": {
+                            "Professor Chronos": [150, 120, 360, 380],
+                            "Officer Meter-9": [640, 110, 860, 370],
+                        }
+                    }
+                ),
+            }
+
+    reg = EngineRegistry()
+    reg.register_writer_adapter("lm_studio", _QwenScaleWriter())
+    proj = ProjectState(
+        slug="qwen-scale-faces",
+        pages=[{"page_number": 1, "template_id": "climax_resolution_spread"}],
+        cast={
+            "professor_chronos": CastMember(id="professor_chronos", name="Professor Chronos"),
+            "officer_meter-9": CastMember(id="officer_meter-9", name="Officer Meter-9"),
+        },
+    )
+    slot = Slot(
+        slot_id="s4",
+        panel_id="p1_s4",
+        panel_type="character",
+        character_profile_ids=["professor_chronos", "officer_meter-9"],
+        chunks=["Chronos and Meter-9 facing off", "coat and armor", "arguing", "rainy street"],
+    )
+    rep = audit_panel_image(
+        image_path=panel_p,
+        slot=slot,
+        project=proj,
+        config_manager=_FakeCfg(),
+        engine_registry=reg,
+        use_vlm=True,
+    )
+    assert calls["n"] == 2
+    assert rep.speaker_face_bboxes["Professor Chronos"] == (0.15, 0.12, 0.36, 0.38)
+    assert rep.speaker_face_bboxes["Officer Meter-9"] == (0.64, 0.11, 0.86, 0.37)
+
+
+def test_showrunner_catches_passive_lettering_recomposite_hallucination_and_honors_dont_redraw() -> None:
+    """Zero-tool passive lettering/re-composite claims must trigger hallucination retry, and 'dont redraw' forbids auto-render."""
+    from panelpress.showrunner import (
+        _USER_FORBIDS_RENDER_RE,
+        _reply_claims_unexecuted_mutation,
+    )
+
+    assert _reply_claims_unexecuted_mutation(
+        "All set! Both lettering fixes are done, and the page has been re-composited with the original art preserved."
+    ) is True
+    assert _reply_claims_unexecuted_mutation(
+        "**Panel 4 — updated:** Officer Meter-9 line changed, then re-composited."
+    ) is True
+    assert _reply_claims_unexecuted_mutation(
+        "Page 1 scene header shortened to 'THE TWO-VIOLATION INCIDENT'."
+    ) is True
+    # Normal conversational pitch must NOT false-trigger
+    assert _reply_claims_unexecuted_mutation(
+        "Here are two funny pitches: 1) Double-parked across centuries. Which one do you like?"
+    ) is False
+
+    assert _USER_FORBIDS_RENDER_RE.search("dont redraw ANY of the art, just update lettering") is not None
+    assert _USER_FORBIDS_RENDER_RE.search("fix dialogue without re-rendering the panels") is not None
+    assert _USER_FORBIDS_RENDER_RE.search("please render page 1 and composite it") is None
+
+
+
 
 
 
