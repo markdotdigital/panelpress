@@ -76,7 +76,12 @@ def prefers_portrait_charsheet(
     `Z-Image-Turbo-CharacterDesignSheet` turnarounds frequently collapse into 2x3 grids.
     Tall bipedal non-humans (e.g., wolf, grizzly bear) still benefit from 1024x1024 3-view turnarounds.
     """
-    if not is_non_human_subject(name, canonical_hair_lock):
+    desc_for_species = (
+        canonical_hair_lock
+        if (canonical_hair_lock or "").strip()
+        else " ".join(p for p in (default_wardrobe, sheet_notes) if p).strip()
+    )
+    if not is_non_human_subject(name, desc_for_species):
         return False
     blob = " ".join(p for p in (name, canonical_hair_lock, default_wardrobe, sheet_notes) if p).strip()
     return bool(_COMPACT_NON_HUMAN_RE.search(blob))

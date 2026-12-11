@@ -2402,6 +2402,7 @@ def _apply_state_mutation_in_place(
             for s in page.slots.values()
             if not any(str(c or "").strip() for c in s.chunks)
         ]
+        updated_empty_slots = [sid for sid in updated_sids if sid in empty_slots]
         template_slot_count = len(page.slots)
         total_project_slots = sum(len(p.slots) for p in project.pages)
         lettering_count = sum(
@@ -2418,7 +2419,12 @@ def _apply_state_mutation_in_place(
             f"Wrote {len(updated_sids)}/{template_slot_count} panel(s) on page {pnum} "
             f"(project total: {total_project_slots} slots)"
         )
-        if empty_slots:
+        if updated_empty_slots:
+            summary += (
+                f" ACTION REQUIRED: updated slot(s) {updated_empty_slots} still have EMPTY visual prompt `chunks`! "
+                "Call write_page_panels again supplying `chunks: [subject, wardrobe, action, environment]` for every empty slot before finishing or rendering."
+            )
+        elif empty_slots:
             summary += (
                 f" WARNING: empty prompt chunks remain in {empty_slots}; "
                 "fill every slot of the active template or switch template before rendering."
@@ -2441,7 +2447,7 @@ def _apply_state_mutation_in_place(
                     "BEFORE composite_page; otherwise provide your final summary."
                 )
         return {
-            "ok": True,
+            "ok": not bool(updated_empty_slots),
             "summary": summary,
             "empty_slots": empty_slots,
             "lettering_count": lettering_count,

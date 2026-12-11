@@ -1955,6 +1955,11 @@ def test_prefers_portrait_charsheet_auto_selects_portrait_for_compact_non_humans
     """Compact/short non-humans auto-select 1-view portrait on zimage_charsheet to avoid 2x3 grid collapse."""
     assert charsheet_kit.prefers_portrait_charsheet("Barnaby Pig", "plump pink piglet in overalls") is True
     assert charsheet_kit.prefers_portrait_charsheet("BEEP-9", "stubby yellow brass droid with blue eye") is True
+    assert charsheet_kit.prefers_portrait_charsheet(
+        "CRUMB-4",
+        "",
+        default_wardrobe="stubby rusty-orange spherical astromech droid on rubber treads",
+    ) is True
     assert charsheet_kit.prefers_portrait_charsheet("Whiskers", "ginger tabby cat with scarf") is True
     # Tall bipedal non-humans and humans keep turnaround default
     assert charsheet_kit.prefers_portrait_charsheet("Marcus Wolf", "tall lean grey wolf in HOA polo") is False
