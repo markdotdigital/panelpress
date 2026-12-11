@@ -1243,3 +1243,54 @@ def test_approval_lease_persistence_expiry_purge_and_agent_boundary_integrity(
     assert gate_corrupt.is_approved("protected-dt") is False
 
 
+def test_human_window_extend_stacks_repeatedly_up_to_24h_cap_including_over_active_batch_lease(
+    tmp_path: Path,
+) -> None:
+    """Human +60m clicks stack onto active batch or window leases up to 24h (1440m) cap, persist to disk, and stay human-only."""
+    approvals_file = tmp_path / "approvals.json"
+    eng = _make_protected_engine()
+    assert eng.guard_policy is not None
+    eng.guard_policy.max_lease_minutes = 1440
+    gate = ProtectedNodeGate(state_path=approvals_file)
+
+    # Start with a 4h batch lease
+    st1 = gate.grant_approval(eng, scope="batch", duration_minutes=240, granted_by="human_ui")
+    assert st1.approved is True
+    assert st1.scope == "batch"
+    assert st1.seconds_remaining is not None
+    assert 235 * 60 <= st1.seconds_remaining <= 241 * 60
+
+    # Clicking +60m (extend=True) stacks onto the active 4h batch lease -> ~5h window lease
+    st2 = gate.grant_approval(
+        eng, scope="window", duration_minutes=60, granted_by="human_ui", extend=True
+    )
+    assert st2.approved is True
+    assert st2.scope == "window"
+    assert st2.seconds_remaining is not None
+    assert 295 * 60 <= st2.seconds_remaining <= 301 * 60
+
+    # Clicking +60m repeatedly stacks up to the 24h (1440m) ceiling and clamps cleanly
+    st = st2
+    for _ in range(25):
+        st = gate.grant_approval(
+            eng, scope="window", duration_minutes=60, granted_by="human_ui", extend=True
+        )
+    assert st.seconds_remaining is not None
+    assert 1435 * 60 <= st.seconds_remaining <= 1441 * 60
+
+    # Reload from approvals.json after simulated restart preserves the 24h stacked lease
+    gate_reloaded = ProtectedNodeGate(state_path=approvals_file)
+    st_reload = gate_reloaded.get_approval_state(eng)
+    assert st_reload is not None and st_reload.approved is True
+    assert st_reload.scope == "window"
+    assert st_reload.seconds_remaining is not None
+    assert st_reload.seconds_remaining >= 1430 * 60
+
+    # Agent callers remain strictly forbidden even when trying to extend
+    with pytest.raises(AgentBoundaryError):
+        gate_reloaded.grant_approval(
+            eng, scope="window", duration_minutes=60, granted_by="showrunner", extend=True
+        )
+
+
+

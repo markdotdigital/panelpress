@@ -224,17 +224,18 @@ export async function grantEngineApproval(
     reason?: string;
   }
 ): Promise<{ approval?: ApprovalState; [k: string]: unknown }> {
+  const shouldExtend = opts.extend ?? opts.scope === "window";
   const { data } = await requestJson<{ approval?: ApprovalState; [k: string]: unknown }>(
     `/api/engines/${encodeURIComponent(engineId)}/approval`,
     {
       method: "POST",
       body: JSON.stringify({
-        action: opts.extend ? "extend" : "grant",
+        action: shouldExtend ? "extend" : "grant",
         scope: opts.scope,
         duration_minutes: opts.duration_minutes,
         panel_id: opts.panel_id ?? null,
         job_id: opts.job_id ?? null,
-        extend: opts.extend ?? false,
+        extend: shouldExtend,
         reason: opts.reason ?? "Human operator UI approval",
         source: "human_ui",
         from_tool: false,

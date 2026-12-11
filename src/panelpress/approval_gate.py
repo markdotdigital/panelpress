@@ -572,7 +572,6 @@ class ProtectedNodeGate:
                 clean_scope == "window"
                 and extend
                 and st.get("approved")
-                and st.get("scope") == "window"
                 and cur_exp is not None
                 and float(cur_exp) > now_t
             ):

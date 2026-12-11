@@ -3356,6 +3356,141 @@ def test_vlm_panel_qa_retries_missing_multichar_speaker_faces(tmp_path: Path) ->
     assert len(rep.all_face_bboxes) == 2
 
 
+def test_tiiny_model_list_classifies_router_and_chat_separately_and_honors_extra_image_default(
+    monkeypatch: Any,
+    tmp_path: Path,
+) -> None:
+    """Dual-role Tiiny models list must exclude router/chat LLMs from image checkpoints, and render_image must honor extra.default_image_model."""
+    from panelpress.adapters.registry import EngineRegistry
+    from panelpress.adapters.tiiny import TiinyAdapter
+    from panelpress.model_manager import list_engine_models
+
+    eng = EngineConfig(
+        id="local-tiiny",
+        name="Local Tiiny NPU",
+        role="both",
+        adapter="tiiny_ai",
+        endpoint="http://127.0.0.1:18843",
+        default_model="huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo",
+        extra={"default_image_model": "Tongyi-MAI/Z-Image-Turbo"},
+        enabled=True,
+    )
+    probe_res = EngineProbeResult(
+        engine_id=eng.id,
+        adapter="tiiny_ai",
+        status="online",
+        online=True,
+        active_model="huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo",
+        models=[
+            "huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo",
+            "openai/gpt-oss-20b",
+            "Tongyi-MAI/Z-Image-Turbo",
+            "abenzerps/Qwen-Image-2.1-Uncensored-Quantized",
+            "YeiYeiArt/Z-Image-Turbo-CharacterDesignSheet",
+        ],
+        vlm_models=["huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo"],
+        loaded_models=[
+            "Qwen/Qwen3-Embedding-0.6B",
+            "PaddlePaddle/PP-OCRv6-Medium",
+            "vllm-sr/d3-lite",
+            "huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo",
+        ],
+        details={
+            "chat_models": [
+                "huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo",
+                "openai/gpt-oss-20b",
+            ],
+            "image_models": [
+                "Tongyi-MAI/Z-Image-Turbo",
+                "abenzerps/Qwen-Image-2.1-Uncensored-Quantized",
+                "YeiYeiArt/Z-Image-Turbo-CharacterDesignSheet",
+            ],
+        },
+    )
+
+    reg = EngineRegistry()
+    reg._probe_cache[eng.id] = probe_res
+    listed = list_engine_models(eng, registry=reg, include_catalog=False, include_video=False)
+    by_file = {m["file"]: m for m in listed["models"]}
+
+    # Router and resident services must be support/protected, never selectable image checkpoints
+    assert by_file["vllm-sr/d3-lite"]["asset_kind"] == "support"
+    assert by_file["vllm-sr/d3-lite"]["protected"] is True
+    # Chat / VLM models must carry media_type="text" and vlm/llm family
+    assert by_file["huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo"]["media_type"] == "text"
+    assert by_file["huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo"]["family"] == "vlm"
+    assert by_file["openai/gpt-oss-20b"]["media_type"] == "text"
+    assert by_file["openai/gpt-oss-20b"]["family"] == "llm"
+    # Image checkpoints stay asset_kind="checkpoint" and media_type="image"
+    for img_id in (
+        "Tongyi-MAI/Z-Image-Turbo",
+        "abenzerps/Qwen-Image-2.1-Uncensored-Quantized",
+        "YeiYeiArt/Z-Image-Turbo-CharacterDesignSheet",
+    ):
+        assert by_file[img_id]["asset_kind"] == "checkpoint"
+        assert by_file[img_id]["media_type"] == "image"
+
+    # Verify render_image honors extra.default_image_model without touching engine.default_model
+    captured_models: list[str] = []
+
+    def _fake_probe(*_a, **_kw):
+        return {
+            "up": True,
+            "url": "http://127.0.0.1:18843",
+            "image_models": [
+                "Tongyi-MAI/Z-Image-Turbo",
+                "abenzerps/Qwen-Image-2.1-Uncensored-Quantized",
+            ],
+            "qwen_image_available": True,
+            "zimage_available": True,
+        }
+
+    class _DummyCtx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    def _fake_art_mode(_url, *, target_model, **_kw):
+        captured_models.append(target_model)
+        return _DummyCtx()
+
+    def _fake_generate(*_a, **kw):
+        model = kw.get("model") or "Tongyi-MAI/Z-Image-Turbo"
+        out_path = kw.get("output_path") or (_a[2] if len(_a) > 2 else out_png)
+        captured_models.append(f"gen:{model}")
+        Image.new("RGB", (512, 512), (40, 80, 120)).save(out_path)
+        return {"ok": True, "path": str(out_path), "model": model}
+
+    monkeypatch.setattr("panelpress.adapters.tiiny.discover_tiiny", _fake_probe)
+    monkeypatch.setattr("panelpress.adapters.tiiny.tiiny_art_mode", _fake_art_mode)
+    monkeypatch.setattr("panelpress.adapters.tiiny.generate_tiiny_image", _fake_generate)
+
+    out_png = tmp_path / "out.png"
+    res = TiinyAdapter().render_panel(
+        eng,
+        AdapterRenderRequest(
+            job_id="job_test_extra_img",
+            project_slug="demo-tiiny",
+            render_id="ren_test_extra_img",
+            slot_id="s1",
+            panel_id="p1_s1",
+            page_number=1,
+            chunks=["Neon rain street", "", "", "night city"],
+            prompt="Neon rain street",
+            width=512,
+            height=512,
+            out_path=out_png,
+            model=None,
+        ),
+    )
+    assert res.model == "Tongyi-MAI/Z-Image-Turbo"
+    assert "gen:Tongyi-MAI/Z-Image-Turbo" in captured_models
+    assert eng.default_model == "huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo"
+
+
+
 
 
 

@@ -13,19 +13,26 @@ import type {
   PlannedAction,
 } from "../types/api";
 
+export function isNonImageModelName(modelName: string | null | undefined): boolean {
+  const low = (modelName ?? "").trim().toLowerCase();
+  if (!low) return false;
+  if (low.includes("image") || low.includes("characterdesignsheet")) {
+    return false;
+  }
+  return /(?:gpt-oss|gemma-|huihui|qwen\/qwen3|llama|mistral|deepseek|vllm-sr|d3-lite|rerank|embed|pp-ocr|whisper|hunyuan3d|kokoro|\btts\b|\basr\b)/.test(
+    low
+  );
+}
+
 export function filterImageCheckpoints(models: EngineModelEntry[]): EngineModelEntry[] {
   return (models ?? [])
     .filter((m) => {
       if (!m.installed) return false;
       if (m.asset_kind && m.asset_kind !== "checkpoint") return false;
-      if (m.media_type === "video") return false;
-      if (m.family === "vlm") return false;
+      if (m.media_type === "video" || m.media_type === "text") return false;
+      if (m.family === "vlm" || m.family === "llm") return false;
       const low = `${m.file} ${m.name}`.toLowerCase();
-      if (
-        /(?:gpt-oss|gemma-|huihui|qwen\/qwen3|llama|mistral|deepseek)/.test(low) &&
-        !low.includes("image") &&
-        !low.includes("character")
-      ) {
+      if (isNonImageModelName(low)) {
         return false;
       }
       return true;

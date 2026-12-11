@@ -4,6 +4,7 @@ import { B5Canvas } from "./B5Canvas";
 import { CanvasToolbar } from "./CanvasToolbar";
 import { CastBibleModal } from "./CastBibleModal";
 import { DirectorChatPane } from "./DirectorChatPane";
+import { EnginesDrawer } from "./EnginesDrawer";
 import { pickDefaultImageEngineId, ProjectModal } from "./ProjectModal";
 import { SlotSheet } from "./SlotSheet";
 import type {
@@ -1527,5 +1528,159 @@ describe("Slice 3 components SSR rendering", () => {
     );
     expect(html).not.toContain('data-testid="cast-sheet-qa-barnaby"');
     expect(html).not.toContain("Old sheet report.");
+  });
+
+  it("excludes chat LLMs and semantic router services from CanvasToolbar image model dropdown", () => {
+    const html = renderToStaticMarkup(
+      <CanvasToolbar
+        isCover={false}
+        busyAction={null}
+        pdfPath={null}
+        continuityPath={null}
+        pdfUrl=""
+        continuityUrl=""
+        activeImageEngineId="local-tiiny"
+        activeImageModel="huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo"
+        imageEngineModels={[
+          {
+            file: "huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo",
+            name: "huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated-Turbo",
+            family: "vlm",
+            asset_kind: "checkpoint",
+            media_type: "text",
+            installed: true,
+            loaded: true,
+            source: "installed",
+          },
+          {
+            file: "vllm-sr/d3-lite",
+            name: "vllm-sr/d3-lite",
+            family: "tiiny",
+            asset_kind: "checkpoint",
+            media_type: "image",
+            installed: true,
+            loaded: true,
+            source: "installed",
+          },
+          {
+            file: "Tongyi-MAI/Z-Image-Turbo",
+            name: "Tongyi-MAI/Z-Image-Turbo",
+            family: "tiiny",
+            asset_kind: "checkpoint",
+            media_type: "image",
+            installed: true,
+            loaded: true,
+            source: "installed",
+          },
+          {
+            file: "abenzerps/Qwen-Image-2.1-Uncensored-Quantized",
+            name: "abenzerps/Qwen-Image-2.1-Uncensored-Quantized",
+            family: "tiiny",
+            asset_kind: "checkpoint",
+            media_type: "image",
+            installed: true,
+            loaded: false,
+            source: "installed",
+          },
+        ]}
+        onChangeImageModel={() => {}}
+        onComposite={() => {}}
+        onBlueprintPage={() => {}}
+        onRenderPage={() => {}}
+        onExportPdf={() => {}}
+        onExportContinuity={() => {}}
+        onOpenCoverMeta={() => {}}
+      />
+    );
+    expect(html).toContain('data-testid="toolbar-image-model-select"');
+    expect(html).toContain("Engine Auto Model");
+    expect(html).toContain("Tongyi-MAI/Z-Image-Turbo");
+    expect(html).toContain("abenzerps/Qwen-Image-2.1-Uncensored-Quantized");
+    expect(html).not.toContain("Huihui-Ornith");
+    expect(html).not.toContain("vllm-sr/d3-lite");
+  });
+
+  it("renders stackable +60m and 24h Protected Node lease controls in EnginesDrawer", () => {
+    const html = renderToStaticMarkup(
+      <EnginesDrawer
+        open={true}
+        onClose={() => {}}
+        engines={[
+          {
+            id: "protected-gpu",
+            name: "Protected GPU Node",
+            role: "image",
+            adapter: "draw_things_grpc",
+            enabled: true,
+            endpoint: "127.0.0.1:7859",
+            secret_env: null,
+            api_key_env: null,
+            default_model: "qwen_image_2.1_turbo_q8p.ckpt",
+            npu_cap_pct: 88,
+            device_limits: null,
+            guard_policy: {
+              headroom_url: "http://127.0.0.1:7865/status",
+              min_free_gb: 6,
+              safety_margin_gb: 6,
+              require_ac: true,
+              require_lid_open: true,
+              reject_large_llm_gb: 4,
+              require_human_approval: true,
+              max_lease_minutes: 1440,
+            },
+            extra: {},
+            last_probe: {
+              engine_id: "protected-gpu",
+              adapter: "draw_things_grpc",
+              status: "online",
+              online: true,
+              url: "grpc+tls://127.0.0.1:7859",
+              protocol: "grpc",
+              active_model: "qwen_image_2.1_turbo_q8p.ckpt",
+              models: ["qwen_image_2.1_turbo_q8p.ckpt"],
+              vlm_models: [],
+              loaded_models: [],
+              inventory: {},
+              samplers: [],
+              headroom: null,
+              npu_used: null,
+              npu_cap: null,
+              npu_headroom: null,
+              shared_secret_missing: false,
+              wedged: false,
+              error: null,
+              details: {},
+              probed_at: "2026-12-11T15:00:00Z",
+            },
+            approval: {
+              approved: true,
+              scope: "window",
+              panel_id: null,
+              job_id: null,
+              expires_at: null,
+              granted_at: null,
+              granted_by: "human_ui",
+              revoked_at: null,
+              revoked_reason: "",
+              seconds_remaining: 300 * 60,
+              cancelled_streams: null,
+            },
+            active_render: null,
+          },
+        ]}
+        onProbeEngine={async () => {}}
+        onToggleEnabled={async () => {}}
+        onDeleteEngine={async () => {}}
+        onCreateEngine={async () => {}}
+        onApproveEngine={async () => {}}
+        onRevokeApproval={async () => {}}
+      />
+    );
+    expect(html).toContain('data-testid="approve-window-protected-gpu"');
+    expect(html).toContain("+60m");
+    expect(html).toContain('data-testid="approve-window-8h-protected-gpu"');
+    expect(html).toContain('data-testid="approve-window-max-protected-gpu"');
+    expect(html).toContain("24h");
+    expect(html).toContain("5h / 24h max");
   });
 });

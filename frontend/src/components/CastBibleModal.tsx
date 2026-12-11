@@ -210,6 +210,38 @@ export function CastBibleModal({
     }
   }, [open, project.slug]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  useEffect(() => {
+    setSheetQaByProfile({});
+    setSheetQaErrorByProfile({});
+    setPreviewByProfile({});
+    setPreviewErrorByProfile({});
+    setRefSheetByProfile({});
+    setSeedByProfile({});
+    setInspectOpenByProfile({});
+    setOverrideEnabledByProfile({});
+    setCustomPromptByProfile({});
+    setCustomNegByProfile({});
+    setLightboxSheet(null);
+  }, [project.slug]);
+
+  const mergeLiveCastAssets = (
+    draft: Record<string, CastMember>
+  ): Record<string, CastMember> => {
+    const merged: Record<string, CastMember> = {};
+    for (const [id, m] of Object.entries(draft)) {
+      const live = project.cast[id];
+      merged[id] = live
+        ? {
+            ...m,
+            sheet_paths: live.sheet_paths ?? m.sheet_paths,
+            variant_sheets: live.variant_sheets ?? m.variant_sheets,
+            latest_sheet_qa: live.latest_sheet_qa ?? m.latest_sheet_qa,
+          }
+        : m;
+    }
+    return merged;
+  };
+
   if (!open) return null;
 
   const members = Object.values(draftCast);
@@ -330,7 +362,9 @@ export function CastBibleModal({
     setSaving(true);
     setError(null);
     try {
-      await onSaveCast(draftCast);
+      const merged = mergeLiveCastAssets(draftCast);
+      await onSaveCast(merged);
+      setDraftCast(merged);
       setDirty(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save Cast Bible");
@@ -377,7 +411,7 @@ export function CastBibleModal({
       sheet_paths: [],
       variant_sheets: {},
     };
-    const nextCast = { ...draftCast, [rawId]: member };
+    const nextCast = { ...mergeLiveCastAssets(draftCast), [rawId]: member };
     setSaving(true);
     setError(null);
     try {
@@ -407,7 +441,7 @@ export function CastBibleModal({
   };
 
   const handleDeleteMember = async (id: string) => {
-    const nextCast = { ...draftCast };
+    const nextCast = mergeLiveCastAssets(draftCast);
     delete nextCast[id];
     setSaving(true);
     setError(null);
@@ -450,7 +484,9 @@ export function CastBibleModal({
                   setError(null);
                   try {
                     if (dirty) {
-                      await onSaveCast(draftCast);
+                      const merged = mergeLiveCastAssets(draftCast);
+                      await onSaveCast(merged);
+                      setDraftCast(merged);
                       setDirty(false);
                     }
                     await onGenerateMissingSheets(sheetOpts);
@@ -732,9 +768,17 @@ export function CastBibleModal({
                         onClick={async () => {
                           setBusyProfileId(member.id);
                           setError(null);
+                          setSheetQaByProfile((prev) => {
+                            if (!(member.id in prev)) return prev;
+                            const next = { ...prev };
+                            delete next[member.id];
+                            return next;
+                          });
                           try {
                             if (dirty) {
-                              await onSaveCast(draftCast);
+                              const merged = mergeLiveCastAssets(draftCast);
+                              await onSaveCast(merged);
+                              setDraftCast(merged);
                               setDirty(false);
                             }
                             await onGenerateCastSheet(
@@ -791,13 +835,21 @@ export function CastBibleModal({
                           disabled={isBusy}
                           title="Generate Side & Back views from Hero sheet and stitch a 1920×1024 3-view turnaround"
                           onClick={async () => {
-                            setTurnaroundBusyProfileId(member.id);
-                            setError(null);
-                            try {
-                              if (dirty) {
-                                await onSaveCast(draftCast);
-                                setDirty(false);
-                              }
+                              setTurnaroundBusyProfileId(member.id);
+                              setError(null);
+                              setSheetQaByProfile((prev) => {
+                                if (!(member.id in prev)) return prev;
+                                const next = { ...prev };
+                                delete next[member.id];
+                                return next;
+                              });
+                              try {
+                                if (dirty) {
+                                  const merged = mergeLiveCastAssets(draftCast);
+                                  await onSaveCast(merged);
+                                  setDraftCast(merged);
+                                  setDirty(false);
+                                }
                               const rawSeed = (seedByProfile[member.id] ?? "").trim();
                               const parsedSeed =
                                 rawSeed && Number.isFinite(Number(rawSeed))
@@ -887,17 +939,28 @@ export function CastBibleModal({
                       {(() => {
                         const manualQa = sheetQaByProfile[member.id];
                         const activeSheet = (sheets[0] ?? "").replace(/^\/+/, "");
+                        const selectedSheet = (
+                          (refSheetByProfile[member.id] ?? "").trim() || activeSheet
+                        ).replace(/^\/+/, "");
+                        const normalizedSheets = new Set(
+                          sheets.map((sp) => sp.replace(/^\/+/, ""))
+                        );
+                        const liveQa = liveMember.latest_sheet_qa;
                         const persistedQa =
-                          member.latest_sheet_qa &&
+                          liveQa &&
                           activeSheet &&
-                          (!member.latest_sheet_qa.sheet_path ||
-                            member.latest_sheet_qa.sheet_path.replace(/^\/+/, "") === activeSheet)
-                            ? member.latest_sheet_qa
+                          (!liveQa.sheet_path ||
+                            liveQa.sheet_path.replace(/^\/+/, "") === activeSheet)
+                            ? liveQa
                             : null;
+                        const manualPath = manualQa
+                          ? manualQa.sheet_path.replace(/^\/+/, "")
+                          : "";
                         const qa =
                           manualQa &&
-                          activeSheet &&
-                          manualQa.sheet_path.replace(/^\/+/, "") === activeSheet
+                          selectedSheet &&
+                          manualPath === selectedSheet &&
+                          normalizedSheets.has(manualPath)
                             ? manualQa.qa_report
                             : persistedQa;
                         if (!qa) return null;

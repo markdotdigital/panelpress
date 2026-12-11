@@ -881,11 +881,14 @@ def list_engine_models(
     if engine.adapter != "draw_things_grpc":
         extra_probe_names.extend(list(probe_res.loaded_models or []))
 
-    tiiny_npu_map = (
-        dict((probe_res.details or {}).get("model_npu_map") or {})
-        if engine.adapter == "tiiny_ai"
-        else {}
-    )
+    tiiny_details = dict(probe_res.details or {}) if engine.adapter == "tiiny_ai" else {}
+    tiiny_npu_map = dict(tiiny_details.get("model_npu_map") or {})
+    tiiny_chat_set = {
+        str(m).strip() for m in (tiiny_details.get("chat_models") or []) if str(m).strip()
+    }
+    tiiny_image_set = {
+        str(m).strip() for m in (tiiny_details.get("image_models") or []) if str(m).strip()
+    }
     vlm_set = {str(m).strip() for m in (probe_res.vlm_models or []) if str(m).strip()}
 
     for fname in extra_probe_names:
@@ -917,20 +920,35 @@ def list_engine_models(
                 }
                 continue
         is_vid = _is_video_catalog_entry(fs)
-        is_protected = engine.adapter == "tiiny_ai" and _is_protected_tiiny_model(fs)
-        if engine.adapter == "lm_studio":
+        fs_low = fs.lower()
+        if engine.adapter == "tiiny_ai":
+            is_tiiny_image = fs in tiiny_image_set or any(
+                tok in fs_low
+                for tok in ("z-image", "z_image", "qwen-image", "qwen_image", "characterdesignsheet")
+            )
+            is_tiiny_chat = (fs in tiiny_chat_set or fs in vlm_set) and not is_tiiny_image
+            is_protected = _is_protected_tiiny_model(fs) or (
+                bool(tiiny_chat_set or tiiny_image_set)
+                and not is_tiiny_chat
+                and not is_tiiny_image
+            )
+            fam = "vlm" if fs in vlm_set else ("llm" if is_tiiny_chat else "tiiny")
+            entry_media_type = "video" if is_vid else ("text" if is_tiiny_chat else "image")
+        elif engine.adapter == "lm_studio":
+            is_protected = False
             fam = "vlm" if fs in vlm_set else "llm"
-        elif engine.adapter == "tiiny_ai":
-            fam = "vlm" if fs in vlm_set else "tiiny"
+            entry_media_type = "text"
         else:
+            is_protected = False
             fam = classify_model_family(fs)
+            entry_media_type = "video" if is_vid else "image"
         checkpoint_entries[fs] = {
             "file": fs,
             "name": fs,
             "family": fam,
             "version": "",
             "asset_kind": "support" if is_protected else "checkpoint",
-            "media_type": "video" if is_vid else "image",
+            "media_type": entry_media_type,
             "installed": True,
             "loaded": _is_entry_loaded(fs),
             "source": "installed",

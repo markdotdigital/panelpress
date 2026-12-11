@@ -11,7 +11,7 @@ import {
   Users,
 } from "lucide-react";
 import type { EngineEntry, EngineModelEntry } from "../types/api";
-import { filterImageCheckpoints, shortModelLabel } from "../utils/slice3";
+import { filterImageCheckpoints, isNonImageModelName, shortModelLabel } from "../utils/slice3";
 
 interface CanvasToolbarProps {
   isCover: boolean;
@@ -75,6 +75,8 @@ export function CanvasToolbar({
   onToggleRawArt,
 }: CanvasToolbarProps) {
   const selectableModels = filterImageCheckpoints(imageEngineModels ?? []);
+  const effectiveActiveImageModel =
+    activeImageModel && !isNonImageModelName(activeImageModel) ? activeImageModel : "";
   const showModelControl =
     Boolean(activeImageEngineId) && activeImageEngineId !== "blueprint-local";
   return (
@@ -148,16 +150,16 @@ export function CanvasToolbar({
             data-testid="toolbar-image-model-select"
             aria-label="Render Image Model"
             disabled={Boolean(busyAction)}
-            value={activeImageModel || ""}
+            value={effectiveActiveImageModel}
             onChange={(e) => onChangeImageModel(e.target.value)}
             title="Active checkpoint model for the selected image engine"
             className="min-h-[40px] max-w-[185px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px] font-mono text-[#E6E8EC] shrink-0 cursor-pointer disabled:opacity-50"
           >
-            {!activeImageModel && <option value="">Engine Auto Model</option>}
-            {activeImageModel &&
-              !selectableModels.some((m) => m.file === activeImageModel) && (
-                <option value={activeImageModel}>
-                  {shortModelLabel(activeImageModel)}
+            <option value="">Engine Auto Model</option>
+            {effectiveActiveImageModel &&
+              !selectableModels.some((m) => m.file === effectiveActiveImageModel) && (
+                <option value={effectiveActiveImageModel}>
+                  {shortModelLabel(effectiveActiveImageModel)}
                 </option>
               )}
             {selectableModels.map((m) => (
@@ -166,13 +168,13 @@ export function CanvasToolbar({
               </option>
             ))}
           </select>
-        ) : activeImageModel ? (
+        ) : effectiveActiveImageModel ? (
           <span
             data-testid="toolbar-active-model-badge"
-            title={`Active render model: ${activeImageModel}`}
+            title={`Active render model: ${effectiveActiveImageModel}`}
             className="min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px] font-mono text-[#8C93A3] flex items-center shrink-0 max-w-[180px] truncate"
           >
-            {shortModelLabel(activeImageModel)}
+            {shortModelLabel(effectiveActiveImageModel)}
           </span>
         ) : null)}
 

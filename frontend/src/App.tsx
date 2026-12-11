@@ -32,7 +32,7 @@ import type {
   ToastItem,
 } from "./types/api";
 import { isQaPassed } from "./types/api";
-import { buildApprovalAlertFrom202 } from "./utils/slice3";
+import { buildApprovalAlertFrom202, isNonImageModelName } from "./utils/slice3";
 import {
   buildStudioTitle,
   buildStudioUrl,
@@ -572,8 +572,26 @@ export function App() {
     () => engines.find((e) => e.id === activeImageEngineId) ?? null,
     [engines, activeImageEngineId]
   );
-  const activeImageModel =
-    activeImageEngine?.default_model || activeImageEngine?.last_probe?.active_model || null;
+  const activeImageModel = useMemo(() => {
+    if (!activeImageEngine) return null;
+    if (activeImageEngine.role === "both") {
+      const extraImg =
+        typeof activeImageEngine.extra?.default_image_model === "string"
+          ? activeImageEngine.extra.default_image_model.trim()
+          : "";
+      if (extraImg && !isNonImageModelName(extraImg)) return extraImg;
+      if (
+        activeImageEngine.default_model &&
+        !isNonImageModelName(activeImageEngine.default_model)
+      ) {
+        return activeImageEngine.default_model;
+      }
+      return null;
+    }
+    const candidate =
+      activeImageEngine.default_model || activeImageEngine.last_probe?.active_model || null;
+    return candidate && !isNonImageModelName(candidate) ? candidate : null;
+  }, [activeImageEngine]);
 
   useEffect(() => {
     if (!activeImageEngineId || activeImageEngineId === "blueprint-local") {
@@ -1397,19 +1415,32 @@ export function App() {
   const handleApproveEngine = async (
     engineId: string,
     scope: Exclude<ApprovalScope, "none">,
-    durationMinutes: number
+    durationMinutes: number,
+    opts?: { extend?: boolean }
   ) => {
     try {
       const matchingAlert =
         approvalAlert && approvalAlert.engine_id === engineId ? approvalAlert : null;
-      await api.grantEngineApproval(engineId, {
+      const shouldExtend = opts?.extend ?? scope === "window";
+      const res = await api.grantEngineApproval(engineId, {
         scope,
         duration_minutes: durationMinutes,
+        extend: shouldExtend,
         panel_id: matchingAlert?.panel_id ?? null,
         job_id: matchingAlert?.job_id ?? null,
       });
       await refreshEnginesAndHealth();
-      pushToast("success", `Approved ${engineId} (${scope} ${durationMinutes}m)`);
+      const remSec = res.approval?.seconds_remaining;
+      const remLabel =
+        typeof remSec === "number" && remSec > 0
+          ? (() => {
+              const totalMins = Math.ceil(remSec / 60);
+              const hrs = Math.floor(totalMins / 60);
+              const mins = totalMins % 60;
+              return hrs > 0 ? `${hrs}h${mins > 0 ? ` ${mins}m` : ""}` : `${totalMins}m`;
+            })()
+          : `${durationMinutes}m`;
+      pushToast("success", `Approved ${engineId} (${scope} · ${remLabel})`);
 
       if (matchingAlert) {
         const retrySlot = matchingAlert.retrySlot;
@@ -1917,10 +1948,23 @@ export function App() {
             </button>
             <button
               type="button"
-              onClick={() => void handleApproveEngine(approvalAlert.engine_id, "window", 60)}
+              data-testid="approval-banner-extend-60m"
+              onClick={() =>
+                void handleApproveEngine(approvalAlert.engine_id, "window", 60, { extend: true })
+              }
               className="min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-[#E6E8EC] cursor-pointer"
             >
-              +1h Window
+              +60m Window
+            </button>
+            <button
+              type="button"
+              data-testid="approval-banner-24h"
+              onClick={() =>
+                void handleApproveEngine(approvalAlert.engine_id, "window", 1440, { extend: false })
+              }
+              className="min-h-[40px] px-2.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-200 font-semibold cursor-pointer"
+            >
+              24h Lease
             </button>
             <button
               type="button"
@@ -2019,8 +2063,18 @@ export function App() {
                 onChangeImageModel={(modelFile) => {
                   const targetEngineId = project.default_image_engine_id;
                   if (!targetEngineId || targetEngineId === "blueprint-local") return;
+                  const targetEngine = engines.find((e) => e.id === targetEngineId);
+                  const patchBody =
+                    targetEngine?.role === "both"
+                      ? {
+                          extra: {
+                            ...(targetEngine.extra ?? {}),
+                            default_image_model: modelFile || null,
+                          },
+                        }
+                      : { default_model: modelFile || null };
                   void api
-                    .patchEngine(targetEngineId, { default_model: modelFile || null })
+                    .patchEngine(targetEngineId, patchBody)
                     .then(async () => {
                       await refreshEnginesAndHealth();
                       pushToast(

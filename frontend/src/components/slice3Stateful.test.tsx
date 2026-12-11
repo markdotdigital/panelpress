@@ -3401,4 +3401,128 @@ describe("Slice 3 stateful regression tests", () => {
     expect(turnaroundCalls[0].opts?.posePreset).toBe("relaxed_standing");
     expect(turnaroundCalls[0].opts?.heroImagePath).toBe("cast/jessica/hero.png");
   });
+
+  it("CastBibleModal displays live latest_sheet_qa while dirty and merges live sheets on Save Cast", async () => {
+    const harness = await setupDom();
+    const savedPayloads: Array<Record<string, unknown>> = [];
+
+    const baseProject = makeProject();
+    baseProject.slug = "live-cast-merge";
+    baseProject.cast = {
+      ella: {
+        id: "ella",
+        name: "Ella",
+        canonical_hair_lock: "golden blonde updo",
+        default_wardrobe: "brown kitchen apron",
+        accessories: "freckles",
+        negative_hair_bans: [],
+        lora_name: null,
+        lora_strength: 0.75,
+        art_style: "graphic novel",
+        sheet_layout: "portrait",
+        sheet_pose: "a_pose",
+        sheet_notes: "",
+        sheet_paths: ["cast/ella_v1.png"],
+        variant_sheets: {},
+        latest_sheet_qa: null,
+      },
+    };
+
+    await act(async () => {
+      harness.root.render(
+        <CastBibleModal
+          open={true}
+          onClose={() => {}}
+          project={baseProject}
+          engines={[]}
+          installedLoras={[]}
+          cacheBust={1}
+          onSaveCast={async (nextCast) => {
+            savedPayloads.push(nextCast);
+          }}
+          onGenerateCastSheet={async () => {}}
+          onRemoveCastSheet={async () => {}}
+        />
+      );
+    });
+
+    // User makes an unsaved edit (dirty=true)
+    const accBox = harness.container.querySelector('[data-testid="cast-accessories-ella"]')!;
+    await act(async () => {
+      setInputValue(accBox, "freckles and teal hair ribbon");
+    });
+
+    // Meanwhile an SSE update delivers a newly auto-healed cast sheet + latest_sheet_qa
+    const updatedProject = makeProject();
+    updatedProject.slug = "live-cast-merge";
+    updatedProject.cast = {
+      ella: {
+        ...baseProject.cast.ella,
+        sheet_paths: ["cast/ella_v2_healed.png"],
+        latest_sheet_qa: {
+          passed: true,
+          score: 96,
+          vlm_mode: "tiiny_vlm",
+          vlm_model: "abliterated-vlm",
+          effective_layout: "portrait",
+          figure_count: 1,
+          row_count: 1,
+          layout_ok: true,
+          studio_background_ok: true,
+          full_body_ok: true,
+          trait_adherence_ok: true,
+          view_consistency_ok: true,
+          art_quality_ok: true,
+          width: 832,
+          height: 1216,
+          studio_bg_cv_ok: true,
+          defects: [],
+          reroll_recommended: false,
+          notes: "Clean healed portrait.",
+          sheet_path: "cast/ella_v2_healed.png",
+          auto_healed: true,
+          heal_action: "reroll_seed",
+        },
+      },
+    };
+
+    await act(async () => {
+      harness.root.render(
+        <CastBibleModal
+          open={true}
+          onClose={() => {}}
+          project={updatedProject}
+          engines={[]}
+          installedLoras={[]}
+          cacheBust={2}
+          onSaveCast={async (nextCast) => {
+            savedPayloads.push(nextCast);
+          }}
+          onGenerateCastSheet={async () => {}}
+          onRemoveCastSheet={async () => {}}
+        />
+      );
+    });
+
+    // Live QA badge must appear even while draftCast is dirty
+    const qaBox = harness.container.querySelector('[data-testid="cast-sheet-qa-ella"]');
+    expect(qaBox?.textContent).toContain("96/100");
+    expect(qaBox?.textContent).toContain("Auto-Healed");
+
+    // Clicking Save Cast must keep user's text edit AND preserve live sheet_paths & latest_sheet_qa
+    const saveBtn = harness.container.querySelector('[data-testid="cast-modal-save-btn"]')!;
+    await act(async () => {
+      saveBtn.dispatchEvent(new MiniEvent("click", { bubbles: true }));
+    });
+    expect(savedPayloads.length).toBe(1);
+    const savedElla = savedPayloads[0].ella as {
+      accessories?: string;
+      sheet_paths?: string[];
+      latest_sheet_qa?: { score?: number; sheet_path?: string } | null;
+    };
+    expect(savedElla.accessories).toBe("freckles and teal hair ribbon");
+    expect(savedElla.sheet_paths).toEqual(["cast/ella_v2_healed.png"]);
+    expect(savedElla.latest_sheet_qa?.score).toBe(96);
+    expect(savedElla.latest_sheet_qa?.sheet_path).toBe("cast/ella_v2_healed.png");
+  });
 });

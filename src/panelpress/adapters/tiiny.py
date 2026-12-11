@@ -1826,7 +1826,8 @@ class TiinyAdapter:
             )
 
         base_url = str(info["url"])
-        raw_chosen = str(req.model or engine.default_model or "").strip()
+        extra_image_default = str((engine.extra or {}).get("default_image_model") or "").strip()
+        raw_chosen = str(req.model or extra_image_default or engine.default_model or "").strip()
         image_models_set = {
             str(m).strip().lower() for m in (info.get("image_models") or []) if str(m).strip()
         }

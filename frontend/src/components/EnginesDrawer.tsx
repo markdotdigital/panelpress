@@ -39,7 +39,8 @@ interface EnginesDrawerProps {
   onApproveEngine: (
     engineId: string,
     scope: Exclude<ApprovalScope, "none">,
-    durationMinutes: number
+    durationMinutes: number,
+    opts?: { extend?: boolean }
   ) => Promise<void>;
   onRevokeApproval: (engineId: string) => Promise<void>;
   onFetchModels?: (engineId: string, refreshCatalog?: boolean) => Promise<EngineModelsResponse>;
@@ -1457,66 +1458,107 @@ export function EnginesDrawer({
                     )}
 
                     {/* Protected Node / Cloud Spend 1-Tap Approval Controls */}
-                    {isProtected && (
-                      <div className="p-2.5 rounded-lg bg-[#0B0C0F] border border-white/[0.08] space-y-2">
-                        <div className="flex items-center justify-between text-[11px]">
-                          <div className="flex items-center gap-1.5 font-semibold text-[#E6E8EC]">
-                            <ShieldCheck className="w-3.5 h-3.5 text-[#E5484D]" />
-                            <span>
-                              {eng.adapter === "runpod_serverless" || eng.adapter === "openai_image"
-                                ? "Cloud Spend Lease ($0 Idle)"
-                                : "Protected Node Lease"}
-                            </span>
+                    {isProtected && (() => {
+                      const maxLeaseMinutes = Math.max(
+                        60,
+                        Math.min(1440, Math.round(eng.guard_policy?.max_lease_minutes ?? 1440))
+                      );
+                      const maxLeaseHours = Math.max(1, Math.floor(maxLeaseMinutes / 60));
+                      const remTotalMins =
+                        approval?.approved && approval.seconds_remaining != null
+                          ? Math.ceil(approval.seconds_remaining / 60)
+                          : null;
+                      const remDisplay =
+                        remTotalMins == null
+                          ? "active"
+                          : remTotalMins >= 60
+                          ? `${Math.floor(remTotalMins / 60)}h${
+                              remTotalMins % 60 > 0 ? ` ${remTotalMins % 60}m` : ""
+                            }`
+                          : `${remTotalMins}m`;
+                      return (
+                        <div className="p-2.5 rounded-lg bg-[#0B0C0F] border border-white/[0.08] space-y-2">
+                          <div className="flex items-center justify-between text-[11px] gap-2 flex-wrap">
+                            <div className="flex items-center gap-1.5 font-semibold text-[#E6E8EC]">
+                              <ShieldCheck className="w-3.5 h-3.5 text-[#E5484D]" />
+                              <span>
+                                {eng.adapter === "runpod_serverless" || eng.adapter === "openai_image"
+                                  ? "Cloud Spend Lease ($0 Idle)"
+                                  : "Protected Node Lease"}
+                              </span>
+                            </div>
+                            {approval?.approved ? (
+                              <span
+                                data-testid={`approval-status-${eng.id}`}
+                                className="text-emerald-300 font-mono"
+                              >
+                                {approval.scope} ({remDisplay} / {maxLeaseHours}h max)
+                              </span>
+                            ) : (
+                              <span className="text-[#E5484D]">Approval Required</span>
+                            )}
                           </div>
-                          {approval?.approved ? (
-                            <span className="text-emerald-300 font-mono">
-                              {approval.scope} (
-                              {approval.seconds_remaining != null
-                                ? `${Math.ceil(approval.seconds_remaining / 60)}m`
-                                : "active"}
-                              )
-                            </span>
-                          ) : (
-                            <span className="text-[#E5484D]">Approval Required</span>
-                          )}
+                          <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
+                            <button
+                              type="button"
+                              data-testid={`approve-panel-${eng.id}`}
+                              onClick={() => void onApproveEngine(eng.id, "panel", 30, { extend: false })}
+                              className="min-h-[38px] px-1.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] cursor-pointer"
+                            >
+                              Panel 30m
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`approve-batch-${eng.id}`}
+                              onClick={() => void onApproveEngine(eng.id, "batch", 240, { extend: false })}
+                              className="min-h-[38px] px-1.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] cursor-pointer"
+                            >
+                              Batch 240m
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`approve-window-${eng.id}`}
+                              title={`Grant or stack +60m window lease (up to ${maxLeaseHours}h max)`}
+                              onClick={() => void onApproveEngine(eng.id, "window", 60, { extend: true })}
+                              className="min-h-[38px] px-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/40 text-[11px] font-semibold text-sky-200 cursor-pointer"
+                            >
+                              Window 60m (+60m)
+                            </button>
+                            {maxLeaseMinutes >= 480 && (
+                              <button
+                                type="button"
+                                data-testid={`approve-window-8h-${eng.id}`}
+                                title="Grant an 8-hour window lease"
+                                onClick={() => void onApproveEngine(eng.id, "window", 480, { extend: false })}
+                                className="min-h-[38px] px-1.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] cursor-pointer"
+                              >
+                                8h
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              data-testid={`approve-window-max-${eng.id}`}
+                              title={`Grant full ${maxLeaseHours}-hour window lease`}
+                              onClick={() =>
+                                void onApproveEngine(eng.id, "window", maxLeaseMinutes, { extend: false })
+                              }
+                              className="min-h-[38px] px-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-[11px] font-semibold text-emerald-200 cursor-pointer"
+                            >
+                              {maxLeaseHours}h
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`revoke-approval-${eng.id}`}
+                              onClick={() => void onRevokeApproval(eng.id)}
+                              className="min-h-[38px] px-1.5 rounded-lg bg-[#E5484D]/15 hover:bg-[#E5484D]/25 border border-[#E5484D]/50 text-[11px] font-semibold text-[#E5484D] flex items-center justify-center gap-1 cursor-pointer"
+                            >
+                              <ShieldOff className="w-3 h-3" />
+                              <span>Revoke</span>
+                            </button>
+                          </div>
                         </div>
-                        <div className="grid grid-cols-4 gap-1.5">
-                          <button
-                            type="button"
-                            data-testid={`approve-panel-${eng.id}`}
-                            onClick={() => void onApproveEngine(eng.id, "panel", 30)}
-                            className="min-h-[40px] px-1.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] cursor-pointer"
-                          >
-                            Panel 30m
-                          </button>
-                          <button
-                            type="button"
-                            data-testid={`approve-batch-${eng.id}`}
-                            onClick={() => void onApproveEngine(eng.id, "batch", 240)}
-                            className="min-h-[40px] px-1.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] cursor-pointer"
-                          >
-                            Batch 240m
-                          </button>
-                          <button
-                            type="button"
-                            data-testid={`approve-window-${eng.id}`}
-                            onClick={() => void onApproveEngine(eng.id, "window", 60)}
-                            className="min-h-[40px] px-1.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] cursor-pointer"
-                          >
-                            Window 60m
-                          </button>
-                          <button
-                            type="button"
-                            data-testid={`revoke-approval-${eng.id}`}
-                            onClick={() => void onRevokeApproval(eng.id)}
-                            className="min-h-[40px] px-1.5 rounded-lg bg-[#E5484D]/15 hover:bg-[#E5484D]/25 border border-[#E5484D]/50 text-[11px] font-semibold text-[#E5484D] flex items-center justify-center gap-1 cursor-pointer"
-                          >
-                            <ShieldOff className="w-3 h-3" />
-                            <span>Revoke</span>
-                          </button>
-                        </div>
-                      </div>
-                    )}
+                      );
+                    })()}
                   </div>
                 );
               })}
