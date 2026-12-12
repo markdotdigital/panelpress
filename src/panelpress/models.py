@@ -437,6 +437,7 @@ class Slot(BaseModel):
     lora_strength: float = Field(default=0.75, ge=0.0, le=2.0)
     loras: list[LoraSpec] = Field(default_factory=list)
     crop_center: tuple[float, float] = (0.5, 0.35)
+    location_id: str | None = None
     approval_state: SlotApprovalState = "draft"
     locked: bool = False
     active_render_id: str | None = None
@@ -591,6 +592,116 @@ class CastMember(BaseModel):
         return v
 
 
+class LocationProfile(BaseModel):
+    id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1)
+    visual_description: str = ""
+    lighting_mood: str = ""
+    art_style: str = ""
+    sheet_paths: list[str] = Field(default_factory=list)
+    notes: str = ""
+
+    @field_validator("id")
+    @classmethod
+    def _check_location_id(cls, v: str) -> str:
+        if not _ENGINE_ID_RE.fullmatch(v):
+            raise ValueError(f"Invalid location id {v!r}")
+        return v
+
+
+ChapterPacingMode = Literal["decompressed", "dialogue", "action", "montage", "splash"]
+
+
+class ChapterSceneBeat(BaseModel):
+    scene_id: str = Field(default_factory=lambda: f"sc_{uuid4().hex[:6]}")
+    act: int = Field(default=1, ge=1, le=5)
+    title: str = Field(min_length=1)
+    page_start: int = Field(ge=1)
+    page_end: int = Field(ge=1)
+    location_id: str | None = None
+    character_ids: list[str] = Field(default_factory=list)
+    dramatic_goal: str = ""
+    pacing_mode: ChapterPacingMode = "decompressed"
+    beat_summary: str = ""
+
+    @model_validator(mode="after")
+    def _check_page_range(self) -> ChapterSceneBeat:
+        if self.page_end < self.page_start:
+            raise ValueError(
+                f"Scene {self.scene_id!r} page_end ({self.page_end}) cannot be less than page_start ({self.page_start})"
+            )
+        return self
+
+
+class ContinuityState(BaseModel):
+    current_time_of_day: str = ""
+    weather: str = ""
+    active_location_id: str | None = None
+    character_states: dict[str, str] = Field(default_factory=dict)
+    plot_facts: list[str] = Field(default_factory=list)
+    last_updated_page: int = Field(default=1, ge=1)
+
+    @field_validator("plot_facts")
+    @classmethod
+    def _cap_plot_facts(cls, v: list[str]) -> list[str]:
+        cleaned = [str(item).strip() for item in v if str(item or "").strip()]
+        return cleaned[-40:]
+
+
+ChapterJobStage = Literal[
+    "idle",
+    "cast_sheets",
+    "location_sheets",
+    "render_pages",
+    "qa_and_autofix",
+    "composite_pages",
+    "synthesize_audio",
+    "export_pdf",
+    "completed",
+]
+ChapterJobStatus = Literal[
+    "idle",
+    "running",
+    "paused",
+    "paused_approval",
+    "completed",
+    "failed",
+    "cancelled",
+]
+
+
+class ChapterProductionJob(BaseModel):
+    job_id: str = Field(default_factory=lambda: f"chjob_{uuid4().hex[:10]}")
+    slug: str
+    status: ChapterJobStatus = "idle"
+    stage: ChapterJobStage = "idle"
+    routing_mode: Literal["hybrid", "project_default"] = "hybrid"
+    engine_id: str | None = None
+    run_qa: bool = True
+    max_autofix_per_slot: int = Field(default=1, ge=0, le=2)
+    run_audio: bool = True
+    export_pdf: bool = True
+    force_rerender: bool = False
+    page_start: int | None = Field(default=None, ge=1)
+    page_end: int | None = Field(default=None, ge=1)
+    total_steps: int = Field(default=0, ge=0)
+    completed_steps: int = Field(default=0, ge=0)
+    current_page: int | None = None
+    current_slot_id: str | None = None
+    current_model: str | None = None
+    current_message: str = ""
+    completed_slots: list[str] = Field(default_factory=list)
+    qa_audited_slots: list[str] = Field(default_factory=list)
+    qa_autofixed_slots: list[str] = Field(default_factory=list)
+    qa_warnings: list[str] = Field(default_factory=list)
+    paused_reason: str | None = None
+    paused_engine_id: str | None = None
+    error: str | None = None
+    started_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+    finished_at: str | None = None
+
+
 class ToolTraceEntry(BaseModel):
     name: str
     ok: bool = True
@@ -676,6 +787,9 @@ class ProjectState(BaseModel):
     default_image_engine_id: str | None = "blueprint-local"
     default_writer_engine_id: str | None = None
     cast: dict[str, CastMember] = Field(default_factory=dict)
+    locations: dict[str, LocationProfile] = Field(default_factory=dict)
+    chapter_outline: list[ChapterSceneBeat] = Field(default_factory=list)
+    continuity: ContinuityState = Field(default_factory=ContinuityState)
     pages: list[Page] = Field(min_length=1)
     director_notes: str = ""
     render_mode: RenderMode = "color"

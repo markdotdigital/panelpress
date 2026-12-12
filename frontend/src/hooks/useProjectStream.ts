@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   ActionPlan,
   ApprovalAlert,
+  ChapterProductionJob,
   EngineModelDownloadEvent,
   RenderProgressState,
   ShowrunnerPlanProgress,
@@ -207,6 +208,7 @@ export function useProjectStream(
   const [approvalAlert, setApprovalAlert] = useState<ApprovalAlert | null>(null);
   const [modelDownloads, setModelDownloads] = useState<Record<string, EngineModelDownloadEvent>>({});
   const [planProgress, setPlanProgress] = useState<Record<string, ShowrunnerPlanProgress>>({});
+  const [chapterJob, setChapterJob] = useState<ChapterProductionJob | null>(null);
   const [showrunnerStream, setShowrunnerStream] = useState<ShowrunnerStreamState>(
     INITIAL_SHOWRUNNER_STREAM
   );
@@ -532,6 +534,48 @@ export function useProjectStream(
         handlersRef.current.onProjectRefresh();
       });
 
+      es.addEventListener("location_sheet.generated", (ev) => {
+        const data = parseAndAccept(ev as MessageEvent);
+        if (!data) return;
+        handlersRef.current.onCompositeBust();
+        handlersRef.current.onProjectRefresh();
+      });
+
+      es.addEventListener("chapter.progress", (ev) => {
+        const data = parseAndAccept(ev as MessageEvent);
+        if (!data) return;
+        if (data.job && typeof data.job === "object") {
+          setChapterJob(data.job as ChapterProductionJob);
+        }
+      });
+
+      es.addEventListener("chapter.paused", (ev) => {
+        const data = parseAndAccept(ev as MessageEvent);
+        if (!data) return;
+        if (data.job && typeof data.job === "object") {
+          const job = data.job as ChapterProductionJob;
+          setChapterJob(job);
+          if (job.status === "paused_approval") {
+            handlersRef.current.onEnginesRefresh();
+            handlersRef.current.onToast(
+              "warning",
+              job.paused_reason || "Chapter queue paused waiting for engine approval"
+            );
+          }
+        }
+      });
+
+      es.addEventListener("chapter.completed", (ev) => {
+        const data = parseAndAccept(ev as MessageEvent);
+        if (!data) return;
+        if (data.job && typeof data.job === "object") {
+          setChapterJob(data.job as ChapterProductionJob);
+        }
+        handlersRef.current.onCompositeBust();
+        handlersRef.current.onProjectRefresh();
+        handlersRef.current.onToast("success", "Chapter production complete");
+      });
+
       es.addEventListener("engine.approval_required", (ev) => {
         const data = parseAndAccept(ev as MessageEvent);
         if (!data) return;
@@ -703,6 +747,7 @@ export function useProjectStream(
       setApprovalAlert(null);
       setModelDownloads({});
       setPlanProgress({});
+      setChapterJob(null);
       setShowrunnerStream(INITIAL_SHOWRUNNER_STREAM);
     };
   }, [slug]);
@@ -717,6 +762,8 @@ export function useProjectStream(
     setApprovalAlert,
     modelDownloads,
     planProgress,
+    chapterJob,
+    setChapterJob,
     showrunnerStream,
     beginShowrunnerTurn,
     completeShowrunnerTurn,

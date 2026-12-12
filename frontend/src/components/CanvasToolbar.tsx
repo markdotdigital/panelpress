@@ -1,5 +1,6 @@
 import {
   BookOpen,
+  Clapperboard,
   Eye,
   EyeOff,
   FileDown,
@@ -10,7 +11,7 @@ import {
   Sparkles,
   Users,
 } from "lucide-react";
-import type { EngineEntry, EngineModelEntry } from "../types/api";
+import type { ChapterProductionJob, EngineEntry, EngineModelEntry } from "../types/api";
 import { filterImageCheckpoints, isNonImageModelName, shortModelLabel } from "../utils/slice3";
 
 interface CanvasToolbarProps {
@@ -40,6 +41,8 @@ interface CanvasToolbarProps {
   onExportPdf: () => void;
   onExportContinuity: () => void;
   onPlayComic?: () => void;
+  onOpenChapterStudio?: () => void;
+  chapterJob?: ChapterProductionJob | null;
   onOpenCoverMeta: () => void;
   onToggleBadges?: () => void;
   onToggleRawArt?: () => void;
@@ -72,6 +75,8 @@ export function CanvasToolbar({
   onExportPdf,
   onExportContinuity,
   onPlayComic,
+  onOpenChapterStudio,
+  chapterJob,
   onOpenCoverMeta,
   onToggleBadges,
   onToggleRawArt,
@@ -252,6 +257,43 @@ export function CanvasToolbar({
         >
           <Play className="w-3.5 h-3.5 fill-current" />
           <span>Play Comic</span>
+        </button>
+      )}
+
+      {onOpenChapterStudio && (
+        <button
+          type="button"
+          data-testid="toolbar-chapters-btn"
+          onClick={onOpenChapterStudio}
+          className={`min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer ${
+            chapterJob?.status === "running"
+              ? "border-emerald-500/60"
+              : chapterJob?.status === "paused_approval"
+                ? "border-amber-400/70"
+                : "border-white/[0.08]"
+          }`}
+        >
+          <Clapperboard className="w-3.5 h-3.5 text-[#E5484D]" />
+          <span>Chapters</span>
+          {chapterJob &&
+            (chapterJob.status === "running" ||
+              chapterJob.status === "paused" ||
+              chapterJob.status === "paused_approval") && (
+              <span
+                data-testid="toolbar-chapter-status-badge"
+                className={`px-1.5 py-0.5 rounded text-[9px] font-mono ${
+                  chapterJob.status === "running"
+                    ? "bg-emerald-500/20 text-emerald-200"
+                    : chapterJob.status === "paused_approval"
+                      ? "bg-amber-500/25 text-amber-200"
+                      : "bg-slate-500/25 text-slate-200"
+                }`}
+              >
+                {chapterJob.status === "paused_approval"
+                  ? "APPROVAL"
+                  : `${chapterJob.completed_steps}/${Math.max(1, chapterJob.total_steps)}`}
+              </span>
+            )}
         </button>
       )}
 

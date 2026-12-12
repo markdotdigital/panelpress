@@ -43,6 +43,23 @@ def create_app(
     approval_state_path = config_manager.local_path.parent / "approvals.json"
     engine_registry = EngineRegistry(approval_state_path=approval_state_path)
 
+    from panelpress.chapter_runner import ChapterProductionManager
+    from panelpress.render_service import RenderService
+
+    render_service = RenderService(
+        config_manager=config_manager,
+        project_store=project_store,
+        sse_bus=sse_bus,
+        engine_registry=engine_registry,
+    )
+    chapter_manager = ChapterProductionManager(
+        config_manager=config_manager,
+        project_store=project_store,
+        sse_bus=sse_bus,
+        engine_registry=engine_registry,
+        render_service=render_service,
+    )
+
     app = FastAPI(
         title="PanelPress",
         version=__version__,
@@ -52,6 +69,8 @@ def create_app(
     app.state.project_store = project_store
     app.state.sse_bus = sse_bus
     app.state.engine_registry = engine_registry
+    app.state.render_service = render_service
+    app.state.chapter_manager = chapter_manager
 
     @app.exception_handler(RequestValidationError)
     @app.exception_handler(ValidationError)
@@ -73,6 +92,7 @@ def create_app(
         "panelpress.api.pages_export",
         "panelpress.api.slots_render",
         "panelpress.api.audio",
+        "panelpress.api.chapters",
     ):
         if importlib.util.find_spec(optional_mod) is not None:
             mod = importlib.import_module(optional_mod)

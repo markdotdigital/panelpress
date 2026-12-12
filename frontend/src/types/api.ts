@@ -177,6 +177,7 @@ export interface Slot {
   lora_strength: number;
   loras?: LoraSpec[];
   crop_center: NormPoint;
+  location_id?: string | null;
   approval_state: SlotApprovalState;
   locked: boolean;
   active_render_id: string | null;
@@ -337,6 +338,109 @@ export interface ActionPlan {
   created_at: string;
 }
 
+export type ChapterPacingMode =
+  | "decompressed"
+  | "dialogue"
+  | "action"
+  | "montage"
+  | "splash";
+
+export interface LocationProfile {
+  id: string;
+  name: string;
+  visual_description: string;
+  lighting_mood: string;
+  art_style: string;
+  sheet_paths: string[];
+  notes: string;
+}
+
+export interface ChapterSceneBeat {
+  scene_id: string;
+  act: number;
+  title: string;
+  page_start: number;
+  page_end: number;
+  location_id: string | null;
+  character_ids: string[];
+  dramatic_goal: string;
+  pacing_mode: ChapterPacingMode;
+  beat_summary: string;
+}
+
+export interface ContinuityState {
+  current_time_of_day: string;
+  weather: string;
+  active_location_id: string | null;
+  character_states: Record<string, string>;
+  plot_facts: string[];
+  last_updated_page: number;
+}
+
+export type ChapterJobStage =
+  | "idle"
+  | "cast_sheets"
+  | "location_sheets"
+  | "render_pages"
+  | "qa_and_autofix"
+  | "composite_pages"
+  | "synthesize_audio"
+  | "export_pdf"
+  | "completed";
+
+export type ChapterJobStatus =
+  | "idle"
+  | "running"
+  | "paused"
+  | "paused_approval"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface ChapterProductionJob {
+  job_id: string;
+  slug: string;
+  status: ChapterJobStatus;
+  stage: ChapterJobStage;
+  routing_mode: "hybrid" | "project_default";
+  engine_id: string | null;
+  run_qa: boolean;
+  max_autofix_per_slot: number;
+  run_audio: boolean;
+  export_pdf: boolean;
+  force_rerender: boolean;
+  page_start: number | null;
+  page_end: number | null;
+  total_steps: number;
+  completed_steps: number;
+  current_page: number | null;
+  current_slot_id: string | null;
+  current_model: string | null;
+  current_message: string;
+  completed_slots: string[];
+  qa_audited_slots: string[];
+  qa_autofixed_slots: string[];
+  qa_warnings: string[];
+  paused_reason: string | null;
+  paused_engine_id: string | null;
+  error: string | null;
+  started_at: string;
+  updated_at: string;
+  finished_at: string | null;
+}
+
+export interface ChapterStartRequest {
+  routing_mode?: "hybrid" | "project_default";
+  engine_id?: string | null;
+  run_qa?: boolean;
+  max_autofix_per_slot?: number;
+  run_audio?: boolean;
+  export_pdf?: boolean;
+  force_rerender?: boolean;
+  page_start?: number | null;
+  page_end?: number | null;
+}
+
 export interface ProjectState {
   schema_version: 1;
   slug: string;
@@ -348,6 +452,9 @@ export interface ProjectState {
   default_image_engine_id: string | null;
   default_writer_engine_id: string | null;
   cast: Record<string, CastMember>;
+  locations?: Record<string, LocationProfile>;
+  chapter_outline?: ChapterSceneBeat[];
+  continuity?: ContinuityState;
   pages: Page[];
   director_notes?: string;
   render_mode?: RenderMode;

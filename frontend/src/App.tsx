@@ -52,6 +52,7 @@ import { EnginesDrawer } from "./components/EnginesDrawer";
 import { DirectorChatPane, type DirectorChatPaneProps, type PlanNotice } from "./components/DirectorChatPane";
 import { CoverMetaModal } from "./components/CoverMetaModal";
 import { CastBibleModal } from "./components/CastBibleModal";
+import { ChapterStudioModal } from "./components/ChapterStudioModal";
 import { TelemetryDrawer } from "./components/TelemetryDrawer";
 import { ComicPlayerModal } from "./components/ComicPlayerModal";
 import { DEFAULT_BUNDLED_FONTS, cssFontFamilyFor, ensureFontFacesLoaded } from "./utils/fonts";
@@ -100,6 +101,7 @@ export function App() {
   const [activityDrawerOpen, setActivityDrawerOpen] = useState(false);
   const [coverModalOpen, setCoverModalOpen] = useState(false);
   const [castModalOpen, setCastModalOpen] = useState(false);
+  const [chapterModalOpen, setChapterModalOpen] = useState(false);
   const [playerModalOpen, setPlayerModalOpen] = useState(false);
   const [bundledFonts, setBundledFonts] = useState<FontCatalogEntry[]>(DEFAULT_BUNDLED_FONTS);
 
@@ -300,6 +302,8 @@ export function App() {
     setApprovalAlert,
     modelDownloads,
     planProgress,
+    chapterJob,
+    setChapterJob,
     showrunnerStream,
     beginShowrunnerTurn,
     completeShowrunnerTurn,
@@ -506,6 +510,26 @@ export function App() {
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
   }, [loadProjectBySlug, handleApiError, resetShowrunnerStream, activeSlotId]);
+
+  useEffect(() => {
+    const curSlug = project?.slug;
+    if (!curSlug) {
+      setChapterJob(null);
+      return;
+    }
+    let active = true;
+    api
+      .fetchChapterStatus(curSlug)
+      .then((job) => {
+        if (active) setChapterJob(job);
+      })
+      .catch(() => {
+        if (active) setChapterJob(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [project?.slug, setChapterJob]);
 
   const clearPlanNotice = useCallback((planId: string) => {
     setPlanNotices((prev) => {
@@ -1988,7 +2012,7 @@ export function App() {
           <div
             data-testid="approval-alert-banner"
             className={
-              castModalOpen || projectsModalOpen || enginesDrawerOpen
+              castModalOpen || chapterModalOpen || projectsModalOpen || enginesDrawerOpen
                 ? "fixed top-3 left-1/2 -translate-x-1/2 w-[min(96vw,780px)] z-[60] rounded-xl px-3 py-2 bg-[#181B22] border border-[#E5484D]/60 shadow-2xl flex items-center justify-between gap-2 text-xs flex-wrap"
                 : "px-3 py-2 bg-[#E5484D]/15 border-b border-[#E5484D]/50 flex items-center justify-between gap-2 text-xs shrink-0 z-30 flex-wrap"
             }
@@ -2111,6 +2135,8 @@ export function App() {
                 imageEngineModels={activeEngineModels}
                 onOpenCastBible={() => setCastModalOpen(true)}
                 onPlayComic={() => setPlayerModalOpen(true)}
+                onOpenChapterStudio={() => setChapterModalOpen(true)}
+                chapterJob={chapterJob}
                 onChangeImageEngine={(engineId) => {
                   void handlePatchProject(project.slug, {
                     default_image_engine_id: engineId,
@@ -2376,6 +2402,23 @@ export function App() {
           initialPageNumber={activePageNumber}
           pdfUrl={pdfUrl}
           onProjectUpdated={setProject}
+        />
+      )}
+      {chapterModalOpen && project && (
+        <ChapterStudioModal
+          open={chapterModalOpen}
+          onClose={() => setChapterModalOpen(false)}
+          project={project}
+          engines={engines}
+          chapterJob={chapterJob}
+          cacheBust={cacheBust}
+          onChapterJobChange={setChapterJob}
+          onProjectUpdated={setProject}
+          onOpenEngineApproval={() => {
+            setChapterModalOpen(false);
+            setEnginesDrawerOpen(true);
+          }}
+          onToast={pushToast}
         />
       )}
       {projectsModalOpen && (

@@ -134,7 +134,10 @@ def test_showrunner_module_has_zero_asserts_and_clean_room_tools() -> None:
     assert asserts == [], f"Found assert statements in showrunner.py under -O risk: {asserts}"
 
     names = [t["function"]["name"] for t in SHOWRUNNER_TOOLS]
-    assert len(names) == 13
+    assert len(names) == 16
+    assert {"plan_chapter_outline", "manage_location_bible", "update_continuity_ledger"}.issubset(
+        set(names)
+    )
     assert "save_or_load_storyboard" not in names
     assert TOOL_NAME_ALIASES["inspect_state"] == "inspect_studio_state"
     assert TOOL_NAME_ALIASES["edit_panel_slot"] == "update_panel_slot"

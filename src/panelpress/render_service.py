@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+import os
 import re
 import threading
 import time
@@ -531,14 +532,134 @@ def find_missing_cast_sheets_for_slot(
     ]
 
 
+def _location_sheet_path(loc: Any, pdir: Path) -> Path | None:
+    for sp in getattr(loc, "sheet_paths", None) or []:
+        if sp:
+            resolved = resolve_safe_repo_path(sp, pdir)
+            if resolved is not None and resolved.is_file():
+                return resolved
+    return None
+
+
+def _is_multi_ref_moodboard_model(model_name: str | None) -> bool:
+    low = str(model_name or "").strip().lower()
+    if not low:
+        return False
+    return any(
+        tok in low
+        for tok in (
+            "flux_3_klein",
+            "flux-3-klein",
+            "flux_2_klein",
+            "flux-2-klein",
+            "ideogram_4.6",
+            "ideogram-4.6",
+            "minimax_h3",
+            "minimax-h3",
+        )
+    )
+
+
+def select_hybrid_chapter_model(
+    *,
+    page: Any,
+    slot: Slot,
+    project: ProjectState,
+    pdir: Path,
+    installed_models: list[str],
+    fallback_model: str | None = None,
+) -> str | None:
+    """
+    Choose the optimal installed image checkpoint per slot for hybrid multi-page chapters:
+    - explicit slot.model always wins
+    - covers -> qwen_image_2.1 (detail) > flux_3_klein > qwen_image_2.1_turbo
+    - environment with location/explicit ref -> qwen_image_2.1_turbo > flux_3_klein
+    - environment without ref -> z_image_turbo > krea_2_turbo > qwen_image_2.1_turbo
+    - two-shot (>=2 cast) or dominant hero anchor -> flux_3_klein > qwen_image_2.1_turbo > qwen_image_2.1
+    - dialogue / single-character -> qwen_image_2.1_turbo > flux_3_klein
+    """
+    if slot.model:
+        return slot.model
+
+    still_models = [
+        str(m).strip()
+        for m in (installed_models or [])
+        if str(m).strip() and not is_video_model_name(str(m))
+    ]
+    if not still_models:
+        return fallback_model
+
+    def _pick(prefs: tuple[str, ...]) -> str | None:
+        for pref in prefs:
+            pref_low = pref.lower()
+            for cand in still_models:
+                if pref_low in cand.lower():
+                    return cand
+        return None
+
+    tpl_id = str(getattr(page, "template_id", "") or "").strip().lower()
+    if tpl_id in {"front_cover_hero", "back_cover_dossier"}:
+        return (
+            _pick(("qwen_image_2.1_q8p", "qwen_image_2.1.", "flux_3_klein", "qwen_image_2.1_turbo"))
+            or fallback_model
+        )
+
+    if slot.panel_type == "environment":
+        has_explicit_ref = any(
+            (res := resolve_safe_repo_path(r, pdir)) is not None and res.is_file()
+            for r in (slot.reference_images or [])
+            if r
+        )
+        has_loc_ref = bool(
+            slot.location_id
+            and slot.location_id in project.locations
+            and _location_sheet_path(project.locations[slot.location_id], pdir) is not None
+        )
+        if has_explicit_ref or has_loc_ref:
+            return (
+                _pick(("qwen_image_2.1_turbo", "flux_3_klein", "qwen_image_2.1"))
+                or fallback_model
+            )
+        return (
+            _pick(("z_image_turbo", "krea_2_turbo", "qwen_image_2.1_turbo", "flux_3_klein"))
+            or fallback_model
+        )
+
+    cast_members = resolve_slot_cast_members(
+        slot,
+        project,
+        has_explicit_refs=bool(slot.reference_images),
+    )
+    hero_anchor = slot.slot_id == "s1" and tpl_id in {
+        "escalation_hero_insets",
+        "chapter_cover_splash",
+        "climax_resolution_spread",
+        "splash_cinematic_3",
+        "action_diagonal_slash",
+    }
+    if len(cast_members) >= 2 or hero_anchor:
+        return (
+            _pick(("flux_3_klein", "qwen_image_2.1_turbo", "qwen_image_2.1"))
+            or fallback_model
+        )
+
+    return (
+        _pick(("qwen_image_2.1_turbo", "flux_3_klein", "qwen_image_2.1"))
+        or fallback_model
+    )
+
+
 def resolve_slot_reference_images(
     slot: Slot,
     project: ProjectState,
     pdir: Path,
+    *,
+    model_name: str | None = None,
 ) -> tuple[list[Path], list[str]]:
     """
     Resolve safe reference image paths and character labels for a slot:
     - Explicit `slot.reference_images` always honored (even for environment panels).
+    - Bound `slot.location_id` establishing plate is attached for environment panels and multi-ref moodboard models.
     - Auto cast-sheet resolution is skipped for `panel_type == "environment"`.
     - Gaze phrases (`looking at X`, etc.) do not pull X unless shared interaction tokens appear.
     """
@@ -590,7 +711,13 @@ def resolve_slot_reference_images(
             else:
                 _add_ref(Path(raw_ref).stem, raw_ref)
 
+    loc_obj = project.locations.get(slot.location_id) if slot.location_id else None
+    loc_sheet_path = _location_sheet_path(loc_obj, pdir) if loc_obj is not None else None
+
     if slot.panel_type == "environment":
+        if loc_obj is not None and loc_sheet_path is not None and loc_sheet_path not in seen_paths:
+            seen_paths.add(loc_sheet_path)
+            ordered.append((f"Location: {loc_obj.name}", loc_sheet_path))
         return [p for _, p in ordered[:10]], [lbl for lbl, _ in ordered[:10]]
 
     # 2-4. Pinned, mention-matched, and single-cast fallback cast sheets
@@ -602,6 +729,16 @@ def resolve_slot_reference_images(
         sp = _cast_sheet_path(member, pdir)
         if sp:
             _add_ref(member.name, sp)
+
+    if (
+        loc_obj is not None
+        and loc_sheet_path is not None
+        and loc_sheet_path not in seen_paths
+        and _is_multi_ref_moodboard_model(model_name)
+        and len(ordered) < 3
+    ):
+        seen_paths.add(loc_sheet_path)
+        ordered.append((f"Location: {loc_obj.name}", loc_sheet_path))
 
     capped = ordered[:10]
     return [p for _, p in capped], [lbl for lbl, _ in capped]
@@ -647,7 +784,7 @@ class RenderService:
         page_number: int,
         slot: Slot,
         model: str | None,
-        kind: Literal["render", "inpaint", "cast_sheet"],
+        kind: Literal["render", "inpaint", "cast_sheet", "location_sheet"],
         profile_id: str | None = None,
         profile_name: str | None = None,
     ) -> Iterator[None]:
@@ -1152,7 +1289,9 @@ class RenderService:
         )
 
         width, height = self._slot_native_dims(page, slot)
-        ref_paths, ref_labels = resolve_slot_reference_images(slot, project, pdir)
+        ref_paths, ref_labels = resolve_slot_reference_images(
+            slot, project, pdir, model_name=chosen_model
+        )
         resolved_cast_members = resolve_slot_cast_members(slot, project)
         # Align canonical_wardrobes 1:1 with ref_paths so multi-character panels can detect
         # per-character wardrobe swaps (cropping head_only ONLY for the swapping character).
@@ -3071,6 +3210,250 @@ class RenderService:
             "height": 1024,
             "warnings": side_spec["warnings"],
             "cast_member": saved_member.model_dump(mode="json"),
+            "project": saved.model_dump(mode="json"),
+        }
+
+    def render_location_sheet(
+        self,
+        slug: str,
+        location_id: str,
+        *,
+        engine_id: str | None = None,
+        model: str | None = None,
+        seed: int | None = None,
+        width: int = 1024,
+        height: int = 640,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Render a zero-character establishing plate for a Location Bible entry."""
+        clean_slug = validate_slug(slug)
+        clean_lid = str(location_id or "").strip()
+        if not clean_lid:
+            raise ValueError("location_id is required")
+
+        project = self.project_store.get_project(clean_slug)
+        loc = project.locations.get(clean_lid)
+        if loc is None:
+            raise ValueError(f"Location profile {clean_lid!r} not found")
+        pdir = self.project_store.project_dir(clean_slug)
+
+        panel_id = f"loc_{clean_lid}"
+        temp_slot = Slot(
+            slot_id="s1",
+            panel_id=panel_id,
+            panel_type="environment",
+            location_id=clean_lid,
+        )
+        engine, adapter = self._resolve_engine(engine_id, temp_slot, project)
+
+        chosen_model = model
+        if not chosen_model and engine.adapter == "draw_things_grpc":
+            probe = self.engine_registry.cached_probe(engine)
+            if probe is None and engine.enabled:
+                try:
+                    probe = self.engine_registry.probe(engine)
+                except Exception:
+                    probe = None
+            still_files = [
+                str(f).strip()
+                for f in ((probe.models if probe else None) or [])
+                if f and not is_video_model_name(str(f))
+            ]
+            for pref in ("qwen_image_2.1_turbo", "z_image_turbo", "flux_3_klein", "qwen_image_2.1"):
+                cand = next((f for f in still_files if pref in f.lower()), None)
+                if cand:
+                    chosen_model = cand
+                    break
+        if not chosen_model:
+            extra_img_model = (
+                str((engine.extra or {}).get("default_image_model") or "").strip() or None
+                if engine.role == "both"
+                else None
+            )
+            chosen_model = extra_img_model or engine.default_model
+        if is_video_model_name(chosen_model):
+            raise ValueError(
+                f"Video model {chosen_model!r} is rejected for still location plate rendering"
+            )
+
+        job_id = f"loc_{uuid4().hex[:8]}"
+        self._check_protected_node(
+            engine=engine,
+            adapter=adapter,
+            model_name=chosen_model,
+            panel_id=panel_id,
+            job_id=job_id,
+            slug=clean_slug,
+            slot_id="s1",
+            page_number=1,
+        )
+
+        w_aligned = max(64, (int(width) // 64) * 64)
+        h_aligned = max(64, (int(height) // 64) * 64)
+        style_part = (loc.art_style or "").strip()
+        if not style_part:
+            for member in project.cast.values():
+                if (member.art_style or "").strip():
+                    style_part = member.art_style.strip()
+                    break
+        if not style_part:
+            style_part = (
+                "black and white high-contrast manga ink linework, monochrome"
+                if project.render_mode == "bw_manga"
+                else "cinematic graphic novel architectural illustration"
+            )
+
+        desc_parts = [
+            style_part,
+            f"architectural environment concept plate of {loc.name}",
+            loc.visual_description.strip() or f"detailed comic backdrop for {loc.name}",
+            loc.lighting_mood.strip(),
+            "wide establishing shot, empty scene, no people, no humans, no characters, crisp architectural continuity, clean composition",
+        ]
+        positive_prompt = ", ".join(p for p in desc_parts if p)
+        negative_prompt = (
+            "people, humans, person, character, crowd, silhouette, "
+            "text, watermark, speech bubble, comic border, split panel"
+        )
+        render_id = f"loc_{int(time.time())}_{uuid4().hex[:6]}"
+        out_path = pdir / "locations" / f"{clean_lid}_plate_{render_id}.png"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        eff_seed = int(seed) if seed is not None else int.from_bytes(os.urandom(4), "big") % 2_000_000_000
+
+        eng_lock = self._get_engine_lock(engine)
+        lock_ctx = (
+            acquire_drawthings_render_lock(
+                engine,
+                panel_id,
+                cancel_event=cancel_event,
+                model=chosen_model,
+            )
+            if engine.adapter == "draw_things_grpc"
+            else eng_lock
+        )
+        try:
+            with lock_ctx:
+                self._reverify_protected_node_in_lock(
+                    engine=engine,
+                    model_name=chosen_model,
+                    panel_id=panel_id,
+                    job_id=job_id,
+                    slug=clean_slug,
+                )
+                with self.engine_registry.approval_gate.render_cancel_scope(
+                    engine.id, cancel_event
+                ) as eff_cancel:
+                    adapter_req = AdapterRenderRequest(
+                        job_id=job_id,
+                        project_slug=clean_slug,
+                        page_number=1,
+                        slot_id="s1",
+                        panel_id=panel_id,
+                        render_id=render_id,
+                        out_path=out_path,
+                        width=w_aligned,
+                        height=h_aligned,
+                        chunks=[
+                            f"{loc.name} architectural establishing shot, no people",
+                            loc.lighting_mood.strip() or "consistent ambient lighting",
+                            "empty scene, no characters, clean spatial landmarks",
+                            loc.visual_description.strip() or style_part,
+                        ],
+                        prompt=positive_prompt,
+                        negative_prompt=negative_prompt,
+                        panel_type="environment",
+                        shot_scale="wide_shot",
+                        seed=eff_seed,
+                        model=chosen_model,
+                        loras=[],
+                        reference_images=[],
+                        reference_labels=[],
+                        art_style=style_part,
+                        raw_prompt_override=True,
+                        cancel_event=eff_cancel,
+                    )
+                    try:
+                        with self._track_active_render(
+                            engine_id=engine.id,
+                            job_id=job_id,
+                            slug=clean_slug,
+                            page_number=1,
+                            slot=temp_slot,
+                            model=chosen_model,
+                            kind="location_sheet",
+                            profile_id=clean_lid,
+                            profile_name=loc.name,
+                        ):
+                            res = adapter.render_panel(engine, adapter_req)
+                        self.engine_registry.clear_wedged(engine.id)
+                    except Exception as exc:
+                        wedged = is_drawthings_wedge_error(exc)
+                        is_cancelled = eff_cancel.is_set() or (
+                            "cancelled" in str(exc).lower() or "revoked" in str(exc).lower()
+                        )
+                        if wedged and not is_cancelled:
+                            self.engine_registry.mark_wedged(
+                                engine.id, str(exc), panel_id=panel_id
+                            )
+                            self.sse_bus.publish_all(
+                                "engine.status",
+                                {
+                                    "engine_id": engine.id,
+                                    "status": "wedged",
+                                    "summary": str(exc)[:200],
+                                },
+                            )
+                        if is_cancelled:
+                            raise RenderCancelledError(str(exc)) from exc
+                        raise
+        finally:
+            if engine.guard_policy and engine.guard_policy.require_human_approval:
+                self.engine_registry.approval_gate.consume_panel_approval(engine.id, panel_id)
+
+        rel_path = str(res.image_path.resolve().relative_to(pdir.resolve()))
+        with self.project_store.get_lock(clean_slug):
+            fresh = self.project_store.get_project(clean_slug)
+            fresh_loc = fresh.locations.get(clean_lid)
+            if fresh_loc is None:
+                raise ValueError(f"Location profile {clean_lid!r} not found")
+            fresh_loc.sheet_paths = [
+                rel_path,
+                *[sp for sp in (fresh_loc.sheet_paths or []) if sp != rel_path],
+            ][:4]
+            saved = self.project_store.save_project(fresh)
+
+        log_studio_event(
+            "location_sheet.generated",
+            projects_dir=self.project_store.projects_dir,
+            enabled=bool(saved.telemetry_enabled),
+            slug=clean_slug,
+            location_id=clean_lid,
+            engine_id=engine.id,
+            model=chosen_model,
+            width=res.width,
+            height=res.height,
+            image_path=rel_path,
+        )
+        self.sse_bus.publish(
+            clean_slug,
+            "location_sheet.generated",
+            {
+                "project_slug": clean_slug,
+                "location_id": clean_lid,
+                "location_name": loc.name,
+                "engine_id": engine.id,
+                "model": chosen_model,
+                "image_path": rel_path,
+            },
+        )
+        return {
+            "ok": True,
+            "location_id": clean_lid,
+            "engine_id": engine.id,
+            "model": chosen_model,
+            "image_path": rel_path,
+            "width": res.width,
+            "height": res.height,
             "project": saved.model_dump(mode="json"),
         }
 

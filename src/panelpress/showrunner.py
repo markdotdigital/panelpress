@@ -48,12 +48,15 @@ from panelpress.models import (
     Balloon,
     Caption,
     CastMember,
+    ChapterSceneBeat,
     ChatTurn,
+    ContinuityState,
     CoverMeta,
     EngineModelDownloadRequest,
     EngineModelLoadRequest,
     EngineModelUnloadRequest,
     InpaintRequest,
+    LocationProfile,
     Page,
     PlannedAction,
     ProjectState,
@@ -358,6 +361,115 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "plan_chapter_outline",
+            "description": (
+                "Create or update the structured Act/Scene decompression outline for a multi-page chapter "
+                "(5-20 pages), letting major dramatic moments breathe across 1-2 full pages."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "replace": {"type": "boolean", "default": True},
+                    "scenes": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "scene_id": {"type": "string"},
+                                "act": {"type": "integer", "minimum": 1, "maximum": 5},
+                                "title": {"type": "string"},
+                                "page_start": {"type": "integer", "minimum": 1},
+                                "page_end": {"type": "integer", "minimum": 1},
+                                "location_id": {"type": "string"},
+                                "character_ids": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                },
+                                "dramatic_goal": {"type": "string"},
+                                "pacing_mode": {
+                                    "type": "string",
+                                    "enum": [
+                                        "decompressed",
+                                        "dialogue",
+                                        "action",
+                                        "montage",
+                                        "splash",
+                                    ],
+                                },
+                                "beat_summary": {"type": "string"},
+                            },
+                            "required": ["title", "page_start", "page_end"],
+                        },
+                    },
+                },
+                "required": ["scenes"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_location_bible",
+            "description": (
+                "Create, update, delete, or bind canonical recurring Location / Environment Bible profiles "
+                "for architectural and lighting continuity across long chapters."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["upsert", "delete", "bind"],
+                        "default": "upsert",
+                    },
+                    "location_id": {"type": "string"},
+                    "id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "visual_description": {"type": "string"},
+                    "lighting_mood": {"type": "string"},
+                    "art_style": {"type": "string"},
+                    "notes": {"type": "string"},
+                    "page_number": {"type": "integer", "minimum": 1},
+                    "slot_id": {"type": "string"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_continuity_ledger",
+            "description": (
+                "Update the rolling chapter continuity ledger after scripting each scene: time of day, "
+                "weather, active location, character physical/wardrobe/prop states, and canonical plot facts."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "current_time_of_day": {"type": "string"},
+                    "weather": {"type": "string"},
+                    "active_location_id": {"type": "string"},
+                    "character_states": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string"},
+                    },
+                    "add_plot_facts": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                    "replace_plot_facts": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                    "last_updated_page": {"type": "integer", "minimum": 1},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "manage_page",
             "description": (
                 "Add, clone, delete, reorder, update, or switch_template on comic pages "
@@ -448,6 +560,7 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                                     "type": "array",
                                     "items": {"type": "string"},
                                 },
+                                "location_id": {"type": "string"},
                                 "negative_prompt": {
                                     "type": "string",
                                     "description": "Optional defect exclusions (leave omitted to use studio defaults).",
@@ -538,6 +651,7 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                         "type": "array",
                         "items": {"type": "string"},
                     },
+                    "location_id": {"type": "string"},
                     "reference_images": {"type": "array", "items": {"type": "string"}},
                     "engine_id": {"type": "string"},
                     "model": {"type": "string"},
@@ -609,6 +723,7 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                             "render_slot",
                             "render_cast_sheet",
                             "build_turnaround",
+                            "render_location_sheet",
                             "composite_page",
                             "export_pdf",
                             "export_continuity",
@@ -617,6 +732,7 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                     "page_number": {"type": "integer", "minimum": 1},
                     "slot_id": {"type": "string"},
                     "profile_id": {"type": "string"},
+                    "location_id": {"type": "string"},
                     "engine_id": {"type": "string"},
                     "model": {"type": "string"},
                     "sheet_layout": {
@@ -1494,7 +1610,7 @@ def _apply_slot_patch_to_slot(
         cur["reference_images"] = existing_refs
         changed["reference_images"] = existing_refs
 
-    for scalar_key in ("engine_id", "model", "sampler"):
+    for scalar_key in ("engine_id", "model", "sampler", "location_id"):
         if scalar_key in patch:
             val = patch[scalar_key]
             cur[scalar_key] = str(val).strip() or None if val is not None else None
@@ -2168,6 +2284,157 @@ def _apply_state_mutation_in_place(
             return out_apply
 
         raise ValueError(f"Unsupported manage_character_profile action: {action!r}")
+
+    if tool_name == "plan_chapter_outline":
+        raw_scenes = args.get("scenes")
+        if not isinstance(raw_scenes, list) or len(raw_scenes) == 0:
+            raise ValueError("plan_chapter_outline requires a non-empty 'scenes' list")
+        built_scenes: list[ChapterSceneBeat] = []
+        for idx, raw_sc in enumerate(raw_scenes, start=1):
+            if not isinstance(raw_sc, dict):
+                raise ValueError("Each scene in plan_chapter_outline must be an object")
+            sc_dict = dict(raw_sc)
+            if not str(sc_dict.get("scene_id") or "").strip():
+                sc_dict["scene_id"] = f"sc_{idx}_{uuid4().hex[:4]}"
+            built_scenes.append(ChapterSceneBeat.model_validate(sc_dict))
+        replace_flag = bool(args.get("replace", True))
+        if replace_flag:
+            project.chapter_outline = built_scenes
+        else:
+            project.chapter_outline.extend(built_scenes)
+        return {
+            "ok": True,
+            "summary": f"Planned chapter outline with {len(project.chapter_outline)} scene(s)",
+            "scene_count": len(project.chapter_outline),
+            "diff_preview": {
+                "replace": replace_flag,
+                "scene_count": len(project.chapter_outline),
+                "scenes": [f"{s.title} (p{s.page_start}-p{s.page_end})" for s in built_scenes],
+            },
+        }
+
+    if tool_name == "manage_location_bible":
+        action = str(args.get("action") or "upsert").strip().lower()
+        raw_lid = args.get("location_id") or args.get("id")
+        if not raw_lid and args.get("name"):
+            raw_lid = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(args["name"]).strip().lower()).strip("_-")
+        lid = str(raw_lid or "").strip()
+        if not lid:
+            raise ValueError("location_id or name is required")
+
+        if action == "delete":
+            if lid not in project.locations:
+                raise ValueError(f"Location profile {lid!r} not found")
+            del project.locations[lid]
+            for pg in project.pages:
+                for sl in pg.slots.values():
+                    if sl.location_id == lid:
+                        sl.location_id = None
+            return {
+                "ok": True,
+                "summary": f"Deleted location profile {lid}",
+                "diff_preview": {"deleted_location_id": lid},
+            }
+
+        if action == "upsert":
+            existing = project.locations.get(lid)
+            data = existing.model_dump(mode="python") if existing else {"id": lid, "name": lid}
+            if args.get("name") is not None:
+                data["name"] = str(args["name"]).strip() or data.get("name") or lid
+            if args.get("visual_description") is not None:
+                data["visual_description"] = str(args["visual_description"]).strip()
+            if args.get("lighting_mood") is not None:
+                data["lighting_mood"] = str(args["lighting_mood"]).strip()
+            if args.get("art_style") is not None:
+                data["art_style"] = str(args["art_style"]).strip()
+            if args.get("notes") is not None:
+                data["notes"] = str(args["notes"]).strip()
+            loc_obj = LocationProfile.model_validate(data)
+            project.locations[lid] = loc_obj
+            need_hint = (
+                f" Stage render_and_composite(action='render_location_sheet', location_id={lid!r}) "
+                f"if an establishing plate is needed."
+                if not loc_obj.sheet_paths
+                else ""
+            )
+            return {
+                "ok": True,
+                "summary": f"{'Updated' if existing else 'Created'} location {loc_obj.name} ({lid}).{need_hint}",
+                "diff_preview": {"location_id": lid, "name": loc_obj.name},
+            }
+
+        if action == "bind":
+            if lid not in project.locations:
+                raise ValueError(f"Location profile {lid!r} not found")
+            pnum = _coerce_page_number(args.get("page_number"))
+            if pnum < 1 or pnum > len(project.pages):
+                raise SlotNotFoundError(f"Page {pnum} not found")
+            page = project.pages[pnum - 1]
+            raw_sid = str(args.get("slot_id") or "all").strip()
+            if raw_sid == "all":
+                target_sids = list(page.slots.keys())
+            else:
+                if raw_sid not in page.slots:
+                    m = next((s for s in page.slots.values() if s.panel_id == raw_sid), None)
+                    if m is None:
+                        raise SlotNotFoundError(f"Slot {raw_sid!r} not found on page {pnum}")
+                    raw_sid = m.slot_id
+                target_sids = [raw_sid]
+            for sid in target_sids:
+                page.slots[sid].location_id = lid
+            return {
+                "ok": True,
+                "summary": f"Bound location {lid} to p{pnum} ({','.join(target_sids)})",
+                "diff_preview": {"location_id": lid, "page_number": pnum, "slots": target_sids},
+            }
+
+        raise ValueError(f"Unsupported manage_location_bible action: {action!r}")
+
+    if tool_name == "update_continuity_ledger":
+        cur_cont = project.continuity.model_dump(mode="python")
+        changed_keys: list[str] = []
+        if args.get("current_time_of_day") is not None:
+            cur_cont["current_time_of_day"] = str(args["current_time_of_day"]).strip()
+            changed_keys.append("current_time_of_day")
+        if args.get("weather") is not None:
+            cur_cont["weather"] = str(args["weather"]).strip()
+            changed_keys.append("weather")
+        if "active_location_id" in args:
+            raw_alid = args["active_location_id"]
+            cur_cont["active_location_id"] = str(raw_alid).strip() or None if raw_alid is not None else None
+            changed_keys.append("active_location_id")
+        if isinstance(args.get("character_states"), dict):
+            merged_cs = dict(cur_cont.get("character_states") or {})
+            for k, v in args["character_states"].items():
+                clean_k = str(k or "").strip()
+                if clean_k:
+                    merged_cs[clean_k] = str(v or "").strip()
+            cur_cont["character_states"] = merged_cs
+            changed_keys.append("character_states")
+        if isinstance(args.get("replace_plot_facts"), list):
+            cur_cont["plot_facts"] = [
+                str(x).strip() for x in args["replace_plot_facts"] if str(x or "").strip()
+            ]
+            changed_keys.append("plot_facts")
+        elif isinstance(args.get("add_plot_facts"), list):
+            existing_facts = list(cur_cont.get("plot_facts") or [])
+            seen_facts = {f.lower() for f in existing_facts}
+            for item in args["add_plot_facts"]:
+                txt = str(item or "").strip()
+                if txt and txt.lower() not in seen_facts:
+                    seen_facts.add(txt.lower())
+                    existing_facts.append(txt)
+            cur_cont["plot_facts"] = existing_facts
+            changed_keys.append("plot_facts")
+        if args.get("last_updated_page") is not None:
+            cur_cont["last_updated_page"] = _coerce_page_number(args["last_updated_page"])
+            changed_keys.append("last_updated_page")
+        project.continuity = ContinuityState.model_validate(cur_cont)
+        return {
+            "ok": True,
+            "summary": f"Updated continuity ledger ({', '.join(changed_keys) or 'no-op'})",
+            "diff_preview": {"changed": changed_keys, "last_updated_page": project.continuity.last_updated_page},
+        }
 
     if tool_name == "plan_issue_pages":
         raw_pages = args.get("pages")
@@ -3182,6 +3449,20 @@ def _target_slots_for_action(
                 out.append((p.page_number, s))
         return out
 
+    if tool_name == "manage_location_bible":
+        if str(args.get("action") or "").strip().lower() != "bind":
+            return []
+        raw_pnum = args["page_number"] if "page_number" in args else target_page
+        pnum = _coerce_page_number(raw_pnum)
+        if pnum < 1 or pnum > len(project.pages):
+            return []
+        page = project.pages[pnum - 1]
+        raw_sid = str(args.get("slot_id") or target_slot_id or "all").strip()
+        if raw_sid == "all":
+            return [(pnum, s) for s in page.slots.values()]
+        _, slot = _resolve_target_slot_safe(project, raw_sid, pnum)
+        return [(pnum, slot)] if slot is not None else []
+
     if tool_name == "plan_issue_pages":
         if not bool(args.get("replace_existing", True)):
             return []
@@ -3535,6 +3816,46 @@ def _stage_action_from_tool(
                 "summary": summary,
             }
 
+        if act == "render_location_sheet":
+            lid = str(args.get("location_id") or "").strip()
+            if not lid:
+                raise ValueError("location_id is required for render_location_sheet")
+            if lid not in working_project.locations:
+                raise ValueError(f"Location profile {lid!r} not found")
+            eid_req = args.get("engine_id")
+            if eid_req:
+                eng = config_manager.get_engine(str(eid_req))
+                if eng is None:
+                    raise UnknownEngineError(f"Unknown engine: {eid_req!r}")
+                if not eng.enabled:
+                    raise EngineUnavailableError(f"Engine {eid_req!r} is disabled")
+                if eng.role not in {"image", "both"}:
+                    raise ValueError(f"Engine {eid_req!r} cannot render images")
+            eff_eid, _, req_prot = _engine_requires_human_approval(
+                eid_req, None, working_project, config_manager
+            )
+            summary = f"Generate location plate for {lid} via {eff_eid}"
+            pa = PlannedAction(
+                action_id=action_id,
+                kind="render_empty_or_draft",
+                requires_protected_node=req_prot,
+                summary=summary,
+                diff_preview={
+                    "action": "render_location_sheet",
+                    "location_id": lid,
+                    "engine_id": eff_eid,
+                },
+                tool_name=canon_name,
+                tool_args=sanitize_for_json(args),
+            )
+            return pa, {
+                "ok": True,
+                "staged": True,
+                "action_id": action_id,
+                "kind": "render_empty_or_draft",
+                "summary": summary,
+            }
+
         raise ValueError(f"Unsupported render_and_composite action: {act!r}")
 
     if canon_name == "audit_panel_qa":
@@ -3728,6 +4049,16 @@ def _classify_staged_mutation(
         return "edit_metadata", None, None, False
     if canon_name == "manage_character_profile":
         return "edit_cast", None, None, locked
+    if canon_name == "plan_chapter_outline":
+        return "edit_metadata", None, None, False
+    if canon_name == "manage_location_bible":
+        if str(args.get("action") or "").strip().lower() == "bind":
+            pnum = _coerce_page_number(args.get("page_number")) if args.get("page_number") is not None else 1
+            sid = str(args.get("slot_id") or "").strip() or None
+            return "edit_text_prompt", pnum, (None if sid == "all" else sid), locked
+        return "edit_metadata", None, None, False
+    if canon_name == "update_continuity_ledger":
+        return "edit_metadata", None, None, False
     if canon_name == "plan_issue_pages":
         return "edit_layout", None, None, locked
     if canon_name == "manage_page":
@@ -3830,7 +4161,7 @@ def evaluate_plan(
             elif (
                 action.tool_name == "render_and_composite"
                 and str(action.tool_args.get("action") or "").lower()
-                in {"render_cast_sheet", "build_turnaround"}
+                in {"render_cast_sheet", "build_turnaround", "render_location_sheet"}
                 and req_eid is None
                 and isinstance(action.diff_preview, dict)
                 and action.diff_preview.get("engine_id")
@@ -4072,6 +4403,9 @@ def _execute_single_action(
     if tool in {
         "update_project_metadata",
         "manage_character_profile",
+        "plan_chapter_outline",
+        "manage_location_bible",
+        "update_continuity_ledger",
         "plan_issue_pages",
         "manage_page",
         "write_page_panels",
@@ -4440,6 +4774,27 @@ def _execute_single_action(
                 "views": turn_res.get("views", []),
             }
 
+        if sub == "render_location_sheet":
+            lid = str(args.get("location_id") or "").strip()
+            loc_res = render_service.render_location_sheet(
+                slug,
+                lid,
+                engine_id=args.get("engine_id"),
+                model=args.get("model"),
+                seed=args.get("seed"),
+                cancel_event=cancel_event,
+            )
+            return {
+                "action_id": act.action_id,
+                "tool_name": tool,
+                "kind": act.kind,
+                "ok": True,
+                "summary": f"Generated location plate for {lid}",
+                "location_id": lid,
+                "image_path": loc_res.get("image_path"),
+                "model": loc_res.get("model"),
+            }
+
     raise ValueError(f"Cannot execute action {tool!r}")
 
 
@@ -4630,6 +4985,9 @@ def _prevalidate_actions_before_apply(
         if tool in {
             "update_project_metadata",
             "manage_character_profile",
+            "plan_chapter_outline",
+            "manage_location_bible",
+            "update_continuity_ledger",
             "plan_issue_pages",
             "manage_page",
             "write_page_panels",
@@ -4708,6 +5066,36 @@ def _prevalidate_actions_before_apply(
                     args.get("engine_id"), temp_slot, sim_project
                 )
                 chosen_model = args.get("model") or eng.default_model
+            if _is_video_model(chosen_model):
+                raise ValueError(
+                    f"Video model {chosen_model!r} is rejected for still panel rendering"
+                )
+            render_service._check_protected_node(
+                engine=eng,
+                adapter=adapter,
+                model_name=chosen_model,
+                panel_id=panel_id,
+                job_id=None,
+                slug=slug,
+                slot_id="s1",
+                page_number=1,
+            )
+            _check_simulated_panel_lease(
+                eng, panel_id, simulated_consumed_panels, engine_registry
+            )
+            continue
+
+        if (
+            tool == "render_and_composite"
+            and str(args.get("action") or "").lower() == "render_location_sheet"
+        ):
+            lid = str(args.get("location_id") or "").strip()
+            if not lid or lid not in sim_project.locations:
+                raise ValueError(f"Location profile {lid!r} not found")
+            panel_id = f"loc_{lid}"
+            temp_slot = Slot(slot_id="s1", panel_id=panel_id, panel_type="environment", location_id=lid)
+            eng, adapter = render_service._resolve_engine(args.get("engine_id"), temp_slot, sim_project)
+            chosen_model = args.get("model") or eng.default_model
             if _is_video_model(chosen_model):
                 raise ValueError(
                     f"Video model {chosen_model!r} is rejected for still panel rendering"
@@ -4927,6 +5315,9 @@ def _rollback_scoped_changes(
                 if act.tool_name in {
                     "update_project_metadata",
                     "manage_character_profile",
+                    "plan_chapter_outline",
+                    "manage_location_bible",
+                    "update_continuity_ledger",
                     "plan_issue_pages",
                     "manage_page",
                     "write_page_panels",
@@ -5144,6 +5535,29 @@ def _rollback_scoped_changes(
                         _restore_slot(pnum, s.slot_id)
                 continue
 
+            if tool == "plan_chapter_outline":
+                restored.chapter_outline = copy.deepcopy(pre_apply_backup.chapter_outline)
+                continue
+
+            if tool == "manage_location_bible":
+                sub = str(args.get("action") or "upsert").strip().lower()
+                if sub in {"upsert", "delete"}:
+                    restored.locations = copy.deepcopy(pre_apply_backup.locations)
+                elif sub == "bind" and not has_structural_pages:
+                    for pnum, s in _target_slots_for_action(
+                        tool,
+                        args,
+                        pre_apply_backup,
+                        target_page=act.target_page,
+                        target_slot_id=act.target_slot_id,
+                    ):
+                        _restore_slot(pnum, s.slot_id)
+                continue
+
+            if tool == "update_continuity_ledger":
+                restored.continuity = copy.deepcopy(pre_apply_backup.continuity)
+                continue
+
             if tool == "manage_page":
                 if has_structural_pages:
                     continue
@@ -5300,6 +5714,8 @@ def _rollback_scoped_changes(
                     restored.continuity_sheet_path = pre_apply_backup.continuity_sheet_path
                 elif sub in {"render_cast_sheet", "build_turnaround"}:
                     restored.cast = copy.deepcopy(pre_apply_backup.cast)
+                elif sub == "render_location_sheet":
+                    restored.locations = copy.deepcopy(pre_apply_backup.locations)
                 continue
 
             if tool == "audit_panel_qa":
@@ -5417,6 +5833,11 @@ def _render_qa_dedup_key(act: PlannedAction) -> tuple[Any, ...] | None:
                 sub,
                 str((act.tool_args or {}).get("profile_id") or "").strip(),
             )
+        if sub == "render_location_sheet":
+            return (
+                sub,
+                str((act.tool_args or {}).get("location_id") or "").strip(),
+            )
         if sub == "composite_page":
             if bool((act.tool_args or {}).get("all_pages")):
                 return ("composite_page_all_pages",)
@@ -5458,6 +5879,9 @@ def _candidate_render_qa_key(
             if sub in {"render_cast_sheet", "build_turnaround"}:
                 pid = str(args.get("profile_id") or "").strip()
                 return (sub, pid) if pid else None
+            if sub == "render_location_sheet":
+                lid = str(args.get("location_id") or "").strip()
+                return (sub, lid) if lid else None
             if sub == "composite_page":
                 if bool(args.get("all_pages")):
                     return ("composite_page_all_pages",)
@@ -6356,8 +6780,12 @@ def reject_plan(
 # ---------------------------------------------------------------------------
 
 
-def _build_story_context_block(project: ProjectState) -> str:
-    """Format compact synopsis, cast bible, and page/slot summary for Showrunner turns."""
+def _build_story_context_block(
+    project: ProjectState,
+    *,
+    active_page: int | None = None,
+) -> str:
+    """Format compact synopsis, cast/location bibles, continuity ledger, and windowed page summary."""
     synopsis = (project.synopsis or "").strip()
     if synopsis:
         lines: list[str] = [f"Synopsis: {synopsis}"]
@@ -6386,11 +6814,82 @@ def _build_story_context_block(project: ProjectState) -> str:
     else:
         lines.append("Cast Bible: none")
 
+    if project.locations:
+        lines.append("Location Bible:")
+        for lid, loc in project.locations.items():
+            vis = (loc.visual_description or "-").strip()
+            if len(vis) > 110:
+                vis = vis[:107].rstrip() + "..."
+            mood = (loc.lighting_mood or "-").strip()
+            if len(mood) > 60:
+                mood = mood[:57].rstrip() + "..."
+            lines.append(
+                f"- {lid} ({loc.name}, sheets={len(loc.sheet_paths or [])}): {vis} | mood={mood}"
+            )
+
+    if project.chapter_outline:
+        lines.append("Chapter Outline:")
+        for sc in project.chapter_outline:
+            goal = (sc.dramatic_goal or sc.beat_summary or "-").strip()
+            if len(goal) > 110:
+                goal = goal[:107].rstrip() + "..."
+            cast_str = ",".join(sc.character_ids) if sc.character_ids else "-"
+            lines.append(
+                f"- Act {sc.act} | p{sc.page_start}-p{sc.page_end} | {sc.title} [{sc.pacing_mode}] "
+                f"@ {sc.location_id or '-'} | cast={cast_str} | goal={goal}"
+            )
+
+    cont = project.continuity
+    if cont and (
+        cont.current_time_of_day
+        or cont.weather
+        or cont.active_location_id
+        or cont.character_states
+        or cont.plot_facts
+    ):
+        lines.append(f"Continuity Ledger (updated p{cont.last_updated_page}):")
+        meta_bits = []
+        if cont.current_time_of_day:
+            meta_bits.append(f"time={cont.current_time_of_day}")
+        if cont.weather:
+            meta_bits.append(f"weather={cont.weather}")
+        if cont.active_location_id:
+            meta_bits.append(f"location={cont.active_location_id}")
+        if meta_bits:
+            lines.append("- Environment: " + "; ".join(meta_bits))
+        if cont.character_states:
+            cs_bits = [f"{k}: {v}" for k, v in cont.character_states.items()]
+            lines.append("- Cast States: " + " | ".join(cs_bits))
+        if cont.plot_facts:
+            lines.append("- Plot Facts: " + " | ".join(cont.plot_facts[-12:]))
+
     if project.pages:
         lines.append("Storyboard Summary:")
-        for p in project.pages[:12]:
+        total_pages = len(project.pages)
+        window_center = active_page if (active_page and 1 <= active_page <= total_pages) else total_pages
+        use_windowing = total_pages > 5
+        for p in project.pages:
             rendered_count = sum(1 for s in p.slots.values() if s.active_render_id)
             comp_flag = "yes" if p.composite_path else "no"
+            in_window = (
+                not use_windowing
+                or p.page_number == 1
+                or abs(p.page_number - window_center) <= 2
+            )
+            if not in_window:
+                beat_snippets = [
+                    next((str(c).strip() for c in sl.chunks if str(c).strip()), "")
+                    for sl in p.slots.values()
+                ]
+                compact = " / ".join(sn for sn in beat_snippets if sn)
+                if len(compact) > 120:
+                    compact = compact[:117].rstrip() + "..."
+                lines.append(
+                    f'P{p.page_number} [{p.template_id}] ({rendered_count}/{len(p.slots)} rendered): '
+                    f'"{p.scene_header}" | {compact or "unscripted"}'
+                )
+                continue
+
             lines.append(
                 f'P{p.page_number} [{p.template_id}] "{p.scene_header}" '
                 f"({rendered_count}/{len(p.slots)} rendered, composited={comp_flag})"
@@ -6402,10 +6901,11 @@ def _build_story_context_block(project: ProjectState) -> str:
                     f'[{c.text.strip()}]' for c in slot.captions if c.text.strip()
                 )
                 letter_str = "; ".join(letter_parts) if letter_parts else "none"
+                loc_tag = f", loc={slot.location_id}" if slot.location_id else ""
                 slot_body = f"{chunk_preview} | lettering: {letter_str}"
                 if len(slot_body) > 130:
                     slot_body = slot_body[:127].rstrip() + "..."
-                lines.append(f"  {sid} ({slot.panel_type}, {slot.shot_scale}): {slot_body}")
+                lines.append(f"  {sid} ({slot.panel_type}, {slot.shot_scale}{loc_tag}): {slot_body}")
 
     return "\n".join(lines)
 
@@ -6555,7 +7055,7 @@ def _build_system_prompt(
 ) -> str:
     notes = (project.director_notes or "").strip()
     notes_block = f"\nDirector Notes (persistent creative rules):\n{notes}\n" if notes else ""
-    story_block = _build_story_context_block(project)
+    story_block = _build_story_context_block(project, active_page=active_page)
     active_slot_block = _format_active_slot_detail(
         project, active_page, active_slot, vision_label=vision_label
     )
@@ -6652,7 +7152,13 @@ def _build_system_prompt(
         f"strictly to `Active focus (page={active_page or 1}, slot={active_slot or 'auto'})` above. "
         "Answer diagnostic 'why' questions directly before proposing edits. At Autonomy L1–L4, mutating calls return "
         "`staged: true` and wait for human Apply Plan — NEVER re-call `inspect_studio_state`, `render_slot`, or "
-        "`audit_panel_qa` expecting a staged action to execute in the same turn; stage each needed change ONCE and summarize your plan."
+        "`audit_panel_qa` expecting a staged action to execute in the same turn; stage each needed change ONCE and summarize your plan.\n"
+        "10. Longform Chapter Decompression (5–20 Pages): When asked for a multi-page chapter (5–20 pages), "
+        "call `plan_chapter_outline` FIRST to divide the story into Acts & Scenes where major dramatic moments breathe "
+        "across 1–2 full pages (establishing space -> reaction/tension -> escalating beat -> turn/cliffhanger), define "
+        "recurring sets via `manage_location_bible(action='upsert', ...)`, establish all pages via `plan_issue_pages`, "
+        "script 1 scene (2–3 pages) per turn via `write_page_panels` (binding `location_id` on environment and anchored panels), "
+        "and call `update_continuity_ledger` after each scene so injuries, props, time-of-day, and plot facts stay locked across pages."
     )
 
 
@@ -7171,6 +7677,9 @@ def run_showrunner_turn(
                             "manage_character_profile",
                             "update_project_metadata",
                             "plan_issue_pages",
+                            "plan_chapter_outline",
+                            "manage_location_bible",
+                            "update_continuity_ledger",
                         }
                         skip_mutation = False
                         cand_rq_key = _candidate_render_qa_key(

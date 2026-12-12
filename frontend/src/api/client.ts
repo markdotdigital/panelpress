@@ -11,6 +11,8 @@ import type {
   AutoCastVoicesResponse,
   AutonomyLevel,
   CastMember,
+  ChapterProductionJob,
+  ChapterStartRequest,
   ChatThread,
   CoverMeta,
   DeviceLimits,
@@ -1114,4 +1116,123 @@ export async function autoCastVoices(
     }
   );
   return data;
+}
+
+export async function fetchChapterStatus(
+  slug: string
+): Promise<ChapterProductionJob | null> {
+  const { data } = await requestJson<{
+    ok: boolean;
+    slug: string;
+    job: ChapterProductionJob | null;
+  }>(`/api/projects/${encodeURIComponent(slug)}/chapter/status`);
+  return data.job ?? null;
+}
+
+export async function startChapterProduction(
+  slug: string,
+  payload: ChapterStartRequest = {}
+): Promise<ChapterProductionJob> {
+  const { data } = await requestJson<{
+    ok: boolean;
+    slug: string;
+    job: ChapterProductionJob;
+  }>(`/api/projects/${encodeURIComponent(slug)}/chapter/start`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  return data.job;
+}
+
+export async function pauseChapterProduction(
+  slug: string
+): Promise<ChapterProductionJob> {
+  const { data } = await requestJson<{
+    ok: boolean;
+    slug: string;
+    job: ChapterProductionJob;
+  }>(`/api/projects/${encodeURIComponent(slug)}/chapter/pause`, {
+    method: "POST",
+  });
+  return data.job;
+}
+
+export async function resumeChapterProduction(
+  slug: string
+): Promise<ChapterProductionJob> {
+  const { data } = await requestJson<{
+    ok: boolean;
+    slug: string;
+    job: ChapterProductionJob;
+  }>(`/api/projects/${encodeURIComponent(slug)}/chapter/resume`, {
+    method: "POST",
+  });
+  return data.job;
+}
+
+export async function cancelChapterProduction(
+  slug: string
+): Promise<ChapterProductionJob> {
+  const { data } = await requestJson<{
+    ok: boolean;
+    slug: string;
+    job: ChapterProductionJob;
+  }>(`/api/projects/${encodeURIComponent(slug)}/chapter/cancel`, {
+    method: "POST",
+  });
+  return data.job;
+}
+
+export async function upsertLocation(
+  slug: string,
+  payload: {
+    id?: string;
+    name: string;
+    visual_description?: string;
+    lighting_mood?: string;
+    art_style?: string;
+    notes?: string;
+  }
+): Promise<ProjectState> {
+  const { data } = await requestJson<{
+    ok: boolean;
+    project: ProjectState;
+  }>(`/api/projects/${encodeURIComponent(slug)}/locations`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  return data.project;
+}
+
+export async function deleteLocation(
+  slug: string,
+  locationId: string
+): Promise<ProjectState> {
+  const { data } = await requestJson<{
+    ok: boolean;
+    project: ProjectState;
+  }>(
+    `/api/projects/${encodeURIComponent(slug)}/locations/${encodeURIComponent(locationId)}`,
+    { method: "DELETE" }
+  );
+  return data.project;
+}
+
+export async function generateLocationSheet(
+  slug: string,
+  locationId: string,
+  payload: { engine_id?: string | null; model?: string | null } = {}
+): Promise<{
+  status: number;
+  data: { ok: boolean; location_id: string; image_path: string; project: ProjectState } | ApprovalRequiredPayload;
+}> {
+  return requestJson<
+    { ok: boolean; location_id: string; image_path: string; project: ProjectState } | ApprovalRequiredPayload
+  >(
+    `/api/projects/${encodeURIComponent(slug)}/locations/${encodeURIComponent(locationId)}/sheet`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
 }
