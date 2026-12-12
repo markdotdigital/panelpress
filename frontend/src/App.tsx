@@ -52,6 +52,7 @@ import { DirectorChatPane, type DirectorChatPaneProps, type PlanNotice } from ".
 import { CoverMetaModal } from "./components/CoverMetaModal";
 import { CastBibleModal } from "./components/CastBibleModal";
 import { TelemetryDrawer } from "./components/TelemetryDrawer";
+import { ComicPlayerModal } from "./components/ComicPlayerModal";
 import { DEFAULT_BUNDLED_FONTS, cssFontFamilyFor, ensureFontFacesLoaded } from "./utils/fonts";
 import { countMissingCastSheets, getMissingCastMembersForSlots } from "./utils/castRefs";
 
@@ -98,6 +99,7 @@ export function App() {
   const [activityDrawerOpen, setActivityDrawerOpen] = useState(false);
   const [coverModalOpen, setCoverModalOpen] = useState(false);
   const [castModalOpen, setCastModalOpen] = useState(false);
+  const [playerModalOpen, setPlayerModalOpen] = useState(false);
   const [bundledFonts, setBundledFonts] = useState<FontCatalogEntry[]>(DEFAULT_BUNDLED_FONTS);
 
   const [lastPlanPreview, setLastPlanPreview] = useState<ActionPlan | null>(null);
@@ -1920,6 +1922,7 @@ export function App() {
         onOpenProjects={() => setProjectsModalOpen(true)}
         onOpenEngines={() => setEnginesDrawerOpen(true)}
         onOpenActivity={() => setActivityDrawerOpen(true)}
+        onOpenPlayer={() => setPlayerModalOpen(true)}
       />
 
       {/* Protected Node Inline Approval Banner */}
@@ -2056,6 +2059,7 @@ export function App() {
                 activeImageModel={activeImageModel}
                 imageEngineModels={activeEngineModels}
                 onOpenCastBible={() => setCastModalOpen(true)}
+                onPlayComic={() => setPlayerModalOpen(true)}
                 onChangeImageEngine={(engineId) => {
                   void handlePatchProject(project.slug, {
                     default_image_engine_id: engineId,
@@ -2307,6 +2311,18 @@ export function App() {
           onBuildTurnaroundSheet={handleBuildCastTurnaround}
           onGenerateMissingSheets={handleGenerateMissingCastSheets}
           onRemoveCastSheet={handleRemoveCastSheet}
+          onProjectUpdated={setProject}
+        />
+      )}
+      {playerModalOpen && project && (
+        <ComicPlayerModal
+          open={playerModalOpen}
+          onClose={() => setPlayerModalOpen(false)}
+          project={project}
+          cacheBust={cacheBust}
+          initialPageNumber={activePageNumber}
+          pdfUrl={pdfUrl}
+          onProjectUpdated={setProject}
         />
       )}
       {projectsModalOpen && (

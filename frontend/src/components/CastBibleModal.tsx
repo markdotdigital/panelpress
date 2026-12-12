@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Eye, Plus, RefreshCw, Save, Sparkles, Trash2, Users, X } from "lucide-react";
+import { Eye, Plus, RefreshCw, Save, Sparkles, Trash2, Users, Volume2, X } from "lucide-react";
 import type {
   CastMember,
   CastSheetLayout,
@@ -10,10 +10,12 @@ import type {
 } from "../types/api";
 import {
   auditCastSheet,
+  autoCastVoices,
   type CastSheetPreviewResponse,
   type CastSheetQaResponse,
   fetchEngineModels,
   previewCastSheet,
+  previewVoice,
   projectFileUrl,
 } from "../api/client";
 import { filterCompatibleLoras, filterImageCheckpoints } from "../utils/slice3";
@@ -101,6 +103,7 @@ interface CastBibleModalProps {
   ) => Promise<void>;
   onGenerateMissingSheets?: (opts?: CastSheetGenerationOpts) => Promise<void>;
   onRemoveCastSheet: (profileId: string, imagePath: string) => Promise<void>;
+  onProjectUpdated?: (project: ProjectState) => void;
 }
 
 function emptyCastDraft(): {
@@ -139,6 +142,7 @@ export function CastBibleModal({
   onBuildTurnaroundSheet,
   onGenerateMissingSheets,
   onRemoveCastSheet,
+  onProjectUpdated,
 }: CastBibleModalProps) {
   const [draftCast, setDraftCast] = useState<Record<string, CastMember>>(() =>
     structuredClone(project.cast)
@@ -173,6 +177,8 @@ export function CastBibleModal({
   const [overrideEnabledByProfile, setOverrideEnabledByProfile] = useState<Record<string, boolean>>({});
   const [customPromptByProfile, setCustomPromptByProfile] = useState<Record<string, string>>({});
   const [customNegByProfile, setCustomNegByProfile] = useState<Record<string, string>>({});
+  const [voiceBusyProfileId, setVoiceBusyProfileId] = useState<string | null>(null);
+  const [autoCastBusy, setAutoCastBusy] = useState(false);
 
   useEffect(() => {
     if (!open || !selectedEngineId) {
@@ -480,6 +486,39 @@ export function CastBibleModal({
             </h2>
           </div>
           <div className="flex items-center gap-1.5 flex-wrap">
+            {members.length > 0 && (
+              <button
+                type="button"
+                data-testid="cast-modal-autocast-voices"
+                disabled={autoCastBusy || batchBusy}
+                title="Design unique Qwen3-VoiceDesign prompts for all characters using Qwen4"
+                onClick={async () => {
+                  setAutoCastBusy(true);
+                  setError(null);
+                  try {
+                    if (dirty) {
+                      const merged = mergeLiveCastAssets(draftCast);
+                      await onSaveCast(merged);
+                      setDraftCast(merged);
+                      setDirty(false);
+                    }
+                    const res = await autoCastVoices(project.slug, false);
+                    setDraftCast(structuredClone(res.project.cast));
+                    onProjectUpdated?.(res.project);
+                  } catch (err) {
+                    setError(
+                      err instanceof Error ? err.message : "Auto-casting voices failed"
+                    );
+                  } finally {
+                    setAutoCastBusy(false);
+                  }
+                }}
+                className="min-h-[38px] px-2.5 rounded-lg bg-[#00CEC9]/15 hover:bg-[#00CEC9]/25 border border-[#00CEC9]/45 text-xs font-semibold text-[#00CEC9] flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+              >
+                <Volume2 className="w-3.5 h-3.5" />
+                <span>{autoCastBusy ? "Casting Voices..." : "Auto-Cast Voices"}</span>
+              </button>
+            )}
             {onGenerateMissingSheets && missingSheetCount > 0 && (
               <button
                 type="button"
@@ -1188,6 +1227,64 @@ export function CastBibleModal({
                           updateMemberField(member.id, { sheet_notes: e.target.value })
                         }
                         className="w-full px-2 py-1.5 rounded bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC] resize-y"
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <div className="flex items-center justify-between gap-2 mb-0.5">
+                        <label className="block text-[10px] text-[#8C93A3]">
+                          Voice Design (Qwen3-VoiceDesign Prompt)
+                        </label>
+                        <button
+                          type="button"
+                          data-testid={`cast-voice-audition-${member.id}`}
+                          disabled={voiceBusyProfileId === member.id}
+                          onClick={async () => {
+                            setVoiceBusyProfileId(member.id);
+                            setError(null);
+                            try {
+                              const sampleLine = `Hi, I'm ${member.name}. Let's check the alley before the rain clears.`;
+                              const res = await previewVoice(project.slug, {
+                                text: sampleLine,
+                                instruct: (member.voice_description ?? "").trim(),
+                                cast_id: member.id,
+                              });
+                              if (res.audio_url && typeof Audio !== "undefined") {
+                                const audio = new Audio(`${res.audio_url}?cb=${Date.now()}`);
+                                await audio.play();
+                              } else if (
+                                typeof window !== "undefined" &&
+                                "speechSynthesis" in window &&
+                                typeof SpeechSynthesisUtterance !== "undefined"
+                              ) {
+                                window.speechSynthesis.speak(
+                                  new SpeechSynthesisUtterance(sampleLine)
+                                );
+                              }
+                            } catch (err) {
+                              setError(
+                                err instanceof Error ? err.message : "Voice audition failed"
+                              );
+                            } finally {
+                              setVoiceBusyProfileId(null);
+                            }
+                          }}
+                          className="px-2 py-0.5 rounded bg-[#12141A] hover:bg-[#1F232C] border border-[#00CEC9]/45 text-[10px] font-medium text-[#00CEC9] flex items-center gap-1 cursor-pointer disabled:opacity-45"
+                        >
+                          <Volume2 className="w-3 h-3" />
+                          <span>
+                            {voiceBusyProfileId === member.id ? "Voicing..." : "Audition"}
+                          </span>
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        data-testid={`cast-voice-desc-${member.id}`}
+                        placeholder="e.g. Gravelly noir detective, mid-low cynical baritone, measured drawl"
+                        value={member.voice_description ?? ""}
+                        onChange={(e) =>
+                          updateMemberField(member.id, { voice_description: e.target.value })
+                        }
+                        className="w-full min-h-[34px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
                       />
                     </div>
                     <div>

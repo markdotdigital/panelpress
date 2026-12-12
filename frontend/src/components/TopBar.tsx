@@ -1,4 +1,4 @@
-import { Activity, ChevronDown, LayoutGrid, MessageSquare } from "lucide-react";
+import { Activity, ChevronDown, LayoutGrid, MessageSquare, Play } from "lucide-react";
 import type { DotStatus, ProjectState, StudioView } from "../types/api";
 
 interface TopBarProps {
@@ -10,6 +10,7 @@ interface TopBarProps {
   onOpenProjects: () => void;
   onOpenEngines: () => void;
   onOpenActivity?: () => void;
+  onOpenPlayer?: () => void;
 }
 
 const DOT_STYLES: Record<DotStatus, { dot: string; label: string }> = {
@@ -28,6 +29,7 @@ export function TopBar({
   onOpenProjects,
   onOpenEngines,
   onOpenActivity,
+  onOpenPlayer,
 }: TopBarProps) {
   const statusStyle = DOT_STYLES[dotStatus] ?? DOT_STYLES.offline;
 
@@ -89,8 +91,21 @@ export function TopBar({
         </button>
       </nav>
 
-      {/* Right: Activity Drawer + Single Engines Status Dot */}
+      {/* Right: Play Comic + Activity Drawer + Single Engines Status Dot */}
       <div className="flex items-center gap-1.5 shrink-0">
+        {project && onOpenPlayer && (
+          <button
+            type="button"
+            onClick={onOpenPlayer}
+            data-testid="topbar-play-comic-btn"
+            aria-label="Play comic with character voices"
+            title="Play Comic (Cinema Reader + Qwen3-VoiceDesign)"
+            className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#E5484D] hover:bg-[#d63b40] text-white flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 shadow-[0_0_12px_rgba(229,72,77,0.35)]"
+          >
+            <Play className="w-3.5 h-3.5 fill-current shrink-0" />
+            <span className="hidden sm:inline text-xs font-semibold">Play</span>
+          </button>
+        )}
         {onOpenActivity && (
           <button
             type="button"

@@ -39,6 +39,7 @@ interface CanvasToolbarProps {
   onChangeImageModel?: (modelFile: string) => void;
   onExportPdf: () => void;
   onExportContinuity: () => void;
+  onPlayComic?: () => void;
   onOpenCoverMeta: () => void;
   onToggleBadges?: () => void;
   onToggleRawArt?: () => void;
@@ -70,6 +71,7 @@ export function CanvasToolbar({
   onChangeImageModel,
   onExportPdf,
   onExportContinuity,
+  onPlayComic,
   onOpenCoverMeta,
   onToggleBadges,
   onToggleRawArt,
@@ -239,6 +241,18 @@ export function CanvasToolbar({
         >
           Open PDF
         </a>
+      )}
+
+      {onPlayComic && (
+        <button
+          type="button"
+          data-testid="toolbar-play-comic-btn"
+          onClick={onPlayComic}
+          className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#00CEC9]/15 hover:bg-[#00CEC9]/25 border border-[#00CEC9]/50 text-[11px] font-semibold text-[#00CEC9] flex items-center gap-1.5 shrink-0 cursor-pointer"
+        >
+          <Play className="w-3.5 h-3.5 fill-current" />
+          <span>Play Comic</span>
+        </button>
       )}
 
       <button

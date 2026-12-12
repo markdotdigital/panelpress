@@ -44,6 +44,9 @@ export type DotStatus = "online" | "degraded" | "offline" | "approval_needed";
 
 export type CanvasMode = "view" | "letter" | "mask";
 export type StudioView = "canvas" | "director";
+export type RenderMode = "color" | "bw_manga";
+export type ReadingDirection = "ltr" | "rtl";
+export type BalloonStyle = "speech" | "thought" | "shout" | "whisper";
 
 export type NormPoint = [number, number];
 export type NormRect = [number, number, number, number];
@@ -52,6 +55,7 @@ export interface Balloon {
   id: string;
   speaker: string;
   text: string;
+  style?: BalloonStyle;
   position: string;
   coords: NormRect | null;
   lock_coords: boolean;
@@ -249,6 +253,7 @@ export interface CastMember {
   negative_hair_bans: string[];
   default_wardrobe: string;
   accessories: string;
+  voice_description?: string;
   lora_name: string | null;
   lora_strength: number;
   art_style?: string;
@@ -345,6 +350,9 @@ export interface ProjectState {
   cast: Record<string, CastMember>;
   pages: Page[];
   director_notes?: string;
+  render_mode?: RenderMode;
+  reading_direction?: ReadingDirection;
+  narrator_voice_description?: string;
   telemetry_enabled?: boolean;
   dialogue_font?: string;
   sfx_font?: string;
@@ -853,4 +861,66 @@ export interface TelemetryRecentResponse {
   ok: boolean;
   events: TelemetryEvent[];
   count: number;
+}
+
+export type PlaybackVoiceMode = "cast" | "single";
+
+export interface PlaybackBeat {
+  beat_id: string;
+  kind: "cover_title" | "cover_synopsis" | "caption" | "balloon" | "sfx" | "silent_panel" | string;
+  page_number: number;
+  template_id: KomaTemplateId | string;
+  is_cover: boolean;
+  cover_role: "front" | "back" | null;
+  slot_id: string;
+  panel_id: string;
+  speaker: string;
+  cast_id: string | null;
+  style: BalloonStyle;
+  text: string;
+  voice_instruct: string;
+  cache_key: string;
+  cached: boolean;
+  audio_url: string | null;
+  duration_sec: number;
+  panel_bbox: NormRect;
+  item_coords: NormRect | null;
+  page_image_url: string | null;
+  panel_image_url: string | null;
+}
+
+export interface PlaybackScriptResponse {
+  ok: boolean;
+  slug: string;
+  title: string;
+  voice_mode: PlaybackVoiceMode;
+  reading_direction: ReadingDirection;
+  tts_model: string;
+  beat_count: number;
+  spoken_count: number;
+  cached_count: number;
+  estimated_duration_sec: number;
+  beats: PlaybackBeat[];
+}
+
+export interface SynthesizeBeatResult {
+  ok: boolean;
+  beat_id: string;
+  cache_key: string;
+  audio_url: string | null;
+  duration_sec: number;
+  cached: boolean;
+  engine_id?: string | null;
+  model?: string | null;
+  fallback_mode: "browser_speech" | null;
+  warning?: string | null;
+}
+
+export interface AutoCastVoicesResponse {
+  ok: boolean;
+  slug: string;
+  narrator_voice_description: string;
+  cast_voices: Record<string, string>;
+  model: string | null;
+  project: ProjectState;
 }

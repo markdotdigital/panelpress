@@ -8,6 +8,7 @@ import type {
   ApprovalRequiredPayload,
   ApprovalScope,
   ApprovalState,
+  AutoCastVoicesResponse,
   AutonomyLevel,
   CastMember,
   ChatThread,
@@ -25,14 +26,19 @@ import type {
   KomaTemplateId,
   NormPoint,
   Page,
+  PlaybackScriptResponse,
+  PlaybackVoiceMode,
   ProjectState,
   ProjectSummary,
+  ReadingDirection,
+  RenderMode,
   ShowrunnerTurnRequest,
   ShowrunnerTurnResponse,
   Slot,
   SlotApprovalState,
   SlotQaRequest,
   SlotQaResponse,
+  SynthesizeBeatResult,
   TelemetryRecentResponse,
 } from "../types/api";
 
@@ -274,6 +280,9 @@ export interface CreateProjectInput {
   initial_template?: KomaTemplateId;
   page_count?: number;
   include_covers?: boolean;
+  render_mode?: RenderMode;
+  reading_direction?: ReadingDirection;
+  narrator_voice_description?: string;
   telemetry_enabled?: boolean;
   dialogue_font?: string;
   sfx_font?: string;
@@ -304,6 +313,9 @@ export interface PatchProjectInput {
   default_image_engine_id?: string | null;
   default_writer_engine_id?: string | null;
   director_notes?: string;
+  render_mode?: RenderMode;
+  reading_direction?: ReadingDirection;
+  narrator_voice_description?: string;
   telemetry_enabled?: boolean;
   dialogue_font?: string;
   sfx_font?: string;
@@ -1010,6 +1022,77 @@ export async function clearRecentTelemetry(
   const { data } = await requestJson<{ ok: boolean; slug: string; removed: number }>(
     `/api/telemetry/recent?slug=${encodeURIComponent(slug)}`,
     { method: "DELETE" }
+  );
+  return data;
+}
+
+export async function getPlaybackScript(
+  slug: string,
+  opts?: {
+    voiceMode?: PlaybackVoiceMode;
+    singleVoiceInstruct?: string;
+    includeSfx?: boolean;
+    startPage?: number;
+  }
+): Promise<PlaybackScriptResponse> {
+  const params = new URLSearchParams();
+  if (opts?.voiceMode) params.set("voice_mode", opts.voiceMode);
+  if (opts?.singleVoiceInstruct) params.set("single_voice_instruct", opts.singleVoiceInstruct);
+  if (opts?.includeSfx !== undefined) params.set("include_sfx", String(opts.includeSfx));
+  if (opts?.startPage !== undefined) params.set("start_page", String(opts.startPage));
+  const qs = params.toString();
+  const { data } = await requestJson<PlaybackScriptResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/playback/script${qs ? `?${qs}` : ""}`
+  );
+  return data;
+}
+
+export async function synthesizePlaybackBeats(
+  slug: string,
+  payload: {
+    beat_id?: string;
+    beat_ids?: string[];
+    voice_mode?: PlaybackVoiceMode;
+    single_voice_instruct?: string;
+    include_sfx?: boolean;
+    start_page?: number;
+    engine_id?: string | null;
+  }
+): Promise<SynthesizeBeatResult & { results?: SynthesizeBeatResult[] }> {
+  const { data } = await requestJson<SynthesizeBeatResult & { results?: SynthesizeBeatResult[] }>(
+    `/api/projects/${encodeURIComponent(slug)}/playback/synthesize`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+  return data;
+}
+
+export async function previewVoice(
+  slug: string,
+  payload: { text: string; instruct?: string; cast_id?: string | null; engine_id?: string | null }
+): Promise<SynthesizeBeatResult> {
+  const { data } = await requestJson<SynthesizeBeatResult>(
+    `/api/projects/${encodeURIComponent(slug)}/playback/voice-preview`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+  return data;
+}
+
+export async function autoCastVoices(
+  slug: string,
+  overwrite = false
+): Promise<AutoCastVoicesResponse> {
+  const { data } = await requestJson<AutoCastVoicesResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/playback/auto-cast-voices`,
+    {
+      method: "POST",
+      body: JSON.stringify({ overwrite }),
+    }
   );
   return data;
 }
