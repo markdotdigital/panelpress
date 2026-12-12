@@ -103,6 +103,14 @@ interface SlotSheetProps {
       engineId?: string | null;
     }
   ) => Promise<void>;
+  onAutofixSlot?: (
+    pageNumber: number,
+    slotId: string,
+    opts: {
+      overrideLocked?: boolean;
+      engineId?: string | null;
+    }
+  ) => Promise<void>;
 }
 
 const CHUNK_LABELS = ["Identity", "Wardrobe", "Acc / POV", "Environment"] as const;
@@ -134,6 +142,7 @@ export function SlotSheet({
   onRecenterCrop,
   onSelectTake,
   onRunSlotQa,
+  onAutofixSlot,
 }: SlotSheetProps) {
   const [switchingTakeId, setSwitchingTakeId] = useState<string | null>(null);
   const [internalTab, setInternalTab] = useState<"inspect" | "director">(
@@ -154,7 +163,9 @@ export function SlotSheet({
   >(null);
   const [saving, setSaving] = useState(false);
   const [runQaOnRender, setRunQaOnRender] = useState(false);
-  const [inFlightQaByKey, setInFlightQaByKey] = useState<Record<string, "qa" | "reroll">>({});
+  const [inFlightQaByKey, setInFlightQaByKey] = useState<
+    Record<string, "qa" | "reroll" | "autofix">
+  >({});
   const [qaErrorByKey, setQaErrorByKey] = useState<Record<string, string>>({});
   const [pendingLoraFile, setPendingLoraFile] = useState<string>("");
   const [overrideInventory, setOverrideInventory] = useState<{
@@ -378,6 +389,46 @@ export function SlotSheet({
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : "VLM QA failed";
+      if (sheetKeyRef.current === reqKey) {
+        setQaErrorByKey((prev) => ({ ...prev, [reqKey]: msg }));
+      }
+    } finally {
+      setInFlightQaByKey((prev) => {
+        if (!(reqKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[reqKey];
+        return next;
+      });
+    }
+  };
+
+  const executeAutofixAction = async () => {
+    const reqKey = `${pageNumber}:${slot.slot_id}`;
+    const isBusyForReq = qaBusy || Boolean(inFlightQaByKey[reqKey]);
+    if (!onAutofixSlot || !activeRender || isBusyForReq) return;
+    if (isLocked) {
+      setQaErrorByKey((prev) => ({
+        ...prev,
+        [reqKey]: "Unlock slot first before running Auto-Fix Defects.",
+      }));
+      return;
+    }
+    setQaErrorByKey((prev) => {
+      if (!(reqKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[reqKey];
+      return next;
+    });
+    const engineId = draft.engine_id ?? defaultImageEngineId ?? null;
+    if (dirty) {
+      const savedOk = await commitDraft();
+      if (!savedOk) return;
+    }
+    setInFlightQaByKey((prev) => ({ ...prev, [reqKey]: "autofix" }));
+    try {
+      await onAutofixSlot(pageNumber, slot.slot_id, { engineId, overrideLocked: false });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Auto-fix failed";
       if (sheetKeyRef.current === reqKey) {
         setQaErrorByKey((prev) => ({ ...prev, [reqKey]: msg }));
       }
@@ -1017,6 +1068,23 @@ export function SlotSheet({
               <span>{localQaBusy === "reroll" ? "Rerolling..." : "QA + Auto-Reroll"}</span>
             </button>
           </div>
+
+          {onAutofixSlot && qaReport && (!qaPassed || qaReport.score < 92) && (
+            <button
+              type="button"
+              data-testid="slot-autofix-btn"
+              disabled={!activeRender || effectiveQaBusy}
+              onClick={() => void executeAutofixAction()}
+              className="w-full min-h-[38px] px-2.5 rounded-lg bg-[#00CEC9]/15 hover:bg-[#00CEC9]/25 border border-[#00CEC9]/50 disabled:opacity-45 text-xs font-semibold text-[#00CEC9] flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                {localQaBusy === "autofix"
+                  ? "Repairing & Re-auditing..."
+                  : "Auto-Fix Defects (Keep Only If Better)"}
+              </span>
+            </button>
+          )}
 
           {qaError && (
             <div

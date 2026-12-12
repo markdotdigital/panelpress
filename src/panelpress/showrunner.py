@@ -4463,6 +4463,7 @@ def _composite_single_page(
             sfx_font=project.sfx_font,
             title_font=project.title_font,
             render_mode=project.render_mode,
+            reading_direction=project.reading_direction,
         )
         rel_comp = f"pages/{page_out.name}"
         page.composite_path = rel_comp

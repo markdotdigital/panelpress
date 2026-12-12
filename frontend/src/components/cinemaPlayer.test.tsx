@@ -6,8 +6,9 @@ import {
   computeCinemaCameraTransform,
 } from "./ComicPlayerModal";
 import { CastBibleModal } from "./CastBibleModal";
+import { SlotSheet } from "./SlotSheet";
 import { TopBar } from "./TopBar";
-import type { Page, ProjectState } from "../types/api";
+import type { Page, ProjectState, Slot } from "../types/api";
 
 function makePage(pageNumber: number, templateId: Page["template_id"]): Page {
   return {
@@ -147,5 +148,104 @@ describe("Wave 2 Cinema Player & Voice Cast UI", () => {
     expect(castHtml).toContain('data-testid="cast-voice-desc-rue"');
     expect(castHtml).toContain('data-testid="cast-voice-audition-rue"');
     expect(castHtml).toContain("Raspy mid-low detective drawl");
+  });
+
+  it("renders SlotSheet Auto-Fix Defects button when QA fails or scores below 92", () => {
+    const project = makeProject();
+    const slotWithLowQa: Slot = {
+      slot_id: "s1",
+      panel_id: "p2_s1",
+      panel_type: "character",
+      shot_scale: "medium_shot",
+      chunks: ["Rue detective", "trenchcoat", "rainy alley", "noir shadows"],
+      negative_prompt: "",
+      character_profile_ids: ["rue"],
+      reference_images: [],
+      lora_name: null,
+      lora_strength: 0.75,
+      loras: [],
+      crop_center: [0.5, 0.4],
+      approval_state: "draft",
+      locked: false,
+      active_render_id: "ren_1",
+      renders: [
+        {
+          render_id: "ren_1",
+          image_path: "renders/p2_s1.png",
+          crop_512_path: null,
+          width: 896,
+          height: 832,
+          engine_id: "blueprint-local",
+          model: "blueprint",
+          sampler: "dpmpp_2m",
+          is_inpaint: false,
+          seed: 123,
+          steps: 24,
+          cfg_scale: 5.5,
+          created_at: "2026-12-12T00:00:00Z",
+          qa_report: {
+            passed: false,
+            score: 55,
+            vlm_mode: "tiiny_vlm",
+            vlm_model: "test-vlm",
+            vlm_warning: null,
+            finger_anatomy_ok: false,
+            facial_coherence_ok: true,
+            prompt_adherence_ok: true,
+            identity_match_ok: false,
+            width: 896,
+            height: 832,
+            latent_aligned_64px: true,
+            mean_luma: 120.0,
+            std_luma: 28.0,
+            edge_energy: 14.5,
+            face_bbox: null,
+            eye_band_bbox: null,
+            all_face_bboxes: [],
+            all_eye_band_bboxes: [],
+            tail_target: null,
+            face_detection_method: null,
+            face_confidence: null,
+            recommended_crop_center: [0.5, 0.35],
+            defects: ["muddled fingers"],
+            reroll_recommended: true,
+            notes: "needs repair",
+          },
+        },
+      ],
+      balloons: [],
+      captions: [],
+      sfx: [],
+      seed: 123,
+      engine_id: null,
+      model: null,
+      sampler: null,
+      steps: 24,
+      cfg_scale: 5.5,
+      clip_skip: null,
+      shift: null,
+    };
+    const slotHtml = renderToStaticMarkup(
+      <SlotSheet
+        slug={project.slug}
+        pageNumber={2}
+        slot={slotWithLowQa}
+        slotRole="Hero panel"
+        engines={[]}
+        defaultImageEngineId="blueprint-local"
+        progress={undefined}
+        cacheBust={1}
+        isDesktop={true}
+        project={project}
+        onClose={vi.fn()}
+        onSaveSlot={vi.fn(async () => {})}
+        onToggleLock={vi.fn(async () => {})}
+        onRenderSlot={vi.fn(async () => {})}
+        onRecenterCrop={vi.fn(async () => {})}
+        onAutofixSlot={vi.fn(async () => {})}
+      />
+    );
+    expect(slotHtml).toContain('data-testid="slot-autofix-btn"');
+    expect(slotHtml).toContain("Auto-Fix Defects");
   });
 });

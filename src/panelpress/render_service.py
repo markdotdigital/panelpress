@@ -1045,6 +1045,7 @@ class RenderService:
                     sfx_font=proj.sfx_font,
                     title_font=proj.title_font,
                     render_mode=proj.render_mode,
+                    reading_direction=proj.reading_direction,
                 )
                 rel_composite = f"pages/{page_out.name}"
                 page.composite_path = rel_composite

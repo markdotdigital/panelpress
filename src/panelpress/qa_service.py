@@ -27,6 +27,7 @@ from panelpress.models import (
     CastMember,
     EngineConfig,
     ProjectState,
+    RenderRequest,
     Slot,
     SlotQaRequest,
     VlmQaReport,
@@ -1867,4 +1868,245 @@ def audit_cast_sheet_image(
         "defects": defects,
         "reroll_recommended": reroll_recommended,
         "notes": notes,
+    }
+
+
+def _build_autofix_patch_from_qa(
+    slot: Slot,
+    project: ProjectState,
+    report: VlmQaReport,
+) -> tuple[list[str], str, list[str]]:
+    """Translate VLM QA defect signals into targeted positive/negative prompt repairs."""
+    chunks = list(slot.chunks)
+    while len(chunks) < 4:
+        chunks.append("")
+    neg_parts = [p.strip() for p in str(slot.negative_prompt or "").split(",") if p.strip()]
+    neg_low = {p.lower() for p in neg_parts}
+    applied: list[str] = []
+
+    def _add_neg(*terms: str) -> bool:
+        added = False
+        for t in terms:
+            if t.lower() not in neg_low:
+                neg_parts.append(t)
+                neg_low.add(t.lower())
+                added = True
+        return added
+
+    defect_blob = " | ".join(list(report.defects or []) + [report.notes or ""]).lower()
+
+    if any(w in defect_blob for w in ("baked text", "signage", "garbled", "lettering", "text")):
+        if _add_neg(
+            "garbled text",
+            "readable signage",
+            "speech bubbles",
+            "speech bubble",
+            "comic text boxes",
+        ):
+            pass
+        if "text-free" not in chunks[3].lower():
+            chunks[3] = f"{chunks[3].rstrip(', ')}, clean text-free blank signage".lstrip(", ")
+        applied.append("Suppressed baked signage & text artifacts")
+
+    if not report.finger_anatomy_ok or any(w in defect_blob for w in ("finger", "hand", "digit", "grip")):
+        _add_neg("extra fingers", "fused fingers", "mutated hands", "deformed grip")
+        if "coherent hands" not in chunks[2].lower():
+            chunks[2] = f"{chunks[2].rstrip(', ')}, anatomically clean five-finger hand pose".lstrip(", ")
+        applied.append("Reinforced hand & finger anatomy constraints")
+
+    if not report.facial_coherence_ok or any(w in defect_blob for w in ("eye", "pupil", "face", "cross-eyed")):
+        _add_neg("asymmetrical eyes", "distorted face", "melted facial features")
+        if "crisp symmetrical eyes" not in chunks[0].lower():
+            chunks[0] = f"{chunks[0].rstrip(', ')}, crisp symmetrical eyes and clear facial expression".lstrip(", ")
+        applied.append("Reinforced facial symmetry & eye coherence")
+
+    if (not report.identity_match_ok) or any(
+        w in defect_blob for w in ("hair", "helmet", "wardrobe", "outfit", "drift", "species")
+    ):
+        for cid in slot.character_profile_ids[:2]:
+            member = project.cast.get(cid)
+            if member is None:
+                continue
+            if member.canonical_hair_lock and member.canonical_hair_lock.lower() not in chunks[0].lower():
+                chunks[0] = f"{member.name}, {member.canonical_hair_lock}, {chunks[0]}".strip(", ")
+            if member.default_wardrobe and member.default_wardrobe.lower() not in chunks[1].lower():
+                chunks[1] = f"{member.default_wardrobe}, {chunks[1]}".strip(", ")
+            for ban in member.negative_hair_bans:
+                if ban and ban.strip():
+                    _add_neg(ban.strip())
+        applied.append("Re-locked Cast Bible hair, species, and wardrobe bans")
+
+    if getattr(report, "twin_clone_detected", False) or any(
+        w in defect_blob for w in ("split", "diptych", "divider", "clone", "duplicat", "collage")
+    ):
+        _add_neg("split screen", "diptych", "comic grid", "multiple panels", "twin clone", "duplicate character")
+        if "single unified comic frame" not in chunks[3].lower():
+            chunks[3] = f"{chunks[3].rstrip(', ')}, single unified comic frame".lstrip(", ")
+        applied.append("Banned split-screen & duplicated character layouts")
+
+    if not applied:
+        _add_neg("stained glass melting", "over-saturated burn")
+        if "clean ink linework" not in chunks[3].lower():
+            chunks[3] = f"{chunks[3].rstrip(', ')}, clean ink linework".lstrip(", ")
+        applied.append("Applied seed variation + linework cleanup")
+
+    return chunks[:4], ", ".join(neg_parts), applied
+
+
+def autofix_slot_from_qa(
+    *,
+    slug: str,
+    slot_id_or_panel_id: str,
+    page_number: int | None,
+    engine_id: str | None,
+    override_locked: bool,
+    config_manager: ConfigManager,
+    project_store: ProjectStore,
+    engine_registry: EngineRegistry,
+    render_service: RenderService,
+) -> dict[str, Any]:
+    """Repair a slot using VLM QA defects, render a candidate take, and keep it only if QA improves."""
+    clean_slug = validate_slug(slug)
+    with project_store.get_lock(clean_slug):
+        project = project_store.get_project(clean_slug)
+        page, slot = project_store.resolve_slot(
+            project, slot_id_or_panel_id, page_number=page_number
+        )
+        if slot.locked and not override_locked:
+            raise SlotLockedError(
+                f"Slot {slot.panel_id} is locked; set override_locked=True to auto-fix."
+            )
+        if not slot.renders:
+            raise FileNotFoundError(
+                f"Slot {slot.panel_id} has no rendered image to auto-fix."
+            )
+        active_render = (
+            next((r for r in slot.renders if r.render_id == slot.active_render_id), None)
+            or slot.renders[-1]
+        )
+        prev_render_id = active_render.render_id
+        orig_chunks = list(slot.chunks)
+        orig_negative = str(slot.negative_prompt or "")
+        orig_report = active_render.qa_report
+
+    if orig_report is None:
+        base_qa = run_slot_qa(
+            slug=clean_slug,
+            slot_id_or_panel_id=slot.slot_id,
+            req=SlotQaRequest(
+                page_number=page.page_number,
+                use_vlm=True,
+                engine_id=engine_id,
+                auto_reroll=False,
+                override_locked=override_locked,
+            ),
+            config_manager=config_manager,
+            project_store=project_store,
+            engine_registry=engine_registry,
+            render_service=render_service,
+        )
+        orig_report = VlmQaReport.model_validate(base_qa["qa_report"])
+        with project_store.get_lock(clean_slug):
+            project = project_store.get_project(clean_slug)
+            _, slot = project_store.resolve_slot(
+                project, slot.slot_id, page_number=page.page_number
+            )
+            active_render = (
+                next((r for r in slot.renders if r.render_id == prev_render_id), None)
+                or slot.renders[-1]
+            )
+
+    prev_score = int(orig_report.score)
+    prev_pass = bool(orig_report.passed)
+    repaired_chunks, repaired_neg, applied_fixes = _build_autofix_patch_from_qa(
+        slot, project, orig_report
+    )
+    resolved_engine_id = engine_id or active_render.engine_id or slot.engine_id or project.default_image_engine_id
+    next_seed = (int(active_render.seed) + 29) if active_render.seed is not None else None
+
+    # Persist prompt repair before candidate render
+    with project_store.get_lock(clean_slug):
+        fresh = project_store.get_project(clean_slug)
+        _, edit_slot = project_store.resolve_slot(fresh, slot.slot_id, page_number=page.page_number)
+        edit_slot.chunks = repaired_chunks
+        edit_slot.negative_prompt = repaired_neg
+        project_store.save_project(fresh)
+
+    try:
+        render_out = render_service.render_slot(
+            clean_slug,
+            slot.slot_id,
+            RenderRequest(
+                page_number=page.page_number,
+                engine_id=resolved_engine_id,
+                seed=next_seed,
+                override_locked=override_locked,
+                run_qa=False,
+            ),
+        )
+    except Exception:
+        with project_store.get_lock(clean_slug):
+            rollback = project_store.get_project(clean_slug)
+            _, rb_slot = project_store.resolve_slot(rollback, slot.slot_id, page_number=page.page_number)
+            rb_slot.chunks = orig_chunks
+            rb_slot.negative_prompt = orig_negative
+            rb_slot.active_render_id = prev_render_id
+            project_store.save_project(rollback)
+        raise
+
+    cand_render_id = str(
+        (render_out.get("render") or {}).get("render_id")
+        or render_out.get("render_id")
+        or ""
+    )
+    cand_qa = run_slot_qa(
+        slug=clean_slug,
+        slot_id_or_panel_id=slot.slot_id,
+        req=SlotQaRequest(
+            page_number=page.page_number,
+            use_vlm=True,
+            engine_id=resolved_engine_id,
+            auto_reroll=False,
+            override_locked=override_locked,
+        ),
+        config_manager=config_manager,
+        project_store=project_store,
+        engine_registry=engine_registry,
+        render_service=render_service,
+    )
+    cand_report = VlmQaReport.model_validate(cand_qa["qa_report"])
+    new_score = int(cand_report.score)
+    new_pass = bool(cand_report.passed)
+    improved = (new_pass and not prev_pass) or (new_score > prev_score)
+
+    with project_store.get_lock(clean_slug):
+        final_proj = project_store.get_project(clean_slug)
+        f_page, f_slot = project_store.resolve_slot(final_proj, slot.slot_id, page_number=page.page_number)
+        if not improved:
+            f_slot.active_render_id = prev_render_id
+            f_slot.chunks = orig_chunks
+            f_slot.negative_prompt = orig_negative
+            final_proj = project_store.save_project(final_proj)
+            f_page, f_slot = project_store.resolve_slot(final_proj, slot.slot_id, page_number=page.page_number)
+        recomp_needed = bool(f_page.composite_path)
+    if not improved and recomp_needed:
+        render_service._refresh_existing_page_composite(clean_slug, page.page_number)
+        final_proj = project_store.get_project(clean_slug)
+        _, f_slot = project_store.resolve_slot(final_proj, slot.slot_id, page_number=page.page_number)
+
+    chosen_report = cand_report if improved else orig_report
+    return {
+        "ok": True,
+        "page_number": page.page_number,
+        "slot_id": f_slot.slot_id,
+        "kept_candidate": improved,
+        "previous_score": prev_score,
+        "new_score": new_score,
+        "previous_render_id": prev_render_id,
+        "candidate_render_id": cand_render_id,
+        "final_render_id": f_slot.active_render_id,
+        "applied_fixes": applied_fixes,
+        "qa_report": chosen_report.model_dump(mode="json"),
+        "slot": f_slot.model_dump(mode="json"),
+        "project": final_proj.model_dump(mode="json"),
     }

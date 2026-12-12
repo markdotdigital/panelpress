@@ -225,6 +225,7 @@ def composite_page(
                 sfx_font=validated.sfx_font,
                 title_font=validated.title_font,
                 render_mode=validated.render_mode,
+                reading_direction=validated.reading_direction,
             )
         except (UnidentifiedImageError, OSError) as exc:
             raise HTTPException(
@@ -447,6 +448,7 @@ def export_pdf(
                     sfx_font=project.sfx_font,
                     title_font=project.title_font,
                     render_mode=project.render_mode,
+                    reading_direction=project.reading_direction,
                 )
             except (UnidentifiedImageError, OSError) as exc:
                 raise HTTPException(
@@ -651,6 +653,7 @@ def set_slot_active_render(
                     sfx_font=project.sfx_font,
                     title_font=project.title_font,
                     render_mode=project.render_mode,
+                    reading_direction=project.reading_direction,
                 )
                 rel_comp = f"pages/{page_out.name}"
                 page.composite_path = rel_comp

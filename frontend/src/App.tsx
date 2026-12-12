@@ -26,6 +26,7 @@ import type {
   ProjectSummary,
   SfxItem,
   Slot,
+  SlotAutofixResponse,
   SlotQaRequest,
   SlotQaResponse,
   StudioView,
@@ -903,6 +904,55 @@ export function App() {
         void refreshActiveProject();
       }
       handleApiError(err, "VLM QA failed");
+      throw err;
+    } finally {
+      setQaBusySlotKey((prev) => (prev === key ? null : prev));
+    }
+  };
+
+  const handleAutofixSlot = async (
+    pageNumber: number,
+    slotId: string,
+    opts: { overrideLocked?: boolean; engineId?: string | null }
+  ) => {
+    if (!project) return;
+    const key = `${pageNumber}:${slotId}`;
+    const targetPage = project.pages.find((p) => p.page_number === pageNumber);
+    const targetSlot = targetPage?.slots[slotId];
+    const resolvedEngineId =
+      opts.engineId !== undefined
+        ? opts.engineId
+        : (targetSlot?.engine_id ?? project.default_image_engine_id ?? null);
+    setQaBusySlotKey(key);
+    try {
+      const { status, data } = await api.autofixSlot(project.slug, pageNumber, slotId, {
+        engine_id: resolvedEngineId,
+        override_locked: opts.overrideLocked ?? false,
+      });
+      if (isApprovalRequiredResponse(status, data)) {
+        const alert = buildApprovalAlertFrom202(
+          data,
+          resolvedEngineId ?? "protected-node"
+        );
+        setApprovalAlert(alert);
+        pushToast("warning", `Approval needed for ${alert.engine_id}`);
+        void refreshEnginesAndHealth();
+        return;
+      }
+      const fixRes = data as SlotAutofixResponse;
+      setProject(fixRes.project);
+      setCacheBust(Date.now());
+      pushToast(
+        fixRes.kept_candidate ? "success" : "info",
+        fixRes.kept_candidate
+          ? `Auto-fix improved QA ${fixRes.previous_score} -> ${fixRes.new_score}/100`
+          : `Kept original take (${fixRes.previous_score}/100 >= candidate ${fixRes.new_score}/100)`
+      );
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        void refreshActiveProject();
+      }
+      handleApiError(err, "Auto-fix failed");
       throw err;
     } finally {
       setQaBusySlotKey((prev) => (prev === key ? null : prev));
@@ -2232,6 +2282,7 @@ export function App() {
               onRecenterCrop={handleRecenterCrop}
               onSelectTake={handleSelectSlotTake}
               onRunSlotQa={handleRunSlotQa}
+              onAutofixSlot={handleAutofixSlot}
             />
           )}
 
@@ -2290,6 +2341,7 @@ export function App() {
               onRecenterCrop={handleRecenterCrop}
               onSelectTake={handleSelectSlotTake}
               onRunSlotQa={handleRunSlotQa}
+              onAutofixSlot={handleAutofixSlot}
             />
           )}
         </div>

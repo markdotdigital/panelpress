@@ -807,6 +807,7 @@ def render_koma_page(
     sfx_font: str | None = None,
     title_font: str | None = None,
     render_mode: str = "color",
+    reading_direction: str = "ltr",
 ) -> str:
     """
     Render a single 1280x1816 B5 portrait tankobon page (interior or Front/Back Cover).
@@ -983,6 +984,8 @@ def render_koma_page(
                 page_placed_canvas_boxes=page_placed_canvas_boxes,
                 dialogue_font=dialogue_font,
                 sfx_font=sfx_font,
+                reading_direction=reading_direction,
+                render_mode=render_mode,
             )
             if isinstance(p_data, dict) and letter_pdata is not p_data:
                 p_data.update(letter_res)

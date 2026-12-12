@@ -36,6 +36,7 @@ import type {
   ShowrunnerTurnResponse,
   Slot,
   SlotApprovalState,
+  SlotAutofixResponse,
   SlotQaRequest,
   SlotQaResponse,
   SynthesizeBeatResult,
@@ -470,6 +471,24 @@ export async function renderSlot(
     {
       method: "POST",
       body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function autofixSlot(
+  slug: string,
+  pageNumber: number,
+  slotId: string,
+  payload?: { engine_id?: string | null; override_locked?: boolean }
+): Promise<{ status: number; data: SlotAutofixResponse | ApprovalRequiredPayload }> {
+  return requestJson<SlotAutofixResponse | ApprovalRequiredPayload>(
+    `/api/projects/${encodeURIComponent(slug)}/pages/${pageNumber}/slots/${encodeURIComponent(slotId)}/autofix`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        page_number: pageNumber,
+        ...(payload ?? {}),
+      }),
     }
   );
 }

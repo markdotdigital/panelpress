@@ -4,6 +4,7 @@ from typing import Any
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 from panelpress.adapters.tiiny import TiinyBusyError
 from panelpress.approval_gate import ApprovalRequiredError, HeadroomIneligibleError
@@ -14,7 +15,7 @@ from panelpress.project_store import (
     SlotNotFoundError,
     validate_slug,
 )
-from panelpress.qa_service import QaImageValidationError, run_slot_qa
+from panelpress.qa_service import QaImageValidationError, autofix_slot_from_qa, run_slot_qa
 from panelpress.render_service import (
     EmptySlotPromptError,
     EngineUnavailableError,
@@ -231,3 +232,93 @@ def qa_slot_endpoint(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"QA audit failed: {exc}",
         ) from exc
+
+
+class SlotAutofixRequest(BaseModel):
+    page_number: int | None = None
+    engine_id: str | None = None
+    override_locked: bool = False
+
+
+def _handle_slot_autofix(
+    slug: str,
+    slot_id: str,
+    request: Request,
+    page_number: int | None,
+    body: SlotAutofixRequest,
+) -> Any:
+    try:
+        validate_slug(slug)
+        eff_page = body.page_number if body.page_number is not None else page_number
+        svc = get_render_service(request)
+        return autofix_slot_from_qa(
+            slug=slug,
+            slot_id_or_panel_id=slot_id,
+            page_number=eff_page,
+            engine_id=body.engine_id,
+            override_locked=body.override_locked,
+            config_manager=request.app.state.config_manager,
+            project_store=request.app.state.project_store,
+            engine_registry=request.app.state.engine_registry,
+            render_service=svc,
+        )
+    except ApprovalRequiredError as exc:
+        return _approval_required_response(exc)
+    except (MaskValidationError, QaImageValidationError, EmptySlotPromptError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    except (
+        SlotLockedError,
+        HeadroomIneligibleError,
+        TiinyBusyError,
+        EngineUnavailableError,
+        RenderCancelledError,
+    ) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except (ProjectNotFoundError, SlotNotFoundError, UnknownEngineError, FileNotFoundError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+    except (AmbiguousSlotError, ValueError, NotImplementedError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except (RuntimeError, OSError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Auto-fix service failed: {exc}",
+        ) from exc
+
+
+@router.post("/projects/{slug}/slots/{slot_id}/autofix")
+def autofix_slot_endpoint(
+    slug: str,
+    slot_id: str,
+    request: Request,
+    page_number: int | None = Query(default=None, ge=1),
+    body: SlotAutofixRequest = Body(default_factory=SlotAutofixRequest),
+) -> Any:
+    return _handle_slot_autofix(slug, slot_id, request, page_number, body)
+
+
+@router.post("/projects/{slug}/pages/{page_number}/slots/{slot_id}/autofix")
+def autofix_page_slot_endpoint(
+    slug: str,
+    page_number: int,
+    slot_id: str,
+    request: Request,
+    body: SlotAutofixRequest = Body(default_factory=SlotAutofixRequest),
+) -> Any:
+    return _handle_slot_autofix(slug, slot_id, request, page_number, body)

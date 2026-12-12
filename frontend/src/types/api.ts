@@ -924,3 +924,19 @@ export interface AutoCastVoicesResponse {
   model: string | null;
   project: ProjectState;
 }
+
+export interface SlotAutofixResponse {
+  ok: boolean;
+  page_number: number;
+  slot_id: string;
+  kept_candidate: boolean;
+  previous_score: number;
+  new_score: number;
+  previous_render_id: string;
+  candidate_render_id: string;
+  final_render_id: string;
+  applied_fixes: string[];
+  qa_report: VlmQaReport;
+  slot: Slot;
+  project: ProjectState;
+}
