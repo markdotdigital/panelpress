@@ -432,3 +432,28 @@ def test_footprint_charsheet_and_auto_companion_download(tmp_path: Path, monkeyp
     assert downloaded == ["qwen_3_vl_4b_instruct_i8x.ckpt", "flux_3_klein_q8p.ckpt"]
     assert uploaded == ["qwen_3_vl_4b_instruct_i8x.ckpt", "flux_3_klein_q8p.ckpt"]
     assert res["companions_installed"] == ["qwen_3_vl_4b_instruct_i8x.ckpt"]
+
+
+def test_resolve_download_staging_dir_prefers_env_and_projects_dir(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cfg_path = tmp_path / "studio.yaml"
+    cfg_path.write_text(
+        f"server:\n  projects_dir: {tmp_path / 'proj_root'}\nengines: []\n",
+        encoding="utf-8",
+    )
+    cm = ConfigManager(
+        config_path=cfg_path,
+        local_config_path=tmp_path / "studio.local.yaml",
+    )
+
+    monkeypatch.delenv("PANELPRESS_TMP_DIR", raising=False)
+    resolved_default = model_manager._resolve_download_staging_dir(cm)
+    assert resolved_default == (tmp_path / "proj_root" / ".tmp").resolve()
+    assert resolved_default.is_dir()
+
+    custom_tmp = tmp_path / "custom_staging"
+    monkeypatch.setenv("PANELPRESS_TMP_DIR", str(custom_tmp))
+    resolved_env = model_manager._resolve_download_staging_dir(cm)
+    assert resolved_env == custom_tmp.resolve()
+    assert resolved_env.is_dir()

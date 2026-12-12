@@ -2186,6 +2186,22 @@ def _stream_download_to_path(
     return digest_hex, bytes_done
 
 
+def _resolve_download_staging_dir(config_manager: ConfigManager | None) -> Path | None:
+    """Resolve model download staging directory on persistent/mounted storage instead of /tmp."""
+    env_tmp = (os.environ.get("PANELPRESS_TMP_DIR") or "").strip()
+    if env_tmp:
+        target = Path(env_tmp).expanduser().resolve()
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+    if config_manager is not None:
+        raw_proj = str(config_manager.load().server.projects_dir or "").strip()
+        if raw_proj:
+            target = Path(raw_proj).expanduser().resolve() / ".tmp"
+            target.mkdir(parents=True, exist_ok=True)
+            return target
+    return None
+
+
 def _run_download_job(
     *,
     job_id: str,
@@ -2298,7 +2314,11 @@ def _run_download_job(
                 pass
             missing_companions = [cf for cf in clean_companions if cf not in known_present]
 
-        with tempfile.TemporaryDirectory(prefix="panelpress-dl-") as tmp_dir:
+        staging_dir = _resolve_download_staging_dir(config_manager)
+        with tempfile.TemporaryDirectory(
+            prefix="panelpress-dl-",
+            dir=str(staging_dir) if staging_dir is not None else None,
+        ) as tmp_dir:
             tmp_root = Path(tmp_dir)
             for idx, comp in enumerate(missing_companions, start=1):
                 comp_url = validate_download_url(f"{DRAWTHINGS_CDN_BASE}/{urllib.parse.quote(comp)}")
