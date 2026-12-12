@@ -69,7 +69,7 @@ export const STYLE_STARTER_CARDS: StyleStarterCard[] = [
   {
     id: "cyberpunk_hyperreal",
     title: "Cyberpunk Hyperreal",
-    subtitle: "Rain-slicked neon synth-noir, punchy display FX",
+    subtitle: "35mm ray-traced neon rain, photoreal cinema",
     badge: "COLOR · LTR",
     render_mode: "color",
     reading_direction: "ltr",
@@ -80,17 +80,17 @@ export const STYLE_STARTER_CARDS: StyleStarterCard[] = [
       "Cool, clipped sci-fi thriller narrator with dry precision and quiet tension",
   },
   {
-    id: "indie_graphic_novel",
-    title: "Indie Graphic Novel",
-    subtitle: "Textured brushwork, literary cadence, warm ink",
+    id: "vice_sunset_gta",
+    title: "GTA 6 / Vice Sunset",
+    subtitle: "Glossy Leonida sunset key art, palm silhouettes & swagger",
     badge: "COLOR · LTR",
     render_mode: "color",
     reading_direction: "ltr",
-    dialogue_font: "comic_relief",
-    sfx_font: "mouse_memoirs",
-    title_font: "mystery_quest",
+    dialogue_font: "acme",
+    sfx_font: "bangers",
+    title_font: "bangers",
     narrator_voice_description:
-      "Intimate, conversational literary narrator with subtle warmth and dry humor",
+      "Sun-drenched Vice City crime narrator, slick, charismatic, warm coastal swagger",
   },
 ];
 

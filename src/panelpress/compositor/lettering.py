@@ -173,7 +173,7 @@ def _starburst_polygon(
     poly: list[tuple[float, float]] = []
     for i in range(points):
         ang = (2.0 * math.pi * i) / points
-        spike = 1.04 if i % 2 == 0 else 0.87
+        spike = 1.03 if i % 2 == 0 else 0.90
         poly.append((cx + rx * spike * math.cos(ang), cy + ry * spike * math.sin(ang)))
     return poly
 
@@ -185,8 +185,8 @@ def _thought_cloud_puffs(
     bh = max(20.0, y1 - y0)
     cx = (x0 + x1) * 0.5
     cy = (y0 + y1) * 0.5
-    rx = bw * 0.44
-    ry = bh * 0.42
+    rx = bw * 0.47
+    ry = bh * 0.45
     puffs: list[tuple[float, float, float, float]] = []
     puff_r_x = max(12.0, bw * 0.19)
     puff_r_y = max(10.0, bh * 0.21)

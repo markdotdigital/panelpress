@@ -941,7 +941,10 @@ def compile_drawthings_prompt(
         part.strip() for part in str(positive or "").splitlines() if part.strip()
     )
     neg_text = str(negative or UNIVERSAL_NEGATIVE).strip()
+    clean_style = str(art_style or "").strip()
     if str(panel_type or "").strip().lower() == "environment":
+        if not is_cast_sheet and clean_style and clean_style.lower()[:24] not in pos_text.lower():
+            pos_text = f"{pos_text}, Visual aesthetic: {clean_style}" if pos_text else clean_style
         return pos_text, neg_text
 
     if isinstance(cast, dict):
@@ -984,18 +987,54 @@ def compile_drawthings_prompt(
     )
 
     pos_low = pos_text.lower()
-    style_low = str(art_style or "").strip().lower()
+    style_low = clean_style.lower()
+    style_haystack = f"{pos_low} {style_low}"
     photoreal_requested = any(
-        t in pos_low or t in style_low
-        for t in ("photoreal", "photograph", "live action", "real photo")
+        t in style_haystack
+        for t in (
+            "photoreal",
+            "hyperreal",
+            "photograph",
+            "live action",
+            "real photo",
+            "unreal engine",
+            "ray-traced",
+            "raytraced",
+            "35mm",
+            "anamorphic",
+            "cinematic realism",
+            "film still",
+            "octane render",
+        )
     )
-    style_allows_realistic = photoreal_requested or any(
-        t in style_low for t in ("realistic", "3d", "painterly", "western", "cel")
+    stylized_non_anime_requested = any(
+        t in style_haystack
+        for t in (
+            "gta",
+            "grand theft auto",
+            "rockstar",
+            "vice city",
+            "leonida",
+            "key art",
+            "semi-realistic",
+            "painterly",
+            "oil painting",
+            "western comic",
+            "graphic novel",
+            "noir illustration",
+            "concept art",
+            "cyberpunk 2077",
+            "synthwave",
+        )
+    )
+    non_anime_style = photoreal_requested or stylized_non_anime_requested
+    style_allows_realistic = non_anime_style or any(
+        t in style_low for t in ("realistic", "3d", "cel")
     )
     extra_dna: list[str] = []
     extra_negs: list[str] = []
 
-    if is_illustrious or (is_qwen21 and not photoreal_requested):
+    if is_illustrious or (is_qwen21 and not non_anime_style):
         if not (is_cast_sheet and style_allows_realistic):
             cleaned_clauses: list[str] = []
             for raw_clause in pos_text.split(","):
@@ -1007,8 +1046,10 @@ def compile_drawthings_prompt(
                 cleaned_clauses.append(c_strip)
             pos_text = ", ".join(cleaned_clauses)
             pos_low = pos_text.lower()
-            if not photoreal_requested and not (is_cast_sheet and style_low):
+            if not non_anime_style and not (is_cast_sheet and style_low):
                 extra_negs.append("photorealistic, 3d, realistic")
+    elif is_qwen21 and photoreal_requested and "anime" not in pos_low:
+        extra_negs.append("anime, cel shaded, cartoon, manga lineart, 2d flat drawing")
 
     explicit_nude_tokens = (
         "completely nude",
@@ -1120,8 +1161,21 @@ def compile_drawthings_prompt(
     quality_prefix = "masterpiece, best quality, absurdres"
     parts: list[str] = []
     if is_qwen21:
+        if stylized_non_anime_requested and not any(
+            t in style_haystack for t in ("hyperreal", "35mm", "anamorphic", "live action", "real photo")
+        ):
+            panel_frame_lead = (
+                "Single full-bleed glossy cinematic key-art comic panel illustration in a rich atmospheric environment. "
+            )
+        elif photoreal_requested:
+            panel_frame_lead = (
+                "Single full-bleed hyperrealistic 35mm cinematic film frame in a rich atmospheric environment. "
+            )
+        else:
+            panel_frame_lead = (
+                "Single full-bleed anime comic panel illustration in a rich atmospheric environment. "
+            )
         if is_cast_sheet:
-            clean_style = str(art_style or "").strip()
             style_clause = f" ({clean_style})" if clean_style else ""
             if has_references:
                 if str(sheet_layout or "").strip().lower() == "turnaround":
@@ -1146,8 +1200,8 @@ def compile_drawthings_prompt(
             ][:4]
             if len(clean_ref_labels) == 2:
                 parts.append(
-                    "Single full-bleed anime comic panel illustration in a rich atmospheric environment. "
-                    f"The composite reference plate shows two separate characters side-by-side: "
+                    panel_frame_lead
+                    + "The composite reference plate shows two separate characters side-by-side: "
                     f"the left half shows {clean_ref_labels[0]}, and the right half shows {clean_ref_labels[1]}. "
                     "Keep each identity separate (preserving each character's exact face, hairstyle, "
                     "and eye color with zero identity blending between them), and render ONE unified seamless continuous scene "
@@ -1163,8 +1217,8 @@ def compile_drawthings_prompt(
                     for i, lbl in enumerate(clean_ref_labels)
                 )
                 parts.append(
-                    "Single full-bleed anime comic panel illustration in a rich atmospheric environment. "
-                    f"The composite reference grid shows {len(clean_ref_labels)} separate characters: {cell_desc}. "
+                    panel_frame_lead
+                    + f"The composite reference grid shows {len(clean_ref_labels)} separate characters: {cell_desc}. "
                     "Keep each identity separate (preserving each character's exact face, hairstyle, "
                     "and eye color with zero identity blending between them), and render ONE unified seamless continuous scene "
                     "with zero grid lines or dividers:"
@@ -1174,14 +1228,14 @@ def compile_drawthings_prompt(
                 )
             elif len(matched_presets) > 1:
                 parts.append(
-                    "Single full-bleed anime comic panel illustration in a rich atmospheric environment. "
-                    "Depict the exact same characters from the reference image (preserving their identical species, "
+                    panel_frame_lead
+                    + "Depict the exact same characters from the reference image (preserving their identical species, "
                     "faces, fur/hair, and proportions) in a brand-new pose, camera framing, and scene described below:"
                 )
             else:
                 parts.append(
-                    "Single full-bleed anime comic panel illustration in a rich atmospheric environment. "
-                    "Depict the exact same character from the reference portrait (preserving identical face, "
+                    panel_frame_lead
+                    + "Depict the exact same character from the reference portrait (preserving identical face, "
                     "hairstyle, and eye color) in a brand-new pose, camera framing, and outfit described below:"
                 )
             extra_negs.append(
@@ -1237,15 +1291,19 @@ def compile_drawthings_prompt(
                     "bikini, swimsuit, bra, lingerie, cleavage, bare midriff, exposed chest"
                 )
         else:
-            if not photoreal_requested:
+            if not non_anime_style:
                 parts.append(
                     "Single full-bleed anime comic panel illustration, crisp anime linework and cel shading, rich atmospheric environment:"
                 )
                 extra_negs.append(
                     "photorealistic, photograph, live action, 3d render, stock photo"
                 )
+            else:
+                parts.append(panel_frame_lead)
         if pos_text:
             parts.append(pos_text)
+        if not is_cast_sheet and clean_style and clean_style.lower()[:24] not in pos_low:
+            parts.append(f"Visual aesthetic: {clean_style}.")
         if extra_identity_dna and not has_references:
             parts.append(", ".join(extra_identity_dna))
         if extra_wardrobe_dna:
@@ -1331,6 +1389,8 @@ def compile_drawthings_prompt(
             )
         if pos_text:
             parts.append(pos_text)
+        if not is_cast_sheet and clean_style and clean_style.lower()[:24] not in pos_low:
+            parts.append(clean_style)
         if extra_identity_dna:
             parts.extend(extra_identity_dna)
         if extra_wardrobe_dna:

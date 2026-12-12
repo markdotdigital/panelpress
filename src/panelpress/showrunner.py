@@ -459,6 +459,10 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                                         "properties": {
                                             "speaker": {"type": "string"},
                                             "text": {"type": "string"},
+                                            "style": {
+                                                "type": "string",
+                                                "enum": ["speech", "thought", "shout", "whisper"],
+                                            },
                                             "position": {"type": "string"},
                                         },
                                         "required": ["speaker", "text"],
@@ -6594,6 +6598,10 @@ def _build_system_prompt(
         "Setting `voice_description` per cast member and `narrator_voice_description` on the project powers PanelPress's Play Comic voice narration. If the user asks for a visual style poorly served by "
         "the Installed Image Style Capabilities above (e.g. photoreal / hyperreal cyberpunk when only anime SDXL checkpoints are installed), tell them honestly "
         "in Turn 1 and offer to either use the closest installed model or stage a human-approved `manage_engine_models(action='download_model', ...)` from the catalog.\n"
+        "Non-Anime / Hyperreal Cyberpunk / GTA 6 Aesthetic Directing: Whenever the user asks for hyperreal cyberpunk, GTA 6 / Vice City, Rockstar key art, photoreal cinema, or glossy painted realism: "
+        "(a) explicitly switch to the strongest photoreal/multi-style checkpoint installed (e.g. `qwen_image_2.1_turbo_q8p.ckpt` or `z_image_turbo_1.0_q8p.ckpt`, NOT anime SDXL checkpoints) via `swap_models(action='set_project_model', model=...)` and keep `render_mode='color'`; "
+        "(b) encode vivid non-anime visual style DNA in EVERY `manage_character_profile(action='upsert', art_style=...)` AND in panel chunks (e.g. `'hyperrealistic cyberpunk 35mm anamorphic film still, ray-traced neon rain reflections, Unreal Engine 5 cinematic skin pores, atmospheric volumetric light, not anime'` or `'GTA 6 Vice City Rockstar key art aesthetic, sun-drenched Leonida golden-hour pink and teal sunset, glossy semi-photorealistic painted realism, heat haze, palm silhouettes, not anime'`); "
+        "(c) generate cast sheets with `sheet_layout='portrait'` cleanly before panel renders, assign distinct `voice_description` + `narrator_voice_description`, and use expressive balloon `style` (`speech`/`shout`/`thought`/`whisper`) + bold `sfx`.\n"
         "1. Story-First: When starting a new story or blank project (empty synopsis and no rendered pages) "
         "and the user asks to build it, establish and save the story arc via update_project_metadata(synopsis=...), plan_issue_pages, "
         "and manage_character_profile(action='upsert', art_style=..., sheet_layout='portrait'|'turnaround') — NEVER invent fake `sheet_paths` "

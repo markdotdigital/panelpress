@@ -312,7 +312,7 @@ describe("Wave 2 Cinema Player & Voice Cast UI", () => {
     expect(modalHtml).toContain('data-testid="starter-card-color_shonen"');
     expect(modalHtml).toContain('data-testid="starter-card-bw_noir_manga"');
     expect(modalHtml).toContain('data-testid="starter-card-cyberpunk_hyperreal"');
-    expect(modalHtml).toContain('data-testid="starter-card-indie_graphic_novel"');
+    expect(modalHtml).toContain('data-testid="starter-card-vice_sunset_gta"');
     expect(modalHtml).toContain('data-testid="new-project-render-mode"');
     expect(modalHtml).toContain('data-testid="new-project-reading-direction"');
 

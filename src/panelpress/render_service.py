@@ -851,6 +851,20 @@ class RenderService:
         )
         raw_neg = override_neg if override_neg is not None else slot.negative_prompt
 
+        effective_art_style = ""
+        for pid in slot.character_profile_ids or ():
+            member = project.cast.get(pid)
+            if member and (member.art_style or "").strip():
+                effective_art_style = member.art_style.strip()
+                break
+        if not effective_art_style:
+            for member in project.cast.values():
+                if (member.art_style or "").strip():
+                    effective_art_style = member.art_style.strip()
+                    break
+        if not effective_art_style and (project.director_notes or "").strip():
+            effective_art_style = " ".join(project.director_notes.strip().split())[:240]
+
         if engine.adapter == "draw_things_grpc":
             speakers = [b.speaker for b in slot.balloons if b.speaker]
             pos_out, neg_out = compile_drawthings_prompt(
@@ -863,6 +877,7 @@ class RenderService:
                 dialogue_speakers=speakers,
                 has_references=bool(ref_labels),
                 reference_labels=ref_labels,
+                art_style=effective_art_style,
             )
         else:
             pos_out, neg_out = raw_pos, raw_neg

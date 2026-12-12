@@ -483,6 +483,7 @@ def render_front_cover_overlay(
     *,
     dialogue_font: str | None = None,
     title_font: str | None = None,
+    render_mode: str | None = None,
 ) -> None:
     """
     Render Tankobon Front Cover masthead typography, issue badge, optional tagline, and credits
@@ -626,13 +627,15 @@ def render_front_cover_overlay(
 
         odraw.line([(48, 1726), (PAGE_W - 48, 1726)], fill=(*accent_rgb, 235), width=3)
         cred_font = get_comic_font(15, bold=True, font_id=dialogue_font)
-        ed_mark = "FULL-COLOR B5"
+        is_bw = str(render_mode or "color").strip().lower() == "bw_manga"
+        ed_mark = "B&W MANGA B5" if is_bw else "FULL-COLOR B5"
         em_w = int(measure_text_width(cred_font, ed_mark))
         credits_text = _ellipsize_to_width(
             meta["credits"].upper(), cred_font, max(200, PAGE_W - 120 - em_w)
         )
         odraw.text((48, 1742), credits_text, font=cred_font, fill=(223, 230, 233, 245))
-        odraw.text((PAGE_W - 48 - em_w, 1742), ed_mark, font=cred_font, fill=(0, 206, 201, 245))
+        ed_fill = (223, 230, 233, 245) if is_bw else (0, 206, 201, 245)
+        odraw.text((PAGE_W - 48 - em_w, 1742), ed_mark, font=cred_font, fill=ed_fill)
 
         canvas_rgba = canvas.convert("RGBA")
         composited = Image.alpha_composite(canvas_rgba, overlay)
@@ -1006,6 +1009,7 @@ def render_koma_page(
                 comic_title,
                 dialogue_font=dialogue_font,
                 title_font=title_font,
+                render_mode=render_mode,
             )
         elif cover_role == "back":
             render_back_cover_overlay(

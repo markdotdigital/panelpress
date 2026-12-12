@@ -125,3 +125,61 @@ def test_showrunner_emits_live_step_signpost_sse_events(tmp_path: Path) -> None:
     assert any("Thinking · Step 1" in lbl for lbl in labels)
     assert any("Running inspect_studio_state" in lbl for lbl in labels)
     assert all(ev.get("turn_id") == "turn_wave4_1" for ev in step_events)
+
+
+def test_hyperreal_gta6_prompt_routing_showrunner_balloon_style_and_bw_cover(tmp_path: Path) -> None:
+    from PIL import Image
+
+    from panelpress.adapters.drawthings_client import compile_drawthings_prompt
+    from panelpress.compositor.koma import render_front_cover_overlay
+    from panelpress.showrunner import SHOWRUNNER_TOOLS
+
+    pos_cp, neg_cp = compile_drawthings_prompt(
+        positive="Kael sprinting in neon rain",
+        panel_type="character",
+        model_name="qwen_image_2.1_turbo_q8p.ckpt",
+        has_references=True,
+        art_style="hyperrealistic cyberpunk 35mm anamorphic film still, ray-traced reflections",
+    )
+    assert "hyperrealistic 35mm cinematic film frame" in pos_cp
+    assert "anime comic panel illustration" not in pos_cp
+    assert "Visual aesthetic: hyperrealistic cyberpunk" in pos_cp
+    assert "anime, cel shaded" in neg_cp
+    assert "photorealistic, 3d, realistic" not in neg_cp
+
+    pos_gta, neg_gta = compile_drawthings_prompt(
+        positive="Lucia leaning by pink sunset convertible",
+        panel_type="character",
+        model_name="qwen_image_2.1_turbo_q8p.ckpt",
+        has_references=True,
+        art_style="GTA 6 Vice City Rockstar key art aesthetic, glossy semi-photorealistic painted realism",
+    )
+    assert "glossy cinematic key-art comic panel" in pos_gta
+    assert "anime comic panel illustration" not in pos_gta
+    assert "photorealistic, 3d, realistic" not in neg_gta
+
+    pos_env, _ = compile_drawthings_prompt(
+        positive="Rainy neon rooftop skyline",
+        panel_type="environment",
+        model_name="qwen_image_2.1_turbo_q8p.ckpt",
+        art_style="hyperrealistic cyberpunk 35mm film still",
+    )
+    assert "Visual aesthetic: hyperrealistic cyberpunk" in pos_env
+
+    write_tool = next(t for t in SHOWRUNNER_TOOLS if t["function"]["name"] == "write_page_panels")
+    balloon_props = (
+        write_tool["function"]["parameters"]["properties"]["panels"]["additionalProperties"][
+            "properties"
+        ]["balloons"]["items"]["properties"]
+    )
+    assert balloon_props["style"]["enum"] == ["speech", "thought", "shout", "whisper"]
+
+    im = Image.new("RGB", (1280, 1816), (20, 20, 20))
+    render_front_cover_overlay(
+        im,
+        {"template_id": "front_cover_hero", "cover_meta": {"cover_title": "TEST NOIR"}},
+        "TEST NOIR",
+        render_mode="bw_manga",
+    )
+    im.save(tmp_path / "bw_cover.png")
+    assert (tmp_path / "bw_cover.png").is_file()
