@@ -200,3 +200,77 @@ def test_autofix_endpoint_keeps_better_candidate_and_preserves_original_on_regre
     assert d2["previous_score"] == 90
     assert d2["new_score"] == 55
     assert d2["final_render_id"] == better_rid
+
+
+def test_sfx_avoids_centered_face_and_torso_and_honors_manual_coords(tmp_path: Path) -> None:
+    panel_img = tmp_path / "portrait_panel.png"
+    Image.new("RGB", (896, 832), (34, 38, 52)).save(panel_img, "PNG")
+    out_page = tmp_path / "sfx_face_avoid.png"
+    center_face = [0.38, 0.14, 0.62, 0.36]
+    spec = {
+        "page_number": 1,
+        "template_id": "turning_point_4panel",
+        "scene_header": "SFX GUARD",
+        "panels": [
+            {
+                "panel_id": "p1_s1",
+                "image_path": str(panel_img),
+                "face_bbox": center_face,
+                "face_bboxes": [center_face],
+                "balloons": [],
+                "captions": [],
+                "sfx": [SfxItem(text="CRICKETS", position="center").model_dump(mode="python")],
+            },
+            {
+                "panel_id": "p1_s2",
+                "image_path": str(panel_img),
+                "face_bbox": center_face,
+                "face_bboxes": [center_face],
+                "balloons": [],
+                "captions": [],
+                "sfx": [SfxItem(text="WHOOSH", position="auto").model_dump(mode="python")],
+            },
+            {
+                "panel_id": "p1_s3",
+                "image_path": str(panel_img),
+                "face_bbox": center_face,
+                "face_bboxes": [center_face],
+                "balloons": [],
+                "captions": [],
+                "sfx": [
+                    SfxItem(text="BAM", position="center", coords=[0.5, 0.5]).model_dump(mode="python")
+                ],
+            },
+            {
+                "panel_id": "p1_s4",
+                "image_path": str(panel_img),
+                "balloons": [],
+                "captions": [],
+                "sfx": [],
+            },
+        ],
+    }
+    meta: dict = {}
+    render_koma_page(spec, out_page, comic_title="SFX GUARD", metadata_out=meta)
+    assert out_page.is_file()
+
+    by_id = {p["panel_id"]: p for p in meta["panel_lettering"]}
+    corners = {"top_left", "top_right", "bottom_left", "bottom_right"}
+    assert by_id["p1_s1"]["resolved_sfx"][0]["resolved_position"] in corners
+    assert by_id["p1_s2"]["resolved_sfx"][0]["resolved_position"] in corners
+    assert by_id["p1_s3"]["resolved_sfx"][0]["resolved_position"] == "coords"
+
+
+def test_showrunner_system_prompt_prefers_flux3_and_prop_consistency() -> None:
+    from panelpress.models import Page, ProjectState
+    from panelpress.showrunner import _build_system_prompt
+
+    proj = ProjectState(
+        slug="prompt-check",
+        title="Prompt Check",
+        pages=[Page(page_number=1, template_id="turning_point_4panel", scene_header="OPEN")],
+    )
+    sys_prompt = _build_system_prompt(proj, 5, 1, None)
+    assert "prefer `flux_3_klein_q8p.ckpt` when installed" in sys_prompt
+    assert "sunglasses pushed up on hair" in sys_prompt
+

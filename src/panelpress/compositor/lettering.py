@@ -1845,6 +1845,41 @@ def render_panel_lettering(
             )
 
         sfx_items = _coerce_sfx_list(pdata.get("sfx"), pdata, used_corners)
+        sfx_face_chin_guards: list[tuple[float, float, float, float]] = []
+        sfx_torso_guards: list[tuple[float, float, float, float]] = []
+        seen_face_keys: set[tuple[int, int, int, int]] = set()
+        for raw_fb in list(raw_all_faces or []) + list(explicit_speaker_faces.values()):
+            if not raw_fb or len(raw_fb) < 4:
+                continue
+            fx0, fy0, fx1, fy1 = (
+                float(raw_fb[0]),
+                float(raw_fb[1]),
+                float(raw_fb[2]),
+                float(raw_fb[3]),
+            )
+            fkey = (int(round(fx0 * 1000)), int(round(fy0 * 1000)), int(round(fx1 * 1000)), int(round(fy1 * 1000)))
+            if fkey in seen_face_keys:
+                continue
+            seen_face_keys.add(fkey)
+            fw = max(0.05, fx1 - fx0)
+            fh = max(0.05, fy1 - fy0)
+            sfx_face_chin_guards.append(
+                (
+                    x0 + max(0.0, fx0 - fw * 0.08) * pw - 8.0,
+                    y0 + max(0.0, fy0 - fh * 0.05) * ph - 8.0,
+                    x0 + min(1.0, fx1 + fw * 0.08) * pw + 8.0,
+                    y0 + min(1.0, fy1 + fh * 0.35) * ph + 8.0,
+                )
+            )
+            sfx_torso_guards.append(
+                (
+                    x0 + max(0.0, fx0 - fw * 0.25) * pw,
+                    y0 + min(1.0, fy1) * ph,
+                    x0 + min(1.0, fx1 + fw * 0.25) * pw,
+                    y0 + min(1.0, fy1 + fh * 1.45) * ph,
+                )
+            )
+
         pos_map = {
             "top_left": (x0 + pw * 0.24, y0 + ph * 0.16),
             "top_center": (x0 + pw * 0.50, y0 + ph * 0.16),
@@ -1907,11 +1942,21 @@ def render_panel_lettering(
                         if inter > 0.0:
                             has_hit = True
                             score += 12000.0 * (inter / max(1.0, min(c_area, _rect_area(padded_pbox)))) + 600.0
+                    for fg in sfx_face_chin_guards:
+                        inter = _rect_intersection_area(cbox, fg)
+                        if inter > 0.0:
+                            has_hit = True
+                            score += 10000.0 * (inter / max(1.0, min(c_area, _rect_area(fg)))) + 500.0
                     for eg in all_eye_guards_canvas:
                         inter = _rect_intersection_area(cbox, eg)
                         if inter > 0.0:
                             has_hit = True
                             score += 9000.0 * (inter / max(1.0, min(c_area, _rect_area(eg)))) + 450.0
+                    for tg in sfx_torso_guards:
+                        inter = _rect_intersection_area(cbox, tg)
+                        if inter > 0.0:
+                            has_hit = True
+                            score += 3200.0 * (inter / max(1.0, min(c_area, _rect_area(tg)))) + 180.0
                     if slot_poly_local and len(slot_poly_local) >= 3:
                         pts = [
                             (cbox[0] - x0 + 6.0, cbox[1] - y0 + 6.0),
@@ -1924,6 +1969,11 @@ def render_panel_lettering(
                             score += out_cnt * 120.0
                     if bottom_caption_present and cname in ("bottom_left", "bottom_center", "bottom_right"):
                         score += 25.0
+                    if target_pos in ("", "auto") or has_hit:
+                        if cname in ("center", "top_center", "mid_left", "mid_right"):
+                            score += 1.2
+                        elif cname == "bottom_center":
+                            score += 0.6
                     if target_pos not in ("", "auto"):
                         if cname == target_pos and not has_hit:
                             score -= 4.0
