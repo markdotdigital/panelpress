@@ -1951,16 +1951,39 @@ class RenderService:
             character_profile_ids=[member.id],
         )
 
+        effective_art_style = (
+            art_style if art_style is not None else member.art_style
+        ).strip()
+        effective_notes = (
+            sheet_notes if sheet_notes is not None else member.sheet_notes
+        ).strip()
+
+        slot_model_counts: dict[str, int] = {}
+        member_slot_model: str | None = None
+        for p_item in project.pages:
+            for s_item in p_item.slots.values():
+                cand_m = str(s_item.model or "").strip()
+                if not cand_m or is_video_model_name(cand_m):
+                    continue
+                if member.id in (s_item.character_profile_ids or []) and member_slot_model is None:
+                    member_slot_model = cand_m
+                slot_model_counts[cand_m] = slot_model_counts.get(cand_m, 0) + 1
+        project_slot_model = member_slot_model or (
+            max(slot_model_counts.items(), key=lambda kv: kv[1])[0]
+            if slot_model_counts
+            else None
+        )
+
         if engine_id is None and model is None:
-            dedicated = self._find_dedicated_charsheet_engine()
+            dedicated = None if project_slot_model else self._find_dedicated_charsheet_engine()
             if dedicated is not None and not ref_paths:
                 engine, adapter, chosen_model = dedicated
             else:
                 engine, adapter = self._resolve_engine(None, cast_slot_stub, project)
-                chosen_model = engine.default_model
+                chosen_model = project_slot_model or engine.default_model
         else:
             engine, adapter = self._resolve_engine(engine_id, cast_slot_stub, project)
-            chosen_model = model or engine.default_model
+            chosen_model = model or project_slot_model or engine.default_model
 
         if engine.adapter == "tiiny_ai" and (
             not chosen_model or not self._is_tiiny_image_model_name(chosen_model)
@@ -1987,6 +2010,41 @@ class RenderService:
         if not chosen_model and engine.adapter in ("openai_image", "runpod_serverless") and probe_models:
             chosen_model = probe_models[0]
 
+        if (
+            model is None
+            and engine.adapter == "draw_things_grpc"
+            and probe_models
+            and chosen_model
+        ):
+            cm_low = chosen_model.lower()
+            style_low = effective_art_style.lower()
+            is_anime_ckpt = any(
+                tok in cm_low
+                for tok in ("nova_anime", "wai_", "illustrious", "pony", "hassaku", "animagine")
+            )
+            non_anime_mandate = any(
+                tok in style_low
+                for tok in (
+                    "photoreal",
+                    "hyperreal",
+                    "not anime",
+                    "35mm",
+                    "unreal engine",
+                    "gta",
+                    "rockstar",
+                    "vice city",
+                    "key art",
+                    "live action",
+                    "photograph",
+                )
+            )
+            if is_anime_ckpt and non_anime_mandate:
+                for pref_tok in ("qwen_image_2.1", "qwen_image", "z_image", "flux"):
+                    hit = next((m for m in probe_models if pref_tok in str(m).lower()), None)
+                    if hit:
+                        chosen_model = hit
+                        break
+
         capabilities = classify_charsheet_model(
             chosen_model,
             engine.adapter,
@@ -2001,12 +2059,6 @@ class RenderService:
         effective_pose: CastSheetPosePreset = (
             pose_preset or member.sheet_pose or "a_pose"
         )
-        effective_art_style = (
-            art_style if art_style is not None else member.art_style
-        ).strip()
-        effective_notes = (
-            sheet_notes if sheet_notes is not None else member.sheet_notes
-        ).strip()
 
         is_dedicated_charsheet = family == "zimage_charsheet"
         auto_portrait_warning: str | None = None

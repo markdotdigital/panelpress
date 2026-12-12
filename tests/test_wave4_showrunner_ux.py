@@ -183,3 +183,73 @@ def test_hyperreal_gta6_prompt_routing_showrunner_balloon_style_and_bw_cover(tmp
     )
     im.save(tmp_path / "bw_cover.png")
     assert (tmp_path / "bw_cover.png").is_file()
+
+
+def test_cast_sheet_model_follows_project_swap_and_non_anime_art_style(tmp_path: Path) -> None:
+    from panelpress.models import CastMember
+
+    cfg_path = tmp_path / "studio.yaml"
+    cfg_path.write_text(
+        "server:\n"
+        "  host: 127.0.0.1\n"
+        "  port: 8090\n"
+        f"  projects_dir: {tmp_path / 'projects'}\n"
+        "engines:\n"
+        "  - id: dt-node\n"
+        "    name: Draw Things Node\n"
+        "    role: image\n"
+        "    adapter: draw_things_grpc\n"
+        "    endpoint: 127.0.0.1:7859\n"
+        "    default_model: nova_anime_xl_f16.ckpt\n"
+        "    enabled: true\n",
+        encoding="utf-8",
+    )
+    app = create_app(
+        config_path=cfg_path,
+        local_config_path=tmp_path / "studio.local.yaml",
+        projects_dir=tmp_path / "projects",
+    )
+    client = TestClient(app)
+    store = app.state.project_store
+
+    class _StubDtAdapter:
+        adapter_type: ClassVar[str] = "draw_things_grpc"
+
+        def probe(self, eng: EngineConfig) -> EngineProbeResult:
+            return EngineProbeResult(
+                engine_id=eng.id,
+                adapter=eng.adapter,
+                status="online",
+                online=True,
+                models=["nova_anime_xl_f16.ckpt", "qwen_image_2.1_turbo_q8p.ckpt"],
+            )
+
+    app.state.engine_registry.register_image_adapter("draw_things_grpc", _StubDtAdapter())
+    probe_r = client.post("/api/engines/dt-node/probe")
+    assert probe_r.status_code == 200, probe_r.text
+
+    proj = store.create_project(
+        slug="cast-model-routing",
+        title="Cast Model Routing",
+        default_image_engine_id="dt-node",
+    )
+    proj.cast["vex"] = CastMember(
+        id="vex",
+        name="Vex",
+        art_style="hyperrealistic cyberpunk 35mm anamorphic film still, not anime",
+    )
+    store.save_project(proj)
+
+    # Case 1: non-anime art_style automatically upgrades nova_anime_xl -> qwen_image_2.1
+    r_auto = client.post("/api/projects/cast-model-routing/cast/vex/sheet/preview", json={})
+    assert r_auto.status_code == 200, r_auto.text
+    assert r_auto.json()["model"] == "qwen_image_2.1_turbo_q8p.ckpt"
+
+    # Case 2: explicit project slot model set by swap_models wins even without art_style tokens
+    proj = store.get_project("cast-model-routing")
+    proj.cast["vex"].art_style = "clean studio portrait"
+    proj.pages[0].slots["s1"].model = "qwen_image_2.1_turbo_q8p.ckpt"
+    store.save_project(proj)
+    r_swapped = client.post("/api/projects/cast-model-routing/cast/vex/sheet/preview", json={})
+    assert r_swapped.status_code == 200, r_swapped.text
+    assert r_swapped.json()["model"] == "qwen_image_2.1_turbo_q8p.ckpt"
