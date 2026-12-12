@@ -1953,6 +1953,7 @@ export function App() {
             setProject(nextProj);
             pushToast("success", "Saved Director Notes");
           },
+          onPlayComic: () => setPlayerModalOpen(true),
         }
       : undefined;
 

@@ -12,6 +12,7 @@ import {
   Eye,
   Lock,
   Pencil,
+  Play,
   Plus,
   RotateCcw,
   Send,
@@ -71,6 +72,7 @@ export interface DirectorChatPaneProps {
   onClearChat?: (expirePendingPlans: boolean, turnId?: string) => Promise<void>;
   onDistillThread?: (threadId: string) => Promise<void>;
   onSaveDirectorNotes?: (notes: string) => Promise<void>;
+  onPlayComic?: () => void;
 }
 
 const AUTONOMY_HINTS: Record<AutonomyLevel, string> = {
@@ -100,6 +102,7 @@ interface ActionPlanCardProps {
   onClearChat?: (expirePendingPlans: boolean, turnId?: string) => Promise<void>;
   onDistillThread?: (threadId: string) => Promise<void>;
   onSaveDirectorNotes?: (notes: string) => Promise<void>;
+  onPlayComic?: () => void;
 }
 
 function ActionPlanCard({
@@ -459,6 +462,7 @@ export function DirectorChatPane({
   onClearChat,
   onDistillThread,
   onSaveDirectorNotes,
+  onPlayComic,
 }: DirectorChatPaneProps) {
   const [prompt, setPrompt] = useState("");
   const [sending, setSending] = useState(false);
@@ -615,26 +619,103 @@ export function DirectorChatPane({
     setShowJumpToLatest(!nearBottom);
   };
 
+  const sendPromptText = useCallback(
+    async (rawText: string, clearComposer = false) => {
+      const trimmed = rawText.trim();
+      if (!trimmed || sending) return;
+      if (clearComposer) {
+        setPrompt("");
+      }
+      setPendingUserMessage(trimmed);
+      setSending(true);
+      setError(null);
+      shouldAutoScrollRef.current = true;
+      setShowJumpToLatest(false);
+      try {
+        await onSendChat(trimmed);
+      } catch (err) {
+        if (clearComposer) {
+          setPrompt((cur) => cur || trimmed);
+        }
+        setError(err instanceof Error ? err.message : "Failed to send message");
+      } finally {
+        setSending(false);
+        setPendingUserMessage(null);
+      }
+    },
+    [onSendChat, sending]
+  );
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmed = prompt.trim();
-    if (!trimmed || sending) return;
-    setPrompt("");
-    setPendingUserMessage(trimmed);
-    setSending(true);
-    setError(null);
-    shouldAutoScrollRef.current = true;
-    setShowJumpToLatest(false);
-    try {
-      await onSendChat(trimmed);
-    } catch (err) {
-      setPrompt((cur) => cur || trimmed);
-      setError(err instanceof Error ? err.message : "Failed to send message");
-    } finally {
-      setSending(false);
-      setPendingUserMessage(null);
-    }
+    await sendPromptText(prompt, true);
   };
+
+  const quickReplies = useMemo(() => {
+    const castList = Object.values(project.cast ?? {});
+    const hasCast = castList.length > 0;
+    const currentPage =
+      project.pages.find((p) => p.page_number === activePageNumber) ?? project.pages[0];
+    const currentSlots = currentPage ? Object.values(currentPage.slots) : [];
+    const hasUnrenderedCurrent = currentSlots.some(
+      (s) => !s.renders || s.renders.length === 0
+    );
+    const hasRenderedCurrent = currentSlots.some((s) => (s.renders?.length ?? 0) > 0);
+    const anyMissingVoice = castList.some((c) => !(c.voice_description || "").trim());
+
+    const chips: Array<{ id: string; label: string; prompt: string }> = [];
+    if (!hasCast) {
+      chips.push({
+        id: "draft-cast",
+        label: "Draft Cast & Premise",
+        prompt:
+          "Draft a 2-character cast & story premise with distinctive looks and voices, then plan the pages.",
+      });
+    }
+    if (hasCast && hasUnrenderedCurrent) {
+      chips.push({
+        id: "write-render-page",
+        label: `Write & Render P${activePageNumber}`,
+        prompt: `Write dialogue, SFX, and image prompts for Page ${activePageNumber}, then render it.`,
+      });
+    }
+    if (hasCast && anyMissingVoice) {
+      chips.push({
+        id: "design-voices",
+        label: "Design Cast Voices",
+        prompt:
+          "Assign expressive Qwen3 VoiceDesign descriptions for every cast member so Play Comic sounds distinct.",
+      });
+    }
+    if (hasRenderedCurrent) {
+      chips.push({
+        id: "tighten-qa",
+        label: "Check QA & Lettering",
+        prompt: `Tighten dialogue and check QA on Page ${activePageNumber} (anatomy, likeness, tails, and balloons).`,
+      });
+    }
+    if (chips.length === 0) {
+      chips.push({
+        id: "polish-next",
+        label: `Polish P${activePageNumber}`,
+        prompt: `Review Page ${activePageNumber} pacing, expressions, and balloon readability.`,
+      });
+    }
+    return chips;
+  }, [project.cast, project.pages, activePageNumber]);
+
+  const hasPlayableContent = useMemo(
+    () =>
+      project.pages.some((p) =>
+        Object.values(p.slots).some(
+          (s) =>
+            (s.renders?.length ?? 0) > 0 ||
+            (s.balloons?.length ?? 0) > 0 ||
+            (s.captions?.length ?? 0) > 0
+        )
+      ),
+    [project.pages]
+  );
 
   return (
     <div
@@ -1223,6 +1304,14 @@ export function DirectorChatPane({
                   {stream.active ? "Showrunner Live" : "Showrunner Trace"} · Step{" "}
                   {Math.max(1, stream.currentStep)}
                 </span>
+                {stream.active && stream.stepLabel && (
+                  <span
+                    data-testid="showrunner-live-step-label"
+                    className="px-1.5 py-0.5 rounded bg-[#E5484D]/15 border border-[#E5484D]/40 text-[10px] font-mono text-[#ff9ea2] truncate"
+                  >
+                    {stream.stepLabel}
+                  </span>
+                )}
               </div>
               <span className="font-mono text-[#8C93A3] shrink-0">
                 {stream.toolCalls.length} tools
@@ -1322,10 +1411,40 @@ export function DirectorChatPane({
         )}
       </div>
 
+      {/* Quick-Reply Chips + Composer */}
+      <div
+        data-testid="director-quick-replies"
+        className="px-2.5 pt-2 pb-1 border-t border-white/[0.08] bg-[#12141A] flex items-center gap-1.5 overflow-x-auto shrink-0"
+      >
+        {quickReplies.map((chip) => (
+          <button
+            key={chip.id}
+            type="button"
+            disabled={sending}
+            data-testid={`director-chip-${chip.id}`}
+            onClick={() => void sendPromptText(chip.prompt, false)}
+            className="min-h-[30px] px-2.5 rounded-full bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.1] hover:border-[#E5484D]/60 text-[11px] font-medium text-[#E6E8EC] whitespace-nowrap disabled:opacity-45 cursor-pointer shrink-0 transition-colors"
+          >
+            {chip.label}
+          </button>
+        ))}
+        {onPlayComic && hasPlayableContent && (
+          <button
+            type="button"
+            data-testid="director-chip-play-comic"
+            onClick={onPlayComic}
+            className="min-h-[30px] px-2.5 rounded-full bg-[#E5484D]/15 hover:bg-[#E5484D]/25 border border-[#E5484D]/50 text-[11px] font-semibold text-[#ff9ea2] whitespace-nowrap inline-flex items-center gap-1 cursor-pointer shrink-0 transition-colors"
+          >
+            <Play className="w-3 h-3 fill-current" />
+            <span>Play Comic</span>
+          </button>
+        )}
+      </div>
+
       {/* Composer */}
       <form
         onSubmit={handleSubmit}
-        className="p-2.5 border-t border-white/[0.08] bg-[#12141A] space-y-2 shrink-0 pb-[max(10px,env(safe-area-inset-bottom))]"
+        className="px-2.5 pb-2.5 pt-1 bg-[#12141A] space-y-2 shrink-0 pb-[max(10px,env(safe-area-inset-bottom))]"
       >
         {error && (
           <div className="p-2 rounded-lg bg-[#E5484D]/15 border border-[#E5484D]/50 text-[11px] text-[#E6E8EC] break-words">

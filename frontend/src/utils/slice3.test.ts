@@ -91,7 +91,16 @@ describe("Slice 3 helpers & reducers", () => {
   });
 
   it("reduces Showrunner SSE events and resets buffer on new turn after completion", () => {
-    let state = reduceShowrunnerEvent(INITIAL_SHOWRUNNER_STREAM, "showrunner.thought", {
+    let state = reduceShowrunnerEvent(INITIAL_SHOWRUNNER_STREAM, "showrunner.step", {
+      step: 1,
+      phase: "thinking",
+      label: "Thinking · Step 1",
+    });
+    expect(state.active).toBe(true);
+    expect(state.stepPhase).toBe("thinking");
+    expect(state.stepLabel).toBe("Thinking · Step 1");
+
+    state = reduceShowrunnerEvent(state, "showrunner.thought", {
       step: 1,
       thought: "Inspecting P2 S1",
       reasoning: "Checking lock state",
@@ -130,6 +139,8 @@ describe("Slice 3 helpers & reducers", () => {
       auto_applied: false,
     });
     expect(state.active).toBe(false);
+    expect(state.stepLabel).toBeNull();
+    expect(state.stepPhase).toBeNull();
     expect(state.latestPlan?.plan_id).toBe("plan_live");
 
     // Next turn arriving via SSE while !prev.active must wipe previous turn buffer

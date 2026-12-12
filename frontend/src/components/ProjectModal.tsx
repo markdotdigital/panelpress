@@ -7,6 +7,8 @@ import type {
   KomaTemplateMeta,
   ProjectState,
   ProjectSummary,
+  ReadingDirection,
+  RenderMode,
 } from "../types/api";
 import type { CreateProjectInput, PatchProjectInput } from "../api/client";
 import { DEFAULT_BUNDLED_FONTS, cssFontFamilyFor } from "../utils/fonts";
@@ -23,6 +25,74 @@ interface ProjectModalProps {
   onCreateProject: (input: CreateProjectInput) => Promise<void>;
   onPatchProject: (slug: string, patch: PatchProjectInput) => Promise<void>;
 }
+
+interface StyleStarterCard {
+  id: string;
+  title: string;
+  subtitle: string;
+  badge: string;
+  render_mode: RenderMode;
+  reading_direction: ReadingDirection;
+  dialogue_font: string;
+  sfx_font: string;
+  title_font: string;
+  narrator_voice_description: string;
+}
+
+export const STYLE_STARTER_CARDS: StyleStarterCard[] = [
+  {
+    id: "color_shonen",
+    title: "Color Shonen Anime",
+    subtitle: "Crisp cel shading, vivid energy, classic LTR",
+    badge: "COLOR · LTR",
+    render_mode: "color",
+    reading_direction: "ltr",
+    dialogue_font: "comic_neue",
+    sfx_font: "bangers",
+    title_font: "bangers",
+    narrator_voice_description:
+      "Energetic, warm anime narrator with crisp pacing and bright dramatic inflection",
+  },
+  {
+    id: "bw_noir_manga",
+    title: "B&W Noir Manga",
+    subtitle: "High-contrast screentone ink, monochrome SFX, RTL",
+    badge: "B&W · RTL",
+    render_mode: "bw_manga",
+    reading_direction: "rtl",
+    dialogue_font: "walter_turncoat",
+    sfx_font: "creepster",
+    title_font: "acme",
+    narrator_voice_description:
+      "Low, smoky late-night detective noir narrator, unhurried, cynical and intimate",
+  },
+  {
+    id: "cyberpunk_hyperreal",
+    title: "Cyberpunk Hyperreal",
+    subtitle: "Rain-slicked neon synth-noir, punchy display FX",
+    badge: "COLOR · LTR",
+    render_mode: "color",
+    reading_direction: "ltr",
+    dialogue_font: "acme",
+    sfx_font: "luckiest_guy",
+    title_font: "bangers",
+    narrator_voice_description:
+      "Cool, clipped sci-fi thriller narrator with dry precision and quiet tension",
+  },
+  {
+    id: "indie_graphic_novel",
+    title: "Indie Graphic Novel",
+    subtitle: "Textured brushwork, literary cadence, warm ink",
+    badge: "COLOR · LTR",
+    render_mode: "color",
+    reading_direction: "ltr",
+    dialogue_font: "comic_relief",
+    sfx_font: "mouse_memoirs",
+    title_font: "mystery_quest",
+    narrator_voice_description:
+      "Intimate, conversational literary narrator with subtle warmth and dry humor",
+  },
+];
 
 export function pickDefaultImageEngineId(engines: EngineEntry[]): string {
   const imageEngines = engines.filter(
@@ -59,6 +129,12 @@ export function ProjectModal({
   const [pageCount, setPageCount] = useState(1);
   const [includeCovers, setIncludeCovers] = useState(false);
   const [newTelemetryEnabled, setNewTelemetryEnabled] = useState(true);
+  const [selectedStarterId, setSelectedStarterId] = useState<string>("color_shonen");
+  const [newRenderMode, setNewRenderMode] = useState<RenderMode>("color");
+  const [newReadingDirection, setNewReadingDirection] = useState<ReadingDirection>("ltr");
+  const [newNarratorVoice, setNewNarratorVoice] = useState<string>(
+    STYLE_STARTER_CARDS[0].narrator_voice_description
+  );
   const [newDialogueFont, setNewDialogueFont] = useState("comic_neue");
   const [newSfxFont, setNewSfxFont] = useState("luckiest_guy");
   const [newTitleFont, setNewTitleFont] = useState("bangers");
@@ -75,6 +151,12 @@ export function ProjectModal({
   );
   const [editTelemetryEnabled, setEditTelemetryEnabled] = useState(
     activeProject?.telemetry_enabled !== false
+  );
+  const [editRenderMode, setEditRenderMode] = useState<RenderMode>(
+    activeProject?.render_mode ?? "color"
+  );
+  const [editReadingDirection, setEditReadingDirection] = useState<ReadingDirection>(
+    activeProject?.reading_direction ?? "ltr"
   );
   const [editDialogueFont, setEditDialogueFont] = useState(
     activeProject?.dialogue_font ?? "comic_neue"
@@ -115,6 +197,8 @@ export function ProjectModal({
       setEditIssueBadge(activeProject.issue_badge);
       setEditImageEngine(activeProject.default_image_engine_id ?? "blueprint-local");
       setEditTelemetryEnabled(activeProject.telemetry_enabled !== false);
+      setEditRenderMode(activeProject.render_mode ?? "color");
+      setEditReadingDirection(activeProject.reading_direction ?? "ltr");
       setEditDialogueFont(activeProject.dialogue_font ?? "comic_neue");
       setEditSfxFont(activeProject.sfx_font ?? "luckiest_guy");
       setEditTitleFont(activeProject.title_font ?? "bangers");
@@ -140,6 +224,9 @@ export function ProjectModal({
         page_count: pageCount,
         include_covers: includeCovers,
         default_image_engine_id: newImageEngine || undefined,
+        render_mode: newRenderMode,
+        reading_direction: newReadingDirection,
+        narrator_voice_description: newNarratorVoice.trim() || undefined,
         telemetry_enabled: newTelemetryEnabled,
         dialogue_font: newDialogueFont,
         sfx_font: newSfxFont,
@@ -171,6 +258,8 @@ export function ProjectModal({
         subtitle: editSubtitle,
         issue_badge: editIssueBadge.trim() || "ISSUE #01",
         default_image_engine_id: editImageEngine || null,
+        render_mode: editRenderMode,
+        reading_direction: editReadingDirection,
         telemetry_enabled: editTelemetryEnabled,
         dialogue_font: editDialogueFont,
         sfx_font: editSfxFont,
@@ -348,6 +437,51 @@ export function ProjectModal({
           {tab === "new" && (
             <form onSubmit={handleCreate} className="space-y-3">
               <div>
+                <div className="text-[11px] font-medium text-[#8C93A3] mb-1.5">
+                  Visual Style Starter
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {STYLE_STARTER_CARDS.map((card) => {
+                    const active = selectedStarterId === card.id;
+                    return (
+                      <button
+                        key={card.id}
+                        type="button"
+                        data-testid={`starter-card-${card.id}`}
+                        aria-pressed={active}
+                        onClick={() => {
+                          setSelectedStarterId(card.id);
+                          setNewRenderMode(card.render_mode);
+                          setNewReadingDirection(card.reading_direction);
+                          setNewDialogueFont(card.dialogue_font);
+                          setNewSfxFont(card.sfx_font);
+                          setNewTitleFont(card.title_font);
+                          setNewNarratorVoice(card.narrator_voice_description);
+                        }}
+                        className={`p-2.5 rounded-xl border text-left transition-colors cursor-pointer ${
+                          active
+                            ? "bg-[#181B22] border-[#E5484D]"
+                            : "bg-[#181B22]/60 border-white/[0.08] hover:border-white/25"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="text-xs font-semibold text-[#E6E8EC] truncate">
+                            {card.title}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-[#0B0C0F] text-[9px] font-mono text-[#8C93A3] shrink-0">
+                            {card.badge}
+                          </span>
+                        </div>
+                        <p className="text-[10px] text-[#8C93A3] mt-0.5 line-clamp-1">
+                          {card.subtitle}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
                 <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
                   Title
                 </label>
@@ -417,6 +551,37 @@ export function ProjectModal({
                     onChange={(e) => setPageCount(Math.max(1, Math.min(64, Number(e.target.value) || 1)))}
                     className="w-full min-h-[40px] px-3 rounded-lg bg-[#181B22] border border-white/[0.08] text-sm text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
                   />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                    Render Mode
+                  </label>
+                  <select
+                    data-testid="new-project-render-mode"
+                    value={newRenderMode}
+                    onChange={(e) => setNewRenderMode(e.target.value as RenderMode)}
+                    className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                  >
+                    <option value="color">Full Color Comic</option>
+                    <option value="bw_manga">B&amp;W Manga Ink</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                    Reading Direction
+                  </label>
+                  <select
+                    data-testid="new-project-reading-direction"
+                    value={newReadingDirection}
+                    onChange={(e) => setNewReadingDirection(e.target.value as ReadingDirection)}
+                    className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                  >
+                    <option value="ltr">Left to Right (Western)</option>
+                    <option value="rtl">Right to Left (Manga)</option>
+                  </select>
                 </div>
               </div>
 
@@ -583,6 +748,36 @@ export function ProjectModal({
                     onChange={(e) => setEditIssueBadge(e.target.value)}
                     className="w-full min-h-[40px] px-3 rounded-lg bg-[#181B22] border border-white/[0.08] text-sm text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
                   />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                    Render Mode
+                  </label>
+                  <select
+                    data-testid="edit-project-render-mode"
+                    value={editRenderMode}
+                    onChange={(e) => setEditRenderMode(e.target.value as RenderMode)}
+                    className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                  >
+                    <option value="color">Full Color Comic</option>
+                    <option value="bw_manga">B&amp;W Manga Ink</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                    Reading Direction
+                  </label>
+                  <select
+                    data-testid="edit-project-reading-direction"
+                    value={editReadingDirection}
+                    onChange={(e) => setEditReadingDirection(e.target.value as ReadingDirection)}
+                    className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                  >
+                    <option value="ltr">Left to Right (Western)</option>
+                    <option value="rtl">Right to Left (Manga)</option>
+                  </select>
                 </div>
               </div>
               <div>

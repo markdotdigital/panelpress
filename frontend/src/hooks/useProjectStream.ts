@@ -77,6 +77,8 @@ export function reduceModelDownloadEvent(
 export const INITIAL_SHOWRUNNER_STREAM: ShowrunnerStreamState = {
   active: false,
   currentStep: 0,
+  stepLabel: null,
+  stepPhase: null,
   thoughts: [],
   tokens: "",
   toolCalls: [],
@@ -90,6 +92,7 @@ export function reduceShowrunnerEvent(
   data: Record<string, unknown>
 ): ShowrunnerStreamState {
   if (
+    eventType === "showrunner.step" ||
     eventType === "showrunner.thought" ||
     eventType === "showrunner.token" ||
     eventType === "showrunner.tool_call"
@@ -102,6 +105,18 @@ export function reduceShowrunnerEvent(
       ? Math.max(0, Math.trunc(rawStep))
       : base.currentStep;
     const currentStep = Math.max(base.currentStep, step);
+
+    if (eventType === "showrunner.step") {
+      const label = typeof data.label === "string" && data.label.trim() ? data.label.trim() : null;
+      const phase = typeof data.phase === "string" && data.phase.trim() ? data.phase.trim() : null;
+      return {
+        ...base,
+        active: true,
+        currentStep,
+        ...(label ? { stepLabel: label } : {}),
+        ...(phase ? { stepPhase: phase } : {}),
+      };
+    }
 
     if (eventType === "showrunner.thought") {
       const thought = typeof data.thought === "string" ? data.thought : "";
@@ -165,6 +180,8 @@ export function reduceShowrunnerEvent(
     return {
       ...prev,
       active: false,
+      stepLabel: null,
+      stepPhase: null,
       latestPlan: plan,
       autoApplied,
     };
@@ -228,7 +245,12 @@ export function useProjectStream(
     if (clearTrace) {
       setShowrunnerStream(INITIAL_SHOWRUNNER_STREAM);
     } else {
-      setShowrunnerStream((prev) => ({ ...prev, active: false }));
+      setShowrunnerStream((prev) => ({
+        ...prev,
+        active: false,
+        stepLabel: null,
+        stepPhase: null,
+      }));
     }
   }, []);
 
@@ -554,6 +576,7 @@ export function useProjectStream(
       });
 
       for (const srEvent of [
+        "showrunner.step",
         "showrunner.thought",
         "showrunner.token",
         "showrunner.tool_call",

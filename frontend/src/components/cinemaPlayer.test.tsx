@@ -6,6 +6,8 @@ import {
   computeCinemaCameraTransform,
 } from "./ComicPlayerModal";
 import { CastBibleModal } from "./CastBibleModal";
+import { DirectorChatPane } from "./DirectorChatPane";
+import { ProjectModal, STYLE_STARTER_CARDS } from "./ProjectModal";
 import { SlotSheet } from "./SlotSheet";
 import { TopBar } from "./TopBar";
 import type { Page, ProjectState, Slot } from "../types/api";
@@ -45,7 +47,7 @@ function makeProject(): ProjectState {
     synopsis: "A noir raccoon detective story.",
     autonomy_level: 5,
     default_image_engine_id: "blueprint-local",
-    default_writer_engine_id: "piper-tiiny",
+    default_writer_engine_id: "tiiny-writer",
     render_mode: "bw_manga",
     reading_direction: "rtl",
     narrator_voice_description: "Smoky noir narrator",
@@ -247,5 +249,101 @@ describe("Wave 2 Cinema Player & Voice Cast UI", () => {
     );
     expect(slotHtml).toContain('data-testid="slot-autofix-btn"');
     expect(slotHtml).toContain("Auto-Fix Defects");
+  });
+
+  it("renders Wave 4 Starter Cards in ProjectModal and Live Step + Quick-Reply Chips in DirectorChatPane", () => {
+    const project = makeProject();
+    // Give page 2 slot 1 a dialogue balloon so Play Comic chip activates
+    project.pages[1].slots.s1 = {
+      slot_id: "s1",
+      panel_id: "p2_s1",
+      panel_type: "character",
+      shot_scale: "medium_shot",
+      chunks: ["Rue detective", "trenchcoat", "rainy street", "noir"],
+      negative_prompt: "",
+      character_profile_ids: ["rue"],
+      reference_images: [],
+      lora_name: null,
+      lora_strength: 0.75,
+      loras: [],
+      crop_center: [0.5, 0.4],
+      approval_state: "draft",
+      locked: false,
+      active_render_id: null,
+      renders: [],
+      balloons: [
+        {
+          id: "b1",
+          speaker: "Rue",
+          text: "Where's the portafilter?",
+          style: "speech",
+          position: "top_left",
+          coords: null,
+          lock_coords: false,
+          tail_target: [0.5, 0.4],
+        },
+      ],
+      captions: [],
+      sfx: [],
+      seed: null,
+      engine_id: null,
+      model: null,
+      sampler: null,
+      steps: null,
+      cfg_scale: null,
+      clip_skip: null,
+      shift: null,
+    };
+
+    const modalHtml = renderToStaticMarkup(
+      <ProjectModal
+        open={true}
+        onClose={vi.fn()}
+        projects={[]}
+        activeProject={null}
+        templates={{} as never}
+        engines={[]}
+        onSelectProject={vi.fn()}
+        onCreateProject={vi.fn(async () => {})}
+        onPatchProject={vi.fn(async () => {})}
+      />
+    );
+    expect(STYLE_STARTER_CARDS).toHaveLength(4);
+    expect(modalHtml).toContain('data-testid="starter-card-color_shonen"');
+    expect(modalHtml).toContain('data-testid="starter-card-bw_noir_manga"');
+    expect(modalHtml).toContain('data-testid="starter-card-cyberpunk_hyperreal"');
+    expect(modalHtml).toContain('data-testid="starter-card-indie_graphic_novel"');
+    expect(modalHtml).toContain('data-testid="new-project-render-mode"');
+    expect(modalHtml).toContain('data-testid="new-project-reading-direction"');
+
+    const chatHtml = renderToStaticMarkup(
+      <DirectorChatPane
+        project={project}
+        engines={[]}
+        activePageNumber={2}
+        activeSlotId="s1"
+        lastPlanPreview={null}
+        showrunnerStream={{
+          active: true,
+          currentStep: 2,
+          stepLabel: "Running write_page_panels",
+          stepPhase: "tool_call",
+          thoughts: [],
+          tokens: "",
+          toolCalls: [],
+          latestPlan: null,
+          autoApplied: false,
+        }}
+        onChangeAutonomy={vi.fn(async () => {})}
+        onChangeWriterEngine={vi.fn(async () => {})}
+        onSendChat={vi.fn(async () => {})}
+        onPlayComic={vi.fn()}
+      />
+    );
+    expect(chatHtml).toContain('data-testid="showrunner-live-step-label"');
+    expect(chatHtml).toContain("Running write_page_panels");
+    expect(chatHtml).toContain('data-testid="director-quick-replies"');
+    expect(chatHtml).toContain('data-testid="director-chip-write-render-page"');
+    expect(chatHtml).toContain('data-testid="director-chip-play-comic"');
   });
 });

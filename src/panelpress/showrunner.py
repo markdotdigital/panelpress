@@ -6903,6 +6903,22 @@ def run_showrunner_turn(
                 loop_messages = _normalize_ollama_history_messages(loop_messages)
 
             try:
+                step_label = (
+                    f"Analyzing panel art · Step {step_idx}"
+                    if step_idx == 1 and pending_vision_images
+                    else f"Thinking · Step {step_idx}"
+                )
+                sse_bus.publish(
+                    clean_slug,
+                    "showrunner.step",
+                    {
+                        "project_slug": clean_slug,
+                        "step": step_idx,
+                        "phase": "thinking",
+                        "label": step_label,
+                        **turn_id_extra,
+                    },
+                )
                 chat_kwargs: dict[str, Any] = {
                     "model": req.model,
                     "tools": SHOWRUNNER_TOOLS,
@@ -7053,6 +7069,26 @@ def run_showrunner_turn(
             normalized_tcs: list[dict[str, Any]] = []
             tool_msgs: list[dict[str, Any]] = []
             step_summaries: list[str] = []
+
+            tool_preview = ", ".join(
+                dict.fromkeys(
+                    str((tc.get("function") or {}).get("name") or "").strip()
+                    for tc in tool_calls
+                    if isinstance(tc, dict) and isinstance(tc.get("function"), dict)
+                )
+            )
+            if tool_preview:
+                sse_bus.publish(
+                    clean_slug,
+                    "showrunner.step",
+                    {
+                        "project_slug": clean_slug,
+                        "step": step_idx,
+                        "phase": "tool_call",
+                        "label": f"Running {tool_preview[:64]}",
+                        **turn_id_extra,
+                    },
+                )
 
             for tc_i, tc in enumerate(tool_calls, start=1):
                 if not isinstance(tc, dict):

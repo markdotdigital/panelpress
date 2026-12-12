@@ -687,6 +687,8 @@ export interface ShowrunnerPlanProgress {
 export interface ShowrunnerStreamState {
   active: boolean;
   currentStep: number;
+  stepLabel?: string | null;
+  stepPhase?: string | null;
   thoughts: Array<{ step: number; thought: string; reasoning?: string | null }>;
   tokens: string;
   toolCalls: ShowrunnerToolCallEvent[];
