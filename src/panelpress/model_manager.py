@@ -81,7 +81,12 @@ _SUPPORT_ASSET_TOKENS: tuple[str, ...] = (
     "umt5",
     "qwen_3_vl",
     "qwen_2.5_vl",
+    "qwen_3_",
     "llama_3",
+    "ministral_",
+    "mistral_small_",
+    "long_clip",
+    "long_open_clip",
     "vision_model",
     "image_encoder",
     "siglip",
@@ -117,18 +122,58 @@ _RECOMMENDED_CHECKPOINT_SPECS: dict[str, tuple[int, tuple[str, ...], str]] = {
         ("cast_adherence", "graphic_novel", "anime", "bw_manga", "photoreal", "cyberpunk", "fast_turbo"),
         "Best all-around cast consistency & multi-style",
     ),
-    "flux_1_kontext_dev_q8p.ckpt": (
-        20,
-        ("cast_adherence", "photoreal", "cyberpunk", "graphic_novel"),
-        "Cyberpunk / photoreal + reference editing",
+    "flux_3_klein_q8p.ckpt": (
+        12,
+        ("cast_adherence", "photoreal", "cyberpunk", "graphic_novel", "anime", "bw_manga"),
+        "Next-gen FLUX.3 multi-ref (up to 10 refs), cinematic realism",
+    ),
+    "ideogram_4.6_dev_q8p.ckpt": (
+        15,
+        ("cast_adherence", "photoreal", "cyberpunk", "graphic_novel", "fast_turbo"),
+        "Multi-ref editing + best-in-class in-panel text & signage",
+    ),
+    "qwen_image_2.1_q8p.ckpt": (
+        18,
+        ("cast_adherence", "photoreal", "cyberpunk", "graphic_novel", "anime", "bw_manga"),
+        "Undistilled Qwen 2.1 full quality for hero panels & covers",
+    ),
+    "krea_2_turbo_q8p.ckpt": (
+        22,
+        ("photoreal", "cyberpunk", "graphic_novel", "fast_turbo"),
+        "12B 8-step cinematic key-art, environments & covers",
+    ),
+    "flux_2_klein_9b_kv_q8p.ckpt": (
+        25,
+        ("cast_adherence", "photoreal", "cyberpunk", "graphic_novel", "fast_turbo"),
+        "Fast KV-cached FLUX.2 9B multi-ref editing & realism",
     ),
     "z_image_turbo_1.0_q8p.ckpt": (
         30,
         ("photoreal", "cyberpunk", "graphic_novel", "anime", "bw_manga", "fast_turbo"),
         "Fast sharp scenes, cyberpunk & environments",
     ),
+    "ernie_image_turbo_f16.ckpt": (
+        35,
+        ("photoreal", "graphic_novel", "fast_turbo"),
+        "Apache 2.0 8-step structured layouts, comics & signage",
+    ),
+    "ideogram_4_fast_q8p.ckpt": (
+        38,
+        ("photoreal", "graphic_novel", "cyberpunk", "fast_turbo"),
+        "Native 2K T2I with sharp multilingual typography",
+    ),
+    "minimax_h3_image_q8p.ckpt": (
+        42,
+        ("cast_adherence", "photoreal", "cyberpunk", "graphic_novel", "fast_turbo"),
+        "6-step ultra-high-res (up to 16 refs; heavy 32B encoder)",
+    ),
+    "flux_1_kontext_dev_q8p.ckpt": (
+        44,
+        ("cast_adherence", "photoreal", "cyberpunk", "graphic_novel"),
+        "Cyberpunk / photoreal + reference editing",
+    ),
     "juggernaut_xl_ragnarok_f16.ckpt": (
-        40,
+        45,
         ("photoreal", "cyberpunk", "graphic_novel"),
         "Photoreal / cinematic SDXL",
     ),
@@ -148,27 +193,27 @@ _RECOMMENDED_CHECKPOINT_SPECS: dict[str, tuple[int, tuple[str, ...], str]] = {
         "Illustrious anime & B&W manga linework",
     ),
     "flux_1_krea_dev_q8p.ckpt": (
-        60,
+        65,
         ("photoreal", "cyberpunk", "graphic_novel"),
         "Crisp photoreal & cinematic lighting",
     ),
     "flux_1_dev_q8p.ckpt": (
-        65,
+        70,
         ("photoreal", "cyberpunk", "graphic_novel"),
         "High-detail FLUX.1 foundation model",
     ),
     "chroma_1_hd_r0.1_q8p.ckpt": (
-        70,
+        75,
         ("anime", "graphic_novel", "photoreal", "bw_manga"),
         "Versatile CFG-steerable anime & comic style",
     ),
     "pony_diffusion_v6_xl_q8p.ckpt": (
-        75,
+        80,
         ("anime", "graphic_novel"),
         "Expressive stylized character SDXL",
     ),
     "flux_1_schnell_q8p.ckpt": (
-        80,
+        85,
         ("photoreal", "cyberpunk", "fast_turbo"),
         "4-step fast FLUX.1 drafts",
     ),
@@ -367,6 +412,91 @@ CURATED_DRAWTHINGS_CATALOG: list[dict[str, Any]] = [
         "companion_files": [],
         "description": "Fast high-sharpness environment & scene renderer.",
     },
+    {
+        "file": "flux_3_klein_q8p.ckpt",
+        "name": "FLUX.3 [klein] 5.6B",
+        "family": "flux",
+        "version": "flux3_5b",
+        "modifier": "kontext",
+        "asset_kind": "checkpoint",
+        "size_gb": 5.9,
+        "ram_gb": 12.0,
+        "media_type": "image",
+        "download_url": f"{DRAWTHINGS_CDN_BASE}/flux_3_klein_q8p.ckpt",
+        "default_steps": 16,
+        "default_cfg": 1.0,
+        "default_sampler": "DDIM Trailing",
+        "companion_files": ["flux_2_vae_f16.ckpt", "qwen_3_vl_4b_instruct_i8x.ckpt"],
+        "description": "Next-gen FLUX.3 5.6B multi-reference composition and photoreal comic renderer (up to 10 refs).",
+    },
+    {
+        "file": "ideogram_4.6_dev_q8p.ckpt",
+        "name": "Ideogram 4.6 [dev]",
+        "family": "ideogram",
+        "version": "ideogram_4.6",
+        "modifier": "kontext",
+        "asset_kind": "checkpoint",
+        "size_gb": 9.6,
+        "ram_gb": 18.0,
+        "media_type": "image",
+        "download_url": f"{DRAWTHINGS_CDN_BASE}/ideogram_4.6_dev_q8p.ckpt",
+        "default_steps": 12,
+        "default_cfg": 1.0,
+        "default_sampler": "DDIM Trailing",
+        "companion_files": ["flux_2_vae_f16.ckpt", "qwen_3_vl_8b_instruct_q8p.ckpt"],
+        "description": "9.3B multi-reference editing & T2I with top-tier in-panel text and signage rendering.",
+    },
+    {
+        "file": "qwen_image_2.1_q8p.ckpt",
+        "name": "Qwen Image 2.1",
+        "family": "qwen",
+        "version": "qwen_image_2.1",
+        "modifier": "kontext",
+        "asset_kind": "checkpoint",
+        "size_gb": 7.4,
+        "ram_gb": 16.0,
+        "media_type": "image",
+        "download_url": f"{DRAWTHINGS_CDN_BASE}/qwen_image_2.1_q8p.ckpt",
+        "default_steps": 24,
+        "default_cfg": 4.0,
+        "default_sampler": "DDIM Trailing",
+        "companion_files": ["qwen_image_2.1_vae_f16.ckpt", "qwen_3_vl_8b_instruct_i8x.ckpt"],
+        "description": "Undistilled Qwen Image 2.1 for high-detail multi-reference hero panels and covers.",
+    },
+    {
+        "file": "krea_2_turbo_q8p.ckpt",
+        "name": "Krea 2 Turbo",
+        "family": "krea",
+        "version": "krea_2",
+        "modifier": "none",
+        "asset_kind": "checkpoint",
+        "size_gb": 13.4,
+        "ram_gb": 20.0,
+        "media_type": "image",
+        "download_url": f"{DRAWTHINGS_CDN_BASE}/krea_2_turbo_q8p.ckpt",
+        "default_steps": 8,
+        "default_cfg": 1.0,
+        "default_sampler": "Euler A Trailing",
+        "companion_files": ["qwen_image_vae_f16.ckpt", "qwen_3_vl_4b_q8p.ckpt"],
+        "description": "12B distilled Diffusion Transformer for cinematic lighting, key-art, and environments.",
+    },
+    {
+        "file": "flux_2_klein_9b_kv_q8p.ckpt",
+        "name": "FLUX.2 [klein] 9B KV",
+        "family": "flux",
+        "version": "flux2_9b",
+        "modifier": "kontext_kv",
+        "asset_kind": "checkpoint",
+        "size_gb": 9.5,
+        "ram_gb": 18.0,
+        "media_type": "image",
+        "download_url": f"{DRAWTHINGS_CDN_BASE}/flux_2_klein_9b_kv_q8p.ckpt",
+        "default_steps": 4,
+        "default_cfg": 1.0,
+        "default_sampler": "Euler A Trailing",
+        "companion_files": ["flux_2_vae_f16.ckpt", "qwen_3_8b_q8p.ckpt"],
+        "description": "KV-cached 9B FLUX.2 model for fast multi-reference editing and photorealism.",
+    },
 ]
 
 CURATED_DRAWTHINGS_LORA_CATALOG: list[dict[str, Any]] = [
@@ -459,12 +589,22 @@ def _normalize_arch_group(version: str, family: str, filename: str) -> str:
     low = str(filename or "").strip().lower()
     if ver in {"qwen_image", "qwen_image_2.1"} or "qwen" in fam or "qwen" in low:
         return "qwen_image"
+    if ver in {"flux3_5b"} or "flux_3" in low or "flux-3" in low:
+        return "flux3"
+    if ver in {"flux2", "flux2_4b", "flux2_9b"} or "flux_2" in low or "flux-2" in low:
+        return "flux2"
     if ver in {"flux1"} or ("kontext" in fam and "flux" in low) or "flux_1" in low or "flux1" in low:
         return "flux1"
-    if ver in {"flux2", "flux2_4b", "flux2_9b"} or "flux_2" in low:
-        return "flux2"
-    if ver in {"flux3_5b"} or "flux_3" in low:
-        return "flux3"
+    if ver.startswith("ideogram") or "ideogram" in fam or "ideogram" in low:
+        return "ideogram"
+    if ver.startswith("krea") or "krea_2" in low or fam == "krea":
+        return "krea"
+    if ver.startswith("minimax") or "minimax" in fam or "minimax" in low:
+        return "minimax"
+    if ver.startswith("ernie") or "ernie" in fam or "ernie" in low:
+        return "ernie"
+    if ver.startswith("hidream") or "hidream" in fam or "hidream" in low:
+        return "hidream"
     if ver == "z_image" or fam == "z_image" or "z_image" in low or "z-image" in low:
         return "z_image"
     if ver.startswith("sdxl") or fam == "sdxl":
@@ -496,13 +636,13 @@ def _infer_style_tags_and_purpose(
         tags.append("photoreal")
     if any(tok in blob for tok in ("cyber", "neon", "noir", "scifi", "sci-fi", "relight")):
         tags.append("cyberpunk")
-    if any(tok in blob for tok in ("turbo", "schnell", "lightning", "dmd2")):
+    if any(tok in blob for tok in ("turbo", "schnell", "lightning", "dmd2", "instant", "fast")):
         tags.append("fast_turbo")
-    if family in {"qwen", "kontext", "z_image", "flux"} and "photoreal" not in tags:
+    if family in {"qwen", "kontext", "z_image", "flux", "ideogram", "krea", "minimax", "ernie", "hidream"} and "photoreal" not in tags:
         tags.append("photoreal")
-    if family in {"qwen", "kontext", "z_image"} and "cyberpunk" not in tags:
+    if family in {"qwen", "kontext", "z_image", "flux", "ideogram", "krea", "minimax"} and "cyberpunk" not in tags:
         tags.append("cyberpunk")
-    if family in {"qwen", "z_image"} and "bw_manga" not in tags:
+    if family in {"qwen", "z_image", "flux", "ideogram", "krea", "ernie", "hidream"} and "bw_manga" not in tags:
         tags.extend(["bw_manga", "graphic_novel"])
     if not tags:
         tags.append("utility" if asset_kind == "lora" else "graphic_novel")
@@ -537,12 +677,29 @@ def annotate_model_catalog_entry(
     version = str(entry.get("version") or "").strip().lower()
     asset_kind = str(entry.get("asset_kind") or "checkpoint").strip().lower()
     description = str(entry.get("description") or "").strip()
+    modifier = str(entry.get("modifier") or "").strip().lower()
     low_f = fname.lower()
     low_name = name.lower()
 
     supports_reference = bool(
         family in {"qwen", "kontext"}
-        or any(tok in low_f for tok in ("qwen_image", "qwen-image", "kontext", "klein"))
+        or modifier in {"kontext", "kontext_kv"}
+        or any(
+            tok in low_f or tok in version
+            for tok in (
+                "qwen_image",
+                "qwen-image",
+                "kontext",
+                "klein",
+                "ideogram_4.6",
+                "ideogram-4.6",
+                "minimax_h3_image",
+                "flux_2_dev",
+                "flux2_dev",
+                "flux_3",
+                "flux3_",
+            )
+        )
     )
     is_legacy = bool(version in _LEGACY_MODEL_VERSIONS or family == "sd15")
     arch_group = _normalize_arch_group(version, family, fname)
@@ -588,9 +745,11 @@ def annotate_model_catalog_entry(
             else:
                 if arch_group == "qwen_image":
                     base_rank = 200
-                elif arch_group == "z_image":
+                elif arch_group in {"flux3", "ideogram", "krea", "minimax", "ernie"}:
+                    base_rank = 210
+                elif arch_group in {"z_image", "flux2"}:
                     base_rank = 220
-                elif arch_group in {"flux1", "flux2", "flux3"}:
+                elif arch_group in {"flux1", "hidream"}:
                     base_rank = 240
                 elif arch_group == "sdxl":
                     base_rank = 260
@@ -720,6 +879,16 @@ def classify_model_family(filename: str, version: str = "") -> str:
         return "qwen"
     if "z_image" in low or "z-image" in low or "zimage" in low:
         return "z_image"
+    if "ideogram" in low:
+        return "ideogram"
+    if "krea_2" in low or "krea-2" in low or "krea2" in low:
+        return "krea"
+    if "minimax" in low:
+        return "minimax"
+    if "ernie" in low:
+        return "ernie"
+    if "hidream" in low:
+        return "hidream"
     if "flux" in low:
         return "flux"
     if "xl" in low or "illustrious" in low or "pony" in low or "sdxl" in low or "noob" in low:
@@ -760,6 +929,7 @@ def _normalize_catalog_entry(
         "name": str(raw.get("name") or file_name),
         "family": family,
         "version": version,
+        "modifier": str(raw.get("modifier") or "").strip().lower(),
         "asset_kind": str(raw.get("asset_kind") or asset_kind),
         "size_gb": raw.get("size_gb"),
         "ram_gb": raw.get("ram_gb"),
@@ -768,7 +938,7 @@ def _normalize_catalog_entry(
         "default_steps": raw.get("default_steps"),
         "default_cfg": raw.get("default_cfg"),
         "default_sampler": raw.get("default_sampler"),
-        "companion_files": _extract_companion_files(raw),
+        "companion_files": [c for c in _extract_companion_files(raw) if c != file_name],
         "prefix": str(raw.get("prefix") or "").strip(),
         "weight": weight_val,
         "description": str(raw.get("description") or raw.get("note") or "").strip(),
@@ -1034,15 +1204,17 @@ def _enforce_protected_node_for_model_op(
 def _extract_model_meta_fields(item: Any) -> dict[str, Any]:
     if not isinstance(item, dict):
         return {}
+    fname = str(item.get("file") or item.get("name") or "").strip()
     return {
         "name": str(item.get("name") or "").strip(),
         "version": str(item.get("version") or "").strip(),
+        "modifier": str(item.get("modifier") or "").strip().lower(),
         "size_gb": item.get("size_gb"),
         "ram_gb": item.get("ram_gb"),
         "default_steps": item.get("default_steps"),
         "default_cfg": item.get("default_cfg"),
         "default_sampler": item.get("default_sampler"),
-        "companion_files": _extract_companion_files(item),
+        "companion_files": [c for c in _extract_companion_files(item) if c != fname],
         "prefix": str(item.get("prefix") or "").strip(),
         "description": str(item.get("description") or item.get("note") or "").strip(),
     }
@@ -1139,6 +1311,7 @@ def list_engine_models(
             "name": meta["name"] or fname,
             "family": classify_model_family(fname, meta["version"]),
             "version": meta["version"],
+            "modifier": meta["modifier"],
             "asset_kind": "checkpoint",
             "media_type": "video" if is_vid else "image",
             "installed": True,
@@ -1399,6 +1572,7 @@ def list_engine_models(
                     "name",
                     "family",
                     "version",
+                    "modifier",
                     "size_gb",
                     "ram_gb",
                     "download_url",
@@ -1443,7 +1617,7 @@ def list_engine_models(
 
     # Populate missing_companions for checkpoints so UI can flag missing VAEs/encoders
     for entry in checkpoint_entries.values():
-        companions = list(entry.get("companion_files") or [])
+        companions = [cf for cf in (entry.get("companion_files") or []) if cf != entry.get("file")]
         if entry.get("installed") and companions:
             entry["missing_companions"] = [
                 cf for cf in companions if cf not in installed_all_files
@@ -2020,6 +2194,7 @@ def _run_download_job(
     download_url: str,
     sha256: str | None,
     set_as_default: bool,
+    companion_files: list[str] | None = None,
     config_manager: ConfigManager,
     registry: EngineRegistry,
     sse_bus: SSEBus,
@@ -2032,6 +2207,7 @@ def _run_download_job(
         message=f"Starting download of {filename}",
         sse_bus=sse_bus,
     )
+    companions_installed: list[str] = []
     try:
         agent_url = _node_agent_url(engine)
         if agent_url:
@@ -2085,10 +2261,93 @@ def _run_download_job(
                 "bytes": bytes_total,
                 "sha256": agent_res.get("sha256"),
                 "set_as_default": set_as_default,
+                "companions_installed": companions_installed,
             }
 
+        clean_companions = [
+            str(c).strip()
+            for c in (companion_files or [])
+            if str(c).strip() and str(c).strip() != filename
+        ]
+        missing_companions: list[str] = list(clean_companions)
+        if clean_companions:
+            cached = registry.cached_probe(engine)
+            inv = cached.inventory if isinstance(cached.inventory, dict) else {}
+            known_present = {
+                str(f).strip()
+                for f in (list(inv.get("files") or []) + [
+                    m.get("file") for m in (inv.get("models") or []) if isinstance(m, dict)
+                ])
+                if str(f).strip()
+            }
+            try:
+                sec = (os.environ.get(engine.secret_env) or "").strip() or None if engine.secret_env else None
+                ep = discover_drawthings_grpc_endpoint("auto", engine=engine, shared_secret=sec, timeout=2.0)
+                exists_map = files_exist_on_drawthings_grpc(
+                    str(ep["host"]),
+                    int(ep["port"]),
+                    clean_companions,
+                    shared_secret=sec,
+                    use_tls=ep.get("transport", "tls") == "tls",
+                    timeout=5.0,
+                )
+                for cf, present in (exists_map or {}).items():
+                    if present:
+                        known_present.add(cf)
+            except Exception:
+                pass
+            missing_companions = [cf for cf in clean_companions if cf not in known_present]
+
         with tempfile.TemporaryDirectory(prefix="panelpress-dl-") as tmp_dir:
-            tmp_file = Path(tmp_dir) / filename
+            tmp_root = Path(tmp_dir)
+            for idx, comp in enumerate(missing_companions, start=1):
+                comp_url = validate_download_url(f"{DRAWTHINGS_CDN_BASE}/{urllib.parse.quote(comp)}")
+                comp_file = tmp_root / comp
+                _stream_download_to_path(
+                    comp_url,
+                    comp_file,
+                    expected_sha256=None,
+                    on_progress=lambda done, total, _comp=comp, _idx=idx: _update_download_job(
+                        job_id,
+                        engine_id=engine.id,
+                        model=filename,
+                        status="downloading",
+                        bytes_done=done,
+                        bytes_total=total,
+                        message=f"Downloading companion {_comp} ({_idx}/{len(missing_companions)})",
+                        sse_bus=sse_bus,
+                    ),
+                )
+                _update_download_job(
+                    job_id,
+                    engine_id=engine.id,
+                    model=filename,
+                    status="uploading",
+                    bytes_done=0,
+                    bytes_total=comp_file.stat().st_size,
+                    message=f"Uploading companion {comp} ({idx}/{len(missing_companions)})",
+                    sse_bus=sse_bus,
+                )
+                upload_file_to_drawthings_grpc(
+                    comp_file,
+                    remote_filename=comp,
+                    engine=engine,
+                    skip_if_exists=True,
+                    progress_cb=lambda sent, total, _comp=comp, _idx=idx: _update_download_job(
+                        job_id,
+                        engine_id=engine.id,
+                        model=filename,
+                        status="uploading",
+                        bytes_done=sent,
+                        bytes_total=total,
+                        message=f"Uploading companion {_comp} ({_idx}/{len(missing_companions)})",
+                        sse_bus=sse_bus,
+                    ),
+                )
+                comp_file.unlink(missing_ok=True)
+                companions_installed.append(comp)
+
+            tmp_file = tmp_root / filename
             digest_hex, bytes_done = _stream_download_to_path(
                 download_url,
                 tmp_file,
@@ -2160,6 +2419,7 @@ def _run_download_job(
             "sha256": digest_hex,
             "upload": upload_res,
             "set_as_default": set_as_default,
+            "companions_installed": companions_installed,
         }
     except Exception as exc:
         _update_download_job(
@@ -2171,6 +2431,25 @@ def _run_download_job(
             sse_bus=sse_bus,
         )
         raise
+
+
+def _resolve_catalog_companions(filename: str) -> list[str]:
+    """Return filtered companion filenames required by a catalog checkpoint."""
+    clean_name = str(filename or "").strip()
+    if not clean_name:
+        return []
+    catalog = fetch_drawthings_catalog()
+    for item in catalog:
+        if item.get("file") == clean_name or item.get("name") == clean_name:
+            out: list[str] = []
+            seen: set[str] = set()
+            for comp in item.get("companion_files") or []:
+                cs = str(comp or "").strip()
+                if cs and cs != clean_name and cs not in seen:
+                    seen.add(cs)
+                    out.append(cs)
+            return out
+    return []
 
 
 def _resolve_catalog_download(filename: str) -> tuple[str, str]:
@@ -2238,6 +2517,11 @@ def download_engine_model(
         )
     validated_url = validate_download_url(resolved_url)
     effective_set_as_default = bool(req.set_as_default and matched_kind == "checkpoint")
+    companions_for_job = (
+        _resolve_catalog_companions(filename)
+        if (bool(getattr(req, "include_companions", True)) and matched_kind == "checkpoint")
+        else []
+    )
 
     if req.async_download:
         _update_download_job(
@@ -2258,6 +2542,7 @@ def download_engine_model(
                     download_url=validated_url,
                     sha256=req.sha256,
                     set_as_default=effective_set_as_default,
+                    companion_files=companions_for_job,
                     config_manager=config_manager,
                     registry=registry,
                     sse_bus=sse_bus,
@@ -2275,6 +2560,7 @@ def download_engine_model(
                 "model": filename,
                 "asset_kind": matched_kind,
                 "status": "started",
+                "companion_files": companions_for_job,
             }
         )
 
@@ -2285,6 +2571,7 @@ def download_engine_model(
         download_url=validated_url,
         sha256=req.sha256,
         set_as_default=effective_set_as_default,
+        companion_files=companions_for_job,
         config_manager=config_manager,
         registry=registry,
         sse_bus=sse_bus,

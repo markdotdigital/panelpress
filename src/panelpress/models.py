@@ -1253,6 +1253,7 @@ class EngineModelDownloadRequest(BaseModel):
     sha256: str | None = None
     set_as_default: bool = False
     async_download: bool = False
+    include_companions: bool = True
 
 
 class ChatThreadCreateRequest(BaseModel):

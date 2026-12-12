@@ -1144,6 +1144,145 @@ PACK_MODEL_SPECS: dict[str, dict[str, Any]] = {
             "_community": True,
             "_companions": ("qwen_image_2.1_vae_f16.ckpt", "qwen_3_vl_8b_instruct_i8x.ckpt"),
         },
+        "qwen_image_2.1_q8p.ckpt": {
+            "name": "Qwen Image 2.1",
+            "file": "qwen_image_2.1_q8p.ckpt",
+            "version": "qwen_image_2.1",
+            "modifier": "kontext",
+            "autoencoder": "qwen_image_2.1_vae_f16.ckpt",
+            "text_encoder": "qwen_3_vl_8b_instruct_i8x.ckpt",
+            "default_scale": 24,
+            "hires_fix_scale": 40,
+            "upcast_attention": False,
+            "high_precision_autoencoder": True,
+            "prefix": "",
+            "objective": {"u": {"condition_scale": 1000}},
+            "noise_discretization": {
+                "rf": {"_0": {"sigma_min": 0, "sigma_max": 1, "condition_scale": 1000}}
+            },
+            "media_type": "image",
+            "_community": True,
+            "_companions": ("qwen_image_2.1_vae_f16.ckpt", "qwen_3_vl_8b_instruct_i8x.ckpt"),
+        },
+        "flux_3_klein_q8p.ckpt": {
+            "name": "FLUX.3 [klein] 5.6B",
+            "file": "flux_3_klein_q8p.ckpt",
+            "version": "flux3_5b",
+            "modifier": "kontext",
+            "autoencoder": "flux_2_vae_f16.ckpt",
+            "text_encoder": "qwen_3_vl_4b_instruct_i8x.ckpt",
+            "default_scale": 16,
+            "hires_fix_scale": 24,
+            "upcast_attention": False,
+            "high_precision_autoencoder": False,
+            "prefix": "",
+            "objective": {"u": {"condition_scale": 1000}},
+            "media_type": "image",
+            "_community": True,
+            "_companions": ("flux_2_vae_f16.ckpt", "qwen_3_vl_4b_instruct_i8x.ckpt"),
+        },
+        "ideogram_4.6_dev_q8p.ckpt": {
+            "name": "Ideogram 4.6 [dev]",
+            "file": "ideogram_4.6_dev_q8p.ckpt",
+            "version": "ideogram_4.6",
+            "modifier": "kontext",
+            "autoencoder": "flux_2_vae_f16.ckpt",
+            "text_encoder": "qwen_3_vl_8b_instruct_q8p.ckpt",
+            "default_scale": 16,
+            "hires_fix_scale": 32,
+            "upcast_attention": False,
+            "high_precision_autoencoder": False,
+            "padded_text_encoding_length": 0,
+            "prefix": "",
+            "media_type": "image",
+            "_community": True,
+            "_companions": ("flux_2_vae_f16.ckpt", "qwen_3_vl_8b_instruct_q8p.ckpt"),
+        },
+        "ideogram_4.6_dev_q6p.ckpt": {
+            "name": "Ideogram 4.6 [dev] (6-bit)",
+            "file": "ideogram_4.6_dev_q6p.ckpt",
+            "version": "ideogram_4.6",
+            "modifier": "kontext",
+            "autoencoder": "flux_2_vae_f16.ckpt",
+            "text_encoder": "qwen_3_vl_8b_instruct_q8p.ckpt",
+            "default_scale": 16,
+            "hires_fix_scale": 32,
+            "upcast_attention": False,
+            "high_precision_autoencoder": False,
+            "padded_text_encoding_length": 0,
+            "prefix": "",
+            "media_type": "image",
+            "_community": True,
+            "_companions": ("flux_2_vae_f16.ckpt", "qwen_3_vl_8b_instruct_q8p.ckpt"),
+        },
+        "ideogram_4.6_dev_i4x.ckpt": {
+            "name": "Ideogram 4.6 [dev] (4-bit S)",
+            "file": "ideogram_4.6_dev_i4x.ckpt",
+            "version": "ideogram_4.6",
+            "modifier": "kontext",
+            "autoencoder": "flux_2_vae_f16.ckpt",
+            "text_encoder": "qwen_3_vl_8b_instruct_q8p.ckpt",
+            "default_scale": 16,
+            "hires_fix_scale": 32,
+            "upcast_attention": False,
+            "high_precision_autoencoder": False,
+            "padded_text_encoding_length": 0,
+            "prefix": "",
+            "media_type": "image",
+            "_community": True,
+            "_companions": ("flux_2_vae_f16.ckpt", "qwen_3_vl_8b_instruct_q8p.ckpt"),
+        },
+        "krea_2_turbo_q8p.ckpt": {
+            "name": "Krea 2 Turbo",
+            "file": "krea_2_turbo_q8p.ckpt",
+            "version": "krea_2",
+            "modifier": "none",
+            "autoencoder": "qwen_image_vae_f16.ckpt",
+            "text_encoder": "qwen_3_vl_4b_q8p.ckpt",
+            "default_scale": 16,
+            "hires_fix_scale": 24,
+            "upcast_attention": False,
+            "high_precision_autoencoder": False,
+            "prefix": "",
+            "media_type": "image",
+            "_community": True,
+            "_companions": ("qwen_image_vae_f16.ckpt", "qwen_3_vl_4b_q8p.ckpt"),
+        },
+        "flux_2_klein_9b_kv_q8p.ckpt": {
+            "name": "FLUX.2 [klein] 9B KV",
+            "file": "flux_2_klein_9b_kv_q8p.ckpt",
+            "version": "flux2_9b",
+            "modifier": "kontext_kv",
+            "autoencoder": "flux_2_vae_f16.ckpt",
+            "text_encoder": "qwen_3_8b_q8p.ckpt",
+            "default_scale": 16,
+            "hires_fix_scale": 32,
+            "upcast_attention": False,
+            "high_precision_autoencoder": False,
+            "padded_text_encoding_length": 512,
+            "prefix": "",
+            "objective": {"u": {"condition_scale": 1000}},
+            "media_type": "image",
+            "_community": True,
+            "_companions": ("flux_2_vae_f16.ckpt", "qwen_3_8b_q8p.ckpt"),
+        },
+        "minimax_h3_image_q8p.ckpt": {
+            "name": "MiniMax H3 Image",
+            "file": "minimax_h3_image_q8p.ckpt",
+            "version": "minimax_h3_image",
+            "modifier": "kontext",
+            "autoencoder": "minimax_h3_image_vae_f16.ckpt",
+            "text_encoder": "qwen_3_vl_32b_50_i8x.ckpt",
+            "default_scale": 64,
+            "hires_fix_scale": 96,
+            "upcast_attention": False,
+            "high_precision_autoencoder": False,
+            "prefix": "",
+            "objective": {"u": {"condition_scale": 1000}},
+            "media_type": "image",
+            "_community": True,
+            "_companions": ("minimax_h3_image_vae_f16.ckpt", "qwen_3_vl_32b_50_i8x.ckpt"),
+        },
         "nova_anime_xl_f16.ckpt": {
             "name": "Nova-Anime-XL",
             "file": "nova_anime_xl_f16.ckpt",
@@ -1458,6 +1597,9 @@ def pick_default_model_from_inventory(inventory: dict[str, Any]) -> str | None:
     still_models = get_still_image_models(inventory)
     preferred_tokens = (
         "qwen_image_2.1",
+        "flux_3_klein",
+        "ideogram_4.6",
+        "flux_2_klein",
         "illustrious",
         "nova",
         "hassaku",
@@ -2423,16 +2565,47 @@ def generate_on_drawthings_grpc(
         ),
         None,
     ) or PACK_MODEL_SPECS["models"].get(chosen_model)
+    chosen_low = chosen_model.lower()
     chosen_ver = str((chosen_spec or {}).get("version") or "").strip().lower()
     chosen_mod = str((chosen_spec or {}).get("modifier") or "").strip().lower()
-    is_kontext_ref = chosen_mod == "kontext" or "qwen_image_2.1" in chosen_model.lower()
+    is_kontext_ref = chosen_mod in {"kontext", "kontext_kv"} or any(
+        tok in chosen_low
+        for tok in (
+            "qwen_image_2.1",
+            "qwen-image-2.1",
+            "flux_3_klein",
+            "flux-3-klein",
+            "flux_2_klein",
+            "flux-2-klein",
+            "flux_2_dev",
+            "ideogram_4.6",
+            "ideogram-4.6",
+            "minimax_h3_image",
+        )
+    )
+    is_native_multi_ref = any(
+        tok in chosen_low or tok in chosen_ver
+        for tok in (
+            "flux_3_klein",
+            "flux3_",
+            "flux_2_klein",
+            "flux2_9b",
+            "flux2_4b",
+            "ideogram_4.6",
+            "minimax_h3",
+        )
+    )
+    is_heavy_dit = is_kontext_ref or any(
+        tok in chosen_low or tok in chosen_ver
+        for tok in ("krea_2", "krea2", "ernie_image", "hidream", "ideogram_4", "flux_2")
+    )
     eff_first_signpost_timeout = (
-        (180.0 if is_kontext_ref else 95.0)
+        (180.0 if is_heavy_dit else 95.0)
         if first_signpost_timeout is None
         else float(first_signpost_timeout)
     )
     is_illustrious_or_pony = any(
-        tok in chosen_model.lower()
+        tok in chosen_low
         for tok in ("illustrious", "hassaku", "pony", "noob", "wai", "nova")
     )
 
@@ -2446,7 +2619,7 @@ def generate_on_drawthings_grpc(
 
     if valid_ref_paths:
         if is_kontext_ref:
-            if len(valid_ref_paths) >= 2:
+            if len(valid_ref_paths) >= 2 and not is_native_multi_ref:
                 comp_im = _build_kontext_composite_ref_image(valid_ref_paths)
                 shuffle_tensors = [
                     (
@@ -2457,15 +2630,17 @@ def generate_on_drawthings_grpc(
                     )
                 ]
             else:
-                ref_w, ref_h = _compute_kontext_ref_size(valid_ref_paths[0], max_side=448)
-                shuffle_tensors = [
-                    (
-                        encode_image_to_ccv_tensor(
-                            valid_ref_paths[0], width=ref_w, height=ref_h
-                        ),
-                        1.0,
+                shuffle_tensors = []
+                for ref_p in valid_ref_paths:
+                    ref_w, ref_h = _compute_kontext_ref_size(ref_p, max_side=448)
+                    shuffle_tensors.append(
+                        (
+                            encode_image_to_ccv_tensor(
+                                ref_p, width=ref_w, height=ref_h
+                            ),
+                            1.0,
+                        )
                     )
-                ]
             if shuffle_tensors:
                 hints.append(("shuffle", shuffle_tensors))
         else:

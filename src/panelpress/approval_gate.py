@@ -208,7 +208,15 @@ def expected_model_footprint_gb(model_name: str | None = None) -> float:
     low = str(model_name or "").strip().lower()
     if not low:
         return 10.0
-    if "qwen" in low or "flux" in low or "chroma" in low:
+    if "minimax_h3" in low or "minimax-h3" in low:
+        return 24.0
+    if "flux_2_dev" in low or "flux-2-dev" in low:
+        return 22.0
+    if "krea_2" in low or "krea-2" in low or "krea2" in low or "hidream" in low:
+        return 14.0
+    if "ideogram_4" in low or "ideogram-4" in low or "ernie_image" in low or "ernie-image" in low:
+        return 12.0
+    if "qwen" in low or "flux" in low or "chroma" in low or "klein" in low:
         return 10.0
     if "z_image" in low or "z-image" in low:
         return 8.0

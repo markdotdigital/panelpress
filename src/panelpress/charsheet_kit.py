@@ -280,9 +280,39 @@ def classify_charsheet_model(
         family = "illustrious"
     elif "qwen_image" in low or "qwen-image" in low:
         family = "qwen_image"
-    elif any(tok in low for tok in ("kontext", "flux_2", "flux-2", "flux_3", "flux-3", "klein")):
+    elif any(
+        tok in low
+        for tok in (
+            "kontext",
+            "flux_2",
+            "flux-2",
+            "flux_3",
+            "flux-3",
+            "klein",
+            "ideogram_4.6",
+            "ideogram-4.6",
+            "minimax_h3",
+            "minimax-h3",
+        )
+    ):
         family = "flux_kontext"
-    elif any(tok in low for tok in ("flux", "chroma", "hidream", "shuttle", "rayflux")):
+    elif any(
+        tok in low
+        for tok in (
+            "flux",
+            "chroma",
+            "hidream",
+            "shuttle",
+            "rayflux",
+            "krea_2",
+            "krea-2",
+            "krea2",
+            "ideogram_4",
+            "ideogram-4",
+            "ernie_image",
+            "ernie-image",
+        )
+    ):
         family = "flux_base"
     elif "z_image" in low or "z-image" in low:
         family = "zimage"

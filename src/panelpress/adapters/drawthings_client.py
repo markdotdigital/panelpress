@@ -626,6 +626,75 @@ def remap_hf_model_id(
     return None
 
 
+_REF_CAPABLE_MODEL_TOKENS: tuple[str, ...] = (
+    "qwen_image",
+    "qwen-image",
+    "kontext",
+    "klein",
+    "flux_3",
+    "flux-3",
+    "flux_2_klein",
+    "flux-2-klein",
+    "flux_2_dev",
+    "flux-2-dev",
+    "ideogram_4.6",
+    "ideogram-4.6",
+    "minimax_h3",
+    "minimax-h3",
+)
+
+_MODERN_DIT_TOKENS: tuple[str, ...] = (
+    "qwen_image",
+    "qwen-image",
+    "kontext",
+    "z_image",
+    "z-image",
+    "flux_3",
+    "flux-3",
+    "flux_2",
+    "flux-2",
+    "flux_1",
+    "flux-1",
+    "ideogram_4",
+    "ideogram-4",
+    "krea_2",
+    "krea-2",
+    "krea2",
+    "minimax_h3",
+    "minimax-h3",
+    "ernie_image",
+    "ernie-image",
+    "hidream",
+)
+
+
+def _is_modern_dit_model(model_name: str | None) -> bool:
+    low = str(model_name or "").lower()
+    return any(tok in low for tok in _MODERN_DIT_TOKENS)
+
+
+def _is_ref_capable_model(model_name: str | None) -> bool:
+    low = str(model_name or "").lower()
+    return any(tok in low for tok in _REF_CAPABLE_MODEL_TOKENS)
+
+
+def _pick_best_environment_model(still_files: list[str]) -> str | None:
+    non_qwen = [f for f in still_files if "qwen" not in f.lower()]
+    for tok_group in (
+        ("krea_2", "krea-2", "krea2"),
+        ("z_image", "z-image"),
+        ("ernie_image", "ernie-image"),
+        ("ideogram_4", "ideogram-4"),
+    ):
+        hit = next(
+            (f for f in non_qwen if any(tok in f.lower() for tok in tok_group)),
+            None,
+        )
+        if hit:
+            return hit
+    return non_qwen[0] if non_qwen else (still_files[0] if still_files else None)
+
+
 def normalize_drawthings_knobs(
     *,
     model: str | None,
@@ -642,13 +711,37 @@ def normalize_drawthings_knobs(
     is_inpaint: bool = False,
     resolution_dependent_shift: bool | None = None,
 ) -> dict[str, Any]:
-    """Enforce the 5 Draw Things model-family knob guards unless `force_raw_knobs=True`."""
+    """Enforce Draw Things model-family knob guards unless `force_raw_knobs=True`."""
     m_low = str(model or "").lower()
     is_qwen21 = bool("qwen_image_2.1" in m_low or "qwen-image-2.1" in m_low)
     is_qwen21_turbo = is_qwen21 and ("turbo" in m_low or "lightning" in m_low)
     is_zimage_any = bool("z_image" in m_low or "z-image" in m_low)
     is_zimage_turbo = is_zimage_any and ("turbo" in m_low or "lightning" in m_low)
     is_zimage_base = is_zimage_any and not is_zimage_turbo
+
+    is_flux3_klein = bool("flux_3" in m_low or "flux-3" in m_low)
+    is_flux3_base = is_flux3_klein and "base" in m_low
+    is_flux3_distilled = is_flux3_klein and not is_flux3_base
+
+    is_ideogram46 = bool("ideogram_4.6" in m_low or "ideogram-4.6" in m_low)
+    is_ideogram4 = bool(("ideogram_4" in m_low or "ideogram-4" in m_low) and not is_ideogram46)
+    is_ideogram4_instant = is_ideogram4 and "instant" in m_low
+    is_ideogram4_fast = is_ideogram4 and "fast" in m_low
+
+    is_krea2 = bool("krea_2" in m_low or "krea-2" in m_low or "krea2" in m_low)
+    is_krea2_turbo = is_krea2 and ("turbo" in m_low or "fast" in m_low)
+
+    is_flux2_klein = bool("flux_2_klein" in m_low or "flux-2-klein" in m_low)
+    is_flux2_klein_base = is_flux2_klein and "base" in m_low
+    is_flux2_dev = bool("flux_2_dev" in m_low or "flux-2-dev" in m_low)
+
+    is_minimax_h3 = bool("minimax_h3" in m_low or "minimax-h3" in m_low)
+    is_ernie_image = bool("ernie_image" in m_low or "ernie-image" in m_low)
+    is_ernie_turbo = is_ernie_image and "turbo" in m_low
+    is_hidream = bool("hidream" in m_low)
+    is_hidream_fast = is_hidream and "fast" in m_low
+    is_hidream_dev = is_hidream and "dev" in m_low
+
     has_lightning = any(
         "lightning" in str((lora.get("file") if isinstance(lora, dict) else "") or "").lower()
         for lora in (loras or [])
@@ -657,59 +750,138 @@ def normalize_drawthings_knobs(
         "dmd2" in str((lora.get("file") if isinstance(lora, dict) else "") or "").lower()
         for lora in (loras or [])
     )
+    has_turbo_lora = any(
+        "turbo" in str((lora.get("file") if isinstance(lora, dict) else "") or "").lower()
+        for lora in (loras or [])
+    )
     is_vpred_sdxl = (
         not is_qwen21
         and not is_zimage_any
+        and not is_flux3_klein
+        and not is_ideogram46
+        and not is_ideogram4
+        and not is_krea2
+        and not is_flux2_klein
+        and not is_flux2_dev
+        and not is_minimax_h3
+        and not is_ernie_image
+        and not is_hidream
         and not has_lightning
         and not has_dmd2
         and ("wai_shuffle_noob" in m_low or "v_pred" in m_low or "vpred" in m_low)
     )
 
-    default_sampler = (
-        "DDIM Trailing"
-        if is_qwen21
-        else (
-            "LCM"
-            if has_dmd2
-            else (
-                "Euler A Trailing"
-                if (is_zimage_any or is_vpred_sdxl or has_lightning)
-                else "DPM++ 2M AYS"
-            )
-        )
-    )
-    default_steps = (
-        4
-        if has_dmd2
-        else (
-            8
-            if (is_qwen21_turbo or is_zimage_turbo or has_lightning)
-            else (
-                28
-                if (is_vpred_sdxl or is_zimage_base)
-                else (
-                    24
-                    if is_qwen21
-                    else (24 if is_inpaint else (22 if panel_type == "environment" else 26))
-                )
-            )
-        )
-    )
-    default_cfg = (
-        1.0
-        if (is_qwen21_turbo or is_zimage_turbo or has_dmd2)
-        else (
-            4.0
-            if is_qwen21
-            else (3.5 if is_zimage_base else (1.5 if has_lightning else 5.5))
-        )
-    )
-    default_shift = (
-        6.5
-        if is_qwen21_turbo
-        else (3.0 if (is_qwen21 or is_zimage_any) else 1.0)
-    )
-    default_clip = 1 if (is_qwen21 or is_zimage_any) else 2
+    if is_qwen21 or is_flux3_klein or is_ideogram46 or is_ideogram4 or is_minimax_h3:
+        default_sampler = "DDIM Trailing"
+    elif has_dmd2:
+        default_sampler = "LCM"
+    elif (
+        is_zimage_any
+        or is_krea2
+        or is_flux2_klein
+        or is_flux2_dev
+        or is_ernie_image
+        or is_hidream
+        or is_vpred_sdxl
+        or has_lightning
+    ):
+        default_sampler = "Euler A Trailing"
+    else:
+        default_sampler = "DPM++ 2M AYS"
+
+    if has_dmd2:
+        default_steps = 4
+    elif is_flux3_distilled:
+        default_steps = 16
+    elif is_flux3_base:
+        default_steps = 40
+    elif is_ideogram46:
+        default_steps = 12
+    elif is_ideogram4_instant:
+        default_steps = 8
+    elif is_ideogram4_fast:
+        default_steps = 20
+    elif is_ideogram4:
+        default_steps = 40
+    elif is_krea2_turbo:
+        default_steps = 8
+    elif is_krea2:
+        default_steps = 40
+    elif is_flux2_klein and not is_flux2_klein_base:
+        default_steps = 4
+    elif is_flux2_klein_base:
+        default_steps = 30
+    elif is_flux2_dev:
+        default_steps = 8 if (has_turbo_lora or has_lightning) else 28
+    elif is_minimax_h3:
+        default_steps = 6
+    elif is_ernie_turbo:
+        default_steps = 8
+    elif is_ernie_image:
+        default_steps = 40
+    elif is_hidream_fast:
+        default_steps = 16
+    elif is_hidream_dev:
+        default_steps = 28
+    elif is_hidream:
+        default_steps = 32
+    elif is_qwen21_turbo or is_zimage_turbo or has_lightning:
+        default_steps = 8
+    elif is_vpred_sdxl or is_zimage_base:
+        default_steps = 28
+    elif is_qwen21:
+        default_steps = 24
+    else:
+        default_steps = 24 if is_inpaint else (22 if panel_type == "environment" else 26)
+
+    if (
+        is_qwen21_turbo
+        or is_zimage_turbo
+        or has_dmd2
+        or is_flux3_distilled
+        or is_ideogram46
+        or is_ideogram4_instant
+        or is_ideogram4_fast
+        or is_krea2_turbo
+        or (is_flux2_klein and not is_flux2_klein_base)
+        or is_flux2_dev
+        or is_minimax_h3
+        or is_ernie_turbo
+        or is_hidream_fast
+        or is_hidream_dev
+    ):
+        default_cfg = 1.0
+    elif is_flux3_base or is_ideogram4 or is_flux2_klein_base or is_ernie_image or is_hidream or is_qwen21:
+        default_cfg = 4.0
+    elif is_zimage_base or is_krea2:
+        default_cfg = 3.5
+    elif has_lightning:
+        default_cfg = 1.5
+    else:
+        default_cfg = 5.5
+
+    if is_flux3_klein:
+        default_shift = 16.0
+    elif is_qwen21_turbo:
+        default_shift = 6.5
+    elif is_ideogram46:
+        default_shift = 3.85
+    elif (
+        is_qwen21
+        or is_zimage_any
+        or is_ideogram4
+        or is_krea2
+        or is_flux2_klein
+        or is_flux2_dev
+        or is_minimax_h3
+        or is_ernie_image
+        or is_hidream
+    ):
+        default_shift = 3.0
+    else:
+        default_shift = 1.0
+
+    default_clip = 1 if _is_modern_dit_model(m_low) else 2
 
     eff_sampler = str(sampler or default_sampler).strip()
     eff_steps = int(steps if steps is not None else default_steps)
@@ -719,11 +891,158 @@ def normalize_drawthings_knobs(
     eff_hires = bool(hires_fix)
     eff_upscaler = str(upscaler or "").strip() or None
     eff_rds = resolution_dependent_shift
+    no_rds_family = is_qwen21 or is_flux3_klein or is_ideogram46 or is_ideogram4 or is_minimax_h3
     if eff_rds is None:
-        eff_rds = False if is_qwen21 else True
+        eff_rds = False if no_rds_family else True
 
     if not force_raw_knobs:
-        if is_qwen21:
+        if is_flux3_klein:
+            if is_flux3_distilled:
+                if eff_steps > 24 or eff_steps < 8:
+                    eff_steps = 16
+                if eff_cfg > 2.5:
+                    eff_cfg = 1.0
+            else:
+                if eff_steps < 20:
+                    eff_steps = 40
+                if eff_cfg < 1.5:
+                    eff_cfg = 4.0
+            if eff_shift <= 2.0:
+                eff_shift = 16.0
+            if eff_sampler in ("DPM++ 2M AYS", "DPM++ 2M Karras", ""):
+                eff_sampler = "DDIM Trailing"
+            eff_clip = 1
+            eff_rds = False
+            eff_hires = False
+            eff_upscaler = None
+        elif is_ideogram46:
+            if eff_steps > 20 or eff_steps < 6:
+                eff_steps = 12
+            if eff_cfg > 2.5:
+                eff_cfg = 1.0
+            if eff_shift <= 1.5:
+                eff_shift = 3.85
+            if eff_sampler in ("DPM++ 2M AYS", "DPM++ 2M Karras", ""):
+                eff_sampler = "DDIM Trailing"
+            eff_clip = 1
+            eff_rds = False
+            eff_hires = False
+            eff_upscaler = None
+        elif is_minimax_h3:
+            if eff_steps > 10:
+                eff_steps = 6
+            if eff_cfg > 2.5:
+                eff_cfg = 1.0
+            if eff_shift <= 1.2:
+                eff_shift = 3.0
+            if eff_sampler in ("DPM++ 2M AYS", "DPM++ 2M Karras", ""):
+                eff_sampler = "DDIM Trailing"
+            eff_clip = 1
+            eff_rds = False
+            eff_hires = False
+            eff_upscaler = None
+        elif is_ideogram4:
+            if is_ideogram4_instant and eff_steps > 12:
+                eff_steps = 8
+            elif is_ideogram4_fast and (eff_steps > 28 or eff_steps < 10):
+                eff_steps = 20
+            if (is_ideogram4_instant or is_ideogram4_fast) and eff_cfg > 2.5:
+                eff_cfg = 1.0
+            if eff_shift <= 1.2:
+                eff_shift = 3.0
+            if eff_sampler in ("DPM++ 2M AYS", "DPM++ 2M Karras", ""):
+                eff_sampler = "DDIM Trailing"
+            eff_clip = 1
+            eff_rds = False
+            eff_hires = False
+            eff_upscaler = None
+        elif is_krea2:
+            if is_krea2_turbo:
+                if eff_steps > 14:
+                    eff_steps = 8
+                if eff_cfg > 2.5:
+                    eff_cfg = 1.0
+            else:
+                if eff_steps < 20:
+                    eff_steps = 40
+                if eff_cfg < 1.5:
+                    eff_cfg = 3.5
+            if eff_shift <= 1.2:
+                eff_shift = 3.0
+            if eff_sampler in ("DPM++ 2M AYS", "DPM++ 2M Karras", "DDIM Trailing", ""):
+                eff_sampler = "Euler A Trailing"
+            eff_clip = 1
+            eff_rds = True
+            eff_hires = False
+            eff_upscaler = None
+        elif is_flux2_klein:
+            if not is_flux2_klein_base:
+                if eff_steps > 12:
+                    eff_steps = 4
+                if eff_cfg > 2.5:
+                    eff_cfg = 1.0
+            else:
+                if eff_steps < 16:
+                    eff_steps = 30
+                if eff_cfg < 1.5:
+                    eff_cfg = 4.0
+            if eff_shift <= 1.2:
+                eff_shift = 3.0
+            if eff_sampler in ("DPM++ 2M AYS", "DPM++ 2M Karras", "DDIM Trailing", ""):
+                eff_sampler = "Euler A Trailing"
+            eff_clip = 1
+            eff_rds = True
+            eff_hires = False
+            eff_upscaler = None
+        elif is_flux2_dev:
+            if (has_turbo_lora or has_lightning) and eff_steps > 12:
+                eff_steps = 8
+            elif eff_steps < 12 and not (has_turbo_lora or has_lightning):
+                eff_steps = 28
+            if eff_cfg > 2.5:
+                eff_cfg = 1.0
+            if eff_shift <= 1.2:
+                eff_shift = 3.0
+            if eff_sampler in ("DPM++ 2M AYS", "DPM++ 2M Karras", "DDIM Trailing", ""):
+                eff_sampler = "Euler A Trailing"
+            eff_clip = 1
+            eff_rds = True
+            eff_hires = False
+            eff_upscaler = None
+        elif is_ernie_image:
+            if is_ernie_turbo:
+                if eff_steps > 14:
+                    eff_steps = 8
+                if eff_cfg > 2.5:
+                    eff_cfg = 1.0
+            else:
+                if eff_steps < 20:
+                    eff_steps = 40
+                if eff_cfg < 1.5:
+                    eff_cfg = 4.0
+            if eff_shift <= 1.2:
+                eff_shift = 3.0
+            if eff_sampler in ("DPM++ 2M AYS", "DPM++ 2M Karras", "DDIM Trailing", ""):
+                eff_sampler = "Euler A Trailing"
+            eff_clip = 1
+            eff_rds = True
+            eff_hires = False
+            eff_upscaler = None
+        elif is_hidream:
+            if is_hidream_fast or is_hidream_dev:
+                if eff_cfg > 2.5:
+                    eff_cfg = 1.0
+            elif eff_cfg < 1.5:
+                eff_cfg = 4.0
+            if eff_shift <= 1.2:
+                eff_shift = 3.0
+            if eff_sampler in ("DPM++ 2M AYS", "DPM++ 2M Karras", "DDIM Trailing", ""):
+                eff_sampler = "Euler A Trailing"
+            eff_clip = 1
+            eff_rds = True
+            eff_hires = False
+            eff_upscaler = None
+        elif is_qwen21:
             if is_qwen21_turbo:
                 if eff_steps > 12:
                     eff_steps = 8
@@ -819,6 +1138,16 @@ def normalize_drawthings_knobs(
         "is_qwen21_turbo": is_qwen21_turbo,
         "is_zimage_turbo": is_zimage_turbo,
         "is_zimage_base": is_zimage_base,
+        "is_flux3_klein": is_flux3_klein,
+        "is_ideogram46": is_ideogram46,
+        "is_ideogram4": is_ideogram4,
+        "is_krea2": is_krea2,
+        "is_flux2_klein": is_flux2_klein,
+        "is_flux2_dev": is_flux2_dev,
+        "is_minimax_h3": is_minimax_h3,
+        "is_ernie_image": is_ernie_image,
+        "is_hidream": is_hidream,
+        "is_modern_dit": _is_modern_dit_model(m_low),
         "has_lightning": has_lightning,
         "has_dmd2": has_dmd2,
         "is_vpred_sdxl": is_vpred_sdxl,
@@ -981,7 +1310,14 @@ def compile_drawthings_prompt(
 
     model_low = str(model_name or "").lower()
     is_qwen21 = "qwen_image_2.1" in model_low or "qwen-image" in model_low or "kontext" in model_low
-    is_illustrious = (not is_qwen21) and (
+    is_ideogram46 = "ideogram_4.6" in model_low or "ideogram-4.6" in model_low
+    is_minimax_h3 = "minimax_h3" in model_low or "minimax-h3" in model_low
+    is_native_moodboard = any(
+        tok in model_low
+        for tok in ("flux_3", "flux-3", "flux_2_klein", "flux-2-klein")
+    )
+    is_modern_dit = is_qwen21 or _is_modern_dit_model(model_low)
+    is_illustrious = (not is_modern_dit) and (
         any(tok in model_low for tok in ("illustrious", "hassaku", "nova", "pony", "anime", "wai", "noob"))
         or not model_low
     )
@@ -1034,7 +1370,7 @@ def compile_drawthings_prompt(
     extra_dna: list[str] = []
     extra_negs: list[str] = []
 
-    if is_illustrious or (is_qwen21 and not non_anime_style):
+    if is_illustrious or (is_modern_dit and not non_anime_style):
         if not (is_cast_sheet and style_allows_realistic):
             cleaned_clauses: list[str] = []
             for raw_clause in pos_text.split(","):
@@ -1048,7 +1384,7 @@ def compile_drawthings_prompt(
             pos_low = pos_text.lower()
             if not non_anime_style and not (is_cast_sheet and style_low):
                 extra_negs.append("photorealistic, 3d, realistic")
-    elif is_qwen21 and photoreal_requested and "anime" not in pos_low:
+    elif is_modern_dit and photoreal_requested and "anime" not in pos_low:
         extra_negs.append("anime, cel shaded, cartoon, manga lineart, 2d flat drawing")
 
     explicit_nude_tokens = (
@@ -1132,7 +1468,7 @@ def compile_drawthings_prompt(
     for pr in matched_presets[:4]:
         char_name = str(pr.get("name") or pr.get("id") or "").strip()
         c1 = str(pr.get("chunk1_identity") or "").strip()
-        if c1 and (not is_qwen21 or not has_references) and c1.lower()[:28] not in pos_low:
+        if c1 and (not is_modern_dit or not has_references) and c1.lower()[:28] not in pos_low:
             extra_identity_dna.append(
                 f"{char_name}: {c1}" if len(matched_presets) > 1 and char_name else c1
             )
@@ -1149,7 +1485,7 @@ def compile_drawthings_prompt(
                     f"{char_name} wearing {c2}" if char_name else c2
                 )
 
-        if not panel_specifies_attire and not is_qwen21:
+        if not panel_specifies_attire and not is_modern_dit:
             c3 = str(pr.get("chunk3_accessories") or "").strip()
             if c3 and c3.lower()[:28] not in pos_low:
                 extra_accessories_dna.append(c3)
@@ -1160,7 +1496,7 @@ def compile_drawthings_prompt(
 
     quality_prefix = "masterpiece, best quality, absurdres"
     parts: list[str] = []
-    if is_qwen21:
+    if is_modern_dit:
         if stylized_non_anime_requested and not any(
             t in style_haystack for t in ("hyperreal", "35mm", "anamorphic", "live action", "real photo")
         ):
@@ -1198,7 +1534,49 @@ def compile_drawthings_prompt(
             clean_ref_labels = [
                 str(lbl).strip() for lbl in (reference_labels or []) if str(lbl).strip()
             ][:4]
-            if len(clean_ref_labels) == 2:
+            if is_ideogram46 and clean_ref_labels:
+                ref_list = ", ".join(
+                    f"image {i} shows {lbl}" for i, lbl in enumerate(clean_ref_labels, start=1)
+                )
+                parts.append(
+                    panel_frame_lead
+                    + f"Reference identities: {ref_list}. "
+                    "Preserve each character's exact face, hairstyle, eye color, and distinctive outfit with zero identity blending, "
+                    "and render ONE unified seamless continuous scene with no split-screen or border dividers:"
+                )
+                if len(clean_ref_labels) >= 2:
+                    extra_negs.append(
+                        "split screen, vertical line, vertical divider, diptych, two panels, grid lines, border line"
+                    )
+            elif is_minimax_h3 and clean_ref_labels:
+                ref_list = ", ".join(
+                    f"<Picture {i}> shows {lbl}" for i, lbl in enumerate(clean_ref_labels, start=1)
+                )
+                parts.append(
+                    panel_frame_lead
+                    + f"Reference identities: {ref_list}. "
+                    "Preserve each character's exact face, hairstyle, and signature outfit with zero identity blending, "
+                    "in ONE unified seamless continuous scene:"
+                )
+                if len(clean_ref_labels) >= 2:
+                    extra_negs.append(
+                        "split screen, vertical line, vertical divider, diptych, two panels, grid lines, border line"
+                    )
+            elif is_native_moodboard and len(clean_ref_labels) >= 2:
+                ref_list = ", ".join(
+                    f"moodboard reference {i} ({lbl})" for i, lbl in enumerate(clean_ref_labels, start=1)
+                )
+                parts.append(
+                    panel_frame_lead
+                    + f"The moodboard provides {len(clean_ref_labels)} separate character reference sheets: {ref_list}. "
+                    "Keep each character identity separate (preserving each character's exact face, hairstyle, eye color, and wardrobe "
+                    "with zero identity blending between them), and compose ONE unified seamless continuous scene "
+                    "(NO split-screen, NO vertical divider line, NO diptych, NO collage) with the characters interacting naturally:"
+                )
+                extra_negs.append(
+                    "split screen, vertical line, vertical divider, diptych, two panels, side by side portraits, border line"
+                )
+            elif len(clean_ref_labels) == 2:
                 parts.append(
                     panel_frame_lead
                     + "The composite reference plate shows two separate characters side-by-side: "
@@ -1429,7 +1807,6 @@ def plan_drawthings_batch_slot_order(
         for m in get_still_image_models(inventory)
         if m.get("file")
     ]
-    non_qwen = [f for f in still_files if "qwen" not in f.lower()]
 
     entries: list[dict[str, Any]] = []
     for idx, item in enumerate(slots):
@@ -1444,15 +1821,20 @@ def plan_drawthings_batch_slot_order(
         if not est_model and not e.get("is_cached"):
             ptype = str(e.get("panel_type") or "character").strip().lower()
             if ptype == "environment":
-                zimg = next(
-                    (f for f in non_qwen if "z_image" in f.lower() or "z-image" in f.lower()),
-                    "",
-                )
-                est_model = zimg or (non_qwen[0] if non_qwen else (still_files[0] if still_files else ""))
+                est_model = _pick_best_environment_model(still_files) or ""
             else:
                 has_refs = bool(e.get("reference_images") or e.get("has_references"))
-                if has_refs and ("qwen_image_2.1_turbo_q8p.ckpt" in still_files or not still_files):
-                    est_model = "qwen_image_2.1_turbo_q8p.ckpt"
+                if has_refs:
+                    ref_pref = next(
+                        (
+                            f
+                            for tok in ("qwen_image_2.1_turbo", "flux_3_klein", "ideogram_4.6", "flux_2_klein")
+                            for f in still_files
+                            if tok in f.lower()
+                        ),
+                        "",
+                    )
+                    est_model = ref_pref or ("qwen_image_2.1_turbo_q8p.ckpt" if not still_files else still_files[0])
                 elif still_files:
                     non_zimg = [
                         f for f in still_files if "z_image" not in f.lower() and "z-image" not in f.lower()
@@ -1970,38 +2352,33 @@ class DrawThingsGrpcAdapter(ImageEngineAdapter):
             and req.panel_type != "environment"
             and req.reference_images
             and chosen_model
-            and not any(
-                tok in chosen_model.lower()
-                for tok in ("qwen_image", "qwen-image", "kontext", "klein")
-            )
+            and not _is_ref_capable_model(chosen_model)
             and still_models
         ):
             ref_upgrade = next(
                 (f for f in still_models if f.lower() == "qwen_image_2.1_turbo_q8p.ckpt"),
                 None,
             ) or next(
-                (
-                    f
-                    for f in still_models
-                    if any(
-                        tok in f.lower()
-                        for tok in ("qwen_image_2.1", "qwen-image-2.1", "qwen_image", "kontext")
-                    )
-                ),
+                (f for f in still_models if _is_ref_capable_model(f)),
                 None,
             )
             if ref_upgrade:
                 chosen_model = ref_upgrade
         if not chosen_model:
             if req.panel_type == "environment":
-                non_qwen = [f for f in still_models if "qwen" not in f.lower()]
-                zimg = next(
-                    (f for f in non_qwen if "z_image" in f.lower() or "z-image" in f.lower()),
-                    None,
+                chosen_model = _pick_best_environment_model(still_models)
+            elif req.reference_images:
+                chosen_model = next(
+                    (
+                        f
+                        for tok in ("qwen_image_2.1_turbo", "flux_3_klein", "ideogram_4.6", "flux_2_klein")
+                        for f in still_models
+                        if tok in f.lower()
+                    ),
+                    "qwen_image_2.1_turbo_q8p.ckpt" if not still_models else None,
                 )
-                chosen_model = zimg or (non_qwen[0] if non_qwen else (still_models[0] if still_models else None))
-            elif req.reference_images and ("qwen_image_2.1_turbo_q8p.ckpt" in still_models or not still_models):
-                chosen_model = "qwen_image_2.1_turbo_q8p.ckpt"
+                if not chosen_model and still_models:
+                    chosen_model = still_models[0]
             elif still_models:
                 non_zimg = [
                     f for f in still_models if "z_image" not in f.lower() and "z-image" not in f.lower()
@@ -2018,7 +2395,7 @@ class DrawThingsGrpcAdapter(ImageEngineAdapter):
             if isinstance(lora, dict) and lora.get("file")
         ]
         chosen_low = str(chosen_model or "").lower()
-        if any(tok in chosen_low for tok in ("qwen_image", "qwen-image", "z_image", "z-image")):
+        if _is_modern_dit_model(chosen_low):
             sdxl_lora_files = {
                 str(item.get("file") or "").strip().lower()
                 for item in (inv.get("loras") or [])

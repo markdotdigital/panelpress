@@ -2039,7 +2039,16 @@ class RenderService:
                 )
             )
             if is_anime_ckpt and non_anime_mandate:
-                for pref_tok in ("qwen_image_2.1", "qwen_image", "z_image", "flux"):
+                for pref_tok in (
+                    "qwen_image_2.1",
+                    "flux_3_klein",
+                    "ideogram_4.6",
+                    "flux_2_klein",
+                    "qwen_image",
+                    "krea_2",
+                    "z_image",
+                    "flux",
+                ):
                     hit = next((m for m in probe_models if pref_tok in str(m).lower()), None)
                     if hit:
                         chosen_model = hit
