@@ -830,12 +830,12 @@ def normalize_drawthings_knobs(
     elif is_vpred_sdxl or is_zimage_base:
         default_steps = 28
     elif is_qwen21:
-        default_steps = 24
+        default_steps = 40
     else:
         default_steps = 24 if is_inpaint else (22 if panel_type == "environment" else 26)
 
     if (
-        is_qwen21_turbo
+        is_qwen21
         or is_zimage_turbo
         or has_dmd2
         or is_flux3_distilled
@@ -851,7 +851,7 @@ def normalize_drawthings_knobs(
         or is_hidream_dev
     ):
         default_cfg = 1.0
-    elif is_flux3_base or is_ideogram4 or is_flux2_klein_base or is_ernie_image or is_hidream or is_qwen21:
+    elif is_flux3_base or is_ideogram4 or is_flux2_klein_base or is_ernie_image or is_hidream:
         default_cfg = 4.0
     elif is_zimage_base or is_krea2:
         default_cfg = 3.5
@@ -867,8 +867,7 @@ def normalize_drawthings_knobs(
     elif is_ideogram46:
         default_shift = 3.85
     elif (
-        is_qwen21
-        or is_zimage_any
+        is_zimage_any
         or is_ideogram4
         or is_krea2
         or is_flux2_klein
@@ -891,7 +890,7 @@ def normalize_drawthings_knobs(
     eff_hires = bool(hires_fix)
     eff_upscaler = str(upscaler or "").strip() or None
     eff_rds = resolution_dependent_shift
-    no_rds_family = is_qwen21 or is_flux3_klein or is_ideogram46 or is_ideogram4 or is_minimax_h3
+    no_rds_family = is_qwen21_turbo or is_flux3_klein or is_ideogram46 or is_ideogram4 or is_minimax_h3
     if eff_rds is None:
         eff_rds = False if no_rds_family else True
 
@@ -1050,18 +1049,16 @@ def normalize_drawthings_knobs(
                     eff_cfg = 1.0
                 if eff_shift <= 2.0:
                     eff_shift = 6.5
+                eff_rds = False
             else:
                 if eff_steps < 12:
-                    eff_steps = 24
-                if eff_cfg < 1.5:
-                    eff_cfg = 4.0
-                if eff_shift <= 2.0:
-                    eff_shift = 3.0
+                    eff_steps = 40
+                if eff_rds is None:
+                    eff_rds = True
             if eff_sampler in ("DPM++ 2M AYS", "DPM++ 2M Karras", ""):
                 eff_sampler = "DDIM Trailing"
             if eff_clip == 2:
                 eff_clip = 1
-            eff_rds = False
             eff_hires = False
             eff_upscaler = None
         elif is_zimage_turbo:

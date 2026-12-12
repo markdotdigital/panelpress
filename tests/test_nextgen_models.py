@@ -204,6 +204,20 @@ def test_nextgen_knob_guards_across_2026_architectures() -> None:
     assert hd["steps"] == 16
     assert hd["cfg_scale"] == 1.0
 
+    q21_full = drawthings_client.normalize_drawthings_knobs(model="qwen_image_2.1_q8p.ckpt")
+    assert q21_full["sampler"] == "DDIM Trailing"
+    assert q21_full["steps"] == 40
+    assert q21_full["cfg_scale"] == 1.0
+    assert q21_full["shift"] == 1.0
+    assert q21_full["resolution_dependent_shift"] is True
+
+    # Explicit CFG override on non-turbo Qwen 2.1 must still pass through un-clamped
+    q21_explicit = drawthings_client.normalize_drawthings_knobs(
+        model="qwen_image_2.1_q8p.ckpt", steps=26, cfg_scale=4.5
+    )
+    assert q21_explicit["steps"] == 26
+    assert q21_explicit["cfg_scale"] == 4.5
+
 
 def test_compile_prompts_and_grpc_moodboard_routing(tmp_path: Path, monkeypatch) -> None:
     preset = {
@@ -395,6 +409,16 @@ def test_footprint_charsheet_and_auto_companion_download(tmp_path: Path, monkeyp
 
     monkeypatch.setattr(model_manager, "_stream_download_to_path", _fake_stream)
     monkeypatch.setattr(model_manager, "upload_file_to_drawthings_grpc", _fake_upload)
+    monkeypatch.setattr(
+        model_manager,
+        "discover_drawthings_grpc_endpoint",
+        lambda *_a, **_kw: {"host": "127.0.0.1", "port": 7859, "transport": "plain"},
+    )
+    monkeypatch.setattr(
+        model_manager,
+        "files_exist_on_drawthings_grpc",
+        lambda _h, _p, files, **_kw: {f: f == "flux_2_vae_f16.ckpt" for f in files},
+    )
 
     res = model_manager.download_engine_model(
         eng,

@@ -2523,7 +2523,7 @@ def generate_on_drawthings_grpc(
     engine: EngineConfig | None = None,
     shared_secret: str | None = None,
     out_path: Path = Path("output/drawthings_render.png"),
-    timeout: float = 600.0,
+    timeout: float = 1200.0,
     first_signpost_timeout: float | None = None,
     step_stall_timeout: float = 180.0,
 ) -> dict[str, Any]:
@@ -2743,8 +2743,13 @@ def generate_on_drawthings_grpc(
                     )
                 )
 
+    is_qwen21_non_turbo = (
+        ("qwen_image_2.1" in chosen_low or "qwen-image-2.1" in chosen_low)
+        and "turbo" not in chosen_low
+        and "lightning" not in chosen_low
+    )
     eff_res_dep_shift = (
-        (False if is_kontext_ref else True)
+        (True if is_qwen21_non_turbo else (False if is_kontext_ref else True))
         if resolution_dependent_shift is None
         else bool(resolution_dependent_shift)
     )
