@@ -35,6 +35,8 @@ KomaTemplateId = Literal[
 
 PanelType = Literal["character", "environment"]
 RenderMode = Literal["color", "bw_manga"]
+ReadingDirection = Literal["ltr", "rtl"]
+BalloonStyle = Literal["speech", "thought", "shout", "whisper"]
 CastSheetLayout = Literal["auto", "portrait", "square", "turnaround"]
 CastSheetPosePreset = Literal["a_pose", "relaxed_standing", "dynamic"]
 ShotScale = Literal[
@@ -138,10 +140,17 @@ class Balloon(BaseModel):
     id: str = Field(default_factory=lambda: f"bal_{uuid4().hex[:8]}", min_length=1)
     speaker: str = "Character"
     text: str = Field(min_length=1)
+    style: BalloonStyle = "speech"
     position: str = "auto"
     coords: tuple[float, float, float, float] | None = None
     lock_coords: bool = False
     tail_target: tuple[float, float] | None = None
+
+    @field_validator("style", mode="before")
+    @classmethod
+    def _clean_style(cls, v: Any) -> str:
+        low = str(v or "speech").strip().lower()
+        return low if low in {"speech", "thought", "shout", "whisper"} else "speech"
 
     @field_validator("speaker", mode="before")
     @classmethod
@@ -562,6 +571,7 @@ class CastMember(BaseModel):
     negative_hair_bans: list[str] = Field(default_factory=list)
     default_wardrobe: str = ""
     accessories: str = ""
+    voice_description: str = ""
     lora_name: str | None = None
     lora_strength: float = Field(default=0.75, ge=0.0, le=2.0)
     art_style: str = ""
@@ -669,6 +679,8 @@ class ProjectState(BaseModel):
     pages: list[Page] = Field(min_length=1)
     director_notes: str = ""
     render_mode: RenderMode = "color"
+    reading_direction: ReadingDirection = "ltr"
+    narrator_voice_description: str = ""
     telemetry_enabled: bool = True
     dialogue_font: str = "comic_neue"
     sfx_font: str = "luckiest_guy"
@@ -983,6 +995,8 @@ class ProjectCreateRequest(BaseModel):
     page_count: int = Field(default=1, ge=1, le=64)
     include_covers: bool = False
     render_mode: RenderMode = "color"
+    reading_direction: ReadingDirection = "ltr"
+    narrator_voice_description: str = ""
     telemetry_enabled: bool = True
     dialogue_font: str = "comic_neue"
     sfx_font: str = "luckiest_guy"
@@ -1026,6 +1040,8 @@ class ProjectPatchRequest(BaseModel):
     cast: dict[str, CastMember] | None = None
     director_notes: str | None = None
     render_mode: RenderMode | None = None
+    reading_direction: ReadingDirection | None = None
+    narrator_voice_description: str | None = None
     telemetry_enabled: bool | None = None
     dialogue_font: str | None = None
     sfx_font: str | None = None

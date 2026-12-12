@@ -31,7 +31,7 @@ from panelpress.models import (
 )
 from panelpress.templates_meta import KOMA_TEMPLATES, resolve_template_id
 
-SUBDIRS = ("panels", "crops", "masks", "cast", "pages", "exports")
+SUBDIRS = ("panels", "crops", "masks", "cast", "pages", "exports", "audio")
 _SLUG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$")
 
 
@@ -281,6 +281,8 @@ class ProjectStore:
         page_count: int = 1,
         include_covers: bool = False,
         render_mode: str = "color",
+        reading_direction: str = "ltr",
+        narrator_voice_description: str = "",
         telemetry_enabled: bool = True,
         dialogue_font: str = "comic_neue",
         sfx_font: str = "luckiest_guy",
@@ -345,6 +347,8 @@ class ProjectStore:
                 default_image_engine_id=resolved_image_engine,
                 default_writer_engine_id=default_writer_engine_id,
                 render_mode=render_mode,  # type: ignore[arg-type]
+                reading_direction=reading_direction,  # type: ignore[arg-type]
+                narrator_voice_description=narrator_voice_description,
                 telemetry_enabled=telemetry_enabled,
                 dialogue_font=dialogue_font,
                 sfx_font=sfx_font,
@@ -380,6 +384,8 @@ class ProjectStore:
             "autonomy_level",
             "cast",
             "render_mode",
+            "reading_direction",
+            "narrator_voice_description",
             "telemetry_enabled",
             "dialogue_font",
             "sfx_font",
@@ -407,6 +413,8 @@ class ProjectStore:
                 "cast",
                 "director_notes",
                 "render_mode",
+                "reading_direction",
+                "narrator_voice_description",
                 "telemetry_enabled",
                 "dialogue_font",
                 "sfx_font",

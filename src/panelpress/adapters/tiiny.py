@@ -14,6 +14,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import wave
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, ClassVar, Literal
@@ -45,6 +46,7 @@ TIINY_DEFAULT_URLS: tuple[str, ...] = ()
 TIINY_ZIMAGE_MODEL = "Tongyi-MAI/Z-Image-Turbo"
 TIINY_CHARSHEET_MODEL = "YeiYeiArt/Z-Image-Turbo-CharacterDesignSheet"
 TIINY_QWEN_IMAGE_MODEL = "abenzerps/Qwen-Image-2.1-Uncensored-Quantized"
+TIINY_TTS_VOICEDESIGN_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
 
 TIINY_PROTECTED_TOKENS: tuple[str, ...] = (
     "embed",
@@ -312,6 +314,23 @@ def _classify_model_entry(item: dict[str, Any]) -> tuple[bool, bool, bool]:
     return is_chat, is_vlm, False
 
 
+def _is_tts_model_entry(item: dict[str, Any]) -> bool:
+    """Return True if a Tiiny model entry represents a Text-to-Speech synthesis model."""
+    mtype = str(item.get("type") or "").strip().lower()
+    out_str = str(item.get("output") or "").strip().lower()
+    caps = {str(c).strip().lower() for c in (item.get("capabilities") or []) if c}
+    mid = _extract_model_id(item).lower()
+    return (
+        "text-to-speech" in mtype
+        or "tts" in mtype
+        or out_str == "audio"
+        or bool(caps & {"tts", "voice"})
+        or "tts" in mid
+        or "kokoro" in mid
+        or "voicedesign" in mid
+    )
+
+
 def _is_uncensored_model_id(model_id: str) -> bool:
     low = (model_id or "").lower()
     return any(tok in low for tok in UNCENSORED_MODEL_TOKENS)
@@ -348,9 +367,11 @@ def _empty_discovery(
         "running_chat_models": [],
         "running_vlm_models": [],
         "running_image_models": [],
+        "running_tts_models": [],
         "chat_models": [],
         "vlm_models": [],
         "image_models": [],
+        "tts_models": [],
         "uncensored_models": [],
         "zimage_available": False,
         "charsheet_available": False,
@@ -374,6 +395,7 @@ def _parse_running_payload(running_payload: Any) -> dict[str, Any]:
     running_chat: list[str] = []
     running_vlm: list[str] = []
     running_img: list[str] = []
+    running_tts: list[str] = []
     npu_map: dict[str, int] = {}
     npu_used = 0
 
@@ -388,12 +410,15 @@ def _parse_running_payload(running_payload: Any) -> dict[str, Any]:
         if npu_val > 0 or mid not in npu_map:
             npu_map[mid] = npu_val
         is_chat, is_vlm, is_img = _classify_model_entry(inst)
+        is_tts = _is_tts_model_entry(inst)
         if is_chat and mid not in running_chat:
             running_chat.append(mid)
         if is_vlm and mid not in running_vlm:
             running_vlm.append(mid)
         if is_img and mid not in running_img:
             running_img.append(mid)
+        if is_tts and mid not in running_tts:
+            running_tts.append(mid)
 
     for raw_id in running_payload.get("running") or []:
         mid = _extract_model_id(raw_id)
@@ -405,6 +430,7 @@ def _parse_running_payload(running_payload: Any) -> dict[str, Any]:
         "running_chat_models": running_chat,
         "running_vlm_models": running_vlm,
         "running_image_models": running_img,
+        "running_tts_models": running_tts,
         "npu_used": npu_used,
         "model_npu_map": npu_map,
     }
@@ -466,12 +492,14 @@ def discover_tiiny(
         running_chat = list(parsed["running_chat_models"])
         running_vlm = list(parsed["running_vlm_models"])
         running_img = list(parsed["running_image_models"])
+        running_tts = list(parsed.get("running_tts_models") or [])
         npu_used = int(parsed["npu_used"])
         npu_map: dict[str, int] = dict(parsed["model_npu_map"])
 
         chat_candidates: list[str] = list(running_chat)
         vlm_candidates: list[str] = list(running_vlm)
         img_candidates: list[str] = list(running_img)
+        tts_candidates: list[str] = list(running_tts)
 
         if include_catalog:
             try:
@@ -497,12 +525,15 @@ def discover_tiiny(
                     if entry.get("npu_usage") is not None:
                         npu_map[mid] = int(entry.get("npu_usage") or 0)
                     is_chat, is_vlm, is_img = _classify_model_entry(entry)
+                    is_tts = _is_tts_model_entry(entry)
                     if is_chat and mid not in chat_candidates:
                         chat_candidates.append(mid)
                     if is_vlm and mid not in vlm_candidates:
                         vlm_candidates.append(mid)
                     if is_img and mid not in img_candidates:
                         img_candidates.append(mid)
+                    if is_tts and mid not in tts_candidates:
+                        tts_candidates.append(mid)
                     if mid in running_set:
                         if is_chat and mid not in running_chat:
                             running_chat.append(mid)
@@ -510,6 +541,8 @@ def discover_tiiny(
                             running_vlm.append(mid)
                         if is_img and mid not in running_img:
                             running_img.append(mid)
+                        if is_tts and mid not in running_tts:
+                            running_tts.append(mid)
             except urllib.error.HTTPError as http_err:
                 http_err.close()
             except Exception:
@@ -545,6 +578,14 @@ def discover_tiiny(
         for mid in img_candidates:
             if mid not in ranked_img:
                 ranked_img.append(mid)
+        ranked_tts: list[str] = sorted(
+            dict.fromkeys(tts_candidates),
+            key=lambda mid: (
+                0 if mid in running_set else 1,
+                0 if "voicedesign" in mid.lower() else 1,
+                mid.lower(),
+            ),
+        )
 
         uncensored = [mid for mid in ranked_chat if _is_uncensored_model_id(mid)]
         zimage_avail = any(m.lower() == TIINY_ZIMAGE_MODEL.lower() for m in ranked_img)
@@ -561,9 +602,11 @@ def discover_tiiny(
             "running_chat_models": _rank_models(running_chat, running_set),
             "running_vlm_models": _rank_models(running_vlm, running_set),
             "running_image_models": running_img,
+            "running_tts_models": running_tts,
             "chat_models": ranked_chat,
             "vlm_models": ranked_vlm,
             "image_models": ranked_img,
+            "tts_models": ranked_tts,
             "uncensored_models": uncensored,
             "zimage_available": zimage_avail,
             "charsheet_available": charsheet_avail,
@@ -628,6 +671,8 @@ def ensure_tiiny_model_loaded(
         needed_npu = 62
     elif "z-image-turbo" in clean_model.lower():
         needed_npu = 23
+    elif "tts" in clean_model.lower() or "voicedesign" in clean_model.lower():
+        needed_npu = 8
     else:
         needed_npu = 48
 
@@ -830,6 +875,8 @@ def swap_tiiny_chat_model(
         needed_npu = 62
     elif "z-image-turbo" in clean_model.lower():
         needed_npu = 23
+    elif "tts" in clean_model.lower() or "voicedesign" in clean_model.lower():
+        needed_npu = 8
     else:
         needed_npu = 48
 
@@ -1223,6 +1270,123 @@ def call_tiiny_chat(
         "raw_content": raw_content_str,
         "reasoning_field": reasoning_field,
         "tool_calls": msg.get("tool_calls") if isinstance(msg.get("tool_calls"), list) else [],
+    }
+
+
+def _http_bytes(
+    method: str,
+    url: str,
+    payload: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 120.0,
+) -> bytes:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def synthesize_tiiny_speech(
+    base_url: str,
+    text: str,
+    *,
+    model: str = TIINY_TTS_VOICEDESIGN_MODEL,
+    instruct: str | None = None,
+    voice: str | None = None,
+    response_format: str = "wav",
+    priority: str = "interactive",
+    timeout: float = 120.0,
+    ensure_loaded: bool = True,
+    npu_cap: int = TIINY_NPU_CAP,
+    api_key: str | None = None,
+    caller: str | None = None,
+) -> dict[str, Any]:
+    """
+    Synthesize speech via Tiiny `POST /v1/audio/speech` using Qwen3-VoiceDesign (or another store TTS).
+    Never sends OpenAI's `'alloy'` placeholder voice.
+    """
+    clean_text = (text or "").strip()
+    if not clean_text:
+        raise ValueError("Speech text cannot be empty.")
+
+    clean_model = (model or TIINY_TTS_VOICEDESIGN_MODEL).strip()
+    if clean_model.startswith("tiiny:"):
+        clean_model = clean_model.split(":", 1)[1].strip()
+    if not clean_model:
+        clean_model = TIINY_TTS_VOICEDESIGN_MODEL
+
+    clean_fmt = (response_format or "wav").strip().lower() or "wav"
+    if ensure_loaded:
+        ensure_tiiny_model_loaded(
+            base_url,
+            clean_model,
+            npu_cap=npu_cap,
+            wait_timeout=60.0,
+            api_key=api_key,
+            caller=caller,
+        )
+
+    payload: dict[str, Any] = {
+        "model": clean_model,
+        "input": clean_text,
+        "response_format": clean_fmt,
+    }
+    clean_voice = (voice or "").strip()
+    if clean_voice and clean_voice.lower() != "alloy" and "voicedesign" not in clean_model.lower():
+        payload["voice"] = clean_voice
+    if "voicedesign" in clean_model.lower() or (instruct and instruct.strip()):
+        payload["instruct"] = (
+            (instruct or "").strip()
+            or "A clear, expressive, natural storytelling voice."
+        )
+
+    url = tiiny_lane_url(base_url, "/v1/audio/speech", priority=priority, caller=caller)
+    headers = tiiny_headers(priority=priority, caller=caller, api_key=api_key, json_content=True)
+
+    audio_bytes = b""
+    for attempt in range(2):
+        try:
+            audio_bytes = _http_bytes("POST", url, payload=payload, headers=headers, timeout=timeout)
+            break
+        except urllib.error.HTTPError as http_err:
+            code = http_err.code
+            try:
+                detail = http_err.read().decode("utf-8", errors="replace").strip()
+            finally:
+                http_err.close()
+            if code in (502, 503) and attempt == 0:
+                time.sleep(1.5)
+                continue
+            if code in (502, 503, 504):
+                _trip_circuit(base_url, f"HTTP {code}")
+            raise RuntimeError(
+                f"Tiiny TTS HTTP {code}: {detail[:300] or http_err.reason}"
+            ) from http_err
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            _trip_circuit(base_url, f"{type(exc).__name__}: {exc}")
+            raise RuntimeError(f"Tiiny TTS connection error: {exc}") from exc
+
+    if len(audio_bytes) < 44:
+        raise RuntimeError(f"Tiiny TTS returned truncated audio payload ({len(audio_bytes)} bytes).")
+
+    duration_sec = 0.0
+    if clean_fmt == "wav":
+        if audio_bytes[:4] != b"RIFF" or audio_bytes[8:12] != b"WAVE":
+            raise RuntimeError("Tiiny TTS response did not start with a valid RIFF/WAVE header.")
+        try:
+            with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
+                frames = wf.getnframes()
+                rate = wf.getframerate()
+                duration_sec = round(frames / float(rate), 3) if rate > 0 else 0.0
+        except wave.Error as exc:
+            raise RuntimeError(f"Invalid WAV stream from Tiiny TTS: {exc}") from exc
+
+    mime_map = {"wav": "audio/wav", "mp3": "audio/mpeg", "pcm": "audio/pcm"}
+    return {
+        "audio_bytes": audio_bytes,
+        "mime_type": mime_map.get(clean_fmt, "application/octet-stream"),
+        "duration_sec": duration_sec,
+        "model": clean_model,
     }
 
 
@@ -2327,3 +2491,61 @@ class TiinyAdapter:
             "tool_calls": list(raw_res.get("tool_calls") or []),
             "mode": "tiiny_ai",
         }
+
+    def synthesize_speech(
+        self,
+        engine: EngineConfig,
+        text: str,
+        *,
+        model: str | None = None,
+        instruct: str | None = None,
+        voice: str | None = None,
+        response_format: str = "wav",
+        priority: Literal["interactive", "background"] = "interactive",
+        timeout: float = 120.0,
+    ) -> dict[str, Any]:
+        urls = self._urls_for_engine(engine)
+        api_key = self._api_key_for_engine(engine)
+        caller = self._caller_for_engine(engine)
+
+        info = discover_tiiny(
+            urls=urls,
+            timeout=1.5,
+            include_catalog=True,
+            api_key=api_key,
+            npu_cap=engine.npu_cap_pct,
+            caller=caller,
+        )
+        if not info.get("up") or not info.get("url"):
+            raise RuntimeError(
+                f"Tiiny NPU unreachable: {info.get('reason') or engine.endpoint}"
+            )
+
+        base_url = str(info["url"])
+        tts_models = list(info.get("tts_models") or [])
+        running_tts = list(info.get("running_tts_models") or [])
+        target_model = str(model or "").strip()
+        if target_model.startswith("tiiny:"):
+            target_model = target_model.split(":", 1)[1].strip()
+        if not target_model or target_model == "default":
+            if running_tts:
+                target_model = running_tts[0]
+            elif tts_models:
+                target_model = tts_models[0]
+            else:
+                target_model = TIINY_TTS_VOICEDESIGN_MODEL
+
+        return synthesize_tiiny_speech(
+            base_url,
+            text,
+            model=target_model,
+            instruct=instruct,
+            voice=voice,
+            response_format=response_format,
+            priority=priority,
+            timeout=timeout,
+            ensure_loaded=True,
+            npu_cap=engine.npu_cap_pct,
+            api_key=api_key,
+            caller=caller,
+        )

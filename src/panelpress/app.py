@@ -69,7 +69,11 @@ def create_app(
     app.include_router(projects.router)
 
     # Optional M2 & M3 extension routers
-    for optional_mod in ("panelpress.api.pages_export", "panelpress.api.slots_render"):
+    for optional_mod in (
+        "panelpress.api.pages_export",
+        "panelpress.api.slots_render",
+        "panelpress.api.audio",
+    ):
         if importlib.util.find_spec(optional_mod) is not None:
             mod = importlib.import_module(optional_mod)
             if hasattr(mod, "router"):

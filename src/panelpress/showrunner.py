@@ -226,6 +226,8 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                     "synopsis": {"type": "string"},
                     "autonomy_level": {"type": "integer", "minimum": 1, "maximum": 5},
                     "render_mode": {"type": "string", "enum": ["color", "bw_manga"]},
+                    "reading_direction": {"type": "string", "enum": ["ltr", "rtl"]},
+                    "narrator_voice_description": {"type": "string"},
                     "sync_covers": {"type": "boolean", "default": True},
                 },
                 "required": [],
@@ -258,6 +260,10 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                     },
                     "default_wardrobe": {"type": "string"},
                     "accessories": {"type": "string"},
+                    "voice_description": {
+                        "type": "string",
+                        "description": "Free-form natural-language voice description for Qwen3-VoiceDesign (e.g. 'Raspy middle-aged noir detective, gravelly baritone, measured cynical drawl').",
+                    },
                     "art_style": {
                         "type": "string",
                         "description": "Consistent visual art style for this character's sheets and panels (e.g. 'vibrant modern graphic novel illustration, clean ink linework, warm cel shading').",
@@ -1921,6 +1927,15 @@ def _apply_state_mutation_in_place(
                 raise ValueError("render_mode must be 'color' or 'bw_manga'")
             project.render_mode = rmode  # type: ignore[assignment]
             changed["render_mode"] = rmode
+        if "reading_direction" in args and args["reading_direction"] is not None:
+            rdir = str(args["reading_direction"]).strip().lower()
+            if rdir not in {"ltr", "rtl"}:
+                raise ValueError("reading_direction must be 'ltr' or 'rtl'")
+            project.reading_direction = rdir  # type: ignore[assignment]
+            changed["reading_direction"] = rdir
+        if "narrator_voice_description" in args and args["narrator_voice_description"] is not None:
+            project.narrator_voice_description = str(args["narrator_voice_description"]).strip()
+            changed["narrator_voice_description"] = project.narrator_voice_description
 
         if args.get("sync_covers", True):
             _sync_cover_pages_metadata(
@@ -1977,6 +1992,8 @@ def _apply_state_mutation_in_place(
                 data["accessories"] = str(args["accessories"])
             elif args.get("chunk3_accessories") is not None:
                 data["accessories"] = str(args["chunk3_accessories"])
+            if args.get("voice_description") is not None:
+                data["voice_description"] = str(args["voice_description"]).strip()
             if args.get("art_style") is not None:
                 data["art_style"] = str(args["art_style"]).strip()
             if args.get("sheet_layout") is not None:
@@ -6572,7 +6589,8 @@ def _build_system_prompt(
         "user review cast sheets first); and if they name an engine (e.g. 'on mac draw things'), explicitly pass that exact `engine_id` to "
         "`render_and_composite` — otherwise use the project's `default_image_engine` (leave `engine_id` unset so it routes cleanly without hitting a paused engine). "
         "Style honesty & B&W Manga mode: If the user asks for black-and-white manga / monochrome ink / screentones, set `render_mode='bw_manga'` via "
-        "`update_project_metadata` (works deterministically with any strong local linework checkpoint). If the user asks for a visual style poorly served by "
+        "`update_project_metadata` (works deterministically with any strong local linework checkpoint). "
+        "Setting `voice_description` per cast member and `narrator_voice_description` on the project powers PanelPress's Play Comic voice narration. If the user asks for a visual style poorly served by "
         "the Installed Image Style Capabilities above (e.g. photoreal / hyperreal cyberpunk when only anime SDXL checkpoints are installed), tell them honestly "
         "in Turn 1 and offer to either use the closest installed model or stage a human-approved `manage_engine_models(action='download_model', ...)` from the catalog.\n"
         "1. Story-First: When starting a new story or blank project (empty synopsis and no rendered pages) "
