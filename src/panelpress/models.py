@@ -577,7 +577,7 @@ class CastMember(BaseModel):
     lora_strength: float = Field(default=0.75, ge=0.0, le=2.0)
     art_style: str = ""
     sheet_layout: CastSheetLayout = "auto"
-    sheet_pose: CastSheetPosePreset = "a_pose"
+    sheet_pose: CastSheetPosePreset = "relaxed_standing"
     sheet_notes: str = ""
     sheet_generation_count: int = Field(default=0, ge=0)
     sheet_paths: list[str] = Field(default_factory=list)

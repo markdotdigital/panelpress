@@ -1277,3 +1277,53 @@ def test_lettering_sfx_normalization_caption_clearance_and_small_panel_non_overl
     box_b = tuple(sum_sm["resolved_balloons"][1]["canvas_bbox"])
     assert _rect_intersection_area(box_a, box_b) == 0.0
 
+
+def test_compact_inset_balloon_sizing_and_torso_avoidance() -> None:
+    """Insets use compact balloon bounds and non-closeup panels avoid parking bubbles on upper torsos."""
+    from panelpress.compositor.lettering import render_panel_lettering
+    from panelpress.models import Slot
+
+    panel_inset = Image.new("RGB", (408, 488), (225, 225, 230))
+    slot_inset = Slot(
+        slot_id="s4",
+        panel_id="p1_s4",
+        panel_type="character",
+        balloons=[Balloon(speaker="Valentina", text="Always are.", style="whisper")],
+    )
+    sum_inset = render_panel_lettering(
+        panel_inset,
+        {
+            "bbox": [0, 0, 408, 488],
+            "polygon": [[0, 0], [408, 0], [408, 488], [0, 488]],
+            "is_inset": True,
+        },
+        slot_inset,
+    )
+    bx0, by0, bx1, by1 = sum_inset["resolved_balloons"][0]["canvas_bbox"]
+    assert (bx1 - bx0) <= 170.0
+    assert (by1 - by0) <= 120.0
+
+    # Non-closeup medium shot with centered face [220..380, 120..260] -> torso band sits at [172..428, 260..491]
+    panel_med = Image.new("RGB", (600, 600), (235, 235, 240))
+    face_info = {
+        "face_bbox": [220 / 600, 120 / 600, 380 / 600, 260 / 600],
+        "eye_band_bbox": [230 / 600, 150 / 600, 370 / 600, 200 / 600],
+        "tail_target": [0.5, 0.38],
+        "all_face_bboxes": [[220 / 600, 120 / 600, 380 / 600, 260 / 600]],
+        "all_eye_band_bboxes": [[230 / 600, 150 / 600, 370 / 600, 200 / 600]],
+        "all_tail_targets": [[0.5, 0.38]],
+    }
+    _, box = resolve_balloon_placement(
+        slot_rgb=panel_med,
+        bw=180.0,
+        bh=110.0,
+        is_caption=False,
+        requested_pos="auto",
+        is_closeup=False,
+        face_info=face_info,
+        placed_boxes=[],
+        target_tail_px=(300.0, 228.0),
+    )
+    torso_guard = (220.0 - 0.30 * 160.0, 260.0, 380.0 + 0.30 * 160.0, 260.0 + 1.65 * 140.0)
+    assert _rect_intersection_area(box, torso_guard) == 0.0
+

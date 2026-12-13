@@ -587,7 +587,11 @@ def craft_charsheet_prompts(
         foot_clause = "boots/feet clearly visible" if has_footwear else "full body and paws/base clearly visible"
         pose_prose = f"neutral relaxed standing character reference posture with {foot_clause}"
     elif pose == "relaxed_standing":
-        pose_prose = "neutral relaxed standing posture with arms at sides and feet/shoes clearly visible"
+        pose_prose = (
+            "natural relaxed editorial standing posture with subtle weight shift on one hip, "
+            "relaxed shoulders and hands resting naturally (NOT a rigid arms-out A-pose or T-pose), "
+            "and feet/shoes clearly visible"
+        )
     elif pose == "dynamic":
         pose_prose = "full-body standing character pose with feet/shoes visible"
     else:

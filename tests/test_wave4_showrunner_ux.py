@@ -411,3 +411,38 @@ def test_showrunner_system_prompt_includes_acting_and_styling_rules(tmp_path: Pa
     prompt = _build_system_prompt(proj, 3, 1, None)
     assert "Expressive Facial Acting & Dynamic Gaze" in prompt
     assert "High-Appeal / Charismatic Adult-Comic Styling" in prompt
+    assert "Clean Cast Sheets — No Removable Plot Props & Relaxed Stance" in prompt
+    assert "SHIMMER" in prompt
+
+
+def test_anti_apose_relaxed_standing_and_hyperreal_skin_guard() -> None:
+    """CastMember defaults to relaxed_standing, charsheet prose breaks A-pose, and hyperreal refs guard against plastic skin + A-pose."""
+    from panelpress.adapters.drawthings_client import compile_drawthings_prompt
+    from panelpress.charsheet_kit import craft_charsheet_prompts
+    from panelpress.models import CastMember
+
+    cm = CastMember(id="hero", name="Hero")
+    assert cm.sheet_pose == "relaxed_standing"
+
+    sheet_pos, _ = craft_charsheet_prompts(
+        name="Valentina",
+        default_wardrobe="crimson slip dress",
+        art_style="GTA 6 Rockstar key art painted hyperrealism",
+        family="qwen_image",
+        sheet_layout="portrait",
+        pose_preset=cm.sheet_pose,
+    )
+    assert "natural relaxed editorial standing posture" in sheet_pos
+    assert "NOT a rigid arms-out A-pose" in sheet_pos
+
+    pos, neg = compile_drawthings_prompt(
+        positive="Valentina, crimson slip dress, hand braced on railing shouting over shoulder, GTA 6 Rockstar key art painted hyperrealism, not anime",
+        panel_type="character",
+        model_name="qwen_image_2.1_turbo_q8p.ckpt",
+        has_references=True,
+        reference_labels=["Valentina"],
+        art_style="GTA 6 Rockstar key art painted hyperrealism, not anime",
+    )
+    assert "full-body posture, torso twist, arm placement" in pos
+    assert "a-pose, t-pose" in neg
+    assert "plastic skin, overly glossy waxy skin" in neg

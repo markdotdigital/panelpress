@@ -1532,8 +1532,9 @@ def compile_drawthings_prompt(
                 str(lbl).strip() for lbl in (reference_labels or []) if str(lbl).strip()
             ][:4]
             acting_override = (
-                "Actively change each character's facial expression, brow tension, mouth shape, and eye gaze direction "
-                "to match the scene emotion and dialogue; NEVER copy the neutral deadpan stare or straight-ahead mugshot gaze from the reference sheet"
+                "Actively change each character's facial expression, brow tension, mouth shape, eye gaze direction, "
+                "AND full-body posture, torso twist, arm placement, hand gestures, and camera angle to match the scene action and dialogue; "
+                "NEVER copy the neutral deadpan stare, straight-ahead mugshot gaze, or symmetrical arms-out A-pose stance from the reference sheet"
             )
             if is_ideogram46 and clean_ref_labels:
                 ref_list = ", ".join(
@@ -1628,8 +1629,11 @@ def compile_drawthings_prompt(
                 "character sheet, turnaround, reference sheet, multiple views, multiple poses, "
                 "color palette, color swatches, white background, split screen, collage, "
                 "blank stare, deadpan expression, emotionless face, neutral mugshot stare, "
-                "expressionless, vacant gaze, stiff mannequin"
+                "expressionless, vacant gaze, stiff mannequin, "
+                "a-pose, t-pose, arms splayed at sides, symmetrical standing pose, front-facing mannequin, rigid upright stance"
             )
+            if non_anime_style and not is_cast_sheet:
+                extra_negs.append("plastic skin, overly glossy waxy skin, airbrushed mannequin skin")
             covered_attire_tokens = (
                 "pajamas",
                 "sweater",

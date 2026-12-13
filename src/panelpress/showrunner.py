@@ -261,8 +261,21 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                         "type": "array",
                         "items": {"type": "string"},
                     },
-                    "default_wardrobe": {"type": "string"},
-                    "accessories": {"type": "string"},
+                    "default_wardrobe": {
+                        "type": "string",
+                        "description": (
+                            "Signature clothing only. Keep removable handheld MacGuffins (data drives, keycards, weapons, phones) "
+                            "and movable eyewear (loupes/glasses that shift between forehead and eyes) OUT of default_wardrobe "
+                            "and into panel chunks instead so reference sheets never clone them across shots."
+                        ),
+                    },
+                    "accessories": {
+                        "type": "string",
+                        "description": (
+                            "Permanent worn jewelry/details only (e.g. gold hoops, tattoos). Keep removable handheld props "
+                            "or movable eyewear out of accessories so they do not get cloned onto the character's chest or head."
+                        ),
+                    },
                     "voice_description": {
                         "type": "string",
                         "description": "Free-form natural-language voice description for Qwen3-VoiceDesign (e.g. 'Raspy middle-aged noir detective, gravelly baritone, measured cynical drawl').",
@@ -279,6 +292,7 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                     "sheet_pose": {
                         "type": "string",
                         "enum": ["a_pose", "relaxed_standing", "dynamic"],
+                        "description": "Default 'relaxed_standing' for natural editorial portrait sheets; use 'a_pose' only for 3-view turnaround sheets.",
                     },
                     "sheet_notes": {"type": "string"},
                     "lora_name": {
@@ -7137,8 +7151,9 @@ def _build_system_prompt(
         "Fill EVERY slot of the chosen template in `write_page_panels` (never leave blank `chunks`), or switch template first with `manage_page`. "
         "Do not call `write_page_panels` twice for the same page in one turn unless fixing a reported `empty_slots` warning, and cite the exact `total_project_slots` returned by tools in your summary. "
         "Put stage directions or muffled/offscreen descriptors like `(muffled, from inside)` in `captions`, NEVER in speech `balloons`. "
-        "Emit pure onomatopoeia only (true sound-effect words like 'WHOOSH', 'CRACK', 'CREAK', 'SLURP', 'THUD', 'CHIRP') "
-        "in `sfx[].text`; never emit mood words, emotions, or static nouns like 'WARMTH', 'FEAR', 'SILENCE', or 'BIRDS', "
+        "Emit pure onomatopoeia only (true acoustic sound-effect words like 'WHOOSH', 'CRACK', 'CREAK', 'SLURP', 'THUD', 'CHIRP') "
+        "in `sfx[].text`; never emit mood words, emotions, visual-appearance words like 'SHIMMER', 'GLOW', 'SPARKLE', 'FLASH', "
+        "or static nouns like 'WARMTH', 'FEAR', 'SILENCE', or 'BIRDS', "
         "and never append parenthetical descriptors like '(wind)' or '(fire)'. "
         "Ensure `balloons[].speaker`, `character_profile_ids`, and ending resolution stay consistent with the project synopsis.\n"
         "8. Visual Defect & Consistency Fixes: When fixing a rendered panel's visual defects (wrong species, "
@@ -7167,7 +7182,10 @@ def _build_system_prompt(
         "12. High-Appeal / Charismatic Adult-Comic Styling: Match wardrobe, silhouette, and physical magnetism to the genre and user's creative tone without prudish toning-down. "
         "When writing glamorous, Vice City, noir, superhero, or adult thriller scenes, give characters attractive magnetic appeal and striking silhouettes "
         "(fitted crop tops, plunging necklines, open jackets over bare collarbone/midriff, silk slip dresses, high-slit skirts, fitted leather, athletic cut vests) "
-        "instead of defaulting to boxy, shapeless outerwear."
+        "instead of defaulting to boxy, shapeless outerwear.\n"
+        "13. Clean Cast Sheets — No Removable Plot Props & Relaxed Stance: Keep handheld MacGuffins (data drives, keycards, phones, weapons) "
+        "and movable eyewear (loupes or glasses that shift positions) OUT of cast-sheet `default_wardrobe` and `accessories` (put them only in panel `chunks` where active) "
+        "so reference sheets never clone props onto a character's chest or face. Default single-portrait sheets to `sheet_pose='relaxed_standing'`."
     )
 
 

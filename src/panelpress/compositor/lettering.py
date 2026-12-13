@@ -1345,6 +1345,7 @@ def resolve_balloon_placement(
         for fp in faces_px:
             # Extend head guard upward so balloons never sit on top of hats, hair crowns, ears, or tiaras
             fh_fp = max(16.0, fp[3] - fp[1])
+            fw_fp = max(16.0, fp[2] - fp[0])
             crown_pad = min(0.16 * ph, 0.38 * fh_fp) if not is_caption else 0.0
             guarded_fp = (fp[0], max(0.0, fp[1] - crown_pad), fp[2], fp[3])
             f_inter = _rect_intersection_area(box, guarded_fp)
@@ -1352,6 +1353,18 @@ def resolve_balloon_placement(
                 f_ov = f_inter / max(1.0, min(b_area, _rect_area(guarded_fp)))
                 max_face_ov = max(max_face_ov, f_ov)
                 cost += 800.0 * f_ov + (40.0 if not is_caption else 15.0)
+
+            if not is_caption and not is_closeup:
+                torso_box = (
+                    max(0.0, fp[0] - 0.30 * fw_fp),
+                    fp[3],
+                    min(float(pw), fp[2] + 0.30 * fw_fp),
+                    min(float(ph), fp[3] + 1.65 * fh_fp),
+                )
+                t_inter = _rect_intersection_area(box, torso_box)
+                if t_inter > 0.0:
+                    t_ov = t_inter / max(1.0, min(b_area, _rect_area(torso_box)))
+                    cost += 120.0 * t_ov
 
         if not is_caption and slot_polygon_local and len(slot_polygon_local) >= 3:
             sample_pts = [
@@ -1738,6 +1751,15 @@ def render_panel_lettering(
                 cap_font = get_comic_font(14, bold=True, font_id=dialogue_font)
                 lines = wrap_vertical_manga_text(text, cap_font, max(60, int(bw) - 28))
                 bh = _positive_dim_or(bubble.get("height"), max(46, len(lines) * 18 + 20))
+            elif bool(slot.get("is_inset", False)) or pw < 480:
+                compact_font = get_comic_font(12, bold=True, font_id=dialogue_font)
+                bw = _positive_dim_or(bubble.get("width"), min(168, max(108, int(pw * 0.34))))
+                est_lines = wrap_vertical_manga_text(text, compact_font, max(44, int(bw) - 24))
+                est_bh = _positive_dim_or(bubble.get("height"), max(68, len(est_lines) * 15 + 24))
+                if bw > est_bh * 1.15 and len(est_lines) >= 2:
+                    bw = max(108, int(bw * 0.88))
+                lines = wrap_vertical_manga_text(text, compact_font, max(44, int(bw) - 24))
+                bh = _positive_dim_or(bubble.get("height"), max(68, len(lines) * 15 + 24))
             else:
                 bw = _positive_dim_or(bubble.get("width"), min(210, max(152, int(pw * 0.36))))
                 est_lines = wrap_vertical_manga_text(text, font, max(48, int(bw) - 36))
