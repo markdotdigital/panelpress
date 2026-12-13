@@ -655,6 +655,7 @@ class ChapterProductionManager:
                                         slot_id_or_panel_id=sid,
                                         page_number=pg.page_number,
                                         engine_id=job.engine_id,
+                                        override_locked=False,
                                         config_manager=self.config_manager,
                                         project_store=self.project_store,
                                         engine_registry=self.engine_registry,

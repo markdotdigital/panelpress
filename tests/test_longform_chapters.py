@@ -572,3 +572,53 @@ def test_chapters_rest_endpoints_locations_outline_continuity(tmp_path: Path) ->
     del_resp = client.delete("/api/projects/rest-ch/locations/alley_nine")
     assert del_resp.status_code == 200
     assert del_resp.json()["project"]["locations"] == {}
+
+
+def test_chapter_runner_passes_override_locked_to_autofix(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Strict-signature regression check for ChapterProductionManager -> autofix_slot_from_qa."""
+    import panelpress.chapter_runner as cr_mod
+
+    client, _cfg, store, _sse_bus, _reg = _make_app_ctx(tmp_path)
+    proj = store.create_project(slug="autofix-sig", title="Autofix Sig")
+    for sid, sl in proj.pages[0].slots.items():
+        sl.chunks = [f"Hero {sid}", "jacket", "smirking sideways", "alley"]
+    store.save_project(proj)
+
+    seen_calls: list[tuple[str, bool]] = []
+
+    def _fake_run_slot_qa(*, slug: str, slot_id_or_panel_id: str, **kwargs):
+        del slug, kwargs
+        return {"qa_report": {"passed": slot_id_or_panel_id != "s1"}}
+
+    def _strict_autofix(
+        *,
+        slug: str,
+        slot_id_or_panel_id: str,
+        page_number: int | None,
+        engine_id: str | None,
+        override_locked: bool,
+        config_manager,
+        project_store,
+        engine_registry,
+        render_service,
+    ):
+        del slug, page_number, engine_id, config_manager, project_store, engine_registry, render_service
+        seen_calls.append((slot_id_or_panel_id, override_locked))
+        return {"ok": True}
+
+    monkeypatch.setattr(cr_mod, "run_slot_qa", _fake_run_slot_qa)
+    monkeypatch.setattr(cr_mod, "autofix_slot_from_qa", _strict_autofix)
+
+    resp = client.post(
+        "/api/projects/autofix-sig/chapter/start",
+        json={"routing_mode": "hybrid", "run_qa": True, "run_audio": False, "export_pdf": False},
+    )
+    assert resp.status_code == 200
+    mgr: ChapterProductionManager = client.app.state.chapter_manager
+    done = _wait_for_job(mgr, "autofix-sig", timeout=20.0)
+    assert done.status == "completed"
+    assert not done.qa_warnings
+    assert seen_calls == [("s1", False)]
+    assert done.qa_autofixed_slots == ["p1_s1"]
