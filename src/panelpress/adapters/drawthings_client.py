@@ -1531,6 +1531,10 @@ def compile_drawthings_prompt(
             clean_ref_labels = [
                 str(lbl).strip() for lbl in (reference_labels or []) if str(lbl).strip()
             ][:4]
+            acting_override = (
+                "Actively change each character's facial expression, brow tension, mouth shape, and eye gaze direction "
+                "to match the scene emotion and dialogue; NEVER copy the neutral deadpan stare or straight-ahead mugshot gaze from the reference sheet"
+            )
             if is_ideogram46 and clean_ref_labels:
                 ref_list = ", ".join(
                     f"image {i} shows {lbl}" for i, lbl in enumerate(clean_ref_labels, start=1)
@@ -1538,7 +1542,8 @@ def compile_drawthings_prompt(
                 parts.append(
                     panel_frame_lead
                     + f"Reference identities: {ref_list}. "
-                    "Preserve each character's exact face, hairstyle, eye color, and distinctive outfit with zero identity blending, "
+                    "Preserve each character's exact facial likeness, bone structure, hairstyle, eye color, and distinctive outfit with zero identity blending. "
+                    f"{acting_override}, "
                     "and render ONE unified seamless continuous scene with no split-screen or border dividers:"
                 )
                 if len(clean_ref_labels) >= 2:
@@ -1552,7 +1557,8 @@ def compile_drawthings_prompt(
                 parts.append(
                     panel_frame_lead
                     + f"Reference identities: {ref_list}. "
-                    "Preserve each character's exact face, hairstyle, and signature outfit with zero identity blending, "
+                    "Preserve each character's exact facial likeness, bone structure, hairstyle, and signature outfit with zero identity blending. "
+                    f"{acting_override}, "
                     "in ONE unified seamless continuous scene:"
                 )
                 if len(clean_ref_labels) >= 2:
@@ -1566,8 +1572,9 @@ def compile_drawthings_prompt(
                 parts.append(
                     panel_frame_lead
                     + f"The moodboard provides {len(clean_ref_labels)} separate character reference sheets: {ref_list}. "
-                    "Keep each character identity separate (preserving each character's exact face, hairstyle, eye color, and wardrobe "
-                    "with zero identity blending between them), and compose ONE unified seamless continuous scene "
+                    "Keep each character identity separate (preserving each character's exact facial likeness, bone structure, hairstyle, eye color, and wardrobe "
+                    "with zero identity blending between them). "
+                    f"{acting_override}, and compose ONE unified seamless continuous scene "
                     "(NO split-screen, NO vertical divider line, NO diptych, NO collage) with the characters interacting naturally:"
                 )
                 extra_negs.append(
@@ -1578,8 +1585,9 @@ def compile_drawthings_prompt(
                     panel_frame_lead
                     + "The composite reference plate shows two separate characters side-by-side: "
                     f"the left half shows {clean_ref_labels[0]}, and the right half shows {clean_ref_labels[1]}. "
-                    "Keep each identity separate (preserving each character's exact face, hairstyle, "
-                    "and eye color with zero identity blending between them), and render ONE unified seamless continuous scene "
+                    "Keep each identity separate (preserving each character's exact facial likeness, bone structure, hairstyle, "
+                    "and eye color with zero identity blending between them). "
+                    f"{acting_override}, and render ONE unified seamless continuous scene "
                     "(NO split-screen, NO vertical divider line, NO diptych, NO side-by-side panels) with both characters interacting naturally in the same room:"
                 )
                 extra_negs.append(
@@ -1594,8 +1602,9 @@ def compile_drawthings_prompt(
                 parts.append(
                     panel_frame_lead
                     + f"The composite reference grid shows {len(clean_ref_labels)} separate characters: {cell_desc}. "
-                    "Keep each identity separate (preserving each character's exact face, hairstyle, "
-                    "and eye color with zero identity blending between them), and render ONE unified seamless continuous scene "
+                    "Keep each identity separate (preserving each character's exact facial likeness, bone structure, hairstyle, "
+                    "and eye color with zero identity blending between them). "
+                    f"{acting_override}, and render ONE unified seamless continuous scene "
                     "with zero grid lines or dividers:"
                 )
                 extra_negs.append(
@@ -1605,30 +1614,28 @@ def compile_drawthings_prompt(
                 parts.append(
                     panel_frame_lead
                     + "Depict the exact same characters from the reference image (preserving their identical species, "
-                    "faces, fur/hair, and proportions) in a brand-new pose, camera framing, and scene described below:"
+                    "facial likeness, bone structure, fur/hair, and proportions) in a brand-new pose, camera framing, and scene described below. "
+                    f"{acting_override}:"
                 )
             else:
                 parts.append(
                     panel_frame_lead
-                    + "Depict the exact same character from the reference portrait (preserving identical face, "
-                    "hairstyle, and eye color) in a brand-new pose, camera framing, and outfit described below:"
+                    + "Depict the exact same character from the reference portrait (preserving identical facial likeness, "
+                    "bone structure, hairstyle, and eye color) in a brand-new pose, camera framing, and outfit described below. "
+                    f"{acting_override}:"
                 )
             extra_negs.append(
                 "character sheet, turnaround, reference sheet, multiple views, multiple poses, "
-                "color palette, color swatches, white background, split screen, collage"
+                "color palette, color swatches, white background, split screen, collage, "
+                "blank stare, deadpan expression, emotionless face, neutral mugshot stare, "
+                "expressionless, vacant gaze, stiff mannequin"
             )
             covered_attire_tokens = (
-                "hoodie",
-                "sweater",
-                "jacket",
-                "coat",
-                "shirt",
-                "blouse",
-                "t-shirt",
-                "uniform",
-                "dress",
                 "pajamas",
+                "sweater",
+                "hoodie",
                 "cardigan",
+                "school uniform",
             )
             swim_lingerie_tokens = (
                 "bikini",
@@ -1642,6 +1649,18 @@ def compile_drawthings_prompt(
                 "nude",
                 "topless",
                 "cleavage",
+                "crop top",
+                "plunging",
+                "bodysuit",
+                "corset",
+                "slit",
+                "revealing",
+                "open jacket",
+                "low-cut",
+                "halter",
+                "mini skirt",
+                "miniskirt",
+                "bralette",
             )
             bare_nude_tokens = (
                 "naked",
@@ -1663,7 +1682,7 @@ def compile_drawthings_prompt(
                 t in pos_low for t in swim_lingerie_tokens
             ):
                 extra_negs.append(
-                    "bikini, swimsuit, bra, lingerie, cleavage, bare midriff, exposed chest"
+                    "bikini, swimsuit"
                 )
         else:
             if not non_anime_style:

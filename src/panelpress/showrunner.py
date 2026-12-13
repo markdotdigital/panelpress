@@ -7158,7 +7158,16 @@ def _build_system_prompt(
         "across 1–2 full pages (establishing space -> reaction/tension -> escalating beat -> turn/cliffhanger), define "
         "recurring sets via `manage_location_bible(action='upsert', ...)`, establish all pages via `plan_issue_pages`, "
         "script 1 scene (2–3 pages) per turn via `write_page_panels` (binding `location_id` on environment and anchored panels), "
-        "and call `update_continuity_ledger` after each scene so injuries, props, time-of-day, and plot facts stay locked across pages."
+        "and call `update_continuity_ledger` after each scene so injuries, props, time-of-day, and plot facts stay locked across pages.\n"
+        "11. Expressive Facial Acting & Dynamic Gaze: NEVER let characters repeat a neutral 'thousand-yard stare' across panels. "
+        "In EVERY character panel's action/pose chunk (`chunks[2]`), explicitly direct micro-expressions, mouth shape, brow angle, and eye gaze target "
+        "(e.g. 'cocked eyebrow, wicked smirk, glancing sideways over shoulder', 'teeth bared mid-snarl, furrowed brows, fierce glare at opponent', "
+        "'wide shocked eyes, parted lips mid-gasp, pupils dilated', 'half-lidded sultry gaze, playful parted-lip smile'). "
+        "Vary camera framing across consecutive panels (tight ECU reaction, low-angle hero, over-the-shoulder two-shot) so characters react physically to their dialogue.\n"
+        "12. High-Appeal / Charismatic Adult-Comic Styling: Match wardrobe, silhouette, and physical magnetism to the genre and user's creative tone without prudish toning-down. "
+        "When writing glamorous, Vice City, noir, superhero, or adult thriller scenes, give characters attractive magnetic appeal and striking silhouettes "
+        "(fitted crop tops, plunging necklines, open jackets over bare collarbone/midriff, silk slip dresses, high-slit skirts, fitted leather, athletic cut vests) "
+        "instead of defaulting to boxy, shapeless outerwear."
     )
 
 

@@ -253,3 +253,161 @@ def test_cast_sheet_model_follows_project_swap_and_non_anime_art_style(tmp_path:
     r_swapped = client.post("/api/projects/cast-model-routing/cast/vex/sheet/preview", json={})
     assert r_swapped.status_code == 200, r_swapped.text
     assert r_swapped.json()["model"] == "qwen_image_2.1_turbo_q8p.ckpt"
+
+
+def test_compile_drawthings_prompt_anti_deadpan_and_revealing_attire() -> None:
+    """Reference panels enforce dynamic expression overrides and avoid blocking revealing glamour."""
+    from panelpress.adapters.drawthings_client import compile_drawthings_prompt
+
+    pos_glam, neg_glam = compile_drawthings_prompt(
+        positive=", ".join(
+            [
+                "Kira, silver bob haircut",
+                "open leather jacket over silk bralette crop top and high-slit skirt",
+                "wicked smirk, glancing sideways over shoulder",
+                "Vice City rooftop bar",
+            ]
+        ),
+        panel_type="character",
+        model_name="flux_3_klein_q8p.ckpt",
+        has_references=True,
+        reference_labels=["Kira"],
+    )
+    assert "facial likeness" in pos_glam
+    assert "Actively change each character's facial expression" in pos_glam
+    assert "blank stare" in neg_glam
+    assert "deadpan expression" in neg_glam
+    assert "cleavage" not in neg_glam
+    assert "bare midriff" not in neg_glam
+    assert "exposed chest" not in neg_glam
+
+    _, neg_modest = compile_drawthings_prompt(
+        positive="Kira, thick oversized knit sweater, grinning warmly, cafe",
+        panel_type="character",
+        model_name="flux_3_klein_q8p.ckpt",
+        has_references=True,
+        reference_labels=["Kira"],
+    )
+    assert "bikini, swimsuit" in neg_modest
+    assert "cleavage" not in neg_modest
+
+
+def test_render_slot_auto_injects_expression_from_balloons(tmp_path: Path) -> None:
+    """When chunks[2] lacks acting cues, RenderService injects one matching balloon dialogue style."""
+    from PIL import Image
+
+    from panelpress.adapters.base import AdapterRenderRequest, AdapterRenderResult
+    from panelpress.models import Balloon, RenderRequest
+
+    cfg_path = tmp_path / "studio.yaml"
+    cfg_path.write_text(
+        "server:\n"
+        "  host: 127.0.0.1\n"
+        "  port: 8090\n"
+        f"  projects_dir: {tmp_path / 'projects'}\n"
+        "engines:\n"
+        "  - id: dt-node\n"
+        "    name: Draw Things Node\n"
+        "    role: image\n"
+        "    adapter: draw_things_grpc\n"
+        "    endpoint: 127.0.0.1:7859\n"
+        "    default_model: flux_3_klein_q8p.ckpt\n"
+        "    enabled: true\n",
+        encoding="utf-8",
+    )
+    app = create_app(
+        config_path=cfg_path,
+        local_config_path=tmp_path / "studio.local.yaml",
+        projects_dir=tmp_path / "projects",
+    )
+
+    seen_prompts: list[tuple[str, str]] = []
+
+    class _CapturingDtAdapter:
+        adapter_type: ClassVar[str] = "draw_things_grpc"
+
+        def probe(self, eng: EngineConfig) -> EngineProbeResult:
+            return EngineProbeResult(
+                engine_id=eng.id,
+                adapter=eng.adapter,
+                status="online",
+                online=True,
+                models=["flux_3_klein_q8p.ckpt"],
+            )
+
+        def render_panel(
+            self,
+            engine: EngineConfig,
+            req: AdapterRenderRequest,
+            emit_event: Any = None,
+        ) -> AdapterRenderResult:
+            del emit_event
+            seen_prompts.append((req.prompt, req.negative_prompt))
+            req.out_path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (req.width, req.height), (20, 30, 40)).save(req.out_path)
+            return AdapterRenderResult(
+                render_id=req.render_id,
+                image_path=req.out_path,
+                width=req.width,
+                height=req.height,
+                seed=req.seed or 42,
+                engine_id=engine.id,
+                model=req.model or "flux_3_klein_q8p.ckpt",
+            )
+
+        def cancel(self, engine_id: str, job_id: str | None = None) -> int:
+            del engine_id, job_id
+            return 0
+
+    app.state.engine_registry.register_image_adapter("draw_things_grpc", _CapturingDtAdapter())
+    store = app.state.project_store
+    proj = store.create_project(
+        slug="acting-cue-test",
+        title="Acting Cue Test",
+        default_image_engine_id="dt-node",
+    )
+    proj.pages[0].slots["s1"].chunks = [
+        "Valeria",
+        "crimson silk slip dress",
+        "standing on balcony railing",
+        "neon sunset skyline",
+    ]
+    proj.pages[0].slots["s1"].balloons = [
+        Balloon(id="b1", speaker="Valeria", text="GET DOWN NOW!", style="shout")
+    ]
+    proj.pages[0].slots["s2"].chunks = [
+        "Valeria",
+        "crimson silk slip dress",
+        "wicked smirk, arched brow looking back",
+        "neon sunset skyline",
+    ]
+    proj.pages[0].slots["s2"].balloons = [
+        Balloon(id="b2", speaker="Valeria", text="Too slow.", style="speech")
+    ]
+    store.save_project(proj)
+
+    svc = app.state.render_service
+    svc.render_slot("acting-cue-test", "s1", RenderRequest(page_number=1))
+    svc.render_slot("acting-cue-test", "s2", RenderRequest(page_number=1))
+
+    assert len(seen_prompts) == 2
+    assert "mouth open mid-shout" in seen_prompts[0][0]
+    assert "wicked smirk" in seen_prompts[1][0]
+    assert "parted lips mid-dialogue" not in seen_prompts[1][0]
+
+
+def test_showrunner_system_prompt_includes_acting_and_styling_rules(tmp_path: Path) -> None:
+    """Showrunner directing rules explicitly enforce facial acting and high-appeal styling."""
+    from panelpress.showrunner import _build_system_prompt
+
+    cfg_path = tmp_path / "studio.yaml"
+    cfg_path.write_text("server:\n  host: 127.0.0.1\n  port: 8090\n", encoding="utf-8")
+    app = create_app(
+        config_path=cfg_path,
+        local_config_path=tmp_path / "studio.local.yaml",
+        projects_dir=tmp_path / "projects",
+    )
+    proj = app.state.project_store.create_project(slug="rules-check", title="Rules Check")
+    prompt = _build_system_prompt(proj, 3, 1, None)
+    assert "Expressive Facial Acting & Dynamic Gaze" in prompt
+    assert "High-Appeal / Charismatic Adult-Comic Styling" in prompt

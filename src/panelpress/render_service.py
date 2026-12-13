@@ -1349,6 +1349,54 @@ class RenderService:
                     else add_clause
                 )
 
+        if slot.panel_type != "environment" and slot.balloons:
+            action_chunk = str(effective_chunks[2] if len(effective_chunks) > 2 else "")
+            action_low = action_chunk.lower()
+            expression_keywords = (
+                "smirk",
+                "smile",
+                "grin",
+                "laugh",
+                "shout",
+                "yell",
+                "scream",
+                "snarl",
+                "scowl",
+                "frown",
+                "glare",
+                "shock",
+                "gasp",
+                "wide-eyed",
+                "parted lips",
+                "mouth open",
+                "teeth",
+                "whisper",
+                "furrowed",
+                "tears",
+                "wince",
+                "grimace",
+                "arched brow",
+                "squint",
+                "expression",
+                "flirt",
+                "wink",
+            )
+            if not any(kw in action_low for kw in expression_keywords):
+                styles = {str(getattr(b, "style", "speech")).lower() for b in slot.balloons}
+                if "shout" in styles:
+                    cue = "mouth open mid-shout, intense furrowed brows, sharp expressive gaze"
+                elif "whisper" in styles:
+                    cue = "leaning in with lowered lids, parted lips, conspiratorial sideways glance"
+                elif "thought" in styles:
+                    cue = "tense narrowed eyes, subtle smirk or tight-lipped resolve, averted sidelong gaze"
+                else:
+                    cue = "parted lips mid-dialogue, expressive engaged brow tension, dynamic direct eye contact"
+                while len(effective_chunks) < 3:
+                    effective_chunks.append("")
+                effective_chunks[2] = (
+                    f"{action_chunk.strip()}, {cue}" if action_chunk.strip() else cue
+                )
+
         slot_for_prompt = (
             slot.model_copy(update={"chunks": effective_chunks[:4]})
             if effective_chunks[:4] != list(slot.chunks)
