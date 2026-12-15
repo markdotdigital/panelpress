@@ -1,0 +1,144 @@
+server:
+  host: "0.0.0.0"
+  port: 8090
+  projects_dir: "./projects"
+
+engines:
+  - id: blueprint-local
+    name: Blueprint Layout Engine
+    role: image
+    adapter: blueprint
+    enabled: true
+
+  # Example Draw Things (gRPC) engine
+  # - id: tablet-drawthings
+  #   name: Tablet Draw Things
+  #   role: image
+  #   adapter: draw_things_grpc
+  #   endpoint: "my-tablet.local:7859"
+  #   secret_env: DRAWTHINGS_SECRET
+  #   device_limits:
+  #     downscale_qwen: true
+  #     use_cooldown: true
+  #     max_kontext_pixels: 360000
+  #     allow_arp_fallback: true
+  #
+  # Example Protected Node Draw Things engine
+  # - id: workstation-drawthings
+  #   name: Workstation Draw Things
+  #   role: image
+  #   adapter: draw_things_grpc
+  #   endpoint: "workstation.local:7859"
+  #   device_limits:
+  #     downscale_qwen: false
+  #     use_cooldown: false
+  #     allow_arp_fallback: false
+  #   guard_policy:
+  #     headroom_url: "http://workstation.local:7865/status"
+  #     min_free_gb: 6.0
+  #     safety_margin_gb: 6.0
+  #     require_ac: true
+  #     require_lid_open: true
+  #     reject_large_llm_gb: 4.0
+  #     require_human_approval: true
+  #     max_lease_minutes: 1440
+  #
+  # Example Tiiny NPU engine
+  # - id: npu-box
+  #   name: Tiiny NPU Node
+  #   role: both
+  #   adapter: tiiny_ai
+  #   endpoint: "http://npu-box.local:8080"
+  #   api_key_env: TIINY_API_KEY
+  #   npu_cap_pct: 88
+  #
+  # Example RunPod Serverless Image Engine ($0 idle, Pay-per-Image, Time-Based Spend Lease)
+  # - id: runpod-serverless
+  #   name: RunPod Serverless
+  #   role: image
+  #   adapter: runpod_serverless
+  #   endpoint: "https://api.runpod.ai/v2"
+  #   api_key_env: RUNPOD_API_KEY
+  #   default_model: "qwen-image-t2i"
+  #   guard_policy:
+  #     require_human_approval: true
+  #     require_ac: false
+  #     require_lid_open: false
+  #     min_free_gb: 0.0
+  #     safety_margin_gb: 0.0
+  #     max_lease_minutes: 240
+  #   # Optional: attach a RunPod GPU Pod ID to auto-resume on lease grant and stop on revoke/expiry
+  #   # extra:
+  #   #   runpod_pod_id: "your-pod-id"
+  #   #   runpod_terminate_on_revoke: false
+  #
+  # Example Cloud / RunPod OpenAI-Compatible Image Engine (or Native OpenAI with OPENAI_API_KEY)
+  # - id: cloud-image
+  #   name: Cloud Image (OpenAI / RunPod / Compat)
+  #   role: image
+  #   adapter: openai_image
+  #   endpoint: "https://api.openai.com/v1"
+  #   api_key_env: OPENAI_API_KEY
+  #   default_model: "gpt-image-1"
+  #   guard_policy:
+  #     require_human_approval: true
+  #     require_ac: false
+  #     require_lid_open: false
+  #     min_free_gb: 0.0
+  #     safety_margin_gb: 0.0
+  #     max_lease_minutes: 240
+  #
+  # Example fal.ai Queue Cloud Multi-Ref Engine (0 GB local VRAM, FAL_KEY)
+  # - id: fal-cloud
+  #   name: fal.ai Queue (Cloud Multi-Ref)
+  #   role: image
+  #   adapter: fal_ai
+  #   endpoint: "https://queue.fal.run"
+  #   api_key_env: FAL_KEY
+  #   default_model: "fal-ai/flux-pro/kontext"
+  #   guard_policy:
+  #     require_human_approval: true
+  #     require_ac: false
+  #     require_lid_open: false
+  #     min_free_gb: 0.0
+  #     safety_margin_gb: 0.0
+  #     max_lease_minutes: 240
+  #
+  # Example Google Gemini Image Cloud Multi-Ref Engine (0 GB local VRAM, up to 14 refs, GEMINI_API_KEY)
+  # - id: gemini-cloud
+  #   name: Google Gemini Image (Cloud Multi-Ref)
+  #   role: image
+  #   adapter: gemini_image
+  #   endpoint: "https://generativelanguage.googleapis.com/v1beta"
+  #   api_key_env: GEMINI_API_KEY
+  #   default_model: "gemini-2.5-flash-image"
+  #   guard_policy:
+  #     require_human_approval: true
+  #     require_ac: false
+  #     require_lid_open: false
+  #     min_free_gb: 0.0
+  #     safety_margin_gb: 0.0
+  #     max_lease_minutes: 240
+  #
+  # Example Local LM Studio Writer Brain
+  # - id: local-lmstudio
+  #   name: LM Studio Writer
+  #   role: writer
+  #   adapter: lm_studio
+  #   endpoint: "http://127.0.0.1:1234"
+  #
+  # Example Apple Silicon MLX Local Brain + VLM Critic (mlx_lm / mlx_vlm or mlx HTTP server)
+  # - id: mac-mlx
+  #   name: Apple MLX Brain + VLM
+  #   role: writer
+  #   adapter: mlx_local
+  #   endpoint: "local://mlx"
+  #   default_model: "mlx-community/Qwen2.5-VL-7B-Instruct-4bit"
+  #
+  # Example Standalone Local Qwen3-TTS (VoiceDesign & 3s Voice Cloning, non-Tiiny)
+  # - id: qwen3-tts-local
+  #   name: Qwen3-TTS Local
+  #   role: tts
+  #   adapter: qwen3_tts
+  #   endpoint: "local://qwen3-tts"
+  #   default_model: "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"

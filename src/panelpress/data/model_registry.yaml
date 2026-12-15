@@ -1,0 +1,2121 @@
+version: 1
+models:
+  # =========================================================================
+  # FLUX Family (FLUX.1 / FLUX.2 / FLUX.3 + Sibling Next-Gen DiTs)
+  # =========================================================================
+  - id: flux_1_dev
+    display_name: "FLUX.1 [dev]"
+    family: flux_1
+    arch_group: flux1
+    asset_kind: checkpoint
+    aliases:
+      - "flux_1_dev_q8p.ckpt"
+      - "flux1-dev.safetensors"
+      - "black-forest-labs/FLUX.1-dev"
+    patterns:
+      - "flux_1_dev"
+      - "flux-1-dev"
+      - "flux1-dev"
+      - "flux1_dev"
+      - "flux.1-dev"
+      - "flux_1_krea_dev"
+      - "flux-1-krea-dev"
+    min_vram_gb: 12.0
+    footprint_gb: 12.0
+    max_refs: 1
+    lora_format: flux
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "Euler A Trailing"
+      comfy_sampler: "euler"
+      comfy_scheduler: "simple"
+      steps: 28
+      cfg_scale: 1.0
+      guidance_embed: 3.5
+      clip_skip: 1
+      shift: 3.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: false
+    recommended_genres:
+      photoreal: 90
+      cyberpunk_hyperreal: 88
+      vice_sunset_gta: 85
+      horror_occult: 82
+      whimsical_fantasy: 80
+      slice_of_life_indie: 76
+      color_shonen: 72
+      bw_noir_manga: 68
+      environment: 86
+      charsheet: 75
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+      - runpod_serverless
+    comfyui_workflow_template: flux_lora_gguf.json
+    purpose_tags: ["photoreal", "cyberpunk", "graphic_novel"]
+    style_tags: ["photoreal", "cyberpunk", "graphic_novel"]
+    rank_score: 70
+    recommended_for: "High-detail FLUX.1 foundation model"
+    drawthings_version: flux1
+
+  - id: flux_1_schnell
+    display_name: "FLUX.1 [schnell]"
+    family: flux_1
+    arch_group: flux1
+    asset_kind: checkpoint
+    aliases:
+      - "flux_1_schnell_q8p.ckpt"
+      - "flux1-schnell.safetensors"
+      - "black-forest-labs/FLUX.1-schnell"
+    patterns:
+      - "flux_1_schnell"
+      - "flux-1-schnell"
+      - "flux1-schnell"
+      - "flux1_schnell"
+      - "flux.1-schnell"
+    min_vram_gb: 12.0
+    footprint_gb: 12.0
+    max_refs: 0
+    lora_format: flux
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "Euler A Trailing"
+      comfy_sampler: "euler"
+      comfy_scheduler: "simple"
+      steps: 4
+      cfg_scale: 1.0
+      guidance_embed: 1.0
+      clip_skip: 1
+      shift: 3.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: false
+    recommended_genres:
+      photoreal: 76
+      cyberpunk_hyperreal: 78
+      vice_sunset_gta: 74
+      color_shonen: 66
+      environment: 78
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    comfyui_workflow_template: flux_lora_gguf.json
+    purpose_tags: ["photoreal", "cyberpunk", "fast_turbo"]
+    style_tags: ["photoreal", "cyberpunk", "fast_turbo"]
+    rank_score: 85
+    recommended_for: "4-step fast FLUX.1 drafts"
+    drawthings_version: flux1
+
+  - id: flux_1_kontext
+    display_name: "FLUX.1 Kontext [dev]"
+    family: flux_1
+    arch_group: flux1
+    asset_kind: checkpoint
+    aliases:
+      - "flux_1_kontext_dev_q8p.ckpt"
+      - "flux1-kontext-dev.safetensors"
+      - "black-forest-labs/FLUX.1-Kontext-dev"
+    patterns:
+      - "flux_1_kontext"
+      - "flux-1-kontext"
+      - "flux1-kontext"
+      - "flux1_kontext"
+      - "kontext_dev"
+      - "kontext-dev"
+    min_vram_gb: 12.0
+    footprint_gb: 12.0
+    max_refs: 2
+    lora_format: flux
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "Euler A Trailing"
+      comfy_sampler: "euler"
+      comfy_scheduler: "simple"
+      steps: 24
+      cfg_scale: 2.5
+      guidance_embed: 2.5
+      clip_skip: 1
+      shift: 3.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: false
+    recommended_genres:
+      cyberpunk_hyperreal: 90
+      photoreal: 89
+      vice_sunset_gta: 88
+      color_shonen: 80
+      charsheet: 90
+      cast_adherence: 92
+    supports_inpaint: true
+    supports_kontext: true
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+      - runpod_serverless
+    comfyui_workflow_template: flux_lora_gguf.json
+    purpose_tags: ["cast_adherence", "photoreal", "cyberpunk", "graphic_novel"]
+    style_tags: ["cast_adherence", "photoreal", "cyberpunk", "graphic_novel"]
+    rank_score: 44
+    recommended_for: "Cyberpunk / photoreal + reference editing"
+    drawthings_version: flux1
+    drawthings_modifier: kontext
+
+  - id: flux_2_dev
+    display_name: "FLUX.2 [dev]"
+    family: flux_2
+    arch_group: flux2
+    asset_kind: checkpoint
+    aliases:
+      - "flux_2_dev_q8p.ckpt"
+      - "flux2-dev.safetensors"
+      - "black-forest-labs/FLUX.2-dev"
+    patterns:
+      - "flux_2_dev"
+      - "flux-2-dev"
+      - "flux2_dev"
+      - "flux2-dev"
+    min_vram_gb: 18.0
+    footprint_gb: 22.0
+    max_refs: 4
+    lora_format: flux
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "Euler A Trailing"
+      comfy_sampler: "euler"
+      comfy_scheduler: "simple"
+      steps: 28
+      cfg_scale: 1.0
+      guidance_embed: 3.5
+      clip_skip: 1
+      shift: 3.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: false
+    recommended_genres:
+      photoreal: 94
+      cyberpunk_hyperreal: 93
+      vice_sunset_gta: 90
+      horror_occult: 86
+      whimsical_fantasy: 84
+      charsheet: 88
+    supports_inpaint: true
+    supports_kontext: true
+    supports_multi_ref: true
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+      - runpod_serverless
+    comfyui_workflow_template: flux_lora_gguf.json
+    purpose_tags: ["cast_adherence", "photoreal", "cyberpunk", "graphic_novel"]
+    style_tags: ["cast_adherence", "photoreal", "cyberpunk", "graphic_novel"]
+    rank_score: 52
+    recommended_for: "High-capacity FLUX.2 multi-reference realism"
+    drawthings_version: flux2
+    drawthings_modifier: kontext
+
+  - id: flux_2_klein_9b
+    display_name: "FLUX.2 [klein] 9B KV"
+    family: flux_2
+    arch_group: flux2
+    asset_kind: checkpoint
+    aliases:
+      - "flux_2_klein_9b_kv_q8p.ckpt"
+      - "flux_2_klein_9b_q8p.ckpt"
+      - "flux-2-klein-9b.safetensors"
+    patterns:
+      - "flux_2_klein_9b"
+      - "flux-2-klein-9b"
+      - "flux_2_klein"
+      - "flux-2-klein"
+    min_vram_gb: 10.0
+    footprint_gb: 10.0
+    max_refs: 4
+    lora_format: flux
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "Euler A Trailing"
+      comfy_sampler: "euler"
+      comfy_scheduler: "simple"
+      steps: 4
+      cfg_scale: 1.0
+      guidance_embed: 1.0
+      clip_skip: 1
+      shift: 3.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: false
+    recommended_genres:
+      photoreal: 93
+      cyberpunk_hyperreal: 92
+      vice_sunset_gta: 89
+      color_shonen: 82
+      charsheet: 91
+      cast_adherence: 94
+    supports_inpaint: true
+    supports_kontext: true
+    supports_multi_ref: true
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    comfyui_workflow_template: flux_lora_gguf.json
+    purpose_tags: ["cast_adherence", "photoreal", "cyberpunk", "graphic_novel", "fast_turbo"]
+    style_tags: ["cast_adherence", "photoreal", "cyberpunk", "graphic_novel", "fast_turbo"]
+    rank_score: 25
+    recommended_for: "Fast KV-cached FLUX.2 9B multi-ref editing & realism"
+    drawthings_version: flux2_9b
+    drawthings_modifier: kontext_kv
+    reference_prompt_style: moodboard
+
+  - id: flux_2_klein_4b
+    display_name: "FLUX.2 [klein] 4B"
+    family: flux_2
+    arch_group: flux2
+    asset_kind: checkpoint
+    aliases:
+      - "flux_2_klein_4b_q8p.ckpt"
+      - "flux-2-klein-4b.safetensors"
+    patterns:
+      - "flux_2_klein_4b"
+      - "flux-2-klein-4b"
+    min_vram_gb: 6.0
+    footprint_gb: 6.0
+    max_refs: 4
+    lora_format: flux
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "Euler A Trailing"
+      comfy_sampler: "euler"
+      comfy_scheduler: "simple"
+      steps: 4
+      cfg_scale: 1.0
+      guidance_embed: 1.0
+      clip_skip: 1
+      shift: 3.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: false
+    recommended_genres:
+      photoreal: 88
+      cyberpunk_hyperreal: 88
+      vice_sunset_gta: 84
+      color_shonen: 78
+      charsheet: 86
+      environment: 84
+    supports_inpaint: true
+    supports_kontext: true
+    supports_multi_ref: true
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    comfyui_workflow_template: flux_lora_gguf.json
+    purpose_tags: ["cast_adherence", "photoreal", "cyberpunk", "fast_turbo"]
+    style_tags: ["cast_adherence", "photoreal", "cyberpunk", "fast_turbo"]
+    rank_score: 36
+    recommended_for: "Lightweight 6-8 GB VRAM FLUX.2 multi-ref renderer"
+    drawthings_version: flux2_4b
+    drawthings_modifier: kontext
+    reference_prompt_style: moodboard
+
+  - id: flux_3_klein
+    display_name: "FLUX.3 [klein] 5.6B"
+    family: flux_3
+    arch_group: flux3
+    asset_kind: checkpoint
+    aliases:
+      - "flux_3_klein_q8p.ckpt"
+      - "flux_3_klein_base_q8p.ckpt"
+      - "flux-3-klein.safetensors"
+    patterns:
+      - "flux_3_klein"
+      - "flux-3-klein"
+      - "flux_3"
+      - "flux-3"
+    min_vram_gb: 10.0
+    footprint_gb: 10.0
+    max_refs: 4
+    lora_format: flux
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "DDIM Trailing"
+      comfy_sampler: "ddim"
+      comfy_scheduler: "simple"
+      steps: 16
+      cfg_scale: 1.0
+      guidance_embed: 1.0
+      clip_skip: 1
+      shift: 16.0
+      hires_fix: false
+      resolution_dependent_shift: false
+      negative_prompt_supported: false
+    recommended_genres:
+      photoreal: 96
+      cyberpunk_hyperreal: 96
+      vice_sunset_gta: 92
+      horror_occult: 86
+      whimsical_fantasy: 85
+      slice_of_life_indie: 82
+      color_shonen: 84
+      bw_noir_manga: 78
+      charsheet: 93
+      cast_adherence: 96
+    supports_inpaint: true
+    supports_kontext: true
+    supports_multi_ref: true
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    comfyui_workflow_template: flux_lora_gguf.json
+    purpose_tags: ["cast_adherence", "photoreal", "cyberpunk", "graphic_novel", "anime", "bw_manga"]
+    style_tags: ["cast_adherence", "photoreal", "cyberpunk", "graphic_novel", "anime", "bw_manga"]
+    rank_score: 12
+    recommended_for: "Next-gen FLUX.3 multi-ref (up to 10 refs), cinematic realism"
+    drawthings_version: flux3_5b
+    drawthings_modifier: kontext
+    reference_prompt_style: moodboard
+
+  - id: ideogram_4_6
+    display_name: "Ideogram 4.6 [dev]"
+    family: ideogram
+    arch_group: ideogram
+    asset_kind: checkpoint
+    aliases:
+      - "ideogram_4.6_dev_q8p.ckpt"
+    patterns:
+      - "ideogram_4.6"
+      - "ideogram-4.6"
+    min_vram_gb: 12.0
+    footprint_gb: 12.0
+    max_refs: 4
+    lora_format: flux
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "DDIM Trailing"
+      comfy_sampler: "ddim"
+      comfy_scheduler: "simple"
+      steps: 12
+      cfg_scale: 1.0
+      clip_skip: 1
+      shift: 3.85
+      hires_fix: false
+      resolution_dependent_shift: false
+      negative_prompt_supported: true
+    recommended_genres:
+      photoreal: 92
+      cyberpunk_hyperreal: 92
+      vice_sunset_gta: 94
+      color_shonen: 84
+      charsheet: 92
+      cast_adherence: 93
+    supports_inpaint: true
+    supports_kontext: true
+    supports_multi_ref: true
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+    purpose_tags: ["cast_adherence", "photoreal", "cyberpunk", "graphic_novel", "fast_turbo"]
+    style_tags: ["cast_adherence", "photoreal", "cyberpunk", "graphic_novel", "fast_turbo"]
+    rank_score: 15
+    recommended_for: "Multi-ref editing + best-in-class in-panel text & signage"
+    drawthings_version: ideogram_4.6
+    drawthings_modifier: kontext
+    reference_prompt_style: image_shows
+
+  - id: ideogram_4
+    display_name: "Ideogram 4"
+    family: ideogram
+    arch_group: ideogram
+    asset_kind: checkpoint
+    aliases:
+      - "ideogram_4_fast_q8p.ckpt"
+      - "ideogram_4_instant_q8p.ckpt"
+    patterns:
+      - "ideogram_4"
+      - "ideogram-4"
+    min_vram_gb: 12.0
+    footprint_gb: 12.0
+    max_refs: 0
+    lora_format: none
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "DDIM Trailing"
+      comfy_sampler: "ddim"
+      comfy_scheduler: "simple"
+      steps: 20
+      cfg_scale: 1.0
+      clip_skip: 1
+      shift: 3.0
+      hires_fix: false
+      resolution_dependent_shift: false
+      negative_prompt_supported: true
+    recommended_genres:
+      photoreal: 86
+      vice_sunset_gta: 88
+      cyberpunk_hyperreal: 86
+      environment: 85
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+    purpose_tags: ["photoreal", "graphic_novel", "cyberpunk", "fast_turbo"]
+    style_tags: ["photoreal", "graphic_novel", "cyberpunk", "fast_turbo"]
+    rank_score: 38
+    recommended_for: "Native 2K T2I with sharp multilingual typography"
+    drawthings_version: ideogram_4
+
+  - id: krea_2
+    display_name: "Krea 2 Turbo"
+    family: krea
+    arch_group: krea
+    asset_kind: checkpoint
+    aliases:
+      - "krea_2_turbo_q8p.ckpt"
+      - "krea_2_q8p.ckpt"
+    patterns:
+      - "krea_2"
+      - "krea-2"
+      - "krea2"
+    min_vram_gb: 14.0
+    footprint_gb: 14.0
+    max_refs: 0
+    lora_format: none
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "Euler A Trailing"
+      comfy_sampler: "euler_ancestral"
+      comfy_scheduler: "simple"
+      steps: 8
+      cfg_scale: 1.0
+      clip_skip: 1
+      shift: 3.0
+      hires_fix: false
+      resolution_dependent_shift: false
+      negative_prompt_supported: true
+    recommended_genres:
+      photoreal: 93
+      cyberpunk_hyperreal: 91
+      vice_sunset_gta: 92
+      horror_occult: 87
+      environment: 96
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+    purpose_tags: ["photoreal", "cyberpunk", "graphic_novel", "fast_turbo"]
+    style_tags: ["photoreal", "cyberpunk", "graphic_novel", "fast_turbo"]
+    rank_score: 22
+    recommended_for: "12B 8-step cinematic key-art, environments & covers"
+    drawthings_version: krea_2
+
+  - id: minimax_h3
+    display_name: "MiniMax H3 Image"
+    family: minimax
+    arch_group: minimax
+    asset_kind: checkpoint
+    aliases:
+      - "minimax_h3_image_q8p.ckpt"
+    patterns:
+      - "minimax_h3"
+      - "minimax-h3"
+    min_vram_gb: 24.0
+    footprint_gb: 24.0
+    max_refs: 4
+    lora_format: none
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "DDIM Trailing"
+      comfy_sampler: "ddim"
+      comfy_scheduler: "simple"
+      steps: 6
+      cfg_scale: 1.0
+      clip_skip: 1
+      shift: 3.0
+      hires_fix: false
+      resolution_dependent_shift: false
+      negative_prompt_supported: true
+    recommended_genres:
+      photoreal: 95
+      cyberpunk_hyperreal: 94
+      vice_sunset_gta: 90
+      charsheet: 92
+      cast_adherence: 94
+    supports_inpaint: true
+    supports_kontext: true
+    supports_multi_ref: true
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+    purpose_tags: ["cast_adherence", "photoreal", "cyberpunk", "graphic_novel", "fast_turbo"]
+    style_tags: ["cast_adherence", "photoreal", "cyberpunk", "graphic_novel", "fast_turbo"]
+    rank_score: 42
+    recommended_for: "6-step ultra-high-res (up to 16 refs; heavy 32B encoder)"
+    drawthings_version: minimax_h3_image
+    drawthings_modifier: kontext
+    reference_prompt_style: picture_tag
+
+  - id: ernie_image
+    display_name: "ERNIE Image Turbo"
+    family: ernie
+    arch_group: ernie
+    asset_kind: checkpoint
+    aliases:
+      - "ernie_image_turbo_f16.ckpt"
+      - "ernie-image-turbo"
+    patterns:
+      - "ernie_image"
+      - "ernie-image"
+    min_vram_gb: 12.0
+    footprint_gb: 12.0
+    max_refs: 0
+    lora_format: none
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "Euler A Trailing"
+      comfy_sampler: "euler_ancestral"
+      comfy_scheduler: "simple"
+      steps: 8
+      cfg_scale: 1.0
+      clip_skip: 1
+      shift: 3.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: true
+    recommended_genres:
+      photoreal: 84
+      environment: 88
+      color_shonen: 78
+      vice_sunset_gta: 82
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["photoreal", "graphic_novel", "fast_turbo"]
+    style_tags: ["photoreal", "graphic_novel", "fast_turbo"]
+    rank_score: 35
+    recommended_for: "Apache 2.0 8-step structured layouts, comics & signage"
+    drawthings_version: ernie_image
+
+  - id: hidream_i1
+    display_name: "HiDream-I1"
+    family: hidream
+    arch_group: hidream
+    asset_kind: checkpoint
+    aliases:
+      - "hidream_i1_fast_f16.ckpt"
+      - "hidream_i1_dev_f16.ckpt"
+      - "hidream-i1-full"
+    patterns:
+      - "hidream_i1"
+      - "hidream-i1"
+      - "hidream"
+    min_vram_gb: 14.0
+    footprint_gb: 14.0
+    max_refs: 0
+    lora_format: none
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "Euler A Trailing"
+      comfy_sampler: "euler_ancestral"
+      comfy_scheduler: "simple"
+      steps: 16
+      cfg_scale: 1.0
+      clip_skip: 1
+      shift: 3.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: true
+    recommended_genres:
+      photoreal: 86
+      whimsical_fantasy: 84
+      cyberpunk_hyperreal: 84
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["photoreal", "graphic_novel"]
+    style_tags: ["photoreal", "graphic_novel"]
+    rank_score: 240
+    recommended_for: "High-detail DiT illustration & fantasy scenes"
+    drawthings_version: hidream
+
+  - id: chroma_1_hd
+    display_name: "Chroma 1 HD"
+    family: flux_1
+    arch_group: flux1
+    asset_kind: checkpoint
+    aliases:
+      - "chroma_1_hd_r0.1_q8p.ckpt"
+    patterns:
+      - "chroma_1"
+      - "chroma-1"
+      - "chroma"
+    min_vram_gb: 10.0
+    footprint_gb: 10.0
+    max_refs: 0
+    lora_format: flux
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "DPM++ 2M AYS"
+      comfy_sampler: "dpmpp_2m"
+      comfy_scheduler: "karras"
+      steps: 26
+      cfg_scale: 5.0
+      clip_skip: 1
+      shift: 1.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: true
+    recommended_genres:
+      anime: 84
+      color_shonen: 84
+      photoreal: 82
+      whimsical_fantasy: 84
+      bw_noir_manga: 80
+      charsheet: 85
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    comfyui_workflow_template: flux_lora_gguf.json
+    purpose_tags: ["anime", "graphic_novel", "photoreal", "bw_manga"]
+    style_tags: ["anime", "graphic_novel", "photoreal", "bw_manga"]
+    rank_score: 75
+    recommended_for: "Versatile CFG-steerable anime & comic style"
+
+  # =========================================================================
+  # SDXL + Anime / Cartoon Family
+  # =========================================================================
+  - id: sdxl_base
+    display_name: "SDXL 1.0 Base"
+    family: sdxl
+    arch_group: sdxl_general
+    asset_kind: checkpoint
+    aliases:
+      - "sd_xl_base_1.0.safetensors"
+      - "sdxl_1.0_f16.ckpt"
+      - "stabilityai/stable-diffusion-xl-base-1.0"
+    patterns:
+      - "sd_xl_base"
+      - "sdxl_base"
+      - "sdxl-base"
+      - "sdxl_1.0"
+      - "sdxl"
+    min_vram_gb: 6.0
+    footprint_gb: 6.0
+    max_refs: 1
+    lora_format: sdxl
+    prompt_syntax: hybrid_sdxl
+    sampler_defaults:
+      sampler: "DPM++ 2M AYS"
+      comfy_sampler: "dpmpp_2m"
+      comfy_scheduler: "karras"
+      steps: 26
+      cfg_scale: 5.5
+      clip_skip: 2
+      shift: 1.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: true
+    recommended_genres:
+      whimsical_fantasy: 80
+      slice_of_life_indie: 78
+      horror_occult: 78
+      vice_sunset_gta: 76
+      photoreal: 75
+      color_shonen: 72
+      environment: 78
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    comfyui_workflow_template: sdxl_illustrious_lora_ipa.json
+    purpose_tags: ["graphic_novel", "photoreal"]
+    style_tags: ["graphic_novel", "photoreal"]
+    rank_score: 260
+    recommended_for: "Standard 6-8 GB VRAM SDXL base & LoRA ecosystem"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: juggernaut_xl
+    display_name: "Juggernaut XL"
+    family: sdxl
+    arch_group: sdxl_general
+    asset_kind: checkpoint
+    aliases:
+      - "juggernaut_xl_ragnarok_f16.ckpt"
+      - "juggernautXL_v9Rundiffusionphoto2.safetensors"
+    patterns:
+      - "juggernaut_xl"
+      - "juggernaut-xl"
+      - "juggernautxl"
+      - "juggernaut"
+    min_vram_gb: 6.0
+    footprint_gb: 6.0
+    max_refs: 1
+    lora_format: sdxl
+    prompt_syntax: hybrid_sdxl
+    sampler_defaults:
+      sampler: "DPM++ 2M Karras"
+      comfy_sampler: "dpmpp_2m"
+      comfy_scheduler: "karras"
+      steps: 28
+      cfg_scale: 6.0
+      clip_skip: 2
+      shift: 1.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: true
+    recommended_genres:
+      photoreal: 91
+      cyberpunk_hyperreal: 89
+      vice_sunset_gta: 88
+      horror_occult: 86
+      whimsical_fantasy: 80
+      slice_of_life_indie: 76
+      environment: 85
+      charsheet: 78
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    comfyui_workflow_template: sdxl_illustrious_lora_ipa.json
+    purpose_tags: ["photoreal", "cyberpunk", "graphic_novel"]
+    style_tags: ["photoreal", "cyberpunk", "graphic_novel"]
+    rank_score: 45
+    recommended_for: "Photoreal / cinematic SDXL"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: realistic_vision_xl
+    display_name: "Realistic Vision XL"
+    family: sdxl
+    arch_group: sdxl_general
+    asset_kind: checkpoint
+    aliases:
+      - "realistic_vision_xl_f16.ckpt"
+      - "realisticVisionXL.safetensors"
+      - "realvisxl_v40.safetensors"
+    patterns:
+      - "realistic_vision_xl"
+      - "realisticvisionxl"
+      - "realvisxl"
+      - "realvis"
+    min_vram_gb: 6.0
+    footprint_gb: 6.0
+    max_refs: 1
+    lora_format: sdxl
+    prompt_syntax: hybrid_sdxl
+    sampler_defaults:
+      sampler: "DPM++ 2M AYS"
+      comfy_sampler: "dpmpp_2m"
+      comfy_scheduler: "karras"
+      steps: 26
+      cfg_scale: 5.5
+      clip_skip: 2
+      shift: 1.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: true
+    recommended_genres:
+      photoreal: 90
+      cyberpunk_hyperreal: 86
+      vice_sunset_gta: 84
+      horror_occult: 80
+      environment: 82
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    comfyui_workflow_template: sdxl_illustrious_lora_ipa.json
+    purpose_tags: ["photoreal", "graphic_novel"]
+    style_tags: ["photoreal", "graphic_novel"]
+    rank_score: 95
+    recommended_for: "8 GB VRAM photorealistic SDXL checkpoint"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: illustrious_xl
+    display_name: "Illustrious XL"
+    family: illustrious
+    arch_group: sdxl_anime
+    asset_kind: checkpoint
+    aliases:
+      - "illustrious_xl_v1.safetensors"
+      - "illustrious-xl"
+    patterns:
+      - "illustrious_xl"
+      - "illustrious-xl"
+      - "illustrious"
+    min_vram_gb: 6.0
+    footprint_gb: 6.0
+    max_refs: 1
+    lora_format: pony_sdxl
+    prompt_syntax: booru_tags
+    sampler_defaults:
+      sampler: "DPM++ 2M AYS"
+      comfy_sampler: "dpmpp_2m"
+      comfy_scheduler: "karras"
+      steps: 26
+      cfg_scale: 5.5
+      clip_skip: 2
+      shift: 1.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: true
+    recommended_genres:
+      anime: 98
+      manga_bw: 96
+      bw_noir_manga: 96
+      color_shonen: 95
+      shonen_action: 95
+      seinen_noir: 90
+      whimsical_fantasy: 90
+      slice_of_life_indie: 90
+      horror_occult: 86
+      charsheet: 92
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    comfyui_workflow_template: sdxl_illustrious_lora_ipa.json
+    purpose_tags: ["anime", "bw_manga", "graphic_novel"]
+    style_tags: ["anime", "bw_manga", "graphic_novel"]
+    rank_score: 58
+    recommended_for: "Booru-tag anime & manga SDXL foundation (8 GB VRAM)"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: hassaku_xl_illustrious
+    display_name: "Hassaku XL (Illustrious)"
+    family: illustrious
+    arch_group: sdxl_anime
+    asset_kind: checkpoint
+    aliases:
+      - "hassaku_xl_illustrious.safetensors"
+      - "hassaku_xl_illustrious_q8p.ckpt"
+    patterns:
+      - "hassaku_xl_illustrious"
+      - "hassaku_xl"
+      - "hassaku"
+    min_vram_gb: 6.0
+    footprint_gb: 6.0
+    max_refs: 1
+    lora_format: pony_sdxl
+    prompt_syntax: booru_tags
+    sampler_defaults:
+      sampler: "DPM++ 2M AYS"
+      comfy_sampler: "dpmpp_2m"
+      comfy_scheduler: "karras"
+      steps: 26
+      cfg_scale: 5.5
+      clip_skip: 2
+      shift: 1.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: true
+    recommended_genres:
+      anime: 97
+      color_shonen: 95
+      bw_noir_manga: 94
+      manga_bw: 94
+      whimsical_fantasy: 92
+      slice_of_life_indie: 90
+      charsheet: 91
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    comfyui_workflow_template: sdxl_illustrious_lora_ipa.json
+    purpose_tags: ["anime", "bw_manga", "graphic_novel"]
+    style_tags: ["anime", "bw_manga", "graphic_novel"]
+    rank_score: 56
+    recommended_for: "Crisp Illustrious anime & shonen lineart"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: wai_nsfw_illustrious
+    display_name: "WAI-NSFW-Illustrious"
+    family: illustrious
+    arch_group: sdxl_anime
+    asset_kind: checkpoint
+    aliases:
+      - "wai_nsfw_illustrious_v140.safetensors"
+      - "wai_illustrious.safetensors"
+    patterns:
+      - "wai_nsfw_illustrious"
+      - "wai-nsfw-illustrious"
+      - "wai_illustrious"
+    min_vram_gb: 6.0
+    footprint_gb: 6.0
+    max_refs: 1
+    lora_format: pony_sdxl
+    prompt_syntax: booru_tags
+    sampler_defaults:
+      sampler: "DPM++ 2M AYS"
+      comfy_sampler: "dpmpp_2m"
+      comfy_scheduler: "karras"
+      steps: 26
+      cfg_scale: 5.5
+      clip_skip: 2
+      shift: 1.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: true
+    recommended_genres:
+      anime: 97
+      color_shonen: 94
+      bw_noir_manga: 92
+      manga_bw: 92
+      slice_of_life_indie: 89
+      charsheet: 91
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    comfyui_workflow_template: sdxl_illustrious_lora_ipa.json
+    purpose_tags: ["anime", "bw_manga", "graphic_novel"]
+    style_tags: ["anime", "bw_manga", "graphic_novel"]
+    rank_score: 57
+    recommended_for: "Expressive Illustrious anime character & comic style"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: pony_diffusion_v6
+    display_name: "Pony Diffusion V6 XL"
+    family: pony
+    arch_group: sdxl_anime
+    asset_kind: checkpoint
+    aliases:
+      - "pony_diffusion_v6_xl_q8p.ckpt"
+      - "ponyDiffusionV6XL.safetensors"
+    patterns:
+      - "pony_diffusion_v6"
+      - "ponydiffusionv6"
+      - "pony_diffusion"
+      - "pony"
+    min_vram_gb: 6.0
+    footprint_gb: 6.0
+    max_refs: 1
+    lora_format: pony_sdxl
+    prompt_syntax: booru_tags
+    sampler_defaults:
+      sampler: "Euler A"
+      comfy_sampler: "euler_ancestral"
+      comfy_scheduler: "normal"
+      steps: 26
+      cfg_scale: 7.0
+      clip_skip: 2
+      shift: 1.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: true
+    recommended_genres:
+      anime: 91
+      color_shonen: 90
+      whimsical_fantasy: 88
+      bw_noir_manga: 82
+      charsheet: 88
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    comfyui_workflow_template: sdxl_illustrious_lora_ipa.json
+    purpose_tags: ["anime", "graphic_novel"]
+    style_tags: ["anime", "graphic_novel"]
+    rank_score: 80
+    recommended_for: "Expressive stylized character SDXL"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: noobai_xl
+    display_name: "NoobAI XL"
+    family: noobai
+    arch_group: sdxl_anime
+    asset_kind: checkpoint
+    aliases:
+      - "noobai_xl_v1.safetensors"
+      - "noobai-xl"
+    patterns:
+      - "noobai_xl"
+      - "noobai-xl"
+      - "noobai"
+    min_vram_gb: 6.0
+    footprint_gb: 6.0
+    max_refs: 1
+    lora_format: pony_sdxl
+    prompt_syntax: booru_tags
+    sampler_defaults:
+      sampler: "DPM++ 2M AYS"
+      comfy_sampler: "dpmpp_2m"
+      comfy_scheduler: "karras"
+      steps: 28
+      cfg_scale: 5.5
+      clip_skip: 2
+      shift: 1.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: true
+    recommended_genres:
+      anime: 97
+      bw_noir_manga: 96
+      manga_bw: 96
+      color_shonen: 95
+      horror_occult: 88
+      whimsical_fantasy: 90
+      slice_of_life_indie: 90
+      charsheet: 93
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    comfyui_workflow_template: sdxl_illustrious_lora_ipa.json
+    purpose_tags: ["anime", "bw_manga", "graphic_novel"]
+    style_tags: ["anime", "bw_manga", "graphic_novel"]
+    rank_score: 52
+    recommended_for: "NoobAI-XL Danbooru anime & B&W manga linework"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: wai_shuffle_noob
+    display_name: "WAI Shuffle Noob (v-pred)"
+    family: noobai
+    arch_group: sdxl_anime
+    asset_kind: checkpoint
+    aliases:
+      - "wai_shuffle_noob_f16.ckpt"
+      - "wai_shuffle_noob.safetensors"
+    patterns:
+      - "wai_shuffle_noob"
+      - "wai-shuffle-noob"
+    min_vram_gb: 6.0
+    footprint_gb: 6.0
+    max_refs: 1
+    lora_format: pony_sdxl
+    prompt_syntax: booru_tags
+    sampler_defaults:
+      sampler: "Euler A Trailing"
+      comfy_sampler: "euler_ancestral"
+      comfy_scheduler: "simple"
+      steps: 28
+      cfg_scale: 5.5
+      clip_skip: 2
+      shift: 1.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: true
+    recommended_genres:
+      bw_noir_manga: 98
+      manga_bw: 98
+      anime: 97
+      color_shonen: 95
+      horror_occult: 89
+      charsheet: 94
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    comfyui_workflow_template: sdxl_illustrious_lora_ipa.json
+    purpose_tags: ["anime", "bw_manga", "graphic_novel"]
+    style_tags: ["anime", "bw_manga", "graphic_novel"]
+    rank_score: 50
+    recommended_for: "High-precision anime & B&W manga linework"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: nova_anime_xl
+    display_name: "Nova Anime XL (Illustrious)"
+    family: illustrious
+    arch_group: sdxl_anime
+    asset_kind: checkpoint
+    aliases:
+      - "nova_anime_xl_il_v6_q8p.ckpt"
+      - "nova_anime_xl_f16.ckpt"
+      - "novaAnimeXL.safetensors"
+    patterns:
+      - "nova_anime_xl_il"
+      - "nova_anime_xl"
+      - "nova-anime-xl"
+      - "novaanimexl"
+    min_vram_gb: 6.0
+    footprint_gb: 6.0
+    max_refs: 1
+    lora_format: pony_sdxl
+    prompt_syntax: booru_tags
+    sampler_defaults:
+      sampler: "DPM++ 2M AYS"
+      comfy_sampler: "dpmpp_2m"
+      comfy_scheduler: "karras"
+      steps: 24
+      cfg_scale: 6.5
+      clip_skip: 2
+      shift: 1.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: true
+    recommended_genres:
+      anime: 97
+      color_shonen: 96
+      bw_noir_manga: 95
+      manga_bw: 95
+      whimsical_fantasy: 91
+      slice_of_life_indie: 90
+      charsheet: 93
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    comfyui_workflow_template: sdxl_illustrious_lora_ipa.json
+    purpose_tags: ["anime", "bw_manga", "graphic_novel"]
+    style_tags: ["anime", "bw_manga", "graphic_novel"]
+    rank_score: 54
+    recommended_for: "Illustrious anime & B&W manga linework"
+    drawthings_version: sdxl_base_v0.9
+
+  # =========================================================================
+  # Qwen-Image Family
+  # =========================================================================
+  - id: qwen_image_2_1
+    display_name: "Qwen Image 2.1"
+    family: qwen_image
+    arch_group: qwen_image
+    asset_kind: checkpoint
+    aliases:
+      - "qwen_image_2.1_q8p.ckpt"
+      - "qwen-image-2.1"
+    patterns:
+      - "qwen_image_2.1"
+      - "qwen-image-2.1"
+    min_vram_gb: 12.0
+    footprint_gb: 12.0
+    max_refs: 2
+    lora_format: qwen_image
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "DDIM Trailing"
+      comfy_sampler: "ddim"
+      comfy_scheduler: "simple"
+      steps: 40
+      cfg_scale: 1.0
+      clip_skip: 1
+      shift: 1.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: true
+    recommended_genres:
+      photoreal: 92
+      cyberpunk_hyperreal: 92
+      vice_sunset_gta: 90
+      color_shonen: 89
+      bw_noir_manga: 88
+      manga_bw: 88
+      whimsical_fantasy: 88
+      slice_of_life_indie: 88
+      horror_occult: 87
+      anime: 88
+      charsheet: 97
+      cast_adherence: 98
+    supports_inpaint: true
+    supports_kontext: true
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+      - tiiny_ai
+    comfyui_workflow_template: qwen_image_edit_multiref.json
+    purpose_tags: ["cast_adherence", "photoreal", "cyberpunk", "graphic_novel", "anime", "bw_manga"]
+    style_tags: ["cast_adherence", "photoreal", "cyberpunk", "graphic_novel", "anime", "bw_manga"]
+    rank_score: 18
+    recommended_for: "Undistilled Qwen 2.1 full quality for hero panels & covers"
+    drawthings_version: qwen_image_2.1
+    drawthings_modifier: kontext
+    reference_prompt_style: composite_plate
+
+  - id: qwen_image_2_1_turbo
+    display_name: "Qwen Image 2.1 Turbo"
+    family: qwen_image
+    arch_group: qwen_image
+    asset_kind: checkpoint
+    aliases:
+      - "qwen_image_2.1_turbo_q8p.ckpt"
+      - "qwen-image-2.1-turbo"
+    patterns:
+      - "qwen_image_2.1_turbo"
+      - "qwen-image-2.1-turbo"
+    min_vram_gb: 12.0
+    footprint_gb: 12.0
+    max_refs: 2
+    lora_format: qwen_image
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "DDIM Trailing"
+      comfy_sampler: "ddim"
+      comfy_scheduler: "simple"
+      steps: 8
+      cfg_scale: 1.0
+      clip_skip: 1
+      shift: 6.5
+      hires_fix: false
+      resolution_dependent_shift: false
+      negative_prompt_supported: true
+    recommended_genres:
+      photoreal: 91
+      cyberpunk_hyperreal: 92
+      vice_sunset_gta: 90
+      color_shonen: 90
+      bw_noir_manga: 88
+      manga_bw: 88
+      anime: 89
+      whimsical_fantasy: 87
+      slice_of_life_indie: 88
+      horror_occult: 86
+      charsheet: 95
+      cast_adherence: 97
+      environment: 88
+    supports_inpaint: true
+    supports_kontext: true
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+      - tiiny_ai
+    comfyui_workflow_template: qwen_image_edit_multiref.json
+    purpose_tags: ["cast_adherence", "graphic_novel", "anime", "bw_manga", "photoreal", "cyberpunk", "fast_turbo"]
+    style_tags: ["cast_adherence", "graphic_novel", "anime", "bw_manga", "photoreal", "cyberpunk", "fast_turbo"]
+    rank_score: 10
+    recommended_for: "Best all-around cast consistency & multi-style"
+    drawthings_version: qwen_image
+    drawthings_modifier: kontext
+    reference_prompt_style: composite_plate
+
+  - id: qwen_image_edit_2511
+    display_name: "Qwen-Image-Edit 2511"
+    family: qwen_image
+    arch_group: qwen_image
+    asset_kind: checkpoint
+    aliases:
+      - "qwen-image-edit-2511"
+      - "qwen-image-2512"
+      - "qwen-image-t2i"
+      - "Qwen/Qwen-Image-Edit"
+    patterns:
+      - "qwen-image-edit-2511"
+      - "qwen_image_edit_2511"
+      - "qwen-image-edit"
+      - "qwen_image_edit"
+      - "qwen-image-2512"
+      - "qwen-image-t2i"
+      - "qwen_image"
+      - "qwen-image"
+    min_vram_gb: 12.0
+    footprint_gb: 12.0
+    max_refs: 3
+    lora_format: qwen_image
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "DDIM Trailing"
+      comfy_sampler: "ddim"
+      comfy_scheduler: "simple"
+      steps: 12
+      cfg_scale: 1.0
+      clip_skip: 1
+      shift: 3.0
+      hires_fix: false
+      resolution_dependent_shift: false
+      negative_prompt_supported: true
+    recommended_genres:
+      photoreal: 90
+      cyberpunk_hyperreal: 90
+      color_shonen: 87
+      charsheet: 94
+      cast_adherence: 96
+    supports_inpaint: true
+    supports_kontext: true
+    supports_multi_ref: true
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - comfyui
+      - runpod_serverless
+      - tiiny_ai
+    comfyui_workflow_template: qwen_image_edit_multiref.json
+    purpose_tags: ["cast_adherence", "photoreal", "cyberpunk", "graphic_novel"]
+    style_tags: ["cast_adherence", "photoreal", "cyberpunk", "graphic_novel"]
+    rank_score: 20
+    recommended_for: "Multi-reference Qwen-Image editing & cast consistency"
+
+  # =========================================================================
+  # Z-Image Family
+  # =========================================================================
+  - id: z_image_turbo
+    display_name: "Z-Image-Turbo"
+    family: z_image
+    arch_group: z_image
+    asset_kind: checkpoint
+    aliases:
+      - "z_image_turbo_1.0_q8p.ckpt"
+      - "Z-Image-Turbo"
+      - "z-image-turbo"
+      - "z_image_turbo.safetensors"
+    patterns:
+      - "z_image_turbo"
+      - "z-image-turbo"
+    min_vram_gb: 6.0
+    footprint_gb: 6.0
+    max_refs: 0
+    lora_format: z_image
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "Euler A Trailing"
+      comfy_sampler: "euler"
+      comfy_scheduler: "simple"
+      steps: 8
+      cfg_scale: 1.0
+      clip_skip: 1
+      shift: 3.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: true
+    recommended_genres:
+      environment: 94
+      shonen_action: 84
+      color_shonen: 84
+      sci_fi: 88
+      cyberpunk_hyperreal: 88
+      photoreal: 86
+      vice_sunset_gta: 85
+      bw_noir_manga: 80
+      manga_bw: 80
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+      - tiiny_ai
+    comfyui_workflow_template: flux_lora_gguf.json
+    purpose_tags: ["photoreal", "cyberpunk", "graphic_novel", "anime", "bw_manga", "fast_turbo"]
+    style_tags: ["photoreal", "cyberpunk", "graphic_novel", "anime", "bw_manga", "fast_turbo"]
+    rank_score: 30
+    recommended_for: "Fast sharp scenes, cyberpunk & environments"
+    drawthings_version: z_image
+
+  - id: z_image_base
+    display_name: "Z-Image Base"
+    family: z_image
+    arch_group: z_image
+    asset_kind: checkpoint
+    aliases:
+      - "Z-Image"
+      - "z_image_1.0_q8p.ckpt"
+      - "z-image"
+    patterns:
+      - "z_image_base"
+      - "z-image-base"
+      - "z_image"
+      - "z-image"
+    min_vram_gb: 8.0
+    footprint_gb: 8.0
+    max_refs: 0
+    lora_format: z_image
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "Euler A Trailing"
+      comfy_sampler: "euler"
+      comfy_scheduler: "simple"
+      steps: 28
+      cfg_scale: 3.5
+      clip_skip: 1
+      shift: 3.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: true
+    recommended_genres:
+      environment: 90
+      photoreal: 86
+      cyberpunk_hyperreal: 85
+      color_shonen: 82
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+      - tiiny_ai
+    purpose_tags: ["photoreal", "cyberpunk", "graphic_novel"]
+    style_tags: ["photoreal", "cyberpunk", "graphic_novel"]
+    rank_score: 220
+    recommended_for: "CFG-steerable Z-Image base model"
+    drawthings_version: z_image
+
+  - id: character_design_sheet_izt
+    display_name: "Z-Image CharacterDesignSheet (IZT)"
+    family: z_image
+    arch_group: z_image
+    asset_kind: checkpoint
+    aliases:
+      - "CharacterDesignSheet.ckpt"
+      - "Z-Image-Turbo-CharacterDesignSheet"
+    patterns:
+      - "characterdesignsheet"
+      - "character_design_sheet"
+    min_vram_gb: 6.0
+    footprint_gb: 6.0
+    max_refs: 0
+    lora_format: z_image
+    prompt_syntax: zimage_izt
+    sampler_defaults:
+      sampler: "Euler A Trailing"
+      comfy_sampler: "euler"
+      comfy_scheduler: "simple"
+      steps: 8
+      cfg_scale: 1.0
+      clip_skip: 1
+      shift: 3.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: true
+    recommended_genres:
+      charsheet: 99
+      color_shonen: 75
+    supports_inpaint: false
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+      - tiiny_ai
+    purpose_tags: ["cast_adherence", "fast_turbo"]
+    style_tags: ["anime", "graphic_novel", "fast_turbo"]
+    charsheet_warnings:
+      - "Z-Image-Turbo-CharacterDesignSheet can drift outfit colors across views; for complex outfits, lock a Hero Portrait first and use 'Build 3-View Sheet' on a reference-capable model."
+    rank_score: 60
+    recommended_for: "Dedicated 3-view character turnaround generator"
+    drawthings_version: z_image
+
+  # =========================================================================
+  # Cloud Multi-Ref Family
+  # =========================================================================
+  - id: cloud_flux_kontext
+    display_name: "Cloud FLUX Kontext Pro"
+    family: cloud_multiref
+    arch_group: cloud
+    asset_kind: checkpoint
+    aliases:
+      - "flux-kontext-pro"
+      - "flux-kontext-max"
+      - "fal-ai/flux-pro/kontext"
+      - "fal-ai/flux-pro/kontext/max"
+      - "fal-ai/flux-pro/kontext/multi"
+    patterns:
+      - "flux-kontext-pro"
+      - "flux-kontext-max"
+      - "fal-ai/flux-pro/kontext"
+      - "flux/kontext"
+    min_vram_gb: 0.0
+    footprint_gb: 0.0
+    max_refs: 4
+    cost_tier: "medium"
+    cost_per_image_usd: 0.04
+    provider_model_id: "fal-ai/flux-pro/kontext"
+    lora_format: none
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "DPM++ 2M AYS"
+      comfy_sampler: "euler"
+      comfy_scheduler: "simple"
+      steps: 28
+      cfg_scale: 3.5
+      clip_skip: 1
+      shift: 1.0
+      negative_prompt_supported: false
+    recommended_genres:
+      photoreal: 96
+      cyberpunk_hyperreal: 95
+      vice_sunset_gta: 93
+      color_shonen: 84
+      whimsical_fantasy: 88
+      charsheet: 95
+      cast_adherence: 96
+    supports_inpaint: true
+    supports_kontext: true
+    supports_multi_ref: true
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - fal_ai
+      - runpod_serverless
+      - openai_image
+      - openrouter
+    purpose_tags: ["cast_adherence", "photoreal", "cyberpunk", "graphic_novel"]
+    style_tags: ["cast_adherence", "photoreal", "cyberpunk", "graphic_novel"]
+    rank_score: 28
+    recommended_for: "Zero-VRAM cloud FLUX Kontext multi-reference rendering"
+
+  - id: cloud_flux_2
+    display_name: "Cloud FLUX.2 Pro / Flex"
+    family: cloud_multiref
+    arch_group: cloud
+    asset_kind: checkpoint
+    aliases:
+      - "flux-2-pro"
+      - "flux-2-max"
+      - "flux-2-flex"
+      - "fal-ai/flux-2"
+      - "fal-ai/flux-2-pro"
+      - "fal-ai/flux-2-flex"
+      - "black-forest-labs/flux.2-pro"
+      - "black-forest-labs/flux.2-flex"
+    patterns:
+      - "fal-ai/flux-2"
+      - "flux-2-pro"
+      - "flux-2-max"
+      - "flux-2-flex"
+      - "flux.2-pro"
+      - "flux.2-flex"
+    min_vram_gb: 0.0
+    footprint_gb: 0.0
+    max_refs: 10
+    cost_tier: "medium"
+    cost_per_image_usd: 0.05
+    provider_model_id: "fal-ai/flux-2-pro"
+    lora_format: none
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "DPM++ 2M AYS"
+      comfy_sampler: "euler"
+      comfy_scheduler: "simple"
+      steps: 28
+      cfg_scale: 3.5
+      clip_skip: 1
+      shift: 1.0
+      negative_prompt_supported: false
+    recommended_genres:
+      photoreal: 96
+      cyberpunk_hyperreal: 95
+      vice_sunset_gta: 93
+      color_shonen: 85
+      whimsical_fantasy: 88
+      charsheet: 95
+      cast_adherence: 96
+    supports_inpaint: true
+    supports_kontext: true
+    supports_multi_ref: true
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - fal_ai
+      - runpod_serverless
+      - openai_image
+    purpose_tags: ["cast_adherence", "photoreal", "cyberpunk", "graphic_novel"]
+    style_tags: ["cast_adherence", "photoreal", "cyberpunk", "graphic_novel"]
+    rank_score: 26
+    recommended_for: "Zero-VRAM cloud FLUX.2 multi-reference rendering (up to 10 refs)"
+
+  - id: cloud_gemini_image
+    display_name: "Cloud Gemini Image"
+    family: cloud_multiref
+    arch_group: cloud
+    asset_kind: checkpoint
+    aliases:
+      - "gemini-2.5-flash-image"
+      - "gemini-2.5-flash-image-preview"
+      - "gemini-3-pro-image-preview"
+      - "gemini-3.1-flash-image-preview"
+      - "google/gemini-2.5-flash-image"
+      - "google/gemini-2.5-flash-image-preview"
+      - "google/gemini-3-pro-image-preview"
+      - "nano-banana"
+      - "nano-banana-pro"
+      - "nano-banana-2"
+    patterns:
+      - "gemini-2.5-flash-image"
+      - "gemini-3-pro-image"
+      - "gemini-3.1-flash-image"
+      - "nano-banana"
+    min_vram_gb: 0.0
+    footprint_gb: 0.0
+    max_refs: 14
+    cost_tier: "low"
+    cost_per_image_usd: 0.039
+    provider_model_id: "gemini-2.5-flash-image"
+    lora_format: none
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "DPM++ 2M AYS"
+      comfy_sampler: "euler"
+      comfy_scheduler: "simple"
+      steps: 24
+      cfg_scale: 5.0
+      clip_skip: 1
+      negative_prompt_supported: false
+    recommended_genres:
+      photoreal: 93
+      cyberpunk_hyperreal: 91
+      vice_sunset_gta: 91
+      color_shonen: 87
+      whimsical_fantasy: 90
+      slice_of_life_indie: 88
+      charsheet: 93
+      cast_adherence: 95
+    supports_inpaint: true
+    supports_kontext: true
+    supports_multi_ref: true
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - gemini_image
+      - openrouter
+      - openai_image
+    purpose_tags: ["cast_adherence", "photoreal", "graphic_novel", "anime"]
+    style_tags: ["cast_adherence", "photoreal", "graphic_novel", "anime"]
+    rank_score: 32
+    recommended_for: "Zero-VRAM Gemini multi-reference image generation (up to 14 refs)"
+
+  - id: cloud_gpt_image
+    display_name: "Cloud GPT Image"
+    family: cloud_multiref
+    arch_group: cloud
+    asset_kind: checkpoint
+    aliases:
+      - "gpt-image-1"
+      - "gpt-image-1-mini"
+      - "gpt-image-1.5"
+      - "gpt-image-1.5-mini"
+      - "dall-e-3"
+    patterns:
+      - "gpt-image-1.5"
+      - "gpt-image-1"
+      - "dall-e-3"
+    min_vram_gb: 0.0
+    footprint_gb: 0.0
+    max_refs: 16
+    cost_tier: "high"
+    cost_per_image_usd: 0.08
+    provider_model_id: "gpt-image-1"
+    lora_format: none
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "DPM++ 2M AYS"
+      comfy_sampler: "euler"
+      comfy_scheduler: "simple"
+      steps: 24
+      cfg_scale: 5.0
+      clip_skip: 1
+      negative_prompt_supported: false
+    recommended_genres:
+      photoreal: 92
+      vice_sunset_gta: 90
+      whimsical_fantasy: 89
+      slice_of_life_indie: 88
+      color_shonen: 84
+      charsheet: 90
+    supports_inpaint: true
+    supports_kontext: true
+    supports_multi_ref: true
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - openai_image
+    purpose_tags: ["cast_adherence", "photoreal", "graphic_novel"]
+    style_tags: ["cast_adherence", "photoreal", "graphic_novel"]
+    rank_score: 34
+    recommended_for: "Zero-VRAM OpenAI GPT Image API rendering (up to 16 refs)"
+
+  # =========================================================================
+  # LoRA Specs (asset_kind: "lora")
+  # =========================================================================
+  - id: fooocus_inpaint_v2_6
+    display_name: "Fooocus Inpaint v2.6 LoRA"
+    family: sdxl
+    arch_group: sdxl
+    asset_kind: lora
+    aliases:
+      - "fooocus_inpaint_v2.6_lora_q8p.ckpt"
+    patterns:
+      - "fooocus_inpaint"
+    min_vram_gb: 0.0
+    footprint_gb: 0.5
+    max_refs: 0
+    lora_format: sdxl
+    prompt_syntax: hybrid_sdxl
+    recommended_genres:
+      utility: 95
+    supports_inpaint: true
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["utility"]
+    style_tags: ["utility"]
+    rank_score: 55
+    recommended_for: "Targeted SDXL inpaint repair"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: sdxl_lightning_8_step
+    display_name: "SDXL Lightning 8-Step LoRA"
+    family: sdxl
+    arch_group: sdxl
+    asset_kind: lora
+    aliases:
+      - "sdxl_lightning_8_step_lora_f16.ckpt"
+      - "sdxl_lightning_8step_lora.safetensors"
+    patterns:
+      - "sdxl_lightning"
+      - "sdxl-lightning"
+    min_vram_gb: 0.0
+    footprint_gb: 0.5
+    max_refs: 0
+    lora_format: sdxl
+    prompt_syntax: hybrid_sdxl
+    sampler_defaults:
+      sampler: "Euler A Trailing"
+      comfy_sampler: "euler_ancestral"
+      comfy_scheduler: "sgm_uniform"
+      steps: 8
+      cfg_scale: 1.5
+      clip_skip: 2
+    recommended_genres:
+      fast_turbo: 95
+      utility: 90
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["fast_turbo", "utility"]
+    style_tags: ["fast_turbo", "utility"]
+    rank_score: 50
+    recommended_for: "8-step SDXL speed LoRA"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: dmd2_sdxl_4_step
+    display_name: "DMD2 SDXL 4-Step LoRA"
+    family: sdxl
+    arch_group: sdxl
+    asset_kind: lora
+    aliases:
+      - "dmd2_sdxl_4_step_lora_f16.ckpt"
+      - "dmd2_sdxl_4step_lora.safetensors"
+    patterns:
+      - "dmd2"
+    min_vram_gb: 0.0
+    footprint_gb: 0.5
+    max_refs: 0
+    lora_format: sdxl
+    prompt_syntax: hybrid_sdxl
+    sampler_defaults:
+      sampler: "LCM"
+      comfy_sampler: "lcm"
+      comfy_scheduler: "simple"
+      steps: 4
+      cfg_scale: 1.0
+      clip_skip: 2
+    recommended_genres:
+      fast_turbo: 96
+      utility: 92
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["fast_turbo", "utility"]
+    style_tags: ["fast_turbo", "utility"]
+    rank_score: 45
+    recommended_for: "4-step SDXL speed LoRA (LCM / CFG 1.0)"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: fix_hands_slider
+    display_name: "Fix Hands Slider LoRA"
+    family: sdxl
+    arch_group: sdxl
+    asset_kind: lora
+    aliases:
+      - "fix_hands_slider_lora_f16.ckpt"
+    patterns:
+      - "fix_hands_slider"
+      - "fix_hands"
+    min_vram_gb: 0.0
+    footprint_gb: 0.2
+    max_refs: 0
+    lora_format: sdxl
+    prompt_syntax: hybrid_sdxl
+    recommended_genres:
+      anime: 85
+      photoreal: 85
+      utility: 92
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["utility", "anime", "photoreal"]
+    style_tags: ["utility", "anime", "photoreal"]
+    rank_score: 40
+    recommended_for: "Cleaner SDXL finger & hand anatomy"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: qwen_edit_2509_anything2real
+    display_name: "Qwen Edit Anything2Real LoRA"
+    family: qwen_image
+    arch_group: qwen_image
+    asset_kind: lora
+    aliases:
+      - "qwen_edit_2509_anything2real_lora_f16.ckpt"
+    patterns:
+      - "qwen_edit_2509_anything2real"
+      - "anything2real"
+    min_vram_gb: 0.0
+    footprint_gb: 0.5
+    max_refs: 0
+    lora_format: qwen_image
+    prompt_syntax: natural_prose
+    recommended_genres:
+      photoreal: 92
+      cyberpunk_hyperreal: 88
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["photoreal", "cyberpunk"]
+    style_tags: ["photoreal", "cyberpunk"]
+    rank_score: 15
+    recommended_for: "Converts stylized renders toward photoreal"
+    drawthings_version: qwen_image
+
+  - id: qwen_edit_2509_relight
+    display_name: "Qwen Edit Relight LoRA"
+    family: qwen_image
+    arch_group: qwen_image
+    asset_kind: lora
+    aliases:
+      - "qwen_edit_2509_relight_lora_f16.ckpt"
+    patterns:
+      - "qwen_edit_2509_relight"
+    min_vram_gb: 0.0
+    footprint_gb: 0.5
+    max_refs: 0
+    lora_format: qwen_image
+    prompt_syntax: natural_prose
+    recommended_genres:
+      cyberpunk_hyperreal: 90
+      photoreal: 88
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["photoreal", "cyberpunk", "graphic_novel"]
+    style_tags: ["photoreal", "cyberpunk", "graphic_novel"]
+    rank_score: 20
+    recommended_for: "Dramatic cyberpunk & noir scene relighting"
+    drawthings_version: qwen_image
+
+  - id: qwen_edit_2509_multiple_angles
+    display_name: "Qwen Edit Multiple Angles LoRA"
+    family: qwen_image
+    arch_group: qwen_image
+    asset_kind: lora
+    aliases:
+      - "qwen_edit_2509_multiple_angles_lora_f16.ckpt"
+    patterns:
+      - "qwen_edit_2509_multiple_angles"
+    min_vram_gb: 0.0
+    footprint_gb: 0.5
+    max_refs: 0
+    lora_format: qwen_image
+    prompt_syntax: natural_prose
+    recommended_genres:
+      charsheet: 92
+      cast_adherence: 92
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["cast_adherence", "utility"]
+    style_tags: ["cast_adherence", "utility"]
+    rank_score: 25
+    recommended_for: "Multi-angle character camera control"
+    drawthings_version: qwen_image
+
+  - id: qwen_image_2512_lightning_4_step
+    display_name: "Qwen Image 2512 Lightning 4-Step LoRA"
+    family: qwen_image
+    arch_group: qwen_image
+    asset_kind: lora
+    aliases:
+      - "qwen_image_2512_lightning_4_step_v1.0_lora_f16.ckpt"
+    patterns:
+      - "qwen_image_2512_lightning_4_step"
+    min_vram_gb: 0.0
+    footprint_gb: 0.5
+    max_refs: 0
+    lora_format: qwen_image
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "Euler A Trailing"
+      steps: 4
+      cfg_scale: 1.0
+      clip_skip: 1
+    recommended_genres:
+      fast_turbo: 95
+      utility: 92
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["fast_turbo", "utility"]
+    style_tags: ["fast_turbo", "utility"]
+    rank_score: 30
+    recommended_for: "4-step acceleration for Qwen Image"
+    drawthings_version: qwen_image
+
+  - id: qwen_image_1_0_lightning_8_step
+    display_name: "Qwen Image 1.0 Lightning 8-Step LoRA"
+    family: qwen_image
+    arch_group: qwen_image
+    asset_kind: lora
+    aliases:
+      - "qwen_image_1.0_lightning_8_step_v2.0_lora_f16.ckpt"
+    patterns:
+      - "qwen_image_1.0_lightning_8_step"
+    min_vram_gb: 0.0
+    footprint_gb: 0.5
+    max_refs: 0
+    lora_format: qwen_image
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "Euler A Trailing"
+      steps: 8
+      cfg_scale: 1.0
+      clip_skip: 1
+    recommended_genres:
+      fast_turbo: 93
+      utility: 90
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["fast_turbo", "utility"]
+    style_tags: ["fast_turbo", "utility"]
+    rank_score: 35
+    recommended_for: "8-step acceleration for Qwen Image"
+    drawthings_version: qwen_image
+
+  - id: amateur_photography
+    display_name: "Amateur Photography v3.5 LoRA (FLUX)"
+    family: flux_1
+    arch_group: flux1
+    asset_kind: lora
+    aliases:
+      - "amateur_photography_v3.5__dev__lora_f16.ckpt"
+    patterns:
+      - "amateur_photography"
+    min_vram_gb: 0.0
+    footprint_gb: 0.5
+    max_refs: 0
+    lora_format: flux
+    prompt_syntax: natural_prose
+    recommended_genres:
+      photoreal: 90
+      cyberpunk_hyperreal: 84
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["photoreal", "cyberpunk"]
+    style_tags: ["photoreal", "cyberpunk"]
+    rank_score: 60
+    recommended_for: "Naturalistic candid photography look (FLUX)"
+    drawthings_version: flux1
+
+  - id: boring_reality_v2
+    display_name: "Boring Reality v2 LoRA (FLUX)"
+    family: flux_1
+    arch_group: flux1
+    asset_kind: lora
+    aliases:
+      - "boring_reality_v2_lora_f16.ckpt"
+    patterns:
+      - "boring_reality"
+    min_vram_gb: 0.0
+    footprint_gb: 0.5
+    max_refs: 0
+    lora_format: flux
+    prompt_syntax: natural_prose
+    recommended_genres:
+      photoreal: 89
+      cyberpunk_hyperreal: 83
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["photoreal", "cyberpunk"]
+    style_tags: ["photoreal", "cyberpunk"]
+    rank_score: 65
+    recommended_for: "Anti-gloss grounded realism (FLUX)"
+    drawthings_version: flux1
+
+  - id: flux_2_dev_turbo
+    display_name: "FLUX.2 [dev] Turbo LoRA"
+    family: flux_2
+    arch_group: flux2
+    asset_kind: lora
+    aliases:
+      - "flux_2_dev_turbo_lora_f16.ckpt"
+    patterns:
+      - "flux_2_dev_turbo"
+      - "flux-2-dev-turbo"
+    min_vram_gb: 0.0
+    footprint_gb: 0.5
+    max_refs: 0
+    lora_format: flux
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "Euler A Trailing"
+      steps: 8
+      cfg_scale: 1.0
+      clip_skip: 1
+    recommended_genres:
+      fast_turbo: 92
+      utility: 90
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["fast_turbo", "utility"]
+    style_tags: ["fast_turbo", "utility"]
+    rank_score: 70
+    recommended_for: "Distilled turbo LoRA for FLUX.2 dev"
+    drawthings_version: flux2

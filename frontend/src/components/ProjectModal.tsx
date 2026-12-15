@@ -1,0 +1,1426 @@
+import { useEffect, useRef, useState } from "react";
+import { BookCopy, Check, FolderOpen, Plus, X } from "lucide-react";
+import type {
+  EngineEntry,
+  FontCatalogEntry,
+  KomaTemplateId,
+  KomaTemplateMeta,
+  PageChromeBorderStyle,
+  PageChromeConfig,
+  ProjectState,
+  ProjectSummary,
+  ReadingDirection,
+  RenderMode,
+  StylePresetInfo,
+} from "../types/api";
+import {
+  cloneNextChapter,
+  listStylePresets,
+  type CreateProjectInput,
+  type PatchProjectInput,
+} from "../api/client";
+import { DEFAULT_BUNDLED_FONTS, cssFontFamilyFor } from "../utils/fonts";
+
+interface ProjectModalProps {
+  open: boolean;
+  onClose: () => void;
+  projects: ProjectSummary[];
+  activeProject: ProjectState | null;
+  templates: Record<KomaTemplateId, KomaTemplateMeta>;
+  engines: EngineEntry[];
+  fonts?: FontCatalogEntry[];
+  onSelectProject: (slug: string) => void;
+  onCreateProject: (input: CreateProjectInput) => Promise<void>;
+  onPatchProject: (slug: string, patch: PatchProjectInput) => Promise<void>;
+  onProjectCloned?: (cloned: ProjectState) => void;
+}
+
+const BORDER_STYLE_OPTIONS: Array<{ value: PageChromeBorderStyle; label: string }> = [
+  { value: "clean_ink", label: "Clean Ink" },
+  { value: "noir_heavy", label: "Noir Heavy" },
+  { value: "neon_tech", label: "Neon Tech" },
+  { value: "sleek_editorial", label: "Sleek Editorial" },
+  { value: "rough_heavy", label: "Rough Heavy" },
+  { value: "storybook_frame", label: "Storybook Frame" },
+  { value: "rounded_thin", label: "Rounded Thin" },
+];
+
+export const DEFAULT_PAGE_CHROME: PageChromeConfig = {
+  header_accent_color: "#E5484D",
+  header_bg_color: "#10131A",
+  border_color: "#10131A",
+  gutter_color: "#F4F5F8",
+  border_width: 4,
+  border_style: "clean_ink",
+};
+
+export const DEFAULT_STYLE_PRESETS: StylePresetInfo[] = [
+  {
+    id: "color_shonen",
+    label: "Color Shonen Action",
+    description: "High-energy bold comic dialogue, punchy display headers, and crisp ink borders.",
+    keywords: ["shonen", "action", "battle", "adventure", "hero"],
+    dialogue_font: "comic_neue",
+    sfx_font: "luckiest_guy",
+    title_font: "bangers",
+    render_mode: "color",
+    reading_direction: "ltr",
+    page_chrome: {
+      header_accent_color: "#E5484D",
+      header_bg_color: "#10131A",
+      border_color: "#10131A",
+      gutter_color: "#F4F5F8",
+      border_width: 4,
+      border_style: "clean_ink",
+    },
+    cover_accent_color: "#E5484D",
+    visual_dna: "vibrant modern anime-inspired graphic novel, crisp ink linework, dynamic cel shading",
+  },
+  {
+    id: "bw_noir_manga",
+    label: "B&W Noir Manga",
+    description: "Monochrome screentone ink aesthetic with heavy noir framing and RTL reading flow.",
+    keywords: ["noir", "manga", "monochrome", "bw_manga", "detective"],
+    dialogue_font: "walter_turncoat",
+    sfx_font: "acme",
+    title_font: "patrick_hand_sc",
+    render_mode: "bw_manga",
+    reading_direction: "rtl",
+    page_chrome: {
+      header_accent_color: "#B8B8B8",
+      header_bg_color: "#141414",
+      border_color: "#141414",
+      gutter_color: "#F4F5F8",
+      border_width: 5,
+      border_style: "noir_heavy",
+    },
+    cover_accent_color: "#B8B8B8",
+    visual_dna: "monochrome black and white manga ink, high-contrast noir shadows, halftone screentone",
+  },
+  {
+    id: "cyberpunk_hyperreal",
+    label: "Cyberpunk Hyperreal",
+    description: "Neon-cyan tech accents, sleek angular chrome, and high-contrast sci-fi lettering.",
+    keywords: ["cyberpunk", "neon", "sci-fi", "futuristic", "hacker"],
+    dialogue_font: "comic_relief",
+    sfx_font: "bangers",
+    title_font: "acme",
+    render_mode: "color",
+    reading_direction: "ltr",
+    page_chrome: {
+      header_accent_color: "#00D2D3",
+      header_bg_color: "#0D111A",
+      border_color: "#192A3E",
+      gutter_color: "#F4F5F8",
+      border_width: 3,
+      border_style: "neon_tech",
+    },
+    cover_accent_color: "#00D2D3",
+    visual_dna: "hyperreal neo-noir cyberpunk lighting, wet asphalt reflections, electric cyan and magenta",
+  },
+  {
+    id: "vice_sunset_gta",
+    label: "Vice Sunset Pulp",
+    description: "Sun-drenched retro-crime editorial chrome with warm coral-pink headers and sleek borders.",
+    keywords: ["vice", "sunset", "gta", "crime", "retro"],
+    dialogue_font: "mclaren",
+    sfx_font: "luckiest_guy",
+    title_font: "bangers",
+    render_mode: "color",
+    reading_direction: "ltr",
+    page_chrome: {
+      header_accent_color: "#FF6B81",
+      header_bg_color: "#1B1228",
+      border_color: "#2C163B",
+      gutter_color: "#F4F5F8",
+      border_width: 4,
+      border_style: "sleek_editorial",
+    },
+    cover_accent_color: "#FF6B81",
+    visual_dna: "stylized retro coastal crime illustration, golden hour palm shadows, bold sunset palette",
+  },
+  {
+    id: "horror_occult",
+    label: "Horror & Occult",
+    description: "Jagged Creepster display type, blood-crimson headers, and heavy rough-ink panel borders.",
+    keywords: ["horror", "occult", "ghost", "haunted", "gothic"],
+    dialogue_font: "patrick_hand",
+    sfx_font: "creepster",
+    title_font: "creepster",
+    render_mode: "color",
+    reading_direction: "ltr",
+    page_chrome: {
+      header_accent_color: "#C0392B",
+      header_bg_color: "#140D10",
+      border_color: "#221015",
+      gutter_color: "#F4F5F8",
+      border_width: 6,
+      border_style: "rough_heavy",
+    },
+    cover_accent_color: "#C0392B",
+    visual_dna: "moody gothic horror graphic novel, chiaroscuro candlelight, eerie fog and deep crimson",
+  },
+  {
+    id: "whimsical_fantasy",
+    label: "Whimsical Fantasy",
+    description: "Storybook Mystery Quest titles, golden amber accents, and ornate double-line frames.",
+    keywords: ["fantasy", "whimsical", "fairy", "magic", "storybook"],
+    dialogue_font: "bubblegum_sans",
+    sfx_font: "mouse_memoirs",
+    title_font: "mystery_quest",
+    render_mode: "color",
+    reading_direction: "ltr",
+    page_chrome: {
+      header_accent_color: "#F59E0B",
+      header_bg_color: "#1C1A2E",
+      border_color: "#2B2645",
+      gutter_color: "#F4F5F8",
+      border_width: 4,
+      border_style: "storybook_frame",
+    },
+    cover_accent_color: "#F59E0B",
+    visual_dna: "lush painterly storybook fantasy illustration, warm golden lantern glow, whimsical detail",
+  },
+  {
+    id: "slice_of_life_indie",
+    label: "Slice of Life Indie",
+    description: "Warm hand-lettered Dekko dialogue, slate-blue accents, and delicate thin-line panel frames.",
+    keywords: ["slice of life", "indie", "romance", "cozy", "everyday"],
+    dialogue_font: "dekko",
+    sfx_font: "patrick_hand_sc",
+    title_font: "patrick_hand_sc",
+    render_mode: "color",
+    reading_direction: "ltr",
+    page_chrome: {
+      header_accent_color: "#3B82F6",
+      header_bg_color: "#1E293B",
+      border_color: "#334155",
+      gutter_color: "#F4F5F8",
+      border_width: 2,
+      border_style: "rounded_thin",
+    },
+    cover_accent_color: "#3B82F6",
+    visual_dna: "warm sunlit indie graphic novel watercolor and ink, expressive gentle palette",
+  },
+];
+
+interface StyleStarterCard {
+  id: string;
+  title: string;
+  subtitle: string;
+  badge: string;
+  render_mode: RenderMode;
+  reading_direction: ReadingDirection;
+  dialogue_font: string;
+  sfx_font: string;
+  title_font: string;
+  narrator_voice_description: string;
+}
+
+export const STYLE_STARTER_CARDS: StyleStarterCard[] = [
+  {
+    id: "color_shonen",
+    title: "Color Shonen Anime",
+    subtitle: "Crisp cel shading, vivid energy, classic LTR",
+    badge: "COLOR · LTR",
+    render_mode: "color",
+    reading_direction: "ltr",
+    dialogue_font: "comic_neue",
+    sfx_font: "bangers",
+    title_font: "bangers",
+    narrator_voice_description:
+      "Energetic, warm anime narrator with crisp pacing and bright dramatic inflection",
+  },
+  {
+    id: "bw_noir_manga",
+    title: "B&W Noir Manga",
+    subtitle: "High-contrast screentone ink, monochrome SFX, RTL",
+    badge: "B&W · RTL",
+    render_mode: "bw_manga",
+    reading_direction: "rtl",
+    dialogue_font: "walter_turncoat",
+    sfx_font: "creepster",
+    title_font: "acme",
+    narrator_voice_description:
+      "Low, smoky late-night detective noir narrator, unhurried, cynical and intimate",
+  },
+  {
+    id: "cyberpunk_hyperreal",
+    title: "Cyberpunk Hyperreal",
+    subtitle: "35mm ray-traced neon rain, photoreal cinema",
+    badge: "COLOR · LTR",
+    render_mode: "color",
+    reading_direction: "ltr",
+    dialogue_font: "acme",
+    sfx_font: "luckiest_guy",
+    title_font: "bangers",
+    narrator_voice_description:
+      "Cool, clipped sci-fi thriller narrator with dry precision and quiet tension",
+  },
+  {
+    id: "vice_sunset_gta",
+    title: "GTA 6 / Vice Sunset",
+    subtitle: "Glossy Leonida sunset key art, palm silhouettes & swagger",
+    badge: "COLOR · LTR",
+    render_mode: "color",
+    reading_direction: "ltr",
+    dialogue_font: "acme",
+    sfx_font: "bangers",
+    title_font: "bangers",
+    narrator_voice_description:
+      "Sun-drenched Vice City crime narrator, slick, charismatic, warm coastal swagger",
+  },
+];
+
+export function pickDefaultImageEngineId(engines: EngineEntry[]): string {
+  const imageEngines = engines.filter(
+    (e) => e.enabled && (e.role === "image" || e.role === "both")
+  );
+  const drawThings = imageEngines.find((e) => e.adapter === "draw_things_grpc");
+  if (drawThings) return drawThings.id;
+  const comfyui = imageEngines.find((e) => e.adapter === "comfyui");
+  if (comfyui) return comfyui.id;
+  const tiiny = imageEngines.find((e) => e.adapter === "tiiny_ai");
+  if (tiiny) return tiiny.id;
+  const falAi = imageEngines.find((e) => e.adapter === "fal_ai");
+  if (falAi) return falAi.id;
+  const geminiImage = imageEngines.find((e) => e.adapter === "gemini_image");
+  if (geminiImage) return geminiImage.id;
+  const openaiImage = imageEngines.find((e) => e.adapter === "openai_image");
+  if (openaiImage) return openaiImage.id;
+  const nonBlueprint = imageEngines.find((e) => e.adapter !== "blueprint");
+  if (nonBlueprint) return nonBlueprint.id;
+  return imageEngines[0]?.id ?? "blueprint-local";
+}
+
+export function ProjectModal({
+  open,
+  onClose,
+  projects,
+  activeProject,
+  templates,
+  engines,
+  fonts = DEFAULT_BUNDLED_FONTS,
+  onSelectProject,
+  onCreateProject,
+  onPatchProject,
+  onProjectCloned,
+}: ProjectModalProps) {
+  const fontOptions = fonts.length > 0 ? fonts : DEFAULT_BUNDLED_FONTS;
+  const [stylePresets, setStylePresets] = useState<StylePresetInfo[]>(DEFAULT_STYLE_PRESETS);
+  const [tab, setTab] = useState<"switch" | "new" | "edit">(
+    activeProject || projects.length > 0 ? "switch" : "new"
+  );
+  const prevOpenRef = useRef(false);
+  const [title, setTitle] = useState("");
+  const [slug, setSlug] = useState("");
+  const [issueBadge, setIssueBadge] = useState("ISSUE #01");
+  const [initialTemplate, setInitialTemplate] = useState<KomaTemplateId>("escalation_hero_insets");
+  const [pageCount, setPageCount] = useState(1);
+  const [includeCovers, setIncludeCovers] = useState(false);
+  const [newTelemetryEnabled, setNewTelemetryEnabled] = useState(true);
+  const [selectedStarterId, setSelectedStarterId] = useState<string>("color_shonen");
+  const [newStylePreset, setNewStylePreset] = useState<string>("color_shonen");
+  const [newToneHarmonization, setNewToneHarmonization] = useState<boolean>(true);
+  const [newPageChrome, setNewPageChrome] = useState<PageChromeConfig>({ ...DEFAULT_PAGE_CHROME });
+  const [newRenderMode, setNewRenderMode] = useState<RenderMode>("color");
+  const [newReadingDirection, setNewReadingDirection] = useState<ReadingDirection>("ltr");
+  const [newNarratorVoice, setNewNarratorVoice] = useState<string>(
+    STYLE_STARTER_CARDS[0].narrator_voice_description
+  );
+  const [newDialogueFont, setNewDialogueFont] = useState("comic_neue");
+  const [newSfxFont, setNewSfxFont] = useState("luckiest_guy");
+  const [newTitleFont, setNewTitleFont] = useState("bangers");
+  const [newImageEngine, setNewImageEngine] = useState<string>(() =>
+    pickDefaultImageEngineId(engines)
+  );
+  const [newImageEngineTouched, setNewImageEngineTouched] = useState(false);
+
+  const [editTitle, setEditTitle] = useState(activeProject?.title ?? "");
+  const [editSubtitle, setEditSubtitle] = useState(activeProject?.subtitle ?? "");
+  const [editIssueBadge, setEditIssueBadge] = useState(activeProject?.issue_badge ?? "");
+  const [editImageEngine, setEditImageEngine] = useState(
+    activeProject?.default_image_engine_id ?? "blueprint-local"
+  );
+  const [editTelemetryEnabled, setEditTelemetryEnabled] = useState(
+    activeProject?.telemetry_enabled !== false
+  );
+  const [editRenderMode, setEditRenderMode] = useState<RenderMode>(
+    activeProject?.render_mode ?? "color"
+  );
+  const [editReadingDirection, setEditReadingDirection] = useState<ReadingDirection>(
+    activeProject?.reading_direction ?? "ltr"
+  );
+  const [editDialogueFont, setEditDialogueFont] = useState(
+    activeProject?.dialogue_font ?? "comic_neue"
+  );
+  const [editSfxFont, setEditSfxFont] = useState(
+    activeProject?.sfx_font ?? "luckiest_guy"
+  );
+  const [editTitleFont, setEditTitleFont] = useState(
+    activeProject?.title_font ?? "bangers"
+  );
+  const [editStylePreset, setEditStylePreset] = useState<string>(
+    activeProject?.style_preset ?? ""
+  );
+  const [editToneHarmonization, setEditToneHarmonization] = useState<boolean>(
+    activeProject?.tone_harmonization !== false
+  );
+  const [editPageChrome, setEditPageChrome] = useState<PageChromeConfig>({
+    ...DEFAULT_PAGE_CHROME,
+    ...(activeProject?.page_chrome ?? {}),
+  });
+  const [cloneTitle, setCloneTitle] = useState("");
+  const [cloneCarryStates, setCloneCarryStates] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [cloning, setCloning] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    listStylePresets()
+      .then((res) => {
+        if (!cancelled && Array.isArray(res.presets) && res.presets.length > 0) {
+          setStylePresets(res.presets);
+        }
+      })
+      .catch(() => {
+        // Offline/unit-test fallback: retain DEFAULT_STYLE_PRESETS
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (open && !prevOpenRef.current) {
+      setError(null);
+      setTab(activeProject || projects.length > 0 ? "switch" : "new");
+      setNewImageEngineTouched(false);
+      setNewImageEngine(pickDefaultImageEngineId(engines));
+      setCloneTitle("");
+    }
+    prevOpenRef.current = open;
+  }, [open, activeProject, projects.length, engines]);
+
+  useEffect(() => {
+    if (!newImageEngineTouched) {
+      setNewImageEngine(pickDefaultImageEngineId(engines));
+    }
+  }, [engines, newImageEngineTouched]);
+
+  if (!open) return null;
+
+  const imageEngines = engines.filter((e) => e.enabled && (e.role === "image" || e.role === "both"));
+
+  const applyPresetToNew = (presetId: string) => {
+    setNewStylePreset(presetId);
+    const preset = stylePresets.find((p) => p.id === presetId);
+    if (!preset) return;
+    setNewRenderMode(preset.render_mode);
+    setNewReadingDirection(preset.reading_direction);
+    setNewDialogueFont(preset.dialogue_font);
+    setNewSfxFont(preset.sfx_font);
+    setNewTitleFont(preset.title_font);
+    setNewPageChrome({ ...DEFAULT_PAGE_CHROME, ...preset.page_chrome });
+    const starter = STYLE_STARTER_CARDS.find((c) => c.id === presetId);
+    if (starter) {
+      setSelectedStarterId(starter.id);
+      setNewNarratorVoice(starter.narrator_voice_description);
+    } else {
+      setSelectedStarterId("");
+    }
+  };
+
+  const applyPresetToEdit = (presetId: string) => {
+    setEditStylePreset(presetId);
+    const preset = stylePresets.find((p) => p.id === presetId);
+    if (!preset) return;
+    setEditRenderMode(preset.render_mode);
+    setEditReadingDirection(preset.reading_direction);
+    setEditDialogueFont(preset.dialogue_font);
+    setEditSfxFont(preset.sfx_font);
+    setEditTitleFont(preset.title_font);
+    setEditPageChrome({ ...DEFAULT_PAGE_CHROME, ...preset.page_chrome });
+  };
+
+  const handleOpenEdit = () => {
+    if (activeProject) {
+      setEditTitle(activeProject.title);
+      setEditSubtitle(activeProject.subtitle);
+      setEditIssueBadge(activeProject.issue_badge);
+      setEditImageEngine(activeProject.default_image_engine_id ?? "blueprint-local");
+      setEditTelemetryEnabled(activeProject.telemetry_enabled !== false);
+      setEditRenderMode(activeProject.render_mode ?? "color");
+      setEditReadingDirection(activeProject.reading_direction ?? "ltr");
+      setEditDialogueFont(activeProject.dialogue_font ?? "comic_neue");
+      setEditSfxFont(activeProject.sfx_font ?? "luckiest_guy");
+      setEditTitleFont(activeProject.title_font ?? "bangers");
+      setEditStylePreset(activeProject.style_preset ?? "");
+      setEditToneHarmonization(activeProject.tone_harmonization !== false);
+      setEditPageChrome({ ...DEFAULT_PAGE_CHROME, ...(activeProject.page_chrome ?? {}) });
+    }
+    setError(null);
+    setTab("edit");
+  };
+
+  const handleCloneNextChapter = async () => {
+    if (!activeProject) return;
+    setCloning(true);
+    setError(null);
+    try {
+      const res = await cloneNextChapter(activeProject.slug, {
+        ...(cloneTitle.trim() ? { title: cloneTitle.trim() } : {}),
+        carry_character_states: cloneCarryStates,
+      });
+      setCloneTitle("");
+      if (onProjectCloned) {
+        onProjectCloned(res.project);
+      } else {
+        onSelectProject(res.project.slug);
+      }
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to clone next chapter");
+    } finally {
+      setCloning(false);
+    }
+  };
+
+  const handleCreate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!title.trim()) {
+      setError("Project title is required.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await onCreateProject({
+        title: title.trim(),
+        slug: slug.trim() || undefined,
+        issue_badge: issueBadge.trim() || "ISSUE #01",
+        initial_template: initialTemplate,
+        page_count: pageCount,
+        include_covers: includeCovers,
+        default_image_engine_id: newImageEngine || undefined,
+        render_mode: newRenderMode,
+        reading_direction: newReadingDirection,
+        narrator_voice_description: newNarratorVoice.trim() || undefined,
+        telemetry_enabled: newTelemetryEnabled,
+        dialogue_font: newDialogueFont,
+        sfx_font: newSfxFont,
+        title_font: newTitleFont,
+        style_preset: newStylePreset || null,
+        page_chrome: newPageChrome,
+        tone_harmonization: newToneHarmonization,
+      });
+      setTitle("");
+      setSlug("");
+      setTab("switch");
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create project");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeProject) return;
+    if (!editTitle.trim()) {
+      setError("Title cannot be empty.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await onPatchProject(activeProject.slug, {
+        title: editTitle.trim(),
+        subtitle: editSubtitle,
+        issue_badge: editIssueBadge.trim() || "ISSUE #01",
+        default_image_engine_id: editImageEngine || null,
+        render_mode: editRenderMode,
+        reading_direction: editReadingDirection,
+        telemetry_enabled: editTelemetryEnabled,
+        dialogue_font: editDialogueFont,
+        sfx_font: editSfxFont,
+        title_font: editTitleFont,
+        style_preset: editStylePreset || null,
+        page_chrome: editPageChrome,
+        tone_harmonization: editToneHarmonization,
+      });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update project");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const activeNewPresetInfo = stylePresets.find((p) => p.id === newStylePreset) ?? null;
+  const activeEditPresetInfo = stylePresets.find((p) => p.id === editStylePreset) ?? null;
+  const nextChapterNum = (activeProject?.series_chapter_number ?? 1) + 1;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Projects"
+    >
+      <div className="w-full sm:max-w-lg bg-[#12141A] border border-white/[0.08] rounded-t-2xl sm:rounded-2xl shadow-2xl max-h-[90dvh] flex flex-col overflow-hidden">
+        <div className="px-4 py-3 border-b border-white/[0.08] flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <span className="w-2.5 h-2.5 rounded-full bg-[#E5484D]" />
+            <h2 className="text-sm font-semibold text-[#E6E8EC]">Studio Projects</h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close projects modal"
+            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-[#8C93A3] hover:text-[#E6E8EC] hover:bg-[#181B22] cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="px-4 pt-3 flex items-center gap-1.5 border-b border-white/[0.08] pb-3">
+          <button
+            type="button"
+            onClick={() => {
+              setError(null);
+              setTab("switch");
+            }}
+            className={`min-h-[40px] px-3 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer ${
+              tab === "switch"
+                ? "bg-[#181B22] text-[#E6E8EC] border border-[#E5484D]"
+                : "text-[#8C93A3] hover:text-[#E6E8EC] border border-white/[0.08]"
+            }`}
+          >
+            <FolderOpen className="w-3.5 h-3.5" />
+            <span>Open ({projects.length})</span>
+          </button>
+          <button
+            type="button"
+            data-testid="tab-new-project"
+            onClick={() => {
+              setError(null);
+              setTab("new");
+            }}
+            className={`min-h-[40px] px-3 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer ${
+              tab === "new"
+                ? "bg-[#181B22] text-[#E6E8EC] border border-[#E5484D]"
+                : "text-[#8C93A3] hover:text-[#E6E8EC] border border-white/[0.08]"
+            }`}
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>New Project</span>
+          </button>
+          {activeProject && (
+            <button
+              type="button"
+              data-testid="tab-edit-project"
+              onClick={handleOpenEdit}
+              className={`min-h-[40px] px-3 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer ${
+                tab === "edit"
+                  ? "bg-[#181B22] text-[#E6E8EC] border border-[#E5484D]"
+                  : "text-[#8C93A3] hover:text-[#E6E8EC] border border-white/[0.08]"
+              }`}
+            >
+              <Check className="w-3.5 h-3.5" />
+              <span>Metadata</span>
+            </button>
+          )}
+        </div>
+
+        <div className="p-4 overflow-y-auto space-y-3">
+          {error && (
+            <div className="p-2.5 rounded-lg bg-[#E5484D]/15 border border-[#E5484D]/50 text-xs text-[#E6E8EC]">
+              {error}
+            </div>
+          )}
+
+          {tab === "switch" && (
+            <div className="space-y-2">
+              {projects.length === 0 ? (
+                <p className="text-xs text-[#8C93A3] py-6 text-center">
+                  No projects yet. Create a new project to begin.
+                </p>
+              ) : (
+                projects.map((p) => {
+                  const isActive = activeProject?.slug === p.slug;
+                  return (
+                    <button
+                      key={p.slug}
+                      type="button"
+                      onClick={() => {
+                        onSelectProject(p.slug);
+                        onClose();
+                      }}
+                      className={`w-full min-h-[48px] p-3 rounded-xl border text-left flex items-center justify-between gap-3 transition-colors cursor-pointer ${
+                        isActive
+                          ? "bg-[#181B22] border-[#E5484D]"
+                          : "bg-[#181B22]/60 border-white/[0.08] hover:bg-[#181B22]"
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold text-[#E6E8EC] truncate">
+                          {p.title}
+                        </div>
+                        <div className="text-[11px] text-[#8C93A3] truncate">
+                          {p.slug} · {p.issue_badge} · {p.page_count} page
+                          {p.page_count === 1 ? "" : "s"}
+                        </div>
+                      </div>
+                      {isActive && (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#E5484D]/20 text-[#E5484D] border border-[#E5484D]/40 shrink-0">
+                          ACTIVE
+                        </span>
+                      )}
+                    </button>
+                  );
+                })
+              )}
+
+              {activeProject && (
+                <div className="pt-2 border-t border-white/[0.08] space-y-2.5">
+                  <div
+                    data-testid="project-next-chapter-card"
+                    className="p-3 rounded-xl bg-[#181B22] border border-white/[0.08] space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-[#E6E8EC]">
+                        <BookCopy className="w-3.5 h-3.5 text-[#00CEC9]" />
+                        <span>Series Continuity · Next Chapter</span>
+                      </div>
+                      <span className="text-[10px] font-mono text-[#8C93A3]">
+                        Ch #{activeProject.series_chapter_number ?? 1}
+                        {activeProject.parent_project_slug
+                          ? ` ← ${activeProject.parent_project_slug}`
+                          : ""}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[#8C93A3]">
+                      Clones cast sheets, locations, updated wardrobe/props, style preset, and continuity ledger into Chapter {nextChapterNum}.
+                    </p>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="text"
+                        data-testid="project-clone-title-input"
+                        value={cloneTitle}
+                        onChange={(e) => setCloneTitle(e.target.value)}
+                        placeholder={`Optional title (default: ${activeProject.title} Ch. ${nextChapterNum})`}
+                        className="flex-1 min-h-[36px] px-2.5 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#00CEC9]"
+                      />
+                      <button
+                        type="button"
+                        data-testid="project-clone-next-chapter-btn"
+                        disabled={busy || cloning}
+                        onClick={() => void handleCloneNextChapter()}
+                        className="min-h-[36px] px-3 rounded-lg bg-[#00CEC9]/15 hover:bg-[#00CEC9]/25 border border-[#00CEC9]/45 text-xs font-semibold text-[#00CEC9] shrink-0 cursor-pointer disabled:opacity-45"
+                      >
+                        {cloning
+                          ? `Creating Ch. ${nextChapterNum}...`
+                          : `Start Chapter ${nextChapterNum} / Next Chapter`}
+                      </button>
+                    </div>
+                    <label className="flex items-center gap-2 text-[11px] text-[#8C93A3] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        data-testid="project-clone-carry-states"
+                        checked={cloneCarryStates}
+                        onChange={(e) => setCloneCarryStates(e.target.checked)}
+                        className="accent-[#00CEC9] w-3.5 h-3.5"
+                      />
+                      <span>Carry updated wardrobe/prop states from continuity ledger</span>
+                    </label>
+                  </div>
+
+                  <label className="min-h-[44px] px-3 py-2 rounded-xl bg-[#181B22] border border-white/[0.08] flex items-center justify-between gap-3 cursor-pointer">
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-[#E6E8EC]">
+                        Project Activity Logs
+                      </div>
+                      <div className="text-[11px] text-[#8C93A3]">
+                        Save Showrunner &amp; render diagnostics for {activeProject.title}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      data-testid="project-telemetry-toggle"
+                      disabled={busy}
+                      checked={activeProject.telemetry_enabled !== false}
+                      onChange={async (e) => {
+                        const next = e.target.checked;
+                        setBusy(true);
+                        setError(null);
+                        try {
+                          await onPatchProject(activeProject.slug, {
+                            telemetry_enabled: next,
+                          });
+                        } catch (err) {
+                          setError(
+                            err instanceof Error ? err.message : "Failed to update logging setting"
+                          );
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                      className="accent-[#E5484D] w-4 h-4 shrink-0 cursor-pointer"
+                    />
+                  </label>
+                </div>
+              )}
+            </div>
+          )}
+
+          {tab === "new" && (
+            <form onSubmit={handleCreate} className="space-y-3">
+              <div>
+                <div className="text-[11px] font-medium text-[#8C93A3] mb-1.5">
+                  Visual Style Starter
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {STYLE_STARTER_CARDS.map((card) => {
+                    const active = selectedStarterId === card.id;
+                    return (
+                      <button
+                        key={card.id}
+                        type="button"
+                        data-testid={`starter-card-${card.id}`}
+                        aria-pressed={active}
+                        onClick={() => {
+                          applyPresetToNew(card.id);
+                          setSelectedStarterId(card.id);
+                          setNewRenderMode(card.render_mode);
+                          setNewReadingDirection(card.reading_direction);
+                          setNewDialogueFont(card.dialogue_font);
+                          setNewSfxFont(card.sfx_font);
+                          setNewTitleFont(card.title_font);
+                          setNewNarratorVoice(card.narrator_voice_description);
+                        }}
+                        className={`p-2.5 rounded-xl border text-left transition-colors cursor-pointer ${
+                          active
+                            ? "bg-[#181B22] border-[#E5484D]"
+                            : "bg-[#181B22]/60 border-white/[0.08] hover:border-white/25"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="text-xs font-semibold text-[#E6E8EC] truncate">
+                            {card.title}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-[#0B0C0F] text-[9px] font-mono text-[#8C93A3] shrink-0">
+                            {card.badge}
+                          </span>
+                        </div>
+                        <p className="text-[10px] text-[#8C93A3] mt-0.5 line-clamp-1">
+                          {card.subtitle}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                  Genre Style Preset (Typography &amp; Page Chrome)
+                </label>
+                <select
+                  data-testid="new-project-style-preset"
+                  value={newStylePreset}
+                  onChange={(e) => applyPresetToNew(e.target.value)}
+                  className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                >
+                  {stylePresets.map((preset) => (
+                    <option key={preset.id} value={preset.id}>
+                      {preset.label} ({preset.render_mode === "bw_manga" ? "B&W" : "Color"} · {preset.reading_direction.toUpperCase()})
+                    </option>
+                  ))}
+                </select>
+                {activeNewPresetInfo && (
+                  <p className="mt-1 text-[10px] text-[#8C93A3]">
+                    {activeNewPresetInfo.description}
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                  Title
+                </label>
+                <input
+                  type="text"
+                  data-testid="new-project-title"
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder="Neon Rain Chapter 01"
+                  className="w-full min-h-[40px] px-3 rounded-lg bg-[#181B22] border border-white/[0.08] text-sm text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                    Slug (optional)
+                  </label>
+                  <input
+                    type="text"
+                    data-testid="new-project-slug"
+                    value={slug}
+                    onChange={(e) => setSlug(e.target.value)}
+                    placeholder="auto-from-title"
+                    className="w-full min-h-[40px] px-3 rounded-lg bg-[#181B22] border border-white/[0.08] text-sm text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                    Issue Badge
+                  </label>
+                  <input
+                    type="text"
+                    value={issueBadge}
+                    onChange={(e) => setIssueBadge(e.target.value)}
+                    className="w-full min-h-[40px] px-3 rounded-lg bg-[#181B22] border border-white/[0.08] text-sm text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                    Initial Template
+                  </label>
+                  <select
+                    value={initialTemplate}
+                    onChange={(e) => setInitialTemplate(e.target.value as KomaTemplateId)}
+                    className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                  >
+                    {Object.entries(templates).map(([id, meta]) => (
+                      <option key={id} value={id}>
+                        {id} ({meta.slot_count})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                    Pages (1–64)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={64}
+                    value={pageCount}
+                    onChange={(e) => setPageCount(Math.max(1, Math.min(64, Number(e.target.value) || 1)))}
+                    className="w-full min-h-[40px] px-3 rounded-lg bg-[#181B22] border border-white/[0.08] text-sm text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                    Render Mode
+                  </label>
+                  <select
+                    data-testid="new-project-render-mode"
+                    value={newRenderMode}
+                    onChange={(e) => setNewRenderMode(e.target.value as RenderMode)}
+                    className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                  >
+                    <option value="color">Full Color Comic</option>
+                    <option value="bw_manga">B&amp;W Manga Ink</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                    Reading Direction
+                  </label>
+                  <select
+                    data-testid="new-project-reading-direction"
+                    value={newReadingDirection}
+                    onChange={(e) => setNewReadingDirection(e.target.value as ReadingDirection)}
+                    className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                  >
+                    <option value="ltr">Left to Right (Western)</option>
+                    <option value="rtl">Right to Left (Manga)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                  Default Image Engine
+                </label>
+                <select
+                  data-testid="new-project-image-engine"
+                  value={newImageEngine}
+                  onChange={(e) => {
+                    setNewImageEngineTouched(true);
+                    setNewImageEngine(e.target.value);
+                  }}
+                  className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                >
+                  {imageEngines.length === 0 ? (
+                    <option value="blueprint-local">blueprint-local (blueprint)</option>
+                  ) : (
+                    imageEngines.map((eng) => (
+                      <option key={eng.id} value={eng.id}>
+                        {eng.name} ({eng.adapter})
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
+
+              <label className="min-h-[40px] flex items-center gap-2.5 px-3 rounded-lg bg-[#181B22] border border-white/[0.08] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={includeCovers}
+                  onChange={(e) => setIncludeCovers(e.target.checked)}
+                  className="accent-[#E5484D] w-4 h-4"
+                />
+                <span className="text-xs text-[#E6E8EC]">Include Front & Back Tankobon Covers</span>
+              </label>
+
+              <label className="min-h-[40px] flex items-center gap-2.5 px-3 rounded-lg bg-[#181B22] border border-white/[0.08] cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="new-project-telemetry-toggle"
+                  checked={newTelemetryEnabled}
+                  onChange={(e) => setNewTelemetryEnabled(e.target.checked)}
+                  className="accent-[#E5484D] w-4 h-4"
+                />
+                <span className="text-xs text-[#E6E8EC]">Save project activity logs (telemetry)</span>
+              </label>
+
+              <div className="p-2.5 rounded-xl bg-[#181B22]/70 border border-white/[0.08] space-y-2">
+                <div className="text-[11px] font-semibold text-[#E6E8EC]">Comic Typography</div>
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <label className="block text-[10px] text-[#8C93A3] mb-1">Dialogue</label>
+                    <select
+                      data-testid="new-project-dialogue-font"
+                      value={newDialogueFont}
+                      onChange={(e) => setNewDialogueFont(e.target.value)}
+                      className="w-full min-h-[36px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                    >
+                      {fontOptions.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-[#8C93A3] mb-1">SFX</label>
+                    <select
+                      data-testid="new-project-sfx-font"
+                      value={newSfxFont}
+                      onChange={(e) => setNewSfxFont(e.target.value)}
+                      className="w-full min-h-[36px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                    >
+                      {fontOptions.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-[#8C93A3] mb-1">Title / Header</label>
+                    <select
+                      data-testid="new-project-title-font"
+                      value={newTitleFont}
+                      onChange={(e) => setNewTitleFont(e.target.value)}
+                      className="w-full min-h-[36px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                    >
+                      {fontOptions.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded bg-[#0B0C0F] border border-white/[0.06] text-xs">
+                  <span
+                    className="text-[#E5484D] truncate"
+                    style={{ fontFamily: cssFontFamilyFor(newTitleFont, fontOptions, "sans-serif") }}
+                  >
+                    ISSUE TITLE
+                  </span>
+                  <span
+                    className="text-[#E6E8EC] truncate"
+                    style={{ fontFamily: cssFontFamilyFor(newDialogueFont, fontOptions, "sans-serif") }}
+                  >
+                    &ldquo;Let&apos;s move!&rdquo;
+                  </span>
+                  <span
+                    className="text-[#fd79a8] truncate"
+                    style={{ fontFamily: cssFontFamilyFor(newSfxFont, fontOptions, "sans-serif") }}
+                  >
+                    KRAAK!
+                  </span>
+                </div>
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-[#181B22]/70 border border-white/[0.08] space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[11px] font-semibold text-[#E6E8EC]">
+                    Page Chrome &amp; Tone Cohesion
+                  </div>
+                  <label className="flex items-center gap-1.5 text-[11px] text-[#E6E8EC] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      data-testid="new-project-tone-harmonization"
+                      checked={newToneHarmonization}
+                      onChange={(e) => setNewToneHarmonization(e.target.checked)}
+                      className="accent-[#E5484D] w-3.5 h-3.5"
+                    />
+                    <span>Tone harmonization</span>
+                  </label>
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <label className="block text-[10px] text-[#8C93A3] mb-1">Header Accent</label>
+                    <input
+                      type="color"
+                      data-testid="new-project-chrome-accent"
+                      value={newPageChrome.header_accent_color}
+                      onChange={(e) =>
+                        setNewPageChrome((prev) => ({
+                          ...prev,
+                          header_accent_color: e.target.value,
+                        }))
+                      }
+                      className="w-full h-[36px] px-1 py-0.5 rounded-lg bg-[#12141A] border border-white/[0.08] cursor-pointer"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-[#8C93A3] mb-1">Border Style</label>
+                    <select
+                      data-testid="new-project-chrome-border-style"
+                      value={newPageChrome.border_style}
+                      onChange={(e) =>
+                        setNewPageChrome((prev) => ({
+                          ...prev,
+                          border_style: e.target.value as PageChromeBorderStyle,
+                        }))
+                      }
+                      className="w-full min-h-[36px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                    >
+                      {BORDER_STYLE_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-[#8C93A3] mb-1">Border Width</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={12}
+                      data-testid="new-project-chrome-border-width"
+                      value={newPageChrome.border_width}
+                      onChange={(e) =>
+                        setNewPageChrome((prev) => ({
+                          ...prev,
+                          border_width: Math.max(1, Math.min(12, Number(e.target.value) || 4)),
+                        }))
+                      }
+                      className="w-full min-h-[36px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={busy}
+                data-testid="create-project-submit"
+                className="w-full min-h-[44px] rounded-lg bg-[#E5484D] hover:bg-[#d63b40] disabled:opacity-50 text-white text-sm font-semibold cursor-pointer transition-colors"
+              >
+                {busy ? "Creating..." : "Create Project"}
+              </button>
+            </form>
+          )}
+
+          {tab === "edit" && activeProject && (
+            <form onSubmit={handleSaveEdit} className="space-y-3">
+              <div>
+                <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                  Title
+                </label>
+                <input
+                  type="text"
+                  value={editTitle}
+                  onChange={(e) => setEditTitle(e.target.value)}
+                  className="w-full min-h-[40px] px-3 rounded-lg bg-[#181B22] border border-white/[0.08] text-sm text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                    Subtitle
+                  </label>
+                  <input
+                    type="text"
+                    value={editSubtitle}
+                    onChange={(e) => setEditSubtitle(e.target.value)}
+                    className="w-full min-h-[40px] px-3 rounded-lg bg-[#181B22] border border-white/[0.08] text-sm text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                    Issue Badge
+                  </label>
+                  <input
+                    type="text"
+                    value={editIssueBadge}
+                    onChange={(e) => setEditIssueBadge(e.target.value)}
+                    className="w-full min-h-[40px] px-3 rounded-lg bg-[#181B22] border border-white/[0.08] text-sm text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                    Render Mode
+                  </label>
+                  <select
+                    data-testid="edit-project-render-mode"
+                    value={editRenderMode}
+                    onChange={(e) => setEditRenderMode(e.target.value as RenderMode)}
+                    className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                  >
+                    <option value="color">Full Color Comic</option>
+                    <option value="bw_manga">B&amp;W Manga Ink</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                    Reading Direction
+                  </label>
+                  <select
+                    data-testid="edit-project-reading-direction"
+                    value={editReadingDirection}
+                    onChange={(e) => setEditReadingDirection(e.target.value as ReadingDirection)}
+                    className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                  >
+                    <option value="ltr">Left to Right (Western)</option>
+                    <option value="rtl">Right to Left (Manga)</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
+                  Default Image Engine
+                </label>
+                <select
+                  value={editImageEngine}
+                  onChange={(e) => setEditImageEngine(e.target.value)}
+                  className="w-full min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
+                >
+                  {imageEngines.map((eng) => (
+                    <option key={eng.id} value={eng.id}>
+                      {eng.name} ({eng.adapter})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <label className="min-h-[40px] flex items-center gap-2.5 px-3 rounded-lg bg-[#181B22] border border-white/[0.08] cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="edit-project-telemetry-toggle"
+                  checked={editTelemetryEnabled}
+                  onChange={(e) => setEditTelemetryEnabled(e.target.checked)}
+                  className="accent-[#E5484D] w-4 h-4"
+                />
+                <span className="text-xs text-[#E6E8EC]">Save project activity logs (telemetry)</span>
+              </label>
+
+              <div className="p-2.5 rounded-xl bg-[#181B22]/70 border border-white/[0.08] space-y-2">
+                <div className="text-[11px] font-semibold text-[#E6E8EC]">Comic Typography</div>
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <label className="block text-[10px] text-[#8C93A3] mb-1">Dialogue</label>
+                    <select
+                      data-testid="edit-project-dialogue-font"
+                      value={editDialogueFont}
+                      onChange={(e) => setEditDialogueFont(e.target.value)}
+                      className="w-full min-h-[36px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                    >
+                      {fontOptions.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-[#8C93A3] mb-1">SFX</label>
+                    <select
+                      data-testid="edit-project-sfx-font"
+                      value={editSfxFont}
+                      onChange={(e) => setEditSfxFont(e.target.value)}
+                      className="w-full min-h-[36px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                    >
+                      {fontOptions.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-[#8C93A3] mb-1">Title / Header</label>
+                    <select
+                      data-testid="edit-project-title-font"
+                      value={editTitleFont}
+                      onChange={(e) => setEditTitleFont(e.target.value)}
+                      className="w-full min-h-[36px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                    >
+                      {fontOptions.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded bg-[#0B0C0F] border border-white/[0.06] text-xs">
+                  <span
+                    className="text-[#E5484D] truncate"
+                    style={{ fontFamily: cssFontFamilyFor(editTitleFont, fontOptions, "sans-serif") }}
+                  >
+                    {editTitle || "ISSUE TITLE"}
+                  </span>
+                  <span
+                    className="text-[#E6E8EC] truncate"
+                    style={{ fontFamily: cssFontFamilyFor(editDialogueFont, fontOptions, "sans-serif") }}
+                  >
+                    &ldquo;Watch closely!&rdquo;
+                  </span>
+                  <span
+                    className="text-[#fd79a8] truncate"
+                    style={{ fontFamily: cssFontFamilyFor(editSfxFont, fontOptions, "sans-serif") }}
+                  >
+                    KRAAK!
+                  </span>
+                </div>
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-[#181B22]/70 border border-white/[0.08] space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[11px] font-semibold text-[#E6E8EC]">
+                    Genre Style Preset &amp; Page Chrome
+                  </div>
+                  <label className="flex items-center gap-1.5 text-[11px] text-[#E6E8EC] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      data-testid="edit-project-tone-harmonization"
+                      checked={editToneHarmonization}
+                      onChange={(e) => setEditToneHarmonization(e.target.checked)}
+                      className="accent-[#E5484D] w-3.5 h-3.5"
+                    />
+                    <span>Tone harmonization</span>
+                  </label>
+                </div>
+                <div>
+                  <label className="block text-[10px] text-[#8C93A3] mb-1">Style Preset</label>
+                  <select
+                    data-testid="edit-project-style-preset"
+                    value={editStylePreset}
+                    onChange={(e) => applyPresetToEdit(e.target.value)}
+                    className="w-full min-h-[36px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                  >
+                    <option value="">Custom / Manual</option>
+                    {stylePresets.map((preset) => (
+                      <option key={preset.id} value={preset.id}>
+                        {preset.label}
+                      </option>
+                    ))}
+                  </select>
+                  {activeEditPresetInfo && (
+                    <p className="mt-1 text-[10px] text-[#8C93A3]">
+                      {activeEditPresetInfo.description}
+                    </p>
+                  )}
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <label className="block text-[10px] text-[#8C93A3] mb-1">Header Accent</label>
+                    <input
+                      type="color"
+                      data-testid="edit-project-chrome-accent"
+                      value={editPageChrome.header_accent_color}
+                      onChange={(e) =>
+                        setEditPageChrome((prev) => ({
+                          ...prev,
+                          header_accent_color: e.target.value,
+                        }))
+                      }
+                      className="w-full h-[36px] px-1 py-0.5 rounded-lg bg-[#12141A] border border-white/[0.08] cursor-pointer"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-[#8C93A3] mb-1">Border Style</label>
+                    <select
+                      data-testid="edit-project-chrome-border-style"
+                      value={editPageChrome.border_style}
+                      onChange={(e) =>
+                        setEditPageChrome((prev) => ({
+                          ...prev,
+                          border_style: e.target.value as PageChromeBorderStyle,
+                        }))
+                      }
+                      className="w-full min-h-[36px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                    >
+                      {BORDER_STYLE_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-[#8C93A3] mb-1">Border Width</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={12}
+                      data-testid="edit-project-chrome-border-width"
+                      value={editPageChrome.border_width}
+                      onChange={(e) =>
+                        setEditPageChrome((prev) => ({
+                          ...prev,
+                          border_width: Math.max(1, Math.min(12, Number(e.target.value) || 4)),
+                        }))
+                      }
+                      className="w-full min-h-[36px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={busy}
+                className="w-full min-h-[44px] rounded-lg bg-[#E5484D] hover:bg-[#d63b40] disabled:opacity-50 text-white text-sm font-semibold cursor-pointer transition-colors"
+              >
+                {busy ? "Saving..." : "Save Project Metadata"}
+              </button>
+            </form>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

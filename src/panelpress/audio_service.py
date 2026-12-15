@@ -1,0 +1,1680 @@
+"""Comic playback scripting, VoiceDesign character voice derivation, and WAV synthesis cache."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import re
+import tempfile
+import wave
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+
+from panelpress.adapters.kokoro_tts import (
+    KOKORO_DEFAULT_MODEL,
+    KOKORO_LOCAL_ENDPOINT,
+    KokoroTTSAdapter,
+    is_local_runtime_available,
+    select_kokoro_voice,
+)
+from panelpress.adapters.qwen3_tts import (
+    QWEN3_TTS_DEFAULT_VOICEDESIGN_MODEL,
+    QWEN3_TTS_LOCAL_ENDPOINT,
+    Qwen3TTSAdapter,
+    is_qwen3_local_runtime_available,
+    resolve_qwen3_target_model,
+)
+from panelpress.adapters.registry import EngineRegistry
+from panelpress.adapters.tiiny import (
+    TIINY_TTS_VOICEDESIGN_MODEL,
+    TiinyAdapter,
+    TiinyBusyError,
+    is_tiiny_art_mode_active,
+)
+from panelpress.adapters.writer import extract_json_object
+from panelpress.compositor.lettering import normalize_sfx_text, sanitize_comic_text
+from panelpress.config import ConfigManager
+from panelpress.models import CastMember, EngineConfig, Page, ProjectState, Slot
+from panelpress.project_store import ProjectStore, resolve_safe_repo_path
+from panelpress.templates_meta import KOMA_TEMPLATES, PAGE_H, PAGE_W, resolve_template_id
+
+DEFAULT_NARRATOR_VOICE_INSTRUCT = (
+    "Crisp, cinematic graphic-novel narrator voice with measured pacing, clear diction, "
+    "and atmospheric dramatic tension."
+)
+DEFAULT_BW_MANGA_NARRATOR_INSTRUCT = (
+    "Cool, smoky noir manga storyteller voice with composed gravity and crisp articulation."
+)
+
+_STYLE_DELIVERY_HINT: dict[str, str] = {
+    "speech": "",
+    "whisper": "hushed, breathy intimate close-mic whisper, quiet conspiratorial tone",
+    "shout": "explosive high-energy projected shout, urgent intense dramatic projection",
+    "thought": "soft introspective internal monologue, reflective intimate cadence",
+}
+
+_SFX_CATEGORY_RULES: list[tuple[str, tuple[str, ...]]] = [
+    (
+        "crack_zap",
+        (
+            "CRACK",
+            "ZAP",
+            "ZZT",
+            "BZZT",
+            "SNAP",
+            "SPARK",
+            "FIZZ",
+            "ZING",
+            "SHATTER",
+            "TZZT",
+            "ELECTR",
+            "ARC",
+            "POP",
+        ),
+    ),
+    (
+        "whoosh",
+        (
+            "WHOOSH",
+            "SWOOSH",
+            "SWISH",
+            "ZIP",
+            "ZOOM",
+            "WHIR",
+            "DASH",
+            "SLICE",
+            "SLASH",
+            "FLAP",
+            "GUST",
+            "VROOM",
+            "FWOOSH",
+            "ZOOM",
+        ),
+    ),
+    (
+        "chime",
+        (
+            "CHIME",
+            "DING",
+            "RING",
+            "PING",
+            "BELL",
+            "TWINKLE",
+            "GLINT",
+            "TONE",
+            "TINKLE",
+        ),
+    ),
+    (
+        "creak_ambience",
+        (
+            "CREAK",
+            "GROAN",
+            "DRIP",
+            "TICK",
+            "TOCK",
+            "HUM",
+            "BUZZ",
+            "RATTLE",
+            "RUSTLE",
+            "SCRATCH",
+            "STEP",
+            "SIGH",
+            "SHIVER",
+            "CLINK",
+        ),
+    ),
+    (
+        "impact",
+        (
+            "THUD",
+            "BAM",
+            "BOOM",
+            "CRASH",
+            "SLAM",
+            "SMASH",
+            "POW",
+            "WHAM",
+            "BANG",
+            "THUMP",
+            "BASH",
+            "CLASH",
+            "CRUNCH",
+            "KRAK",
+            "CLANG",
+            "STOMP",
+            "PUNCH",
+            "KICK",
+        ),
+    ),
+]
+
+_AMBIENT_MOOD_RULES: list[tuple[str, tuple[str, ...]]] = [
+    ("rain", ("rain", "storm", "drizzle", "downpour", "thunder", "wet", "puddle", "dock")),
+    ("neon_city", ("neon", "cyber", "city", "street", "traffic", "arcade", "alley", "downtown", "metro", "synth")),
+    ("forest_wind", ("forest", "wind", "breeze", "woods", "meadow", "mountain", "jungle", "park", "leaves", "sky")),
+    ("action_drone", ("action", "chase", "battle", "combat", "fight", "danger", "warehouse", "boss", "urgent", "alarm", "tension")),
+    ("noir_interior", ("noir", "cafe", "coffee", "office", "room", "bar", "hall", "interior", "night", "shadow", "quiet", "library", "studio")),
+]
+
+
+def wav_duration_sec(path: Path) -> float:
+    """Return WAV duration in seconds from disk, or 0.0 if unreadable."""
+    try:
+        with wave.open(str(path), "rb") as wf:
+            frames = wf.getnframes()
+            rate = wf.getframerate()
+            return round(frames / float(rate), 3) if rate > 0 else 0.0
+    except Exception:
+        return 0.0
+
+
+def _estimate_speech_duration(text: str) -> float:
+    words = len(re.findall(r"\S+", text or ""))
+    return round(max(1.4, min(14.0, words * 0.42 + 0.6)), 2)
+
+
+def audio_cache_key(model_id: str, instruct: str, text: str, style: str = "speech") -> str:
+    norm_style = str(style or "speech").strip().lower() or "speech"
+    payload = f"{model_id.strip()}|{instruct.strip()}|{text.strip()}|{norm_style}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _qwen3_cache_model_id(
+    base_model: str | None,
+    ref_audio: str | Path | None = None,
+) -> tuple[str, str]:
+    """Return `(display_model, cache_model_id)` consistent between playback script & synthesis cache."""
+    is_clone = bool(ref_audio)
+    resolved_model = resolve_qwen3_target_model(
+        None,
+        base_model,
+        is_clone=is_clone,
+    )
+    clone_tag = f":clone:{Path(str(ref_audio)).name}" if is_clone else ""
+    return resolved_model, f"{resolved_model}{clone_tag}"
+
+
+def _atomic_write_bytes(target_path: Path, data: bytes) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f"{target_path.stem}_", suffix=".tmp", dir=str(target_path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, target_path)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def _encode_pcm16_wav(samples: np.ndarray, sample_rate: int = 24000, nchannels: int = 1) -> bytes:
+    clipped = np.clip(samples * 32767.0, -32768.0, 32767.0).astype("<i2")
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(int(nchannels))
+        wf.setsampwidth(2)
+        wf.setframerate(int(sample_rate))
+        wf.writeframes(clipped.tobytes())
+    return buf.getvalue()
+
+
+def _process_voice_channel_dsp(x: np.ndarray, style: str, sample_rate: int) -> np.ndarray:
+    if x.size == 0:
+        return x
+    # DC removal across all styles
+    sig = x - float(np.mean(x))
+    if not np.any(np.abs(sig) > 1e-7):
+        return np.zeros_like(sig)
+
+    if style == "whisper":
+        # First-order high-pass filter via exact transfer function H(z) = ((1+a)/2)*(1 - z^-1)/(1 - a*z^-1)
+        # Cutoff ~320 Hz at 24 kHz attenuates low frequencies while keeping crisp whisper breathiness.
+        n = sig.size
+        alpha = float(np.exp(-2.0 * np.pi * 320.0 / max(8000, sample_rate)))
+        freqs = np.fft.rfftfreq(n, d=1.0 / max(8000, sample_rate))
+        omega = 2.0 * np.pi * freqs / max(8000, sample_rate)
+        z_inv = np.exp(-1j * omega)
+        gain_norm = (1.0 + alpha) * 0.5
+        hp_response = gain_norm * (1.0 - z_inv) / (1.0 - alpha * z_inv)
+        filtered = np.fft.irfft(np.fft.rfft(sig) * hp_response, n=n)
+        # Hushed amplitude scale (~0.68x) with safe peak ceiling
+        peak = float(np.max(np.abs(filtered)))
+        if peak > 1e-6:
+            filtered = filtered * (0.68 / peak) if peak > 0.68 else filtered * 0.68
+        return filtered
+
+    if style == "shout":
+        # Soft saturation drive + presence peak normalize (0.95x)
+        driven = np.tanh(sig * 1.45)
+        peak = float(np.max(np.abs(driven)))
+        if peak > 1e-6:
+            driven = driven * (0.95 / peak)
+        return driven
+
+    if style == "thought":
+        # Gentle 3-tap smoothing + subtle dual-tap spatial echo (55ms @ 0.28, 110ms @ 0.14)
+        smoothed = np.convolve(sig, np.array([0.2, 0.6, 0.2], dtype=np.float64), mode="same")
+        out = smoothed.copy()
+        tap1 = max(1, int(round(0.055 * max(8000, sample_rate))))
+        tap2 = max(1, int(round(0.110 * max(8000, sample_rate))))
+        if tap1 < out.size:
+            out[tap1:] = out[tap1:] + 0.28 * smoothed[:-tap1]
+        if tap2 < out.size:
+            out[tap2:] = out[tap2:] + 0.14 * smoothed[:-tap2]
+        peak = float(np.max(np.abs(out)))
+        if peak > 1e-6:
+            out = out * (0.86 / peak)
+        return out
+
+    # Default "speech": clean peak normalize (0.90x)
+    peak = float(np.max(np.abs(sig)))
+    if peak > 1e-6:
+        sig = sig * (0.90 / peak)
+    return sig
+
+
+def apply_voice_style_dsp(wav_bytes: bytes, style: str = "speech") -> bytes:
+    """Apply lightweight pure-NumPy PCM WAV DSP matching balloon style ('speech', 'whisper', 'shout', 'thought')."""
+    if not wav_bytes or len(wav_bytes) < 44:
+        return wav_bytes
+    norm_style = str(style or "speech").strip().lower()
+    if norm_style not in {"speech", "whisper", "shout", "thought"}:
+        norm_style = "speech"
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            nchannels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            framerate = wf.getframerate()
+            nframes = wf.getnframes()
+            raw_frames = wf.readframes(nframes)
+    except Exception:
+        return wav_bytes
+
+    if sampwidth != 2 or nchannels < 1 or nframes <= 0 or not raw_frames:
+        return wav_bytes
+
+    pcm = np.frombuffer(raw_frames, dtype="<i2").astype(np.float64) / 32768.0
+    if nchannels == 1:
+        processed = _process_voice_channel_dsp(pcm, norm_style, framerate)
+    else:
+        usable = (pcm.size // nchannels) * nchannels
+        reshaped = pcm[:usable].reshape(-1, nchannels)
+        cols = [
+            _process_voice_channel_dsp(reshaped[:, ch], norm_style, framerate)
+            for ch in range(nchannels)
+        ]
+        processed = np.stack(cols, axis=1).reshape(-1)
+    return _encode_pcm16_wav(processed, sample_rate=framerate, nchannels=nchannels)
+
+
+def _categorize_sfx(sfx_text: str) -> str:
+    upper = normalize_sfx_text(sfx_text)
+    for category, tokens in _SFX_CATEGORY_RULES:
+        if any(tok in upper for tok in tokens):
+            return category
+    return "impact"
+
+
+def sfx_cache_key(sfx_text: str) -> str:
+    clean = normalize_sfx_text(sfx_text) or "SFX"
+    digest = hashlib.sha256(clean.encode("utf-8")).hexdigest()[:12]
+    return f"sfx_{digest}"
+
+
+def synthesize_sfx_stinger_wav(sfx_text: str, sample_rate: int = 24000) -> bytes:
+    """Synthesize a deterministic 16-bit PCM WAV procedural SFX stinger from comic SFX text."""
+    sr = max(8000, int(sample_rate))
+    clean = normalize_sfx_text(sfx_text) or "THUD"
+    category = _categorize_sfx(clean)
+    seed_bytes = hashlib.sha256(clean.encode("utf-8")).digest()
+    rng = np.random.default_rng(int.from_bytes(seed_bytes[:8], "little"))
+
+    if category == "impact":
+        dur = 0.52
+        t = np.linspace(0.0, dur, int(sr * dur), endpoint=False)
+        freq = 38.0 + 135.0 * np.exp(-t * 16.0)
+        phase = 2.0 * np.pi * np.cumsum(freq) / sr
+        body = np.sin(phase) * np.exp(-t * 8.5)
+        noise = rng.normal(0.0, 1.0, size=t.size)
+        transient = noise * np.exp(-t * 28.0) * 0.45
+        sig = body * 0.85 + transient
+    elif category == "whoosh":
+        dur = 0.48
+        n = int(sr * dur)
+        t = np.linspace(0.0, dur, n, endpoint=False)
+        noise = rng.normal(0.0, 1.0, size=n)
+        freqs = np.fft.rfftfreq(n, d=1.0 / sr)
+        band = np.exp(-0.5 * ((freqs - 950.0) / 550.0) ** 2)
+        shaped = np.fft.irfft(np.fft.rfft(noise) * band, n=n)
+        env = np.sin(np.pi * t / dur) ** 1.6
+        sweep_tone = np.sin(2.0 * np.pi * np.cumsum(260.0 + 520.0 * np.sin(np.pi * t / dur)) / sr) * 0.18
+        sig = (shaped * 1.8 + sweep_tone) * env
+    elif category == "crack_zap":
+        dur = 0.42
+        n = int(sr * dur)
+        t = np.linspace(0.0, dur, n, endpoint=False)
+        freq = 320.0 + 1500.0 * np.exp(-t * 12.0)
+        phase = 2.0 * np.pi * np.cumsum(freq) / sr
+        buzz = np.tanh(2.2 * np.sin(phase)) * np.exp(-t * 10.0)
+        sparks = np.where(rng.random(n) > 0.96, rng.normal(0.0, 1.0, size=n), 0.0) * np.exp(-t * 7.5)
+        sig = buzz * 0.65 + sparks * 0.75
+    elif category == "creak_ambience":
+        dur = 0.62
+        n = int(sr * dur)
+        t = np.linspace(0.0, dur, n, endpoint=False)
+        lfo = 1.0 + 0.35 * np.sin(2.0 * np.pi * 6.5 * t)
+        carrier = np.sin(2.0 * np.pi * np.cumsum(235.0 * lfo) / sr)
+        overtone = 0.45 * np.sin(2.0 * np.pi * np.cumsum(510.0 * lfo) / sr)
+        env = np.sin(np.pi * t / dur) ** 0.85 * (0.65 + 0.35 * np.sin(2.0 * np.pi * 11.0 * t))
+        sig = (carrier + overtone) * env
+    else:  # chime
+        dur = 0.68
+        n = int(sr * dur)
+        t = np.linspace(0.0, dur, n, endpoint=False)
+        base_f = 780.0
+        sig = (
+            0.60 * np.sin(2.0 * np.pi * base_f * t) * np.exp(-t * 4.2)
+            + 0.32 * np.sin(2.0 * np.pi * (base_f * 2.0) * t) * np.exp(-t * 5.8)
+            + 0.18 * np.sin(2.0 * np.pi * (base_f * 2.76) * t) * np.exp(-t * 7.2)
+        )
+
+    # Fade edges 5ms for click-free playback
+    fade = min(sig.size // 6, max(1, int(0.005 * sr)))
+    if fade > 1:
+        sig[:fade] *= np.linspace(0.0, 1.0, fade)
+        sig[-fade:] *= np.linspace(1.0, 0.0, fade)
+
+    sig = sig - float(np.mean(sig))
+    peak = float(np.max(np.abs(sig)))
+    if peak > 1e-6:
+        sig = sig * (0.85 / peak)
+    return _encode_pcm16_wav(sig, sample_rate=sr, nchannels=1)
+
+
+def _categorize_ambient_mood(mood: str) -> str:
+    low = str(mood or "").strip().lower()
+    if low in {"rain", "neon_city", "forest_wind", "noir_interior", "action_drone"}:
+        return low
+    for category, tokens in _AMBIENT_MOOD_RULES:
+        if any(tok in low for tok in tokens):
+            return category
+    return "noir_interior"
+
+
+def ambient_cache_key(mood: str) -> str:
+    category = _categorize_ambient_mood(mood)
+    digest = hashlib.sha256(category.encode("utf-8")).hexdigest()[:12]
+    return f"amb_{digest}"
+
+
+def synthesize_ambient_bed_wav(
+    mood: str,
+    duration_sec: float = 4.0,
+    sample_rate: int = 24000,
+) -> bytes:
+    """Synthesize a deterministic, seamlessly loopable low-level atmospheric WAV bed."""
+    sr = max(8000, int(sample_rate))
+    dur = max(0.5, float(duration_sec))
+    n = int(round(sr * dur))
+    category = _categorize_ambient_mood(mood)
+    seed_bytes = hashlib.sha256(category.encode("utf-8")).digest()
+    rng = np.random.default_rng(int.from_bytes(seed_bytes[:8], "little"))
+    t = np.linspace(0.0, dur, n, endpoint=False)
+
+    # Generate periodic noise via rfft -> spectral shaping -> irfft so loop boundary is 100% seamless
+    freqs = np.fft.rfftfreq(n, d=1.0 / sr)
+    white_spec = np.fft.rfft(rng.normal(0.0, 1.0, size=n))
+
+    if category == "rain":
+        weights = np.where((freqs >= 250.0) & (freqs <= 5500.0), 1.0 / np.sqrt(np.maximum(freqs, 100.0)), 0.05)
+        weights[0] = 0.0
+        rain_bed = np.fft.irfft(white_spec * weights, n=n)
+        rumble = np.sin(2.0 * np.pi * (round(80.0 * dur) / dur) * t) * 0.12
+        sig = rain_bed * 0.9 + rumble
+    elif category == "neon_city":
+        weights = np.where((freqs >= 90.0) & (freqs <= 1600.0), 1.0 / np.maximum(freqs, 80.0), 0.02)
+        weights[0] = 0.0
+        air = np.fft.irfft(white_spec * weights, n=n)
+        f1 = round(60.0 * dur) / dur
+        f2 = round(120.0 * dur) / dur
+        f_pad = round(220.0 * dur) / dur
+        f_pad2 = round(330.0 * dur) / dur
+        lfo = 0.65 + 0.35 * np.sin(2.0 * np.pi * (1.0 / dur) * t)
+        hum = 0.35 * np.sin(2.0 * np.pi * f1 * t) + 0.22 * np.sin(2.0 * np.pi * f2 * t)
+        pad = (0.28 * np.sin(2.0 * np.pi * f_pad * t) + 0.18 * np.sin(2.0 * np.pi * f_pad2 * t)) * lfo
+        sig = air * 1.2 + hum + pad
+    elif category == "forest_wind":
+        weights = np.exp(-0.5 * ((freqs - 420.0) / 260.0) ** 2)
+        weights[0] = 0.0
+        breeze = np.fft.irfft(white_spec * weights, n=n)
+        swell = 0.55 + 0.45 * np.sin(2.0 * np.pi * (1.0 / dur) * t)
+        sig = breeze * swell
+    elif category == "action_drone":
+        weights = np.where((freqs >= 60.0) & (freqs <= 700.0), 1.0 / np.sqrt(np.maximum(freqs, 60.0)), 0.02)
+        weights[0] = 0.0
+        grit = np.fft.irfft(white_spec * weights, n=n)
+        f_sub = round(55.0 * dur) / dur
+        f_harm = round(110.0 * dur) / dur
+        pulse = 0.60 + 0.40 * np.sin(2.0 * np.pi * (round(2.0 * dur) / dur) * t)
+        drone = (0.55 * np.sin(2.0 * np.pi * f_sub * t) + 0.30 * np.sin(2.0 * np.pi * f_harm * t)) * pulse
+        sig = drone + grit * 0.45
+    else:  # noir_interior
+        weights = np.where((freqs >= 70.0) & (freqs <= 900.0), 1.0 / np.maximum(freqs, 70.0), 0.015)
+        weights[0] = 0.0
+        room_air = np.fft.irfft(white_spec * weights, n=n)
+        f_room = round(85.0 * dur) / dur
+        sig = room_air * 1.1 + 0.25 * np.sin(2.0 * np.pi * f_room * t)
+
+    sig = sig - float(np.mean(sig))
+    peak = float(np.max(np.abs(sig)))
+    if peak > 1e-6:
+        sig = sig * (0.16 / peak)
+    return _encode_pcm16_wav(sig, sample_rate=sr, nchannels=1)
+
+
+def ensure_ambient_bed_wav(
+    project_slug: str,
+    project_dir: Path,
+    mood: str,
+    *,
+    duration_sec: float = 4.0,
+) -> dict[str, Any]:
+    """Ensure a loopable per-location ambient bed WAV exists in project_dir/audio/ and return metadata."""
+    category = _categorize_ambient_mood(mood)
+    key = ambient_cache_key(category)
+    audio_dir = project_dir / "audio"
+    target_path = audio_dir / f"{key}.wav"
+    existed = target_path.is_file() and target_path.stat().st_size >= 44
+    if not existed:
+        wav_bytes = synthesize_ambient_bed_wav(category, duration_sec=duration_sec)
+        _atomic_write_bytes(target_path, wav_bytes)
+    dur = wav_duration_sec(target_path) or float(duration_sec)
+    return {
+        "cache_key": key,
+        "category": category,
+        "audio_url": f"/api/projects/{project_slug}/files/audio/{key}.wav",
+        "duration_sec": dur,
+        "cached": existed,
+    }
+
+
+def ensure_sfx_stinger_wav(
+    project_slug: str,
+    project_dir: Path,
+    sfx_text: str,
+    *,
+    cache_key: str | None = None,
+) -> dict[str, Any]:
+    """Ensure a deterministic procedural SFX stinger WAV exists in project_dir/audio/ and return metadata."""
+    clean = normalize_sfx_text(sfx_text) or "THUD"
+    key = cache_key or sfx_cache_key(clean)
+    audio_dir = project_dir / "audio"
+    target_path = audio_dir / f"{key}.wav"
+    existed = target_path.is_file() and target_path.stat().st_size >= 44
+    if not existed:
+        wav_bytes = synthesize_sfx_stinger_wav(clean)
+        _atomic_write_bytes(target_path, wav_bytes)
+    dur = wav_duration_sec(target_path) or 0.55
+    return {
+        "ok": True,
+        "cache_key": key,
+        "audio_url": f"/api/projects/{project_slug}/files/audio/{key}.wav",
+        "duration_sec": dur,
+        "cached": existed,
+        "engine_id": None,
+        "model": "procedural_sfx",
+        "fallback_mode": None,
+    }
+
+
+def resolve_speaker_cast_member(project: ProjectState, speaker: str) -> CastMember | None:
+    clean = str(speaker or "").strip().lower()
+    if not clean:
+        return None
+    if clean in project.cast:
+        return project.cast[clean]
+    for cid, member in project.cast.items():
+        if cid.lower() == clean or member.name.strip().lower() == clean:
+            return member
+    for member in project.cast.values():
+        mname = member.name.strip().lower()
+        if mname and (clean in mname or mname in clean):
+            return member
+    return None
+
+
+def derive_default_voice_instruct(
+    speaker: str,
+    cast_member: CastMember | None = None,
+    *,
+    style: str = "speech",
+    render_mode: str = "color",
+    narrator_voice_description: str = "",
+) -> str:
+    """Build a vivid VoiceDesign instruction from a cast profile (or sensible narrator fallback)."""
+    spk = str(speaker or "").strip()
+    low_spk = spk.lower()
+    hint = _STYLE_DELIVERY_HINT.get(str(style or "speech").strip().lower(), "")
+
+    if low_spk in {"narrator", "caption", "cover", "title", ""}:
+        base = (narrator_voice_description or "").strip() or (
+            DEFAULT_BW_MANGA_NARRATOR_INSTRUCT
+            if render_mode == "bw_manga"
+            else DEFAULT_NARRATOR_VOICE_INSTRUCT
+        )
+        return f"{base}; {hint}." if hint else base
+
+    if cast_member is not None and (cast_member.voice_description or "").strip():
+        base = cast_member.voice_description.strip().rstrip(".")
+        return f"{base}; {hint}." if hint else base
+
+    if cast_member is not None:
+        traits = " ".join(
+            part
+            for part in (
+                cast_member.canonical_hair_lock,
+                cast_member.sheet_notes,
+                cast_member.default_wardrobe,
+            )
+            if part
+        ).lower()
+        cues: list[str] = []
+        if any(w in traits for w in ("goblin", "gnome", "imp", "gremlin")):
+            cues.append("raspy, spirited, slightly gravelly character voice")
+        elif any(w in traits for w in ("robot", "android", "cyborg", "visor", "chrome")):
+            cues.append("measured, crisp, slightly metallic flat authoritative cadence")
+        elif any(w in traits for w in ("owl", "mob boss", "don ", "commander", "captain", "professor")):
+            cues.append("commanding, composed, resonant baritone voice")
+        elif any(w in traits for w in ("woman", "girl", "heroine", "gown", "princess", "queen", "she ")):
+            cues.append("expressive, clear young-adult female voice")
+        elif any(w in traits for w in ("detective", "noir", "trenchcoat", "gruff", "scar")):
+            cues.append("weathered, sharp noir voice with dry wit")
+        else:
+            cues.append(f"distinctive, expressive character voice suited to {cast_member.name}")
+        base = ", ".join(cues)
+        return f"{base}; {hint}." if hint else base
+
+    base = f"Expressive comic dialogue voice for {spk or 'Character'}"
+    return f"{base}; {hint}." if hint else base
+
+
+def _ordered_template_slots(
+    template_id: str,
+    reading_direction: Literal["ltr", "rtl"],
+) -> list[dict[str, Any]]:
+    meta = KOMA_TEMPLATES.get(resolve_template_id(template_id))
+    if not meta:
+        return []
+    slots = list(meta.get("slots") or [])
+    if reading_direction != "rtl":
+        return slots
+
+    base_slots = [s for s in slots if not s.get("is_inset", False)]
+    inset_slots = [s for s in slots if s.get("is_inset", False)]
+
+    # Group non-inset panels into approximate horizontal bands, then sort bands top->bottom and right->left.
+    bands: list[list[dict[str, Any]]] = []
+    for s in sorted(base_slots, key=lambda x: (x["bbox"][1], -x["bbox"][0])):
+        y0, y1 = s["bbox"][1], s["bbox"][3]
+        placed = False
+        for band in bands:
+            by0 = min(item["bbox"][1] for item in band)
+            by1 = max(item["bbox"][3] for item in band)
+            overlap = max(0, min(y1, by1) - max(y0, by0))
+            min_h = max(1, min(y1 - y0, by1 - by0))
+            if overlap >= min_h * 0.35:
+                band.append(s)
+                placed = True
+                break
+        if not placed:
+            bands.append([s])
+
+    ordered: list[dict[str, Any]] = []
+    bands.sort(key=lambda b: min(item["bbox"][1] for item in b))
+    for band in bands:
+        band.sort(key=lambda item: -((item["bbox"][0] + item["bbox"][2]) * 0.5))
+        ordered.extend(band)
+    inset_slots.sort(key=lambda item: (item["bbox"][1], -item["bbox"][0]))
+    ordered.extend(inset_slots)
+    return ordered
+
+
+def _norm_bbox(bbox: tuple[int, int, int, int] | list[int]) -> list[float]:
+    x0, y0, x1, y1 = [float(v) for v in bbox[:4]]
+    return [
+        round(max(0.0, min(1.0, x0 / PAGE_W)), 4),
+        round(max(0.0, min(1.0, y0 / PAGE_H)), 4),
+        round(max(0.0, min(1.0, x1 / PAGE_W)), 4),
+        round(max(0.0, min(1.0, y1 / PAGE_H)), 4),
+    ]
+
+
+def _order_slot_items(
+    items: list[Any],
+    reading_direction: Literal["ltr", "rtl"],
+) -> list[Any]:
+    def _sort_key(idx_item: tuple[int, Any]) -> tuple[int, float, float, int]:
+        idx, item = idx_item
+        coords = getattr(item, "coords", None)
+        if not coords:
+            return (1, 0.0, 0.0, idx)
+        x0, y0, x1, _y1 = [float(v) for v in coords]
+        horiz = -((x0 + x1) * 0.5) if reading_direction == "rtl" else x0
+        return (0, round(y0 * 4.0) / 4.0, horiz, idx)
+
+    return [item for _, item in sorted(enumerate(items), key=_sort_key)]
+
+
+def _slot_panel_image_url(slug: str, slot: Slot | None) -> str | None:
+    if slot is None or not slot.renders:
+        return None
+    active = next(
+        (r for r in slot.renders if r.render_id == slot.active_render_id),
+        slot.renders[-1],
+    )
+    if not active.image_path:
+        return None
+    return f"/api/projects/{slug}/files/{active.image_path}"
+
+
+def _page_image_url(slug: str, page: Page) -> str | None:
+    if not page.composite_path:
+        return None
+    return f"/api/projects/{slug}/files/{page.composite_path}"
+
+
+def _resolve_beat_location_and_mood(
+    project: ProjectState,
+    page: Page,
+    slot: Slot | None = None,
+) -> tuple[str | None, str]:
+    outline_loc_id: str | None = None
+    for scene in project.chapter_outline or []:
+        if scene.page_start <= page.page_number <= scene.page_end and scene.location_id:
+            outline_loc_id = scene.location_id
+            break
+    loc_id = (
+        (slot.location_id if slot and slot.location_id else None)
+        or outline_loc_id
+        or project.continuity.active_location_id
+        or None
+    )
+    loc = project.locations.get(loc_id) if loc_id else None
+    if loc is not None:
+        raw_mood = (
+            (loc.ambient_mood or "").strip()
+            or (loc.lighting_mood or "").strip()
+            or (loc.visual_description or "").strip()[:120]
+            or loc.name.strip()
+        )
+    else:
+        raw_mood = (project.continuity.weather or "").strip() or (
+            "noir_interior" if project.render_mode == "bw_manga" else "noir_interior"
+        )
+    if not raw_mood:
+        raw_mood = "noir_interior"
+    return loc_id, raw_mood
+
+
+def build_playback_script(
+    project: ProjectState,
+    project_dir: Path,
+    *,
+    voice_mode: Literal["cast", "single"] = "cast",
+    single_voice_instruct: str = "",
+    include_sfx: bool = True,
+    start_page: int = 1,
+    tts_model_id: str | None = None,
+    config_manager: ConfigManager | None = None,
+    engine_registry: EngineRegistry | None = None,
+    requested_engine_id: str | None = None,
+) -> dict[str, Any]:
+    """Compile ordered audio/camera beats across the issue (covers + panels + captions/balloons/SFX)."""
+    beats: list[dict[str, Any]] = []
+    audio_dir = project_dir / "audio"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    rdir: Literal["ltr", "rtl"] = project.reading_direction
+    tier, active_tts_eng, active_tts_adapter, _, _ = _resolve_tts_routing(
+        config_manager,
+        engine_registry,
+        requested_engine_id=requested_engine_id,
+    )
+    use_kokoro_keys = (
+        (tts_model_id == KOKORO_DEFAULT_MODEL or (tts_model_id or "").startswith(f"{KOKORO_DEFAULT_MODEL}:"))
+        if tts_model_id is not None
+        else (tier == "kokoro_tts")
+    )
+    resolved_tts_model = (
+        tts_model_id
+        if tts_model_id is not None
+        else (
+            KOKORO_DEFAULT_MODEL
+            if use_kokoro_keys
+            else (
+                (active_tts_eng.default_model if active_tts_eng and active_tts_eng.default_model else QWEN3_TTS_DEFAULT_VOICEDESIGN_MODEL)
+                if tier == "qwen3_tts"
+                else TIINY_TTS_VOICEDESIGN_MODEL
+            )
+        )
+    )
+    narrator_base = (single_voice_instruct or "").strip() or (
+        (project.narrator_voice_description or "").strip()
+        or (
+            DEFAULT_BW_MANGA_NARRATOR_INSTRUCT
+            if project.render_mode == "bw_manga"
+            else DEFAULT_NARRATOR_VOICE_INSTRUCT
+        )
+    )
+    ambient_beds: dict[str, dict[str, Any]] = {}
+
+    def _get_ambient_meta(loc_id: str | None, raw_mood: str) -> dict[str, Any]:
+        map_key = loc_id or f"mood:{_categorize_ambient_mood(raw_mood)}"
+        if map_key not in ambient_beds:
+            bed = ensure_ambient_bed_wav(project.slug, project_dir, raw_mood)
+            ambient_beds[map_key] = {
+                "location_id": loc_id,
+                "ambient_mood": raw_mood,
+                **bed,
+            }
+        return ambient_beds[map_key]
+
+    pages = sorted(project.pages, key=lambda p: p.page_number)
+    for page in pages:
+        if page.page_number < int(start_page):
+            continue
+        tpl_id = resolve_template_id(page.template_id)
+        tpl_meta = KOMA_TEMPLATES.get(tpl_id, {})
+        is_cover = bool(tpl_meta.get("is_cover", False))
+        cover_role = tpl_meta.get("cover_role")
+        page_img_url = _page_image_url(project.slug, page)
+
+        def _append_beat(
+            *,
+            kind: str,
+            slot_id: str,
+            panel_id: str,
+            speaker: str,
+            text: str,
+            style: str = "speech",
+            panel_bbox: list[float] | None = None,
+            item_coords: list[float] | None = None,
+            panel_image_url: str | None = None,
+            cast_id: str | None = None,
+            sfx_text: str | None = None,
+            location_id: str | None = None,
+            ambient_mood: str = "noir_interior",
+            ambient_bed_url: str | None = None,
+            page_number: int = page.page_number,
+            tpl_id_val: str = tpl_id,
+            is_cover_val: bool = is_cover,
+            cover_role_val: str | None = cover_role,
+            page_img_val: str | None = page_img_url,
+        ) -> None:
+            if kind == "sfx":
+                sfx_norm = normalize_sfx_text(sfx_text or text)
+                if not sfx_norm:
+                    return
+                display_txt = sanitize_comic_text(text).strip() or (sfx_norm.capitalize() + "!")
+                key = sfx_cache_key(sfx_norm)
+                wav_path = audio_dir / f"{key}.wav"
+                is_cached = wav_path.is_file() and wav_path.stat().st_size >= 44
+                dur = wav_duration_sec(wav_path) if is_cached else 0.55
+                beats.append(
+                    {
+                        "beat_id": f"b_{len(beats) + 1:04d}",
+                        "kind": "sfx",
+                        "page_number": page_number,
+                        "template_id": tpl_id_val,
+                        "is_cover": is_cover_val,
+                        "cover_role": cover_role_val,
+                        "slot_id": slot_id,
+                        "panel_id": panel_id,
+                        "speaker": "",
+                        "cast_id": None,
+                        "style": "speech",
+                        "text": display_txt,
+                        "sfx_text": sfx_norm,
+                        "voice_instruct": "",
+                        "cache_key": key,
+                        "cached": is_cached,
+                        "audio_url": f"/api/projects/{project.slug}/files/audio/{key}.wav" if is_cached else None,
+                        "duration_sec": dur,
+                        "location_id": location_id,
+                        "ambient_mood": ambient_mood,
+                        "ambient_bed_url": ambient_bed_url,
+                        "panel_bbox": panel_bbox or [0.0, 0.0, 1.0, 1.0],
+                        "item_coords": item_coords,
+                        "page_image_url": page_img_val,
+                        "panel_image_url": panel_image_url,
+                    }
+                )
+                return
+
+            clean_txt = sanitize_comic_text(text).strip()
+            if not clean_txt:
+                return
+            norm_style = str(style or "speech").strip().lower()
+            if norm_style not in {"speech", "whisper", "shout", "thought"}:
+                norm_style = "speech"
+            member: CastMember | None = None
+            if voice_mode == "single":
+                instruct = derive_default_voice_instruct(
+                    "Narrator",
+                    None,
+                    style=norm_style,
+                    render_mode=project.render_mode,
+                    narrator_voice_description=narrator_base,
+                )
+            else:
+                member = resolve_speaker_cast_member(project, speaker)
+                instruct = derive_default_voice_instruct(
+                    speaker,
+                    member,
+                    style=norm_style,
+                    render_mode=project.render_mode,
+                    narrator_voice_description=narrator_base,
+                )
+            if use_kokoro_keys:
+                voice_id: str | None = _resolve_kokoro_voice(
+                    active_tts_adapter, instruct, speaker=speaker
+                )
+                cache_model = (
+                    tts_model_id
+                    if tts_model_id and ":" in tts_model_id
+                    else f"{KOKORO_DEFAULT_MODEL}:{voice_id}"
+                )
+            elif tier == "qwen3_tts":
+                voice_id = None
+                safe_ref = (
+                    resolve_safe_repo_path(member.voice_ref_audio_path, project_dir)
+                    if (member is not None and member.voice_ref_audio_path)
+                    else None
+                )
+                _, cache_model = _qwen3_cache_model_id(resolved_tts_model, safe_ref)
+            else:
+                voice_id = None
+                cache_model = resolved_tts_model
+            key = audio_cache_key(cache_model, instruct, clean_txt, style=norm_style)
+            wav_path = audio_dir / f"{key}.wav"
+            is_cached = wav_path.is_file() and wav_path.stat().st_size >= 44
+            dur = wav_duration_sec(wav_path) if is_cached else 0.0
+            if dur <= 0.0:
+                dur = _estimate_speech_duration(clean_txt)
+            beats.append(
+                {
+                    "beat_id": f"b_{len(beats) + 1:04d}",
+                    "kind": kind,
+                    "page_number": page_number,
+                    "template_id": tpl_id_val,
+                    "is_cover": is_cover_val,
+                    "cover_role": cover_role_val,
+                    "slot_id": slot_id,
+                    "panel_id": panel_id,
+                    "speaker": speaker,
+                    "cast_id": cast_id,
+                    "style": norm_style,
+                    "text": clean_txt,
+                    "voice_instruct": instruct,
+                    "voice": voice_id,
+                    "cache_key": key,
+                    "cached": is_cached,
+                    "audio_url": f"/api/projects/{project.slug}/files/audio/{key}.wav" if is_cached else None,
+                    "duration_sec": dur,
+                    "location_id": location_id,
+                    "ambient_mood": ambient_mood,
+                    "ambient_bed_url": ambient_bed_url,
+                    "panel_bbox": panel_bbox or [0.0, 0.0, 1.0, 1.0],
+                    "item_coords": item_coords,
+                    "page_image_url": page_img_val,
+                    "panel_image_url": panel_image_url,
+                }
+            )
+
+        if is_cover and cover_role == "front":
+            cmeta = page.cover_meta
+            title_txt = (cmeta.cover_title or project.title or "").strip()
+            sub_txt = (cmeta.cover_subtitle or project.subtitle or "").strip()
+            tag_txt = (cmeta.tagline or "").strip()
+            parts = [p for p in (title_txt, sub_txt, tag_txt) if p]
+            if parts:
+                cov_slot = page.slots.get("s1")
+                cov_loc, cov_mood = _resolve_beat_location_and_mood(project, page, cov_slot)
+                cov_amb = _get_ambient_meta(cov_loc, cov_mood)
+                _append_beat(
+                    kind="cover_title",
+                    slot_id="s1",
+                    panel_id=f"p{page.page_number}_s1",
+                    speaker="Narrator",
+                    text=". ".join(parts),
+                    location_id=cov_loc,
+                    ambient_mood=cov_mood,
+                    ambient_bed_url=cov_amb["audio_url"],
+                    panel_bbox=[0.0, 0.0, 1.0, 1.0],
+                    panel_image_url=_slot_panel_image_url(project.slug, cov_slot),
+                )
+            continue
+
+        if is_cover and cover_role == "back":
+            syn_txt = (page.cover_meta.synopsis or project.synopsis or "").strip()
+            if syn_txt:
+                cov_slot = page.slots.get("s1")
+                cov_loc, cov_mood = _resolve_beat_location_and_mood(project, page, cov_slot)
+                cov_amb = _get_ambient_meta(cov_loc, cov_mood)
+                _append_beat(
+                    kind="cover_synopsis",
+                    slot_id="s1",
+                    panel_id=f"p{page.page_number}_s1",
+                    speaker="Narrator",
+                    text=syn_txt,
+                    location_id=cov_loc,
+                    ambient_mood=cov_mood,
+                    ambient_bed_url=cov_amb["audio_url"],
+                    panel_bbox=[0.0, 0.0, 1.0, 1.0],
+                    panel_image_url=_slot_panel_image_url(project.slug, cov_slot),
+                )
+            continue
+
+        ordered_tpl_slots = _ordered_template_slots(tpl_id, rdir)
+        for tpl_slot in ordered_tpl_slots:
+            sid = str(tpl_slot["slot_id"])
+            slot = page.slots.get(sid)
+            if slot is None:
+                continue
+            bbox = _norm_bbox(tpl_slot["bbox"])
+            p_img_url = _slot_panel_image_url(project.slug, slot)
+            slot_loc, slot_mood = _resolve_beat_location_and_mood(project, page, slot)
+            slot_amb = _get_ambient_meta(slot_loc, slot_mood)
+            panel_beat_start = len(beats)
+
+            for cap in _order_slot_items(list(slot.captions or []), rdir):
+                _append_beat(
+                    kind="caption",
+                    slot_id=sid,
+                    panel_id=slot.panel_id,
+                    speaker="Narrator",
+                    text=cap.text,
+                    style="speech",
+                    location_id=slot_loc,
+                    ambient_mood=slot_mood,
+                    ambient_bed_url=slot_amb["audio_url"],
+                    panel_bbox=bbox,
+                    item_coords=list(cap.coords) if cap.coords else None,
+                    panel_image_url=p_img_url,
+                )
+
+            for bal in _order_slot_items(list(slot.balloons or []), rdir):
+                member = resolve_speaker_cast_member(project, bal.speaker)
+                _append_beat(
+                    kind="balloon",
+                    slot_id=sid,
+                    panel_id=slot.panel_id,
+                    speaker=bal.speaker,
+                    cast_id=member.id if member else None,
+                    text=bal.text,
+                    style=getattr(bal, "style", "speech"),
+                    location_id=slot_loc,
+                    ambient_mood=slot_mood,
+                    ambient_bed_url=slot_amb["audio_url"],
+                    panel_bbox=bbox,
+                    item_coords=list(bal.coords) if bal.coords else None,
+                    panel_image_url=p_img_url,
+                )
+
+            if include_sfx:
+                for sfx in list(slot.sfx or []):
+                    sfx_clean = normalize_sfx_text(sfx.text)
+                    if not sfx_clean:
+                        continue
+                    _append_beat(
+                        kind="sfx",
+                        slot_id=sid,
+                        panel_id=slot.panel_id,
+                        speaker="",
+                        text=sfx_clean.capitalize() + "!",
+                        sfx_text=sfx_clean,
+                        style="speech",
+                        location_id=slot_loc,
+                        ambient_mood=slot_mood,
+                        ambient_bed_url=slot_amb["audio_url"],
+                        panel_bbox=bbox,
+                        item_coords=None,
+                        panel_image_url=p_img_url,
+                    )
+
+            if len(beats) == panel_beat_start and (p_img_url or page_img_url):
+                beats.append(
+                    {
+                        "beat_id": f"b_{len(beats) + 1:04d}",
+                        "kind": "silent_panel",
+                        "page_number": page.page_number,
+                        "template_id": tpl_id,
+                        "is_cover": False,
+                        "cover_role": None,
+                        "slot_id": sid,
+                        "panel_id": slot.panel_id,
+                        "speaker": "",
+                        "cast_id": None,
+                        "style": "speech",
+                        "text": "",
+                        "voice_instruct": "",
+                        "cache_key": "",
+                        "cached": True,
+                        "audio_url": None,
+                        "duration_sec": 2.4,
+                        "location_id": slot_loc,
+                        "ambient_mood": slot_mood,
+                        "ambient_bed_url": slot_amb["audio_url"],
+                        "panel_bbox": bbox,
+                        "item_coords": None,
+                        "page_image_url": page_img_url,
+                        "panel_image_url": p_img_url,
+                    }
+                )
+
+    cached_count = sum(1 for b in beats if b["cached"] and b["kind"] != "silent_panel")
+    spoken_count = sum(1 for b in beats if b["kind"] != "silent_panel")
+    total_dur = round(sum(float(b["duration_sec"] or 0.0) for b in beats), 2)
+    return {
+        "ok": True,
+        "slug": project.slug,
+        "title": project.title,
+        "voice_mode": voice_mode,
+        "reading_direction": rdir,
+        "tts_model": resolved_tts_model,
+        "tts_engine_id": active_tts_eng.id if active_tts_eng is not None else None,
+        "beat_count": len(beats),
+        "spoken_count": spoken_count,
+        "cached_count": cached_count,
+        "estimated_duration_sec": total_dur,
+        "ambient_beds": ambient_beds,
+        "beats": beats,
+    }
+
+
+def _default_local_kokoro_engine() -> EngineConfig:
+    return EngineConfig(
+        id="kokoro-local",
+        name="Kokoro-82M Local",
+        role="tts",
+        adapter="kokoro_tts",
+        enabled=True,
+        endpoint=KOKORO_LOCAL_ENDPOINT,
+        default_model=KOKORO_DEFAULT_MODEL,
+    )
+
+
+def _default_local_qwen3_tts_engine() -> EngineConfig:
+    return EngineConfig(
+        id="qwen3-tts-local",
+        name="Qwen3-TTS Local",
+        role="tts",
+        adapter="qwen3_tts",
+        enabled=True,
+        endpoint=QWEN3_TTS_LOCAL_ENDPOINT,
+        default_model=QWEN3_TTS_DEFAULT_VOICEDESIGN_MODEL,
+    )
+
+
+def _get_kokoro_adapter(engine_registry: EngineRegistry | None) -> Any:
+    if engine_registry is not None:
+        reg_adapter = engine_registry.get_tts_adapter("kokoro_tts")
+        if reg_adapter is not None:
+            return reg_adapter
+    return KokoroTTSAdapter()
+
+
+def _get_qwen3_tts_adapter(engine_registry: EngineRegistry | None) -> Any:
+    if engine_registry is not None:
+        reg_adapter = engine_registry.get_tts_adapter("qwen3_tts")
+        if reg_adapter is not None:
+            return reg_adapter
+    return Qwen3TTSAdapter()
+
+
+def _qwen3_local_ready(
+    engine_registry: EngineRegistry | None,
+    engine: EngineConfig | None = None,
+) -> bool:
+    adapter = _get_qwen3_tts_adapter(engine_registry)
+    checker = getattr(adapter, "is_local_runtime_available", None)
+    if callable(checker):
+        try:
+            return bool(checker(engine))
+        except TypeError:
+            return bool(checker())
+        except Exception:
+            return False
+    return is_qwen3_local_runtime_available(engine)
+
+
+def _kokoro_local_ready(
+    engine_registry: EngineRegistry | None,
+    engine: EngineConfig | None = None,
+) -> bool:
+    adapter = _get_kokoro_adapter(engine_registry)
+    checker = getattr(adapter, "is_local_runtime_available", None)
+    if callable(checker):
+        try:
+            return bool(checker(engine))
+        except TypeError:
+            return bool(checker())
+        except Exception:
+            return False
+    return is_local_runtime_available(engine)
+
+
+def _resolve_kokoro_voice(
+    adapter: Any,
+    instruct: str,
+    *,
+    speaker: str = "",
+    voice: str | None = None,
+) -> str:
+    selector = getattr(adapter, "select_voice", None)
+    if callable(selector):
+        try:
+            return str(selector(instruct, speaker=speaker, voice_override=voice))
+        except TypeError:
+            return str(selector(instruct))
+    return select_kokoro_voice(instruct, speaker=speaker, voice_override=voice)
+
+
+def _resolve_tts_routing(
+    config_manager: ConfigManager | None,
+    engine_registry: EngineRegistry | None,
+    requested_engine_id: str | None = None,
+) -> tuple[str, EngineConfig | None, Any, EngineConfig | None, Any]:
+    """
+    Resolve active TTS tier and optional fallback Kokoro engine.
+
+    Returns `(tier, primary_engine, primary_adapter, fallback_engine, fallback_adapter)`
+    where `tier` is `"tiiny_ai"`, `"qwen3_tts"`, `"kokoro_tts"`, or `"none"`.
+    """
+    engines: list[EngineConfig] = []
+    if config_manager is not None:
+        try:
+            engines = list(config_manager.load().engines)
+        except Exception:
+            engines = []
+
+    tiiny_engines = [e for e in engines if e.enabled and e.adapter == "tiiny_ai"]
+    qwen3_engines = [e for e in engines if e.enabled and e.adapter == "qwen3_tts"]
+    kokoro_engines = [e for e in engines if e.enabled and e.adapter == "kokoro_tts"]
+
+    tiiny_adapter = (
+        engine_registry.get_writer_adapter("tiiny_ai")
+        if engine_registry is not None
+        else None
+    )
+    if tiiny_adapter is not None and not isinstance(tiiny_adapter, TiinyAdapter) and not hasattr(
+        tiiny_adapter, "synthesize_speech"
+    ):
+        tiiny_adapter = None
+    qwen3_adapter = _get_qwen3_tts_adapter(engine_registry)
+    kokoro_adapter = _get_kokoro_adapter(engine_registry)
+
+    req_id = (requested_engine_id or "").strip()
+    if req_id:
+        exact = next((e for e in engines if e.enabled and e.id == req_id), None)
+        if exact is not None:
+            if exact.adapter == "tiiny_ai":
+                if tiiny_adapter is not None:
+                    return ("tiiny_ai", exact, tiiny_adapter, None, None)
+                return ("none", None, None, None, None)
+            if exact.adapter == "qwen3_tts":
+                return ("qwen3_tts", exact, qwen3_adapter, None, None)
+            if exact.adapter == "kokoro_tts":
+                return ("kokoro_tts", exact, kokoro_adapter, None, None)
+            return ("none", None, None, None, None)
+        if req_id == "qwen3-tts-local":
+            local_qwen3 = _default_local_qwen3_tts_engine()
+            if _qwen3_local_ready(engine_registry, local_qwen3):
+                return ("qwen3_tts", local_qwen3, qwen3_adapter, None, None)
+            return ("none", None, None, None, None)
+        if req_id == "kokoro-local":
+            local_eng = _default_local_kokoro_engine()
+            if _kokoro_local_ready(engine_registry, local_eng):
+                return ("kokoro_tts", local_eng, kokoro_adapter, None, None)
+            return ("none", None, None, None, None)
+        return ("none", None, None, None, None)
+
+    if tiiny_engines and tiiny_adapter is not None:
+        fb_eng = qwen3_engines[0] if qwen3_engines else (kokoro_engines[0] if kokoro_engines else None)
+        fb_adp = (
+            qwen3_adapter
+            if (fb_eng is not None and fb_eng.adapter == "qwen3_tts")
+            else (kokoro_adapter if fb_eng is not None else None)
+        )
+        return (
+            "tiiny_ai",
+            tiiny_engines[0],
+            tiiny_adapter,
+            fb_eng,
+            fb_adp,
+        )
+
+    if qwen3_engines:
+        fb_kokoro = kokoro_engines[0] if kokoro_engines else None
+        return (
+            "qwen3_tts",
+            qwen3_engines[0],
+            qwen3_adapter,
+            fb_kokoro,
+            kokoro_adapter if fb_kokoro is not None else None,
+        )
+
+    if kokoro_engines:
+        return ("kokoro_tts", kokoro_engines[0], kokoro_adapter, None, None)
+
+    local_qwen3 = _default_local_qwen3_tts_engine()
+    if _qwen3_local_ready(engine_registry, local_qwen3):
+        return ("qwen3_tts", local_qwen3, qwen3_adapter, None, None)
+
+    local_eng = _default_local_kokoro_engine()
+    if _kokoro_local_ready(engine_registry, local_eng):
+        return ("kokoro_tts", local_eng, kokoro_adapter, None, None)
+
+    return ("none", None, None, None, None)
+
+
+def _select_tiiny_tts_engine(
+    config_manager: ConfigManager,
+    engine_registry: EngineRegistry,
+    requested_engine_id: str | None = None,
+) -> tuple[EngineConfig | None, TiinyAdapter | None]:
+    cfg = config_manager.load()
+    candidates = [e for e in cfg.engines if e.enabled and e.adapter == "tiiny_ai"]
+    if requested_engine_id:
+        exact = [e for e in candidates if e.id == requested_engine_id]
+        candidates = exact or candidates
+    for eng in candidates:
+        adapter = engine_registry.get_writer_adapter(eng.adapter)
+        if isinstance(adapter, TiinyAdapter):
+            return eng, adapter
+    return None, None
+
+
+def synthesize_text_cached(
+    *,
+    project_slug: str,
+    project_dir: Path,
+    text: str,
+    instruct: str,
+    config_manager: ConfigManager,
+    engine_registry: EngineRegistry,
+    requested_engine_id: str | None = None,
+    model_id: str | None = None,
+    style: str = "speech",
+    speaker: str = "",
+    voice: str | None = None,
+    ref_audio: str | Path | None = None,
+    ref_text: str = "",
+) -> dict[str, Any]:
+    """Synthesize text via Tiiny VoiceDesign, standalone Qwen3-TTS, or Kokoro-82M with WAV caching."""
+    clean_text = sanitize_comic_text(text).strip()
+    if not clean_text:
+        raise ValueError("Cannot synthesize empty text.")
+    norm_style = str(style or "speech").strip().lower()
+    if norm_style not in {"speech", "whisper", "shout", "thought"}:
+        norm_style = "speech"
+    clean_instruct = (instruct or DEFAULT_NARRATOR_VOICE_INSTRUCT).strip()
+    hint = _STYLE_DELIVERY_HINT.get(norm_style, "")
+    if hint and hint.lower() not in clean_instruct.lower():
+        clean_instruct = f"{clean_instruct.rstrip('.')}; {hint}."
+
+    tier, eng, adapter, fb_kokoro_eng, fb_kokoro_adapter = _resolve_tts_routing(
+        config_manager,
+        engine_registry,
+        requested_engine_id=requested_engine_id,
+    )
+
+    if model_id is not None:
+        if tier == "kokoro_tts" or model_id == KOKORO_DEFAULT_MODEL or model_id.startswith(f"{KOKORO_DEFAULT_MODEL}:"):
+            voice_id: str | None = _resolve_kokoro_voice(
+                adapter, clean_instruct, speaker=speaker, voice=voice
+            )
+            cache_model_id = (
+                model_id if ":" in model_id else f"{KOKORO_DEFAULT_MODEL}:{voice_id}"
+            )
+            display_model = KOKORO_DEFAULT_MODEL
+        else:
+            voice_id = voice
+            cache_model_id = model_id
+            display_model = model_id
+    elif tier == "kokoro_tts":
+        voice_id = _resolve_kokoro_voice(
+            adapter, clean_instruct, speaker=speaker, voice=voice
+        )
+        cache_model_id = f"{KOKORO_DEFAULT_MODEL}:{voice_id}"
+        display_model = KOKORO_DEFAULT_MODEL
+    elif tier == "qwen3_tts":
+        voice_id = voice
+        base_qwen = eng.default_model if eng and eng.default_model else QWEN3_TTS_DEFAULT_VOICEDESIGN_MODEL
+        display_model, cache_model_id = _qwen3_cache_model_id(base_qwen, ref_audio)
+    else:
+        voice_id = None
+        cache_model_id = TIINY_TTS_VOICEDESIGN_MODEL
+        display_model = TIINY_TTS_VOICEDESIGN_MODEL
+
+    key = audio_cache_key(cache_model_id, clean_instruct, clean_text, style=norm_style)
+    audio_dir = project_dir / "audio"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    target_path = audio_dir / f"{key}.wav"
+
+    if target_path.is_file() and target_path.stat().st_size >= 44:
+        return {
+            "ok": True,
+            "cache_key": key,
+            "style": norm_style,
+            "audio_url": f"/api/projects/{project_slug}/files/audio/{key}.wav",
+            "duration_sec": wav_duration_sec(target_path) or _estimate_speech_duration(clean_text),
+            "cached": True,
+            "engine_id": eng.id if eng is not None else None,
+            "model": display_model,
+            "voice": voice_id,
+            "fallback_mode": None,
+        }
+
+    if eng is None or adapter is None:
+        return {
+            "ok": True,
+            "cache_key": key,
+            "style": norm_style,
+            "audio_url": None,
+            "duration_sec": _estimate_speech_duration(clean_text),
+            "cached": False,
+            "engine_id": None,
+            "model": display_model,
+            "voice": voice_id,
+            "fallback_mode": "browser_speech",
+            "warning": "No enabled TTS engine configured; using browser speech synthesis.",
+        }
+
+    try:
+        if tier == "kokoro_tts":
+            res = adapter.synthesize_speech(
+                eng,
+                clean_text,
+                model=KOKORO_DEFAULT_MODEL,
+                instruct=clean_instruct,
+                voice=voice_id,
+                response_format="wav",
+            )
+            eff_voice = str(res.get("voice") or voice_id or "") or None
+        elif tier == "qwen3_tts":
+            res = adapter.synthesize_speech(
+                eng,
+                clean_text,
+                model=display_model,
+                instruct=clean_instruct,
+                voice=voice_id,
+                ref_audio=ref_audio,
+                ref_text=ref_text,
+                response_format="wav",
+            )
+            eff_voice = str(res.get("voice") or voice_id or "") or None
+        else:
+            res = adapter.synthesize_speech(
+                eng,
+                clean_text,
+                model=display_model,
+                instruct=clean_instruct,
+                response_format="wav",
+            )
+            eff_voice = None
+        raw_audio = bytes(res["audio_bytes"])
+        processed_audio = apply_voice_style_dsp(raw_audio, norm_style)
+        _atomic_write_bytes(target_path, processed_audio)
+
+        dur = wav_duration_sec(target_path) or float(res.get("duration_sec") or 0.0) or _estimate_speech_duration(clean_text)
+        return {
+            "ok": True,
+            "cache_key": key,
+            "style": norm_style,
+            "audio_url": f"/api/projects/{project_slug}/files/audio/{key}.wav",
+            "duration_sec": dur,
+            "cached": False,
+            "engine_id": eng.id,
+            "model": str(res.get("model") or display_model),
+            "voice": eff_voice,
+            "fallback_mode": None,
+        }
+    except (TiinyBusyError, Exception) as exc:
+        if tier in {"tiiny_ai", "qwen3_tts"} and fb_kokoro_eng is not None and fb_kokoro_adapter is not None:
+            try:
+                if fb_kokoro_eng.adapter == "qwen3_tts":
+                    fb_base = fb_kokoro_eng.default_model or QWEN3_TTS_DEFAULT_VOICEDESIGN_MODEL
+                    fb_model, fb_cache_model = _qwen3_cache_model_id(fb_base, ref_audio)
+                    fb_key = audio_cache_key(fb_cache_model, clean_instruct, clean_text, style=norm_style)
+                    fb_path = audio_dir / f"{fb_key}.wav"
+                    if fb_path.is_file() and fb_path.stat().st_size >= 44:
+                        return {
+                            "ok": True,
+                            "cache_key": fb_key,
+                            "style": norm_style,
+                            "audio_url": f"/api/projects/{project_slug}/files/audio/{fb_key}.wav",
+                            "duration_sec": wav_duration_sec(fb_path) or _estimate_speech_duration(clean_text),
+                            "cached": True,
+                            "engine_id": fb_kokoro_eng.id,
+                            "model": fb_model,
+                            "voice": voice,
+                            "fallback_mode": None,
+                        }
+                    fb_res = fb_kokoro_adapter.synthesize_speech(
+                        fb_kokoro_eng,
+                        clean_text,
+                        model=fb_model,
+                        instruct=clean_instruct,
+                        voice=voice,
+                        ref_audio=ref_audio,
+                        ref_text=ref_text,
+                        response_format="wav",
+                    )
+                    fb_raw = bytes(fb_res["audio_bytes"])
+                    fb_processed = apply_voice_style_dsp(fb_raw, norm_style)
+                    _atomic_write_bytes(fb_path, fb_processed)
+                    fb_dur = wav_duration_sec(fb_path) or float(fb_res.get("duration_sec") or 0.0) or _estimate_speech_duration(clean_text)
+                    return {
+                        "ok": True,
+                        "cache_key": fb_key,
+                        "style": norm_style,
+                        "audio_url": f"/api/projects/{project_slug}/files/audio/{fb_key}.wav",
+                        "duration_sec": fb_dur,
+                        "cached": False,
+                        "engine_id": fb_kokoro_eng.id,
+                        "model": str(fb_res.get("model") or fb_model),
+                        "voice": str(fb_res.get("voice") or voice or "") or None,
+                        "fallback_mode": None,
+                    }
+                fb_voice = _resolve_kokoro_voice(
+                    fb_kokoro_adapter, clean_instruct, speaker=speaker, voice=voice
+                )
+                fb_key = audio_cache_key(
+                    f"{KOKORO_DEFAULT_MODEL}:{fb_voice}",
+                    clean_instruct,
+                    clean_text,
+                    style=norm_style,
+                )
+                fb_path = audio_dir / f"{fb_key}.wav"
+                if fb_path.is_file() and fb_path.stat().st_size >= 44:
+                    return {
+                        "ok": True,
+                        "cache_key": fb_key,
+                        "style": norm_style,
+                        "audio_url": f"/api/projects/{project_slug}/files/audio/{fb_key}.wav",
+                        "duration_sec": wav_duration_sec(fb_path) or _estimate_speech_duration(clean_text),
+                        "cached": True,
+                        "engine_id": fb_kokoro_eng.id,
+                        "model": KOKORO_DEFAULT_MODEL,
+                        "voice": fb_voice,
+                        "fallback_mode": None,
+                    }
+                fb_res = fb_kokoro_adapter.synthesize_speech(
+                    fb_kokoro_eng,
+                    clean_text,
+                    model=KOKORO_DEFAULT_MODEL,
+                    instruct=clean_instruct,
+                    voice=fb_voice,
+                    response_format="wav",
+                )
+                fb_raw = bytes(fb_res["audio_bytes"])
+                fb_processed = apply_voice_style_dsp(fb_raw, norm_style)
+                _atomic_write_bytes(fb_path, fb_processed)
+                fb_dur = wav_duration_sec(fb_path) or float(fb_res.get("duration_sec") or 0.0) or _estimate_speech_duration(clean_text)
+                return {
+                    "ok": True,
+                    "cache_key": fb_key,
+                    "style": norm_style,
+                    "audio_url": f"/api/projects/{project_slug}/files/audio/{fb_key}.wav",
+                    "duration_sec": fb_dur,
+                    "cached": False,
+                    "engine_id": fb_kokoro_eng.id,
+                    "model": str(fb_res.get("model") or KOKORO_DEFAULT_MODEL),
+                    "voice": str(fb_res.get("voice") or fb_voice),
+                    "fallback_mode": None,
+                }
+            except Exception as fb_exc:
+                return {
+                    "ok": True,
+                    "cache_key": key,
+                    "style": norm_style,
+                    "audio_url": None,
+                    "duration_sec": _estimate_speech_duration(clean_text),
+                    "cached": False,
+                    "engine_id": eng.id,
+                    "model": display_model,
+                    "voice": voice_id,
+                    "fallback_mode": "browser_speech",
+                    "warning": f"{exc}; {fb_kokoro_eng.adapter} fallback failed: {fb_exc}",
+                }
+        return {
+            "ok": True,
+            "cache_key": key,
+            "style": norm_style,
+            "audio_url": None,
+            "duration_sec": _estimate_speech_duration(clean_text),
+            "cached": False,
+            "engine_id": eng.id,
+            "model": display_model,
+            "voice": voice_id,
+            "fallback_mode": "browser_speech",
+            "warning": str(exc),
+        }
+
+
+def auto_cast_project_voices(
+    *,
+    slug: str,
+    project_store: ProjectStore,
+    config_manager: ConfigManager,
+    engine_registry: EngineRegistry,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Use active writer LLM (or deterministic fallback) to author vivid VoiceDesign profiles for the cast."""
+    project = project_store.get_project(slug)
+    cfg = config_manager.load()
+
+    writer_eng: EngineConfig | None = None
+    if project.default_writer_engine_id:
+        cand = next((e for e in cfg.engines if e.id == project.default_writer_engine_id and e.enabled), None)
+        if cand is not None:
+            writer_eng = cand
+    if writer_eng is None:
+        writer_eng = next(
+            (
+                e
+                for e in cfg.engines
+                if e.enabled
+                and e.role in {"writer", "both"}
+                and (
+                    e.adapter in {"tiiny_ai", "lm_studio", "ollama", "openai_compat", "openrouter", "mlx_local"}
+                    or engine_registry.get_writer_adapter(e.adapter) is not None
+                )
+            ),
+            None,
+        )
+
+    parsed_voices: dict[str, Any] = {}
+    used_model: str | None = None
+    if writer_eng is not None and not (writer_eng.adapter == "tiiny_ai" and is_tiiny_art_mode_active()):
+        adapter = engine_registry.get_writer_adapter(writer_eng.adapter)
+        if adapter is not None:
+            cast_lines = [
+                {
+                    "id": cid,
+                    "name": m.name,
+                    "traits": m.canonical_hair_lock,
+                    "wardrobe": m.default_wardrobe,
+                    "notes": m.sheet_notes,
+                    "existing_voice": m.voice_description,
+                }
+                for cid, m in project.cast.items()
+            ]
+            prompt = (
+                "Design distinct, expressive Qwen3-VoiceDesign natural-language voice descriptions for each "
+                "comic character and the narrator. Keep each voice_description under 18 words specifying "
+                "timbre, pitch, age/personality, and cadence.\n"
+                f"Title: {project.title}\nRender Mode: {project.render_mode}\n"
+                f"Synopsis: {project.synopsis or '(short comic)'}\n"
+                f"Cast JSON: {json.dumps(cast_lines)}\n"
+                'Return ONLY JSON: {"narrator_voice_description": str, "cast": {"<id>": str}}'
+            )
+            try:
+                reply = adapter.chat(
+                    writer_eng,
+                    [
+                        {"role": "system", "content": "You are a voice casting director. Return strict JSON only."},
+                        {"role": "user", "content": prompt},
+                    ],
+                    model=writer_eng.default_model,
+                    temperature=0.35,
+                    max_tokens=1024,
+                    priority="interactive",
+                    enable_thinking=False,
+                )
+                parsed = extract_json_object(str(reply.get("content") or reply.get("raw_content") or ""))
+                if isinstance(parsed, dict):
+                    parsed_voices = parsed
+                    used_model = str(reply.get("model") or writer_eng.default_model or "")
+            except Exception:
+                parsed_voices = {}
+
+    # Persist generated + deterministic fallback descriptions
+    if overwrite or not (project.narrator_voice_description or "").strip():
+        cand_narr = str(parsed_voices.get("narrator_voice_description") or "").strip()
+        project.narrator_voice_description = cand_narr or (
+            DEFAULT_BW_MANGA_NARRATOR_INSTRUCT
+            if project.render_mode == "bw_manga"
+            else DEFAULT_NARRATOR_VOICE_INSTRUCT
+        )
+
+    llm_cast_map = parsed_voices.get("cast") if isinstance(parsed_voices.get("cast"), dict) else {}
+    updated_cast: dict[str, str] = {}
+    for cid, member in project.cast.items():
+        if overwrite or not (member.voice_description or "").strip():
+            llm_desc = str(llm_cast_map.get(cid) or llm_cast_map.get(member.name) or "").strip()
+            member.voice_description = llm_desc or derive_default_voice_instruct(
+                member.name,
+                member,
+                render_mode=project.render_mode,
+            )
+        updated_cast[cid] = member.voice_description
+
+    saved = project_store.save_project(project)
+    return {
+        "ok": True,
+        "slug": saved.slug,
+        "narrator_voice_description": saved.narrator_voice_description,
+        "cast_voices": updated_cast,
+        "model": used_model,
+        "project": saved.model_dump(mode="json"),
+    }

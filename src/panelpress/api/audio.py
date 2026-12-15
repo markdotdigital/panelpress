@@ -1,0 +1,316 @@
+"""Comic playback script compilation, VoiceDesign synthesis, and auto-casting API endpoints."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import APIRouter, HTTPException, Query, Request, status
+from pydantic import BaseModel, Field
+
+from panelpress.audio_service import (
+    auto_cast_project_voices,
+    build_playback_script,
+    ensure_ambient_bed_wav,
+    ensure_sfx_stinger_wav,
+    synthesize_text_cached,
+)
+from panelpress.project_store import ProjectNotFoundError, resolve_safe_repo_path, validate_slug
+
+router = APIRouter()
+
+
+def _resolve_safe_voice_ref_audio(raw_path: str | None, pdir: Path) -> Path | None:
+    """Confine CastMember.voice_ref_audio_path strictly inside the project directory."""
+    clean = str(raw_path or "").strip()
+    if not clean:
+        return None
+    safe = resolve_safe_repo_path(clean, pdir)
+    if safe is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Voice clone reference audio path escapes project root",
+        )
+    return safe
+
+
+class SynthesizeRequest(BaseModel):
+    beat_id: str | None = None
+    beat_ids: list[str] = Field(default_factory=list, max_length=6)
+    voice_mode: Literal["cast", "single"] = "cast"
+    single_voice_instruct: str = ""
+    include_sfx: bool = True
+    start_page: int = Field(default=1, ge=1)
+    engine_id: str | None = None
+
+
+class VoicePreviewRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=600)
+    instruct: str = ""
+    cast_id: str | None = None
+    engine_id: str | None = None
+    style: Literal["speech", "thought", "shout", "whisper"] = "speech"
+    voice: str | None = None
+    speaker: str = ""
+
+
+class AutoCastRequest(BaseModel):
+    overwrite: bool = False
+
+
+@router.get("/api/projects/{slug}/playback/script")
+def get_playback_script(
+    request: Request,
+    slug: str,
+    voice_mode: Literal["cast", "single"] = Query(default="cast"),
+    single_voice_instruct: str = Query(default=""),
+    include_sfx: bool = Query(default=True),
+    start_page: int = Query(default=1, ge=1),
+    engine_id: str | None = Query(default=None),
+) -> dict[str, Any]:
+    store = request.app.state.project_store
+    config_manager = request.app.state.config_manager
+    engine_registry = request.app.state.engine_registry
+    try:
+        clean_slug = validate_slug(slug)
+        project = store.get_project(clean_slug)
+        pdir = store.project_dir(clean_slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except ProjectNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    return build_playback_script(
+        project,
+        pdir,
+        voice_mode=voice_mode,
+        single_voice_instruct=single_voice_instruct,
+        include_sfx=include_sfx,
+        start_page=start_page,
+        config_manager=config_manager,
+        engine_registry=engine_registry,
+        requested_engine_id=engine_id,
+    )
+
+
+@router.post("/api/projects/{slug}/playback/synthesize")
+def synthesize_playback_beats(
+    request: Request,
+    slug: str,
+    body: SynthesizeRequest,
+) -> dict[str, Any]:
+    store = request.app.state.project_store
+    config_manager = request.app.state.config_manager
+    engine_registry = request.app.state.engine_registry
+    try:
+        clean_slug = validate_slug(slug)
+        project = store.get_project(clean_slug)
+        pdir = store.project_dir(clean_slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except ProjectNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    target_ids: list[str] = []
+    if body.beat_id:
+        target_ids.append(body.beat_id.strip())
+    for bid in body.beat_ids:
+        clean_bid = str(bid or "").strip()
+        if clean_bid and clean_bid not in target_ids:
+            target_ids.append(clean_bid)
+    target_ids = target_ids[:6]
+    if not target_ids:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="beat_id or beat_ids is required",
+        )
+
+    script = build_playback_script(
+        project,
+        pdir,
+        voice_mode=body.voice_mode,
+        single_voice_instruct=body.single_voice_instruct,
+        include_sfx=body.include_sfx,
+        start_page=body.start_page,
+        config_manager=config_manager,
+        engine_registry=engine_registry,
+        requested_engine_id=body.engine_id,
+    )
+    beat_map = {b["beat_id"]: b for b in script["beats"]}
+
+    results: list[dict[str, Any]] = []
+    for bid in target_ids:
+        beat = beat_map.get(bid)
+        if beat is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Playback beat {bid!r} not found",
+            )
+        amb_url = beat.get("ambient_bed_url")
+        amb_file_ok = False
+        if isinstance(amb_url, str) and "/files/audio/" in amb_url:
+            amb_fname = amb_url.rsplit("/files/audio/", 1)[-1]
+            amb_path = pdir / "audio" / amb_fname
+            amb_file_ok = amb_path.is_file() and amb_path.stat().st_size >= 44
+        if not amb_url or not amb_file_ok:
+            amb_meta = ensure_ambient_bed_wav(
+                project.slug,
+                pdir,
+                str(beat.get("ambient_mood") or "noir_interior"),
+            )
+            amb_url = amb_meta["audio_url"]
+        if beat["kind"] == "sfx":
+            synth = ensure_sfx_stinger_wav(
+                project_slug=project.slug,
+                project_dir=pdir,
+                sfx_text=str(beat.get("sfx_text") or beat.get("text") or ""),
+                cache_key=str(beat.get("cache_key") or "") or None,
+            )
+            results.append(
+                {
+                    "beat_id": bid,
+                    "location_id": beat.get("location_id"),
+                    "ambient_bed_url": amb_url,
+                    **synth,
+                }
+            )
+            continue
+        if beat["kind"] == "silent_panel" or not str(beat.get("text") or "").strip():
+            results.append(
+                {
+                    "ok": True,
+                    "beat_id": bid,
+                    "cache_key": "",
+                    "audio_url": None,
+                    "location_id": beat.get("location_id"),
+                    "ambient_bed_url": amb_url,
+                    "duration_sec": float(beat.get("duration_sec") or 2.4),
+                    "cached": True,
+                    "fallback_mode": None,
+                }
+            )
+            continue
+        cast_member = None
+        if beat.get("cast_id") and beat["cast_id"] in project.cast:
+            cast_member = project.cast[beat["cast_id"]]
+        ref_audio_path = None
+        ref_text = ""
+        if cast_member is not None and cast_member.voice_ref_audio_path:
+            ref_audio_path = _resolve_safe_voice_ref_audio(cast_member.voice_ref_audio_path, pdir)
+            ref_text = cast_member.voice_ref_text or ""
+        synth = synthesize_text_cached(
+            project_slug=project.slug,
+            project_dir=pdir,
+            text=beat["text"],
+            instruct=beat["voice_instruct"],
+            config_manager=config_manager,
+            engine_registry=engine_registry,
+            requested_engine_id=body.engine_id,
+            style=str(beat.get("style") or "speech"),
+            speaker=str(beat.get("speaker") or ""),
+            ref_audio=ref_audio_path,
+            ref_text=ref_text,
+        )
+        results.append(
+            {
+                "beat_id": bid,
+                "location_id": beat.get("location_id"),
+                "ambient_bed_url": amb_url,
+                **synth,
+            }
+        )
+
+    primary = results[0]
+    return {
+        "ok": True,
+        "slug": project.slug,
+        "beat_id": primary["beat_id"],
+        "audio_url": primary.get("audio_url"),
+        "ambient_bed_url": primary.get("ambient_bed_url"),
+        "cache_key": primary.get("cache_key"),
+        "duration_sec": primary.get("duration_sec"),
+        "cached": primary.get("cached"),
+        "engine_id": primary.get("engine_id"),
+        "model": primary.get("model"),
+        "voice": primary.get("voice"),
+        "fallback_mode": primary.get("fallback_mode"),
+        "warning": primary.get("warning"),
+        "results": results,
+    }
+
+
+@router.post("/api/projects/{slug}/playback/voice-preview")
+def preview_character_voice(
+    request: Request,
+    slug: str,
+    body: VoicePreviewRequest,
+) -> dict[str, Any]:
+    store = request.app.state.project_store
+    config_manager = request.app.state.config_manager
+    engine_registry = request.app.state.engine_registry
+    try:
+        clean_slug = validate_slug(slug)
+        project = store.get_project(clean_slug)
+        pdir = store.project_dir(clean_slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except ProjectNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    instruct = body.instruct.strip()
+    speaker = body.speaker.strip()
+    ref_audio_path = None
+    ref_text = ""
+    if body.cast_id and body.cast_id in project.cast:
+        member = project.cast[body.cast_id]
+        if not instruct:
+            instruct = member.voice_description.strip()
+        if not speaker:
+            speaker = member.name.strip()
+        if member.voice_ref_audio_path:
+            ref_audio_path = _resolve_safe_voice_ref_audio(member.voice_ref_audio_path, pdir)
+            ref_text = member.voice_ref_text or ""
+    try:
+        return synthesize_text_cached(
+            project_slug=project.slug,
+            project_dir=pdir,
+            text=body.text,
+            instruct=instruct,
+            config_manager=config_manager,
+            engine_registry=engine_registry,
+            requested_engine_id=body.engine_id,
+            style=body.style,
+            speaker=speaker,
+            voice=body.voice,
+            ref_audio=ref_audio_path,
+            ref_text=ref_text,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+
+@router.post("/api/projects/{slug}/playback/auto-cast-voices")
+def auto_cast_voices_endpoint(
+    request: Request,
+    slug: str,
+    body: AutoCastRequest | None = None,
+) -> dict[str, Any]:
+    store = request.app.state.project_store
+    config_manager = request.app.state.config_manager
+    engine_registry = request.app.state.engine_registry
+    try:
+        clean_slug = validate_slug(slug)
+        return auto_cast_project_voices(
+            slug=clean_slug,
+            project_store=store,
+            config_manager=config_manager,
+            engine_registry=engine_registry,
+            overwrite=bool(body.overwrite) if body else False,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except ProjectNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

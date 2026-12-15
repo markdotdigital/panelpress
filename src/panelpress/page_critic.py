@@ -1,0 +1,822 @@
+"""Post-composite page-level critic (R2): face collisions, bounds, reading flow, SFX & spread consistency."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image
+
+from panelpress.adapters.tiiny import TiinyBusyError, is_qwen4_model_id, is_tiiny_art_mode_active
+from panelpress.adapters.writer import _encode_image_to_b64_and_data_url, extract_json_object
+from panelpress.models import (
+    Page,
+    PageCriticIssue,
+    PageCriticReport,
+    ProjectState,
+    Slot,
+)
+from panelpress.project_store import resolve_safe_repo_path
+from panelpress.sfx_lexicon import (
+    SFX_MOOD_BLACKLIST,
+    is_canonical_sfx,
+    normalize_sfx_text,
+    suggest_canonical_sfx,
+)
+from panelpress.templates_meta import KOMA_TEMPLATES, PAGE_H, PAGE_W, resolve_template_id
+
+_PAGE_TRIM_BOUNDS: tuple[float, float, float, float] = (
+    6.0,
+    6.0,
+    float(PAGE_W - 6),
+    float(PAGE_H - 6),
+)
+_SLOT_CLIP_TOLERANCE_PX = 2.0
+_CAPTION_SPEAKERS = frozenset({"caption", "narrator", "system"})
+
+
+def _rect_intersection_area(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> float:
+    ix0 = max(a[0], b[0])
+    iy0 = max(a[1], b[1])
+    ix1 = min(a[2], b[2])
+    iy1 = min(a[3], b[3])
+    if ix1 <= ix0 or iy1 <= iy0:
+        return 0.0
+    return float((ix1 - ix0) * (iy1 - iy0))
+
+
+def _rect_area(r: tuple[float, float, float, float]) -> float:
+    return max(1.0, float(max(0.0, r[2] - r[0]) * max(0.0, r[3] - r[1])))
+
+
+def _to_canvas_bbox(
+    norm_rect: list[Any] | tuple[Any, ...],
+    slot_bbox: tuple[float, float, float, float],
+) -> tuple[float, float, float, float] | None:
+    if not isinstance(norm_rect, (list, tuple)) or len(norm_rect) != 4:
+        return None
+    try:
+        nx0, ny0, nx1, ny1 = (float(norm_rect[0]), float(norm_rect[1]), float(norm_rect[2]), float(norm_rect[3]))
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (nx0, ny0, nx1, ny1)):
+        return None
+    sx0, sy0, sx1, sy1 = slot_bbox
+    sw = max(1.0, sx1 - sx0)
+    sh = max(1.0, sy1 - sy0)
+    # Handle pixel-space fallback cleanly if coordinates exceed normalized range
+    if max(abs(nx0), abs(ny0), abs(nx1), abs(ny1)) > 1.5:
+        return (sx0 + nx0, sy0 + ny0, sx0 + nx1, sy0 + ny1)
+    return (
+        sx0 + nx0 * sw,
+        sy0 + ny0 * sh,
+        sx0 + nx1 * sw,
+        sy0 + ny1 * sh,
+    )
+
+
+def _coerce_bbox4(raw: Any) -> tuple[float, float, float, float] | None:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        return None
+    try:
+        vals = (float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3]))
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in vals):
+        return None
+    return vals
+
+
+def _expand_box_about_center(
+    box: tuple[float, float, float, float],
+    scale: float,
+) -> tuple[float, float, float, float]:
+    cx = (box[0] + box[2]) * 0.5
+    cy = (box[1] + box[3]) * 0.5
+    hw = max(1.0, (box[2] - box[0]) * 0.5 * scale)
+    hh = max(1.0, (box[3] - box[1]) * 0.5 * scale)
+    return (cx - hw, cy - hh, cx + hw, cy + hh)
+
+
+def _point_outside_bounds(
+    pt: tuple[float, float],
+    bounds: tuple[float, float, float, float],
+    tol: float = 0.0,
+) -> bool:
+    return (
+        pt[0] < bounds[0] - tol
+        or pt[1] < bounds[1] - tol
+        or pt[0] > bounds[2] + tol
+        or pt[1] > bounds[3] + tol
+    )
+
+
+def _box_outside_bounds(
+    box: tuple[float, float, float, float],
+    bounds: tuple[float, float, float, float],
+    tol: float = 0.0,
+) -> bool:
+    return (
+        box[0] < bounds[0] - tol
+        or box[1] < bounds[1] - tol
+        or box[2] > bounds[2] + tol
+        or box[3] > bounds[3] + tol
+    )
+
+
+def _resolve_active_render_path(
+    slot: Slot,
+    project_dir: Path | None,
+) -> Path | None:
+    if not slot.renders:
+        return None
+    active = None
+    if slot.active_render_id:
+        active = next(
+            (r for r in slot.renders if r.render_id == slot.active_render_id),
+            None,
+        )
+    if active is None:
+        active = slot.renders[-1]
+    rel = str(active.image_path or "").strip()
+    if not rel:
+        return None
+    if project_dir is not None:
+        safe = resolve_safe_repo_path(rel, project_dir)
+        return safe if (safe is not None and safe.is_file()) else None
+    cand = Path(rel)
+    return cand if cand.is_file() else None
+
+
+def _lighting_scene_bucket(slot: Slot, project: ProjectState | None) -> str:
+    loc_id = str(slot.location_id or "").strip()
+    if not loc_id:
+        return "__default_scene__"
+    if project is not None and loc_id in project.locations:
+        mood = str(project.locations[loc_id].lighting_mood or "").strip().lower()
+        if mood:
+            return f"mood:{mood}"
+    return f"loc:{loc_id}"
+
+
+def _extract_character_patch_stats(
+    img_path: Path,
+    slot: Slot,
+) -> dict[str, Any] | None:
+    try:
+        with Image.open(img_path) as raw_im:
+            rgb = raw_im.convert("RGB")
+            w, h = rgb.size
+            if w < 16 or h < 16:
+                return None
+
+            # Focus on face/upper-torso patch when face_bbox is known; otherwise center portrait zone
+            patch_norm = (0.22, 0.12, 0.78, 0.72)
+            active = None
+            if slot.active_render_id:
+                active = next(
+                    (r for r in slot.renders if r.render_id == slot.active_render_id),
+                    None,
+                )
+            if active is None and slot.renders:
+                active = slot.renders[-1]
+            if active is not None and active.qa_report is not None:
+                fb = active.qa_report.face_bbox or (
+                    active.qa_report.all_face_bboxes[0]
+                    if active.qa_report.all_face_bboxes
+                    else None
+                )
+                if fb is not None:
+                    patch_norm = (
+                        max(0.0, float(fb[0]) - 0.10),
+                        max(0.0, float(fb[1]) - 0.06),
+                        min(1.0, float(fb[2]) + 0.10),
+                        min(1.0, float(fb[3]) + 0.45),
+                    )
+
+            px0 = max(0, min(w - 4, int(round(patch_norm[0] * w))))
+            py0 = max(0, min(h - 4, int(round(patch_norm[1] * h))))
+            px1 = max(px0 + 4, min(w, int(round(patch_norm[2] * w))))
+            py1 = max(py0 + 4, min(h, int(round(patch_norm[3] * h))))
+            crop = rgb.crop((px0, py0, px1, py1))
+            try:
+                arr = np.asarray(crop, dtype=np.float32)
+                hsv = np.asarray(crop.convert("HSV"), dtype=np.float32)
+            finally:
+                crop.close()
+    except Exception:
+        return None
+
+    mean_rgb = arr.mean(axis=(0, 1))
+    luma = 0.299 * mean_rgb[0] + 0.587 * mean_rgb[1] + 0.114 * mean_rgb[2]
+    sat = hsv[:, :, 1] / 255.0
+    mean_sat = float(np.mean(sat))
+    hue_rad = (hsv[:, :, 0] / 255.0) * (2.0 * math.pi)
+    weights = np.maximum(sat, 0.05)
+    cos_mean = float(np.sum(np.cos(hue_rad) * weights) / np.sum(weights))
+    sin_mean = float(np.sum(np.sin(hue_rad) * weights) / np.sum(weights))
+    hue_angle = math.atan2(sin_mean, cos_mean)
+    return {
+        "mean_rgb": (float(mean_rgb[0]), float(mean_rgb[1]), float(mean_rgb[2])),
+        "mean_luma": float(luma),
+        "mean_sat": mean_sat,
+        "hue_angle": hue_angle,
+    }
+
+
+def _circular_hue_diff_deg(a_rad: float, b_rad: float) -> float:
+    diff = abs(a_rad - b_rad) % (2.0 * math.pi)
+    if diff > math.pi:
+        diff = 2.0 * math.pi - diff
+    return math.degrees(diff)
+
+
+def _run_vlm_spread_critic(
+    *,
+    page: Page,
+    page_image_path: Path,
+    adjacent_page: Page | None,
+    project_dir: Path | None,
+    config_manager: Any,
+    engine_registry: Any,
+) -> tuple[dict[str, Any] | None, str | None]:
+    try:
+        from panelpress.qa_service import _discover_vlm_candidates
+    except Exception:
+        return None, None
+
+    try:
+        candidates, _, status_mode = _discover_vlm_candidates(
+            config_manager,
+            engine_registry,
+        )
+    except Exception:
+        return None, None
+
+    if status_mode != "ok" or not candidates:
+        return None, None
+
+    attached: list[Path] = [page_image_path]
+    if adjacent_page is not None and adjacent_page.composite_path and project_dir is not None:
+        adj_path = resolve_safe_repo_path(adjacent_page.composite_path, project_dir)
+        if adj_path is not None and adj_path.is_file():
+            attached.append(adj_path)
+
+    sys_prompt = (
+        "You are a fast Post-Composite Comic Page Critic. Inspect the finished composited comic page(s) "
+        "for cross-panel character consistency (hair color/style, costume palette, species across panels), "
+        "overlapping speech balloons on character eyes/faces, clipped balloon tails/starbursts, and reading flow. "
+        "Respond ONLY with JSON: "
+        '{"cross_panel_consistency_ok": bool, "notes": str, "issues": [{"code": str, "message": str}]}'
+    )
+    user_text = (
+        f"Page {page.page_number} ({page.template_id})"
+        + (f" paired with adjacent spread page {adjacent_page.page_number}." if len(attached) > 1 else ".")
+        + " Evaluate cross-panel character consistency and composite polish."
+    )
+    user_content: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
+    for img_p in attached:
+        _, data_url = _encode_image_to_b64_and_data_url(img_p)
+        user_content.append({"type": "image_url", "image_url": {"url": data_url}})
+
+    messages = [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": user_content},
+    ]
+
+    for eng, model_id in candidates:
+        if eng.adapter == "tiiny_ai" and is_tiiny_art_mode_active():
+            continue
+        adapter = engine_registry.get_writer_adapter(eng.adapter)
+        if adapter is None:
+            continue
+        try:
+            qwen4_tiiny = eng.adapter == "tiiny_ai" and is_qwen4_model_id(model_id)
+            chat_kwargs: dict[str, Any] = {
+                "model": model_id,
+                "temperature": 0.1,
+                "max_tokens": 1024 if qwen4_tiiny else 768,
+                "priority": "interactive",
+                "json_mode": (eng.adapter in {"ollama", "openai_compat", "openrouter", "mlx_local"}),
+            }
+            if qwen4_tiiny:
+                chat_kwargs["reasoning_effort"] = "low"
+            else:
+                chat_kwargs["enable_thinking"] = False
+            reply = adapter.chat(eng, messages, **chat_kwargs)
+            raw_text = str(reply.get("content") or reply.get("raw_content") or "")
+            parsed = extract_json_object(raw_text)
+            used_model = str(reply.get("model") or model_id)
+            return parsed, used_model
+        except TiinyBusyError:
+            continue
+        except Exception:
+            continue
+    return None, None
+
+
+def audit_composited_page(
+    page: Page,
+    page_image_path: Path,
+    meta_out: dict[str, Any],
+    *,
+    adjacent_page: Page | None = None,
+    project: ProjectState | None = None,
+    project_dir: Path | None = None,
+    config_manager: Any | None = None,
+    engine_registry: Any | None = None,
+    use_vlm: bool = True,
+) -> PageCriticReport:
+    """
+    Run fast post-composite page-level QA checks across:
+      1. Balloon/face & eye-band collisions (`balloon_face_ok`)
+      2. Balloon/starburst & tail containment inside slot + trim bounds (`tail_starburst_bounds_ok`)
+      3. Multi-balloon reading order flow (`reading_order_ok`)
+      4. SFX canonical spelling & mood-blacklist validation (`sfx_spelling_ok`)
+      5. Cross-panel character consistency across page/spread (`cross_panel_consistency_ok`)
+    """
+    page_img_path = Path(page_image_path)
+    meta = dict(meta_out or {})
+    raw_tpl = str(meta.get("template_id") or page.template_id)
+    tpl_id = resolve_template_id(raw_tpl)
+    tpl_meta = KOMA_TEMPLATES[tpl_id]
+    is_cover = bool(
+        getattr(page, "is_cover", False)
+        or meta.get("is_cover", False)
+        or tpl_meta.get("is_cover", False)
+    )
+    slot_bbox_map: dict[str, tuple[float, float, float, float]] = {
+        str(s["slot_id"]): (
+            float(s["bbox"][0]),
+            float(s["bbox"][1]),
+            float(s["bbox"][2]),
+            float(s["bbox"][3]),
+        )
+        for s in tpl_meta["slots"]
+    }
+
+    reading_direction = str(
+        (project.reading_direction if project is not None else None)
+        or meta.get("reading_direction")
+        or "ltr"
+    ).strip().lower()
+    is_bw_manga = (
+        str(
+            (project.render_mode if project is not None else None)
+            or meta.get("render_mode")
+            or "color"
+        ).strip().lower()
+        == "bw_manga"
+    )
+
+    issues: list[PageCriticIssue] = []
+    balloon_face_ok = True
+    tail_starburst_bounds_ok = True
+    reading_order_ok = True
+    sfx_spelling_ok = True
+    cross_panel_consistency_ok = True
+
+    panel_lettering: list[dict[str, Any]] = [
+        entry for entry in (meta.get("panel_lettering") or []) if isinstance(entry, dict)
+    ]
+
+    # ------------------------------------------------------------------
+    # Checks 1, 2, 3, and 4 (per-slot lettering geometry & SFX)
+    # ------------------------------------------------------------------
+    seen_sfx_keys: set[tuple[str, str]] = set()
+
+    for entry in panel_lettering:
+        sid = str(entry.get("slot_id") or "").strip()
+        slot_bbox = slot_bbox_map.get(sid)
+        slot_obj = page.slots.get(sid) if sid in page.slots else None
+
+        # Map detected faces & eye bands from slot-local [0..1] to canvas pixels
+        face_canvases: list[tuple[float, float, float, float]] = []
+        eye_canvases: list[tuple[float, float, float, float]] = []
+        if slot_bbox is not None:
+            raw_faces = list(
+                entry.get("detected_face_bboxes")
+                or entry.get("detected_all_face_bboxes")
+                or ([] if entry.get("detected_face_bbox") is None else [entry.get("detected_face_bbox")])
+            )
+            for rf in raw_faces:
+                cb = _to_canvas_bbox(rf, slot_bbox)
+                if cb is not None:
+                    face_canvases.append(cb)
+
+            raw_eyes = list(
+                entry.get("detected_eye_band_bboxes")
+                or entry.get("detected_all_eye_band_bboxes")
+                or ([] if entry.get("detected_eye_band_bbox") is None else [entry.get("detected_eye_band_bbox")])
+            )
+            for re_box in raw_eyes:
+                cb = _to_canvas_bbox(re_box, slot_bbox)
+                if cb is not None:
+                    eye_canvases.append(cb)
+
+        resolved_balloons = [
+            b for b in (entry.get("resolved_balloons") or []) if isinstance(b, dict)
+        ]
+        slot_speech_styles = (
+            [str(b.style or "speech").strip().lower() for b in slot_obj.balloons]
+            if slot_obj is not None
+            else []
+        )
+
+        speech_balloons_for_order: list[tuple[dict[str, Any], tuple[float, float, float, float]]] = []
+        speech_style_idx = 0
+
+        for idx_b, bal in enumerate(resolved_balloons):
+            speaker = str(bal.get("speaker") or "").strip()
+            is_caption = speaker.lower() in _CAPTION_SPEAKERS
+            cbox = _coerce_bbox4(bal.get("canvas_bbox"))
+            if cbox is None:
+                continue
+
+            bstyle = str(bal.get("style") or "").strip().lower()
+            if not bstyle and not is_caption and speech_style_idx < len(slot_speech_styles):
+                bstyle = slot_speech_styles[speech_style_idx]
+            if not bstyle:
+                bstyle = "speech"
+            if not is_caption:
+                speech_style_idx += 1
+                speech_balloons_for_order.append((bal, cbox))
+
+            # Check 1: Balloon vs face & eye-band collisions
+            max_eye_overlap = 0.0
+            for eye_c in eye_canvases:
+                frac = _rect_intersection_area(cbox, eye_c) / _rect_area(eye_c)
+                if frac > max_eye_overlap:
+                    max_eye_overlap = frac
+
+            max_face_overlap = 0.0
+            for face_c in face_canvases:
+                frac = _rect_intersection_area(cbox, face_c) / _rect_area(face_c)
+                if frac > max_face_overlap:
+                    max_face_overlap = frac
+
+            if max_eye_overlap > 0.02 or max_face_overlap > 0.15:
+                balloon_face_ok = False
+                issues.append(
+                    PageCriticIssue(
+                        code="balloon_face_collision",
+                        severity="error",
+                        slot_id=sid or None,
+                        message=(
+                            f"Balloon {idx_b + 1} in {sid or 'slot'} overlaps face/eye region "
+                            f"(eye={max_eye_overlap:.2%}, face={max_face_overlap:.2%})."
+                        ),
+                        details={
+                            "balloon_index": idx_b,
+                            "speaker": speaker,
+                            "eye_overlap_ratio": round(max_eye_overlap, 4),
+                            "face_overlap_ratio": round(max_face_overlap, 4),
+                            "canvas_bbox": [round(v, 1) for v in cbox],
+                        },
+                    )
+                )
+
+            # Check 2: Starburst / balloon & tail bounds
+            eff_box = _expand_box_about_center(cbox, 1.03) if bstyle == "shout" else cbox
+            outside_trim = _box_outside_bounds(eff_box, _PAGE_TRIM_BOUNDS, tol=0.0)
+            outside_slot = (
+                (not is_cover)
+                and (slot_bbox is not None)
+                and _box_outside_bounds(eff_box, slot_bbox, tol=_SLOT_CLIP_TOLERANCE_PX)
+            )
+            if outside_trim or outside_slot:
+                tail_starburst_bounds_ok = False
+                issues.append(
+                    PageCriticIssue(
+                        code="clipped_balloon_or_starburst",
+                        severity="error",
+                        slot_id=sid or None,
+                        message=(
+                            f"{'Shout starburst' if bstyle == 'shout' else 'Balloon'} {idx_b + 1} in "
+                            f"{sid or 'slot'} extends beyond {'page trim' if outside_trim else 'slot'} bounds."
+                        ),
+                        details={
+                            "balloon_index": idx_b,
+                            "style": bstyle,
+                            "outside_trim": outside_trim,
+                            "outside_slot": outside_slot,
+                            "checked_bbox": [round(v, 1) for v in eff_box],
+                        },
+                    )
+                )
+
+            draw_tail = bool(bal.get("draw_tail", True)) and not is_caption
+            raw_tail = bal.get("tail_target_canvas")
+            if draw_tail and isinstance(raw_tail, (list, tuple)) and len(raw_tail) == 2:
+                try:
+                    tpt = (float(raw_tail[0]), float(raw_tail[1]))
+                except (TypeError, ValueError):
+                    tpt = None
+                if tpt is not None and all(math.isfinite(v) for v in tpt):
+                    tail_outside_trim = _point_outside_bounds(tpt, _PAGE_TRIM_BOUNDS, tol=0.0)
+                    tail_outside_slot = (
+                        (not is_cover)
+                        and (slot_bbox is not None)
+                        and _point_outside_bounds(tpt, slot_bbox, tol=_SLOT_CLIP_TOLERANCE_PX)
+                    )
+                    if tail_outside_trim or tail_outside_slot:
+                        tail_starburst_bounds_ok = False
+                        issues.append(
+                            PageCriticIssue(
+                                code="clipped_tail",
+                                severity="warning",
+                                slot_id=sid or None,
+                                message=(
+                                    f"Balloon {idx_b + 1} tail target in {sid or 'slot'} falls outside "
+                                    f"{'page trim' if tail_outside_trim else 'slot'} bounds."
+                                ),
+                                details={
+                                    "balloon_index": idx_b,
+                                    "tail_target_canvas": [round(tpt[0], 1), round(tpt[1], 1)],
+                                    "outside_trim": tail_outside_trim,
+                                    "outside_slot": tail_outside_slot,
+                                },
+                            )
+                        )
+
+        # Check 3: Multi-balloon reading order flow (interior pages only)
+        if not is_cover and len(speech_balloons_for_order) >= 2:
+            slot_order_flagged = False
+            for idx_i in range(len(speech_balloons_for_order) - 1):
+                if slot_order_flagged:
+                    break
+                _, box_a = speech_balloons_for_order[idx_i]
+                cxa = (box_a[0] + box_a[2]) * 0.5
+                cya = (box_a[1] + box_a[3]) * 0.5
+                for idx_j in range(idx_i + 1, len(speech_balloons_for_order)):
+                    _, box_b = speech_balloons_for_order[idx_j]
+                    cxb = (box_b[0] + box_b[2]) * 0.5
+                    cyb = (box_b[1] + box_b[3]) * 0.5
+
+                    vert_inverted = box_b[1] < (box_a[1] - 24.0)
+                    same_row = abs(cya - cyb) < 36.0
+                    horiz_inverted = same_row and (
+                        (cxb > cxa + 4.0) if reading_direction == "rtl" else (cxb < cxa - 4.0)
+                    )
+                    if vert_inverted or horiz_inverted:
+                        reading_order_ok = False
+                        slot_order_flagged = True
+                        issues.append(
+                            PageCriticIssue(
+                                code="reading_order_violation",
+                                severity="warning",
+                                slot_id=sid or None,
+                                message=(
+                                    f"Balloon reading order inverted in {sid or 'slot'} "
+                                    f"(direction={reading_direction})."
+                                ),
+                                details={
+                                    "reading_direction": reading_direction,
+                                    "first_index": idx_i,
+                                    "second_index": idx_j,
+                                    "vertical_inverted": vert_inverted,
+                                    "horizontal_inverted": horiz_inverted,
+                                },
+                            )
+                        )
+                        break
+
+        # Check 4A: Resolved SFX spelling & bounds
+        for idx_s, rsfx in enumerate(entry.get("resolved_sfx") or []):
+            if not isinstance(rsfx, dict):
+                continue
+            raw_sfx_txt = str(rsfx.get("text") or "").strip()
+            if not raw_sfx_txt:
+                continue
+            sfx_box = _coerce_bbox4(rsfx.get("canvas_bbox"))
+            if sfx_box is not None and _box_outside_bounds(sfx_box, _PAGE_TRIM_BOUNDS, tol=0.0):
+                tail_starburst_bounds_ok = False
+                issues.append(
+                    PageCriticIssue(
+                        code="clipped_balloon_or_starburst",
+                        severity="warning",
+                        slot_id=sid or None,
+                        message=f"SFX {raw_sfx_txt!r} in {sid or 'slot'} extends beyond page trim bounds.",
+                        details={"sfx_index": idx_s, "canvas_bbox": [round(v, 1) for v in sfx_box]},
+                    )
+                )
+
+            norm_sfx = normalize_sfx_text(raw_sfx_txt)
+            seen_sfx_keys.add((sid, norm_sfx))
+            core_sfx = norm_sfx.strip("!?.~…\"' ")
+            if core_sfx in SFX_MOOD_BLACKLIST or norm_sfx in SFX_MOOD_BLACKLIST or not is_canonical_sfx(raw_sfx_txt):
+                sfx_spelling_ok = False
+                suggestion = suggest_canonical_sfx(raw_sfx_txt)
+                issues.append(
+                    PageCriticIssue(
+                        code="awkward_or_misspelled_sfx",
+                        severity="warning",
+                        slot_id=sid or None,
+                        message=(
+                            f"Non-canonical or mood-label SFX {raw_sfx_txt!r} in {sid or 'slot'}"
+                            + (f" (suggested: {suggestion!r})" if suggestion else ".")
+                        ),
+                        details={
+                            "raw": raw_sfx_txt,
+                            "normalized": norm_sfx,
+                            "suggestion": suggestion,
+                            "blacklisted_mood": (core_sfx in SFX_MOOD_BLACKLIST or norm_sfx in SFX_MOOD_BLACKLIST),
+                        },
+                    )
+                )
+
+    # Check 4B: Also inspect page.slots[*].sfx for any SFX not present in meta_out
+    for sid, slot_obj in page.slots.items():
+        for sfx_item in slot_obj.sfx:
+            raw_sfx_txt = str(sfx_item.text or "").strip()
+            if not raw_sfx_txt:
+                continue
+            norm_sfx = normalize_sfx_text(raw_sfx_txt)
+            if (sid, norm_sfx) in seen_sfx_keys:
+                continue
+            seen_sfx_keys.add((sid, norm_sfx))
+            core_sfx = norm_sfx.strip("!?.~…\"' ")
+            if core_sfx in SFX_MOOD_BLACKLIST or norm_sfx in SFX_MOOD_BLACKLIST or not is_canonical_sfx(raw_sfx_txt):
+                sfx_spelling_ok = False
+                suggestion = suggest_canonical_sfx(raw_sfx_txt)
+                issues.append(
+                    PageCriticIssue(
+                        code="awkward_or_misspelled_sfx",
+                        severity="warning",
+                        slot_id=sid,
+                        message=(
+                            f"Non-canonical or mood-label SFX {raw_sfx_txt!r} in {sid}"
+                            + (f" (suggested: {suggestion!r})" if suggestion else ".")
+                        ),
+                        details={
+                            "raw": raw_sfx_txt,
+                            "normalized": norm_sfx,
+                            "suggestion": suggestion,
+                            "blacklisted_mood": (core_sfx in SFX_MOOD_BLACKLIST or norm_sfx in SFX_MOOD_BLACKLIST),
+                        },
+                    )
+                )
+
+    # ------------------------------------------------------------------
+    # Check 5: Cross-panel character consistency across page / spread
+    # ------------------------------------------------------------------
+    spread_pages = [page] + ([adjacent_page] if adjacent_page is not None else [])
+    char_entries: dict[str, list[tuple[int, Slot, Path]]] = {}
+    for spg in spread_pages:
+        for slot_obj in spg.slots.values():
+            if slot_obj.panel_type == "environment" or not slot_obj.character_profile_ids:
+                continue
+            img_path = _resolve_active_render_path(slot_obj, project_dir)
+            if img_path is None:
+                continue
+            for cid in slot_obj.character_profile_ids:
+                clean_cid = str(cid or "").strip()
+                if clean_cid:
+                    char_entries.setdefault(clean_cid, []).append((spg.page_number, slot_obj, img_path))
+
+    for cid, entries in char_entries.items():
+        if len(entries) < 2:
+            continue
+        by_scene: dict[str, list[tuple[int, Slot, dict[str, Any]]]] = {}
+        for pnum, slot_obj, img_path in entries:
+            stats = _extract_character_patch_stats(img_path, slot_obj)
+            if stats is None:
+                continue
+            bucket = _lighting_scene_bucket(slot_obj, project)
+            by_scene.setdefault(bucket, []).append((pnum, slot_obj, stats))
+
+        for bucket, scene_items in by_scene.items():
+            if len(scene_items) < 2:
+                continue
+            lumas = [item[2]["mean_luma"] for item in scene_items]
+            rgbs = [item[2]["mean_rgb"] for item in scene_items]
+            sats = [item[2]["mean_sat"] for item in scene_items]
+            hues = [item[2]["hue_angle"] for item in scene_items]
+
+            luma_spread = max(lumas) - min(lumas)
+            rgb_spread = max(
+                max(rgb[ch] for rgb in rgbs) - min(rgb[ch] for rgb in rgbs)
+                for ch in range(3)
+            )
+            max_hue_diff = 0.0
+            for i_h in range(len(hues)):
+                for j_h in range(i_h + 1, len(hues)):
+                    max_hue_diff = max(max_hue_diff, _circular_hue_diff_deg(hues[i_h], hues[j_h]))
+
+            diverged = (
+                (luma_spread > 95.0)
+                if is_bw_manga
+                else (
+                    luma_spread > 90.0
+                    or rgb_spread > 85.0
+                    or (min(sats) > 0.20 and max_hue_diff > 95.0 and rgb_spread > 55.0)
+                )
+            )
+            if diverged:
+                cross_panel_consistency_ok = False
+                slot_refs = [f"p{pnum}_{sl.slot_id}" for pnum, sl, _ in scene_items]
+                issues.append(
+                    PageCriticIssue(
+                        code="cross_panel_consistency_drift",
+                        severity="warning",
+                        slot_id=scene_items[0][1].slot_id,
+                        message=(
+                            f"Character {cid!r} shows extreme tone/palette divergence across "
+                            f"spread panels {slot_refs} in {bucket}."
+                        ),
+                        details={
+                            "character_id": cid,
+                            "scene_bucket": bucket,
+                            "slots": slot_refs,
+                            "luma_spread": round(luma_spread, 2),
+                            "rgb_spread": round(rgb_spread, 2),
+                            "max_hue_diff_deg": round(max_hue_diff, 1),
+                        },
+                    )
+                )
+
+    mode = "deterministic_local"
+    vlm_model: str | None = None
+    notes_parts: list[str] = []
+
+    if (
+        use_vlm
+        and config_manager is not None
+        and engine_registry is not None
+        and page_img_path.is_file()
+    ):
+        vlm_parsed, used_vlm_model = _run_vlm_spread_critic(
+            page=page,
+            page_image_path=page_img_path,
+            adjacent_page=adjacent_page,
+            project_dir=project_dir,
+            config_manager=config_manager,
+            engine_registry=engine_registry,
+        )
+        if isinstance(vlm_parsed, dict) and used_vlm_model:
+            mode = "vlm_hybrid"
+            vlm_model = used_vlm_model
+            vlm_cons = vlm_parsed.get("cross_panel_consistency_ok")
+            if isinstance(vlm_cons, bool) and not vlm_cons:
+                cross_panel_consistency_ok = False
+                if not any(iss.code == "cross_panel_consistency_drift" for iss in issues):
+                    issues.append(
+                        PageCriticIssue(
+                            code="cross_panel_consistency_drift",
+                            severity="warning",
+                            slot_id=None,
+                            message=str(
+                                vlm_parsed.get("notes")
+                                or "VLM spread critic detected cross-panel character consistency drift."
+                            ),
+                            details={"source": "vlm_hybrid", "vlm_model": used_vlm_model},
+                        )
+                    )
+            raw_vlm_issues = vlm_parsed.get("issues")
+            if isinstance(raw_vlm_issues, list):
+                for raw_iss in raw_vlm_issues[:6]:
+                    if isinstance(raw_iss, dict) and str(raw_iss.get("message") or "").strip():
+                        issues.append(
+                            PageCriticIssue(
+                                code=str(raw_iss.get("code") or "vlm_spread_note"),
+                                severity="warning",
+                                slot_id=raw_iss.get("slot_id"),
+                                message=str(raw_iss["message"]).strip(),
+                                details={"source": "vlm_hybrid"},
+                            )
+                        )
+            vlm_note = str(vlm_parsed.get("notes") or "").strip()
+            if vlm_note:
+                notes_parts.append(vlm_note)
+
+    passed = (
+        balloon_face_ok
+        and tail_starburst_bounds_ok
+        and reading_order_ok
+        and sfx_spelling_ok
+        and cross_panel_consistency_ok
+    )
+    err_count = sum(1 for iss in issues if iss.severity == "error")
+    warn_count = sum(1 for iss in issues if iss.severity != "error")
+    score = max(0, min(100, 100 - err_count * 18 - warn_count * 8))
+    if not issues and not notes_parts:
+        notes_parts.append("All 5 post-composite page checks passed.")
+
+    return PageCriticReport(
+        passed=passed,
+        score=score,
+        mode=mode,
+        vlm_model=vlm_model,
+        balloon_face_ok=balloon_face_ok,
+        tail_starburst_bounds_ok=tail_starburst_bounds_ok,
+        reading_order_ok=reading_order_ok,
+        sfx_spelling_ok=sfx_spelling_ok,
+        cross_panel_consistency_ok=cross_panel_consistency_ok,
+        issues=issues,
+        notes=" ".join(notes_parts),
+    )
