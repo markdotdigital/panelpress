@@ -80,7 +80,7 @@ _MALE_RE = re.compile(
 )
 _NON_HUMAN_SPECIES_RE = re.compile(
     r"\b(?:wolf|creature|monster|animal|dog|cat|tabby|feline|canine|fox|bear|dragon|beast|"
-    r"robot|droid|android|cyborg|automaton|mech|bird|owl|crow|horse|deer|stag|werewolf|"
+    r"robot|bot|drone|droid|android|cyborg|automaton|mech|bird|owl|crow|horse|deer|stag|werewolf|"
     r"pig|piglet|frog|toad|mouse|rat|duck|goose|lion|tiger|monkey|ape|gorilla|panda|koala|"
     r"raccoon|rabbit|bunny|hare|squirrel|otter|badger|penguin|octopus|hamster|hedgehog|"
     r"turtle|lizard|snake|shark|whale|dolphin|skeleton|slime|sprite|goblin|orc|troll|ogre|golem|alien)\b",
@@ -101,7 +101,8 @@ _NON_HUMAN_FEATURE_HINT_RE = re.compile(
 _COMPACT_NON_HUMAN_RE = re.compile(
     r"\b(?:pig|piglet|cat|kitten|tabby|dog|puppy|frog|toad|mouse|rat|duck|goose|"
     r"rabbit|bunny|hare|squirrel|otter|badger|penguin|hamster|hedgehog|turtle|raccoon|"
-    r"owl|crow|bird|droid|robot|astromech|goblin|gnome|dwarf|imp|sprite|"
+    r"owl|crow|bird|droid|robot|bot|drone|automaton|astromech|goblin|gnome|dwarf|imp|sprite|"
+    r"boxy|palm-sized|pocket-sized|"
     r"chibi|stout|chubby|plump|squat|stubby|compact|tiny|small|short|miniature)\b",
     re.IGNORECASE,
 )
@@ -403,20 +404,21 @@ def prefers_portrait_charsheet(
     canonical_hair_lock: str = "",
     default_wardrobe: str = "",
     sheet_notes: str = "",
+    accessories: str = "",
 ) -> bool:
     """
     Return True for compact/short/chubby non-human characters where square 1024x1024
     `Z-Image-Turbo-CharacterDesignSheet` turnarounds frequently collapse into 2x3 grids.
     Tall bipedal non-humans (e.g., wolf, grizzly bear) still benefit from 1024x1024 3-view turnarounds.
     """
-    desc_for_species = (
-        canonical_hair_lock
-        if (canonical_hair_lock or "").strip()
-        else " ".join(p for p in (default_wardrobe, sheet_notes) if p).strip()
-    )
+    desc_for_species = " ".join(
+        p for p in (canonical_hair_lock, default_wardrobe, accessories, sheet_notes) if (p or "").strip()
+    ).strip()
     if not is_non_human_subject(name, desc_for_species):
         return False
-    blob = " ".join(p for p in (name, canonical_hair_lock, default_wardrobe, sheet_notes) if p).strip()
+    blob = " ".join(
+        p for p in (name, canonical_hair_lock, default_wardrobe, accessories, sheet_notes) if p
+    ).strip()
     return bool(_COMPACT_NON_HUMAN_RE.search(blob))
 
 

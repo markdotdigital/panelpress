@@ -1418,6 +1418,7 @@ class RenderRequest(BaseModel):
     force_raw_knobs: bool = False
     require_prompt: bool = False
     ensure_cast_sheets: bool = True
+    async_mode: bool = False
 
 
 class InpaintRequest(BaseModel):

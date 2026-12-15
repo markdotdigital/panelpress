@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 from collections.abc import Sequence
 
 import uvicorn
@@ -117,6 +118,29 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     host = args.host or cfg.server.host
     port = args.port if args.port is not None else cfg.server.port
+
+    enabled_summary = [
+        f"{e.id} ({e.adapter}{' @ ' + e.endpoint if e.endpoint else ''})"
+        for e in cfg.engines
+        if e.enabled
+    ]
+    print(
+        f"[panelpress] v{__version__} listening on http://{host}:{port} | "
+        f"projects_dir={cfg.server.projects_dir} | enabled_engines={', '.join(enabled_summary) or 'none'}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    def _warm_engine_probes() -> None:
+        registry = app.state.engine_registry
+        for eng in cfg.engines:
+            if eng.enabled and eng.adapter != "blueprint":
+                try:
+                    registry.probe(eng)
+                except Exception:
+                    pass
+
+    threading.Thread(target=_warm_engine_probes, name="panelpress-startup-probe", daemon=True).start()
 
     uvicorn.run(app, host=host, port=port, reload=args.reload)
     return 0

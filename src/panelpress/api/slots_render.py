@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import threading
+import time
 from typing import Any
+from uuid import uuid4
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
@@ -8,6 +11,7 @@ from pydantic import BaseModel
 
 from panelpress.adapters.tiiny import TiinyBusyError
 from panelpress.approval_gate import ApprovalRequiredError, HeadroomIneligibleError
+from panelpress.json_utils import sanitize_for_json
 from panelpress.models import InpaintRequest, RenderRequest, SlotQaRequest
 from panelpress.project_store import (
     AmbiguousSlotError,
@@ -24,6 +28,7 @@ from panelpress.render_service import (
     RenderService,
     SlotLockedError,
     UnknownEngineError,
+    is_video_model_name,
 )
 
 router = APIRouter(prefix="/api", tags=["render"])
@@ -61,6 +66,33 @@ def _approval_required_response(exc: ApprovalRequiredError) -> JSONResponse:
     )
 
 
+def _get_render_jobs(request: Request) -> tuple[threading.Lock, dict[str, dict[str, Any]]]:
+    lock = getattr(request.app.state, "render_jobs_lock", None)
+    jobs = getattr(request.app.state, "render_jobs", None)
+    if lock is None or jobs is None:
+        lock = threading.Lock()
+        jobs = {}
+        request.app.state.render_jobs_lock = lock
+        request.app.state.render_jobs = jobs
+    return lock, jobs
+
+
+@router.get("/jobs/{job_id}")
+def get_render_job_status(job_id: str, request: Request) -> dict[str, Any]:
+    lock, jobs = _get_render_jobs(request)
+    with lock:
+        rec = jobs.get(job_id)
+        if rec is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Render job {job_id!r} not found",
+            )
+        payload = {k: v for k, v in rec.items() if k != "_started_mono"}
+        if payload.get("status") == "running" and "_started_mono" in rec:
+            payload["elapsed_s"] = round(time.monotonic() - float(rec["_started_mono"]), 2)
+    return {"ok": True, **sanitize_for_json(payload)}
+
+
 @router.post("/projects/{slug}/slots/{slot_id}/render")
 def render_slot_endpoint(
     slug: str,
@@ -70,12 +102,132 @@ def render_slot_endpoint(
     body: RenderRequest = Body(default_factory=RenderRequest),
 ) -> Any:
     try:
-        validate_slug(slug)
+        clean_slug = validate_slug(slug)
         resolved_req = body
         if resolved_req.page_number is None and page_number is not None:
             resolved_req = resolved_req.model_copy(update={"page_number": page_number})
         svc = get_render_service(request)
-        return svc.render_slot(slug, slot_id, resolved_req)
+        if not resolved_req.async_mode:
+            return svc.render_slot(clean_slug, slot_id, resolved_req)
+
+        # Synchronous preflight validation & Protected Node check before queuing async work.
+        project = svc.project_store.get_project(clean_slug)
+        page, slot = svc.project_store.resolve_slot(
+            project, slot_id, page_number=resolved_req.page_number
+        )
+        if (slot.locked or slot.approval_state == "approved") and not resolved_req.override_locked:
+            raise SlotLockedError(
+                f"Slot {slot.panel_id} is locked/approved; pass override_locked=True to re-render."
+            )
+        engine, adapter = svc._resolve_engine(resolved_req.engine_id, slot, project)
+        explicit_model = resolved_req.model or slot.model
+        extra_img_model = (
+            str((engine.extra or {}).get("default_image_model") or "").strip() or None
+            if engine.role == "both"
+            else None
+        )
+        chosen_model = explicit_model or extra_img_model or engine.default_model
+        if engine.adapter == "tiiny_ai" and chosen_model and not svc._is_tiiny_image_model_name(chosen_model):
+            chosen_model = None
+        if is_video_model_name(chosen_model):
+            raise ValueError(
+                f"Video model {chosen_model!r} is rejected for still panel rendering"
+            )
+        if (
+            engine.adapter != "blueprint"
+            and resolved_req.require_prompt
+            and not any(str(c or "").strip() for c in slot.chunks)
+        ):
+            raise EmptySlotPromptError(
+                f"Slot {slot.slot_id!r} on page {page.page_number} has empty prompt chunks; "
+                "write panel prompt chunks before rendering."
+            )
+        job_id = resolved_req.job_id or f"rjob_{uuid4().hex[:10]}"
+        svc._check_protected_node(
+            engine=engine,
+            adapter=adapter,
+            model_name=chosen_model,
+            panel_id=slot.panel_id,
+            job_id=job_id,
+            slug=clean_slug,
+            slot_id=slot.slot_id,
+            page_number=page.page_number,
+        )
+
+        lock, jobs = _get_render_jobs(request)
+        started_mono = time.monotonic()
+        with lock:
+            if len(jobs) >= 200:
+                completed_keys = [
+                    k for k, v in jobs.items() if v.get("status") != "running"
+                ]
+                for stale_key in completed_keys[: max(1, len(jobs) - 180)]:
+                    jobs.pop(stale_key, None)
+            jobs[job_id] = {
+                "job_id": job_id,
+                "status": "running",
+                "slug": clean_slug,
+                "slot_id": slot.slot_id,
+                "panel_id": slot.panel_id,
+                "page_number": page.page_number,
+                "engine_id": engine.id,
+                "elapsed_s": 0.0,
+                "approval_needed": False,
+                "result": None,
+                "error": None,
+                "_started_mono": started_mono,
+            }
+
+        sync_req = resolved_req.model_copy(
+            update={"job_id": job_id, "async_mode": False, "page_number": page.page_number}
+        )
+
+        def _worker() -> None:
+            try:
+                res = svc.render_slot(clean_slug, slot.slot_id, sync_req)
+                elapsed = round(time.monotonic() - started_mono, 2)
+                with lock:
+                    rec = jobs.get(job_id)
+                    if rec is not None:
+                        rec["status"] = "completed"
+                        rec["elapsed_s"] = elapsed
+                        rec["result"] = res
+            except ApprovalRequiredError as exc:
+                elapsed = round(time.monotonic() - started_mono, 2)
+                with lock:
+                    rec = jobs.get(job_id)
+                    if rec is not None:
+                        rec["status"] = "approval_needed"
+                        rec["approval_needed"] = True
+                        rec["elapsed_s"] = elapsed
+                        rec["error"] = exc.reason
+            except Exception as exc:
+                elapsed = round(time.monotonic() - started_mono, 2)
+                with lock:
+                    rec = jobs.get(job_id)
+                    if rec is not None:
+                        rec["status"] = "failed"
+                        rec["elapsed_s"] = elapsed
+                        rec["error"] = str(exc)
+
+        threading.Thread(
+            target=_worker,
+            name=f"panelpress-render-{job_id}",
+            daemon=True,
+        ).start()
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content={
+                "ok": True,
+                "status": "running",
+                "job_id": job_id,
+                "slug": clean_slug,
+                "slot_id": slot.slot_id,
+                "page_number": page.page_number,
+                "engine_id": engine.id,
+                "poll_url": f"/api/jobs/{job_id}",
+            },
+        )
     except ApprovalRequiredError as exc:
         return _approval_required_response(exc)
     except (MaskValidationError, EmptySlotPromptError) as exc:

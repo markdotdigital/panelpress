@@ -133,6 +133,27 @@ def _resolve_default_image_engine_id(
     return "blueprint-local"
 
 
+def _resolve_default_writer_engine_id(
+    config_manager: Any,
+    requested_id: str | None,
+    explicit_fields: set[str] | frozenset[str] | None = None,
+) -> str | None:
+    """Resolve explicit or best-available enabled writer/both engine id for new projects."""
+    if explicit_fields is not None and "default_writer_engine_id" in explicit_fields:
+        return requested_id.strip() if isinstance(requested_id, str) and requested_id.strip() else None
+    if isinstance(requested_id, str) and requested_id.strip():
+        return requested_id.strip()
+    if config_manager is not None:
+        try:
+            cfg = config_manager.load()
+            for e in cfg.engines:
+                if e.enabled and e.role in {"writer", "both"} and e.adapter != "blueprint":
+                    return e.id
+        except Exception:
+            pass
+    return None
+
+
 @router.get("/api/style-presets")
 def get_style_presets() -> dict[str, Any]:
     return {"ok": True, "presets": list_style_presets()}
@@ -163,6 +184,9 @@ def create_project(request: Request, body: ProjectCreateRequest) -> dict[str, An
     resolved_image_engine_id = _resolve_default_image_engine_id(
         config_manager, body.default_image_engine_id
     )
+    resolved_writer_engine_id = _resolve_default_writer_engine_id(
+        config_manager, body.default_writer_engine_id, body.model_fields_set
+    )
     try:
         project = store.create_project(
             slug=body.slug,
@@ -172,7 +196,7 @@ def create_project(request: Request, body: ProjectCreateRequest) -> dict[str, An
             synopsis=body.synopsis,
             autonomy_level=body.autonomy_level,
             default_image_engine_id=resolved_image_engine_id,
-            default_writer_engine_id=body.default_writer_engine_id,
+            default_writer_engine_id=resolved_writer_engine_id,
             initial_template=body.initial_template,
             page_count=body.page_count,
             include_covers=body.include_covers,

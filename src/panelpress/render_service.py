@@ -1333,19 +1333,52 @@ class RenderService:
                     resolved_cc = new_cc
                     extract_512_audit_crop(out_path, resolved_cc, crop_path)
         else:
-            if is_default_cc and can_auto_center:
-                det = detect_face_and_eye_regions(out_path, fresh_face_detection_panel_data(slot))
-                if isinstance(det, dict) and det.get("recommended_crop_center"):
-                    rc = det["recommended_crop_center"]
-                    resolved_cc = (float(rc[0]), float(rc[1]))
+            from panelpress.qa_service import QaImageValidationError, compute_image_cv_metrics
 
-            extract_512_audit_crop(out_path, resolved_cc, crop_path)
-            qa_rep = VlmQaReport(
-                width=result.width,
-                height=result.height,
-                latent_aligned_64px=(result.width % 64 == 0 and result.height % 64 == 0),
-                recommended_crop_center=resolved_cc,
-            )
+            try:
+                cv = compute_image_cv_metrics(out_path, slot)
+                if is_default_cc and can_auto_center and cv.get("recommended_crop_center"):
+                    rc = cv["recommended_crop_center"]
+                    resolved_cc = (float(rc[0]), float(rc[1]))
+                extract_512_audit_crop(out_path, resolved_cc, crop_path)
+                defects = list(cv["defects"])
+                cv_passed = len(defects) == 0
+                qa_rep = VlmQaReport(
+                    **{
+                        "pass": cv_passed,
+                        "score": 92 if cv_passed else 20,
+                        "vlm_mode": "deterministic_local",
+                        "width": int(cv["width"]),
+                        "height": int(cv["height"]),
+                        "latent_aligned_64px": bool(cv["latent_aligned_64px"]),
+                        "mean_luma": float(cv["mean_luma"]),
+                        "std_luma": float(cv["std_luma"]),
+                        "edge_energy": float(cv["edge_energy"]),
+                        "face_bbox": cv["face_bbox"],
+                        "eye_band_bbox": cv["eye_band_bbox"],
+                        "all_face_bboxes": list(cv["all_face_bboxes"]),
+                        "all_eye_band_bboxes": list(cv["all_eye_band_bboxes"]),
+                        "tail_target": cv["tail_target"],
+                        "face_detection_method": cv["face_detection_method"],
+                        "face_confidence": cv["face_confidence"],
+                        "recommended_crop_center": resolved_cc,
+                        "defects": defects,
+                        "reroll_recommended": not cv_passed,
+                        "notes": (
+                            "Deterministic local CV check only "
+                            "(VLM visual audit not run; pass run_qa=true for multimodal VLM check)."
+                        ),
+                    }
+                )
+            except QaImageValidationError:
+                extract_512_audit_crop(out_path, resolved_cc, crop_path)
+                qa_rep = VlmQaReport(
+                    width=result.width,
+                    height=result.height,
+                    latent_aligned_64px=(result.width % 64 == 0 and result.height % 64 == 0),
+                    recommended_crop_center=resolved_cc,
+                    notes="Deterministic CV metrics unavailable for this image.",
+                )
 
         rel_img = str(out_path.resolve().relative_to(pdir.resolve()))
         rel_crop = str(crop_path.resolve().relative_to(pdir.resolve()))
@@ -2010,7 +2043,12 @@ class RenderService:
             eff_seed = int(slot.seed)
         else:
             used_seeds = {int(r.seed) for r in (slot.renders or []) if r.seed is not None}
-            candidate_seed = 888201
+            slot_idx = (
+                max(0, int(slot.slot_id[1:]) - 1)
+                if slot.slot_id.startswith("s") and slot.slot_id[1:].isdigit()
+                else 0
+            )
+            candidate_seed = 888201 + max(0, int(page.page_number) - 1) * 1009 + slot_idx * 101
             while candidate_seed in used_seeds:
                 candidate_seed += 17
             eff_seed = candidate_seed
@@ -2658,6 +2696,7 @@ class RenderService:
                 member.canonical_hair_lock,
                 member.default_wardrobe,
                 effective_notes,
+                accessories=member.accessories,
             )
         ):
             effective_layout = "portrait"
@@ -2749,7 +2788,9 @@ class RenderService:
             len(member.sheet_paths or []),
             int(member.sheet_generation_count or 0),
         )
-        eff_seed = int(seed if seed is not None else (888201 + 97 * next_seed_idx))
+        cast_ids = list(project.cast.keys())
+        member_idx = cast_ids.index(member.id) if member.id in cast_ids else 0
+        eff_seed = int(seed if seed is not None else (888201 + 313 * member_idx + 97 * next_seed_idx))
 
         warnings = detect_charsheet_warnings(
             capabilities=capabilities,
@@ -3102,7 +3143,12 @@ class RenderService:
                 or (not bool(qa_dict.get("trait_adherence_ok", True)))
             )
             vlm_failed = real_vlm and (not bool(qa_dict.get("passed", True)))
-            if not (layout_broken or bg_broken or trait_broken or vlm_failed):
+            any_failed = (
+                (not bool(qa_dict.get("passed", True)))
+                or (not bool(qa_dict.get("full_body_ok", True)))
+                or (not bool(qa_dict.get("view_consistency_ok", True)))
+            )
+            if not (layout_broken or bg_broken or trait_broken or vlm_failed or any_failed):
                 return False, False
             prefer_portrait = bool(
                 layout_broken

@@ -86,6 +86,8 @@ def _summarize_project(project: dict[str, Any]) -> dict[str, Any]:
             "art_style": member.get("art_style", ""),
             "sheet_paths": member.get("sheet_paths") or [],
             "latest_sheet_score": (member.get("latest_sheet_qa") or {}).get("score"),
+            "latest_sheet_qa_passed": (member.get("latest_sheet_qa") or {}).get("passed"),
+            "latest_sheet_defects": (member.get("latest_sheet_qa") or {}).get("defects") or [],
         }
     pages_summary: list[dict[str, Any]] = []
     for page in project.get("pages") or []:
@@ -199,6 +201,26 @@ MCP_TOOLS: list[dict[str, Any]] = [
     _tool_spec(
         "list_engines",
         "List configured image, writer/VLM, and TTS engines, their online status, active models, and whether human UI approval is currently active.",
+        {
+            "probe": {
+                "type": "boolean",
+                "description": "When true, actively probes all enabled non-blueprint engines before returning live statuses (default false).",
+            },
+        },
+    ),
+    _tool_spec(
+        "probe_engine",
+        "Actively probe one engine (or all enabled non-blueprint engines when engine_id is omitted) to refresh online status and discovered models.",
+        {
+            "engine_id": {
+                "type": "string",
+                "description": "Optional engine ID (e.g. 'tiiny-pocket', 'mac-drawthings'). Omit to probe all enabled engines.",
+            },
+        },
+    ),
+    _tool_spec(
+        "list_templates",
+        "List all Koma-Wari page and cover templates with their descriptions, slot IDs, roles, floating inset flags, and native pixel dimensions.",
         {},
     ),
     _tool_spec(
@@ -356,23 +378,39 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "update_page_slots",
-        "Patch a page's template_id, scene_header, cover_meta, and/or individual slot prompts (4-element chunks), cast refs, balloons, captions, SFX, and crop_center.",
+        (
+            "Patch a page's template_id, scene_header, cover_meta, and/or individual slot prompts and lettering. "
+            "Set panel_type='character' (default) with character_profile_ids to enable Cast Bible reference locks, "
+            "or panel_type='environment' to disable character locks. "
+            "Lettering fields: balloons=[{speaker, text, style ('speech'|'thought'|'shout'|'whisper'), "
+            "position ('auto'|'top_left'|'top_right'|'bottom_left'|'bottom_right'|'top_center'|'bottom_center'), "
+            "coords: [x0,y0,x1,y1], tail_target: [x,y]}], "
+            "captions=[{text, position ('auto'|'top'|'bottom'|'top_left'|'top_right'|'bottom_left'|'bottom_right'), coords: [x0,y0,x1,y1]}], "
+            "sfx=[{text, position, coords: [x,y], color: '#fd79a8', outline_color: '#10131a'}]."
+        ),
         {
             "slug": {"type": "string", "description": "Target project slug."},
             "page_number": {"type": "integer", "description": "Target 1-based page number."},
-            "template_id": {"type": "string", "description": "Optional new Koma-Wari template ID."},
+            "template_id": {"type": "string", "description": "Optional new Koma-Wari template ID (see list_templates)."},
             "scene_header": {"type": "string", "description": "Optional running folio header."},
             "cover_meta": {"type": "object", "description": "Optional cover/back-cover metadata fields."},
             "slots": {
                 "type": "object",
-                "description": "Map of slot_id ('s1', 's2', ...) to partial updates (chunks[4], panel_type, shot_scale, character_profile_ids, balloons, captions, sfx, crop_center, model).",
+                "description": (
+                    "Map of slot_id ('s1', 's2', ...) to partial updates: chunks[4] "
+                    "([subject_pose, wardrobe_props, lighting_mood, medium_camera]), "
+                    "panel_type ('character'|'environment'), "
+                    "shot_scale ('wide_shot'|'medium_shot'|'medium_close_up'|'close_up'|'extreme_close_up'), "
+                    "character_profile_ids (list[str]), balloons (list[object]), captions (list[object]), "
+                    "sfx (list[object]), crop_center ([x, y] in 0..1), model (str)."
+                ),
             },
         },
         required=["slug", "page_number"],
     ),
     _tool_spec(
         "render_slot",
-        "Render artwork for a single panel slot (or specify page_number when slot_id is 's1' etc.). Returns take info or status='approval_needed' if human UI approval is required.",
+        "Render artwork for a single panel slot (pass page_number when slot_id is 's1' etc.). Set async_mode=true for slow local/Tiiny NPU renders (e.g. 5-6 min Qwen-Image-2.1) to receive a job_id immediately and poll via get_job_status. Returns take info or status='approval_needed' if human UI approval is required.",
         {
             "slug": {"type": "string", "description": "Target project slug."},
             "slot_id": {"type": "string", "description": "Slot ID ('s1') or panel ID ('p1_s1')."},
@@ -384,8 +422,20 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "cfg_scale": {"type": "number", "description": "Optional CFG scale."},
             "run_qa": {"type": "boolean", "description": "Run panel Vision QA immediately after render."},
             "override_locked": {"type": "boolean", "description": "Allow overwriting a locked slot."},
+            "async_mode": {
+                "type": "boolean",
+                "description": "Queue render in background and immediately return job_id for get_job_status polling (default false).",
+            },
         },
         required=["slug", "slot_id"],
+    ),
+    _tool_spec(
+        "get_job_status",
+        "Poll an asynchronous render_slot job created with async_mode=true.",
+        {
+            "job_id": {"type": "string", "description": "Job ID returned by render_slot(async_mode=true)."},
+        },
+        required=["job_id"],
     ),
     _tool_spec(
         "inpaint_slot",
@@ -643,6 +693,84 @@ class PanelPressMCPServer:
     ) -> dict[str, Any]:
         if name == "list_engines":
             _, data, is_err = await self._request_json(client, "GET", "/api/engines")
+            if not is_err and isinstance(data, dict) and bool(args.get("probe", False)):
+                for eng in data.get("engines") or []:
+                    eid = eng.get("id")
+                    if eng.get("enabled") and eng.get("adapter") != "blueprint" and eid:
+                        try:
+                            await self._request_json(client, "POST", f"/api/engines/{eid}/probe")
+                        except Exception:
+                            pass
+                _, data, is_err = await self._request_json(client, "GET", "/api/engines")
+            if not is_err and isinstance(data, dict):
+                has_unknown = any(
+                    bool(eng.get("enabled"))
+                    and eng.get("adapter") != "blueprint"
+                    and ((eng.get("last_probe") or {}).get("status") in {None, "unknown"})
+                    for eng in (data.get("engines") or [])
+                )
+                if has_unknown:
+                    data["hint"] = (
+                        "One or more enabled engines have status='unknown' (not probed yet). "
+                        "Call probe_engine or list_engines(probe=true) to check live availability."
+                    )
+            return _text_result(data, is_error=is_err)
+
+        if name == "probe_engine":
+            target_eid = str(args.get("engine_id") or "").strip()
+            if target_eid:
+                _, data, is_err = await self._request_json(client, "POST", f"/api/engines/{target_eid}/probe")
+                return _text_result(data, is_error=is_err)
+            _, list_data, list_err = await self._request_json(client, "GET", "/api/engines")
+            if list_err or not isinstance(list_data, dict):
+                return _text_result(list_data, is_error=True)
+            results: list[dict[str, Any]] = []
+            for eng in list_data.get("engines") or []:
+                eid = eng.get("id")
+                if eng.get("enabled") and eng.get("adapter") != "blueprint" and eid:
+                    _, pdata, _ = await self._request_json(client, "POST", f"/api/engines/{eid}/probe")
+                    results.append(pdata if isinstance(pdata, dict) else {"engine_id": eid, "raw": pdata})
+            return _text_result({"ok": True, "probed": results})
+
+        if name == "list_templates":
+            _, data, is_err = await self._request_json(client, "GET", "/api/health")
+            if not is_err and isinstance(data, dict):
+                templates_raw = data.get("koma_templates") or {}
+                compact_templates: dict[str, Any] = {}
+                for tid, meta in templates_raw.items():
+                    if not isinstance(meta, dict):
+                        continue
+                    compact_templates[tid] = {
+                        "description": meta.get("description"),
+                        "is_cover": meta.get("is_cover"),
+                        "cover_role": meta.get("cover_role"),
+                        "slot_count": meta.get("slot_count"),
+                        "inset_slots": meta.get("inset_slots") or [],
+                        "slots": [
+                            {
+                                "slot_id": s.get("slot_id"),
+                                "role": s.get("role"),
+                                "is_inset": s.get("is_inset"),
+                                "native_size": s.get("native_size"),
+                            }
+                            for s in (meta.get("slots") or [])
+                            if isinstance(s, dict)
+                        ],
+                    }
+                return _text_result(
+                    {
+                        "ok": True,
+                        "templates": compact_templates,
+                        "template_aliases": data.get("template_aliases") or {},
+                    }
+                )
+            return _text_result(data, is_error=is_err)
+
+        if name == "get_job_status":
+            job_id = str(args.get("job_id") or "").strip()
+            if not job_id:
+                raise ValueError("job_id is required")
+            _, data, is_err = await self._request_json(client, "GET", f"/api/jobs/{job_id}")
             return _text_result(data, is_error=is_err)
 
         if name == "list_projects":

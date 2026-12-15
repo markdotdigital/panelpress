@@ -8,7 +8,7 @@ PanelPress is an open-source, mobile-first comic studio built with FastAPI, Koma
 
 ## Showcase: 100% Local on Apple Silicon
 
-*NEON CIRCUIT* (Issue #01) was drafted, cast-sheeted, rendered, lettered, Page-Critic-verified (`100/100`), and composited at `300 DPI` B5 Tankobon entirely on Apple Silicon ([Apple Silicon field-test dossier](docs/specs/mac-native-field-test/08-mac-native-launch-field-test.md)).
+*NEON CIRCUIT* (Issue #01) was drafted, cast-sheeted, rendered, lettered, Page-Critic-verified (`100/100`), and composited at `1280×1816` (`300 DPI` Tankobon PDF export) entirely on Apple Silicon ([Apple Silicon field-test dossier](docs/specs/mac-native-field-test/08-mac-native-launch-field-test.md)).
 
 | **Cover** · B5 Tankobon + floating inset | **Page 2** · Diagonal Koma-Wari & inpaint | **Page 3** · Skybridge climax & AR visor | **Back Cover** · Archive dossier & barcode |
 | :---: | :---: | :---: | :---: |
@@ -25,7 +25,7 @@ PanelPress is an open-source, mobile-first comic studio built with FastAPI, Koma
 - **Mobile-First Studio Canvas & Mask Inpaint:** Switch between `View | Letter | Mask` modes on desktop or mobile, paint alpha masks for targeted redraws, drag speech balloons/captions/SFX with automatic face avoidance, and roll back any panel with 1-click Take history.
 - **Cast Bible & Character Consistency:** Lock character hair, wardrobe, and multi-reference turnaround sheets so characters stay recognizable from cover to climax.
 - **AI Showrunner & Vision QA:** Collaborate with an autonomous director chat (Autonomy Levels 1–5 with plan preview & rollback) backed by automated Vision Critic, Page Critic, and native `512×512` audit crops.
-- **4-Format Print & Audio Publishing:** Export `300 DPI` B5 Tankobon PDFs (10 dynamic Koma-Wari templates, 14 bundled open-source comic fonts), RTL/LTR CBZ (`ComicInfo.xml`), 800px Webtoon scroll ZIPs, and interactive **Play Comic** audio dramas.
+- **4-Format Print & Audio Publishing:** Export Tankobon PDFs (`1280×1816` RGB print canvas tagged at `300 DPI`, 10 dynamic Koma-Wari templates, 14 bundled open-source comic fonts), RTL/LTR CBZ (`ComicInfo.xml`), 800px Webtoon scroll ZIPs, and interactive **Play Comic** audio dramas.
 - **Unified-Memory & Multi-Engine Routing:** Automatically evicts co-resident Mac LLMs before Draw Things diffusion renders, shares one Tiiny NPU across Chat/Art/TTS, or routes to ComfyUI and cloud providers.
 - **Human-Only Safety Gate:** Protected local GPUs and paid cloud engines stay locked behind fail-closed headroom checks and human-only approval leases with instant stream revocation.
 
@@ -58,7 +58,9 @@ uv sync --dev --extra mac
 uv run python -m panelpress --host 127.0.0.1 --port 8090
 ```
 
-Open `http://127.0.0.1:8090` and click **Load Sample Issue** on the welcome screen (`POST /api/projects/sample`) to explore lettering, masking, and 300 DPI exports immediately with zero GPU hardware.
+Open `http://127.0.0.1:8090` and click **Load Sample Issue** on the welcome screen (`POST /api/projects/sample`) to explore lettering, masking, and 300 DPI exports immediately with zero GPU hardware. Projects save under `./projects/` by default (pass `--projects-dir /path/to/projects` to store them elsewhere).
+
+> **Security note:** PanelPress has no built-in user authentication. Bind `--host 127.0.0.1` for local use, and expose `--host 0.0.0.0` only behind a firewall or trusted private network.
 
 ### Docker Compose (Zero Node.js Runtime)
 
@@ -73,31 +75,34 @@ curl -fsS http://127.0.0.1:8090/api/health
 
 Use PanelPress from **Claude Code, Antigravity, Codex, Cursor, OpenClaw, or local agents** over its built-in **Model Context Protocol (MCP)** server — either co-directing the built-in Showrunner (`director_chat` / `director_turn`) or driving the entire comic & visual-QA loop directly (`inspect_image` returns rendered PNGs natively). Protected GPUs and paid cloud keys remain gated behind human-only UI approval leases.
 
-- **Stdio MCP** (proxies a running studio or launches embedded):
+- **Stdio MCP** (proxies a running studio or launches embedded; use `--directory` when launching outside the repo):
   ```json
   {
     "mcpServers": {
       "panelpress": {
         "command": "uv",
-        "args": ["run", "panelpress", "mcp", "--url", "http://127.0.0.1:8090"]
+        "args": ["--directory", "/path/to/panelpress", "run", "panelpress", "mcp", "--url", "http://127.0.0.1:8090"]
       }
     }
   }
   ```
 - **Streamable HTTP MCP & Discovery:** `POST http://127.0.0.1:8090/mcp` and `GET http://127.0.0.1:8090/llms.txt`
+- **Long-running renders & live probing:** Call `probe_engine` (or `list_engines(probe=true)`) if an enabled engine reads `status: "unknown"`, and pass `async_mode: true` to `render_slot` + poll `get_job_status` for 5–6 minute local NPU character-locked renders.
 - **Official Agent Skill:** Install or copy [`skills/panelpress/SKILL.md`](skills/panelpress/SKILL.md) so your agent follows the full Cast Sheet -> Render -> `inspect_image` QA -> `300 DPI` export workflow automatically.
 
 ---
 
 ## Running on Tiiny AI Pocket Lab
 
-PanelPress auto-registers a single-device `tiiny-pocket` engine (`role: both`) when launched with standard environment variables (including [`tiinyapp.farm`](https://tiinyapp.farm) launcher env vars `TIINY_BASE`, `TIINY_KEY`, `TIINYAPP_PORT`, and `FARM_DATA_DIR`):
+PanelPress auto-registers a single-device `tiiny-pocket` engine (`role: both`) when launched with standard environment variables (`tiinyapp.farm` automatically injects `TIINY_BASE` and `TIINY_KEY`; for manual local installs, point `PANELPRESS_TIINY_ENDPOINT` or `TIINY_BASE` at your device's OpenAI-compatible API / broker URL):
 
 ```bash
-PANELPRESS_TIINY_ENDPOINT=http://127.0.0.1:8080 \
+PANELPRESS_TIINY_ENDPOINT=http://127.0.0.1:18800 \
   TIINY_API_KEY=local \
-  uv run panelpress --host 0.0.0.0 --port 8090
+  uv run panelpress --host 127.0.0.1 --port 8090
 ```
+
+> **Single-device NPU sharing & timing:** Character-locked panels (`panel_type: "character"`) and Cast Sheets temporarily unload co-resident Tiiny chat/turbo models to load `Qwen-Image-2.1` / `CharacterDesignSheet` (~5–6 min per character-locked panel), then automatically restore the chat LLM afterward. Use `--host 0.0.0.0` only if accessing from a phone on a trusted private network.
 
 ### Showcase: 100% Local on Tiiny AI Pocket Lab
 

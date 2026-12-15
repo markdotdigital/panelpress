@@ -4,6 +4,7 @@ import asyncio
 import base64
 import io
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from panelpress.app import create_app
+from panelpress.charsheet_kit import prefers_portrait_charsheet
 from panelpress.cli import build_mcp_parser
 from panelpress.mcp_server import (
     AGENT_HEADERS,
@@ -84,7 +86,9 @@ def test_llms_txt_and_mcp_discovery_lifecycle(tmp_path: Path) -> None:
     djson = disc.json()
     assert djson["ok"] is True
     assert djson["transport"] == "streamable-http"
+    assert djson["tools_count"] == 22
     assert "inspect_image" in djson["tools"]
+    assert {"probe_engine", "list_templates", "get_job_status"}.issubset(set(djson["tools"]))
 
     init_resp = _rpc(
         client,
@@ -108,6 +112,8 @@ def test_llms_txt_and_mcp_discovery_lifecycle(tmp_path: Path) -> None:
     tool_names = {t["name"] for t in listed}
     assert {
         "list_engines",
+        "probe_engine",
+        "list_templates",
         "list_projects",
         "get_project",
         "create_project",
@@ -120,6 +126,7 @@ def test_llms_txt_and_mcp_discovery_lifecycle(tmp_path: Path) -> None:
         "add_page",
         "update_page_slots",
         "render_slot",
+        "get_job_status",
         "inpaint_slot",
         "switch_take",
         "composite_page",
@@ -418,3 +425,134 @@ def test_mcp_stdio_loop_and_cli_parser(tmp_path: Path) -> None:
     engines_payload = json.loads(lines[1]["result"]["content"][0]["text"])
     assert engines_payload["engines"][0]["id"] == "blueprint-local"
     assert lines[2]["error"]["code"] == -32700
+
+
+def test_field_test_fixes_probe_templates_async_cv_seeds_and_defaults(tmp_path: Path) -> None:
+    dual_yaml = (
+        "  - id: dual-tiiny\n"
+        "    name: Dual Tiiny Pocket\n"
+        "    role: both\n"
+        "    adapter: tiiny_ai\n"
+        "    endpoint: http://127.0.0.1:18899\n"
+        "    enabled: true\n"
+        "  - id: guarded-gpu\n"
+        "    name: Guarded GPU\n"
+        "    role: image\n"
+        "    adapter: draw_things_grpc\n"
+        "    endpoint: 127.0.0.1:7859\n"
+        "    enabled: true\n"
+        "    guard_policy:\n"
+        "      headroom_url: http://127.0.0.1:7865/status\n"
+        "      require_human_approval: true\n"
+    )
+    client = _make_studio_client(tmp_path, extra_engines_yaml=dual_yaml)
+
+    # 1. list_engines shows unknown hint before probe; list_engines(probe=true) and probe_engine refresh it.
+    pre_engines = _parse_text_json(_call_tool(client, "list_engines", {}))
+    if "hint" not in pre_engines:
+        raise AssertionError(f"Expected unprobed hint in list_engines: {pre_engines}")
+    probed = _parse_text_json(_call_tool(client, "list_engines", {"probe": True}))
+    assert "hint" not in probed
+    single_probe = _parse_text_json(_call_tool(client, "probe_engine", {"engine_id": "blueprint-local"}))
+    assert single_probe["probe"]["online"] is True
+    all_probe = _parse_text_json(_call_tool(client, "probe_engine", {}))
+    assert all_probe["ok"] is True
+    assert len(all_probe["probed"]) == 2
+
+    # 2. list_templates exposes exact slots, roles, and floating inset flags.
+    tpl_res = _parse_text_json(_call_tool(client, "list_templates", {}))
+    assert "turning_point_4panel" in tpl_res["templates"]
+    tp4 = tpl_res["templates"]["turning_point_4panel"]
+    assert tp4["inset_slots"] == ["s4"]
+    assert any(s["slot_id"] == "s4" and s["is_inset"] for s in tp4["slots"])
+
+    # 3. Auto-select role='both' engine as default_writer_engine_id when omitted, while honoring explicit None.
+    auto_proj = _parse_text_json(
+        _call_tool(client, "create_project", {"slug": "auto-writer", "title": "Auto Writer"})
+    )["project"]
+    assert auto_proj["default_writer_engine_id"] == "dual-tiiny"
+    explicit_none = client.post(
+        "/api/projects",
+        json={"slug": "no-writer", "title": "No Writer", "default_writer_engine_id": None},
+    )
+    assert explicit_none.status_code == 201
+    assert explicit_none.json()["project"]["default_writer_engine_id"] is None
+
+    # 4. Compact boxy robot auto-selects portrait layout even with canonical_hair_lock set.
+    assert prefers_portrait_charsheet(
+        name="Bolt",
+        canonical_hair_lock="brushed brass plating, twin optical lenses",
+        sheet_notes="palm-sized boxy maintenance robot with stubby legs",
+    ) is True
+
+    # 5. run_qa=False computes real non-zero CV metrics & distinct default seeds across slots/cast.
+    _call_tool(
+        client,
+        "upsert_cast",
+        {"slug": "auto-writer", "profile_id": "hero", "name": "Hero"},
+    )
+    _call_tool(
+        client,
+        "upsert_cast",
+        {"slug": "auto-writer", "profile_id": "sidekick", "name": "Bolt", "sheet_notes": "boxy palm-sized robot"},
+    )
+    sh1 = _parse_text_json(
+        _call_tool(client, "render_cast_sheet", {"slug": "auto-writer", "profile_id": "hero", "engine_id": "blueprint-local"})
+    )
+    sh2 = _parse_text_json(
+        _call_tool(client, "render_cast_sheet", {"slug": "auto-writer", "profile_id": "sidekick", "engine_id": "blueprint-local"})
+    )
+    assert sh1["seed"] == 888201
+    assert sh2["seed"] != sh1["seed"]
+
+    _call_tool(
+        client,
+        "update_page_slots",
+        {
+            "slug": "auto-writer",
+            "page_number": 1,
+            "slots": {
+                "s1": {"chunks": ["Hero standing", "coat", "calm", "ink"]},
+                "s2": {"chunks": ["Bolt hovering", "brass", "curious", "ink"]},
+            },
+        },
+    )
+    rs1 = _parse_text_json(
+        _call_tool(client, "render_slot", {"slug": "auto-writer", "slot_id": "s1", "page_number": 1, "engine_id": "blueprint-local"})
+    )
+    assert rs1["render"]["seed"] == 888201
+    qa1 = rs1["render"]["qa_report"]
+    assert qa1["vlm_mode"] == "deterministic_local"
+    assert qa1["mean_luma"] > 0.0
+    assert qa1["edge_energy"] > 0.0
+
+    # 6. async_mode=True returns approval_needed immediately on guarded GPU without approval,
+    #    and runs + completes cleanly via get_job_status on blueprint-local.
+    async_blocked = _parse_text_json(
+        _call_tool(
+            client,
+            "render_slot",
+            {"slug": "auto-writer", "slot_id": "s2", "page_number": 1, "engine_id": "guarded-gpu", "async_mode": True},
+        )
+    )
+    if async_blocked["status"] != "approval_needed":
+        raise AssertionError(f"Expected synchronous approval_needed on guarded async render, got {async_blocked}")
+
+    async_ok = _parse_text_json(
+        _call_tool(
+            client,
+            "render_slot",
+            {"slug": "auto-writer", "slot_id": "s2", "page_number": 1, "engine_id": "blueprint-local", "async_mode": True},
+        )
+    )
+    assert async_ok["status"] == "running"
+    job_id = async_ok["job_id"]
+    final_job: dict[str, Any] = {}
+    for _ in range(50):
+        final_job = _parse_text_json(_call_tool(client, "get_job_status", {"job_id": job_id}))
+        if final_job.get("status") != "running":
+            break
+        time.sleep(0.02)
+    assert final_job["status"] == "completed"
+    assert final_job["result"]["render"]["seed"] != rs1["render"]["seed"]
+    assert final_job["result"]["render"]["qa_report"]["mean_luma"] > 0.0

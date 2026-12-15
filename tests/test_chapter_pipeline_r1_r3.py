@@ -443,7 +443,15 @@ def test_overlapped_pipeline_qa_tts_and_hot_vram_autofix_barrier(
             del emit_event
             _rec(f"render:{req.panel_id}:{req.model}")
             req.out_path.parent.mkdir(parents=True, exist_ok=True)
-            Image.new("RGB", (req.width, req.height), (100, 120, 140)).save(req.out_path)
+            im = Image.new("RGB", (req.width, req.height), (100, 120, 140))
+            draw = ImageDraw.Draw(im)
+            draw.rectangle(
+                [req.width // 6, req.height // 6, req.width * 5 // 6, req.height * 5 // 6],
+                fill=(220, 210, 190),
+                outline=(20, 25, 30),
+                width=6,
+            )
+            im.save(req.out_path)
             return AdapterRenderResult(
                 render_id=req.render_id,
                 engine_id=engine.id,
