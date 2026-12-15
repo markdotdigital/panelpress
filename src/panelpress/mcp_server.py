@@ -1,0 +1,1045 @@
+"""Built-in Model Context Protocol (MCP) server for PanelPress.
+
+Supports two zero-extra-dependency transports:
+1. Stdio JSON-RPC (`panelpress mcp`) — proxies a running PanelPress URL or
+   runs an embedded in-process PanelPress server via ``httpx.ASGITransport``.
+2. Streamable HTTP (`POST /mcp` on the PanelPress FastAPI server).
+
+All MCP requests identify themselves via ``X-Agent-Caller: panelpress-mcp`` and
+respect the Protected Node Human-Only Security Boundary (AGENTS.md §3): approval
+lease grant/revoke endpoints are never exposed and HTTP 202 ``approval_needed``
+responses instruct the agent to ask the human to approve in the Studio UI.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import inspect
+import io
+import json
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import httpx
+from PIL import Image, UnidentifiedImageError
+
+from panelpress import __version__
+from panelpress.project_store import validate_slug
+
+PROTOCOL_VERSION = "2025-03-26"
+
+AGENT_HEADERS: dict[str, str] = {
+    "X-Agent-Caller": "panelpress-mcp",
+    "User-Agent": f"panelpress-mcp/{__version__}",
+}
+
+SERVER_INSTRUCTIONS = (
+    "PanelPress Studio MCP server. You can either delegate to the built-in Director "
+    "(director_chat / director_turn / manage_plan) or drive studio production directly "
+    "(create_project -> upsert_cast -> render_cast_sheet -> update_page_slots -> "
+    "render_slot / inpaint_slot -> composite_page -> run_page_critic -> inspect_image -> "
+    "export_issue). Always inspect rendered images visually with inspect_image and check "
+    "Page Critic reports before considering a comic publication-ready. Protected GPU/cloud "
+    "engines require human-only UI approval: when a render returns status='approval_needed', "
+    "ask the user to click Approve in the PanelPress Engines drawer and wait rather than "
+    "attempting to bypass approval."
+)
+
+
+def _compact_slot(slot: dict[str, Any]) -> dict[str, Any]:
+    active_id = slot.get("active_render_id")
+    renders = slot.get("renders") or []
+    active_render = next((r for r in renders if r.get("render_id") == active_id), None)
+    if active_render is None and renders:
+        active_render = renders[-1]
+    return {
+        "slot_id": slot.get("slot_id"),
+        "panel_id": slot.get("panel_id"),
+        "panel_type": slot.get("panel_type"),
+        "shot_scale": slot.get("shot_scale"),
+        "character_profile_ids": slot.get("character_profile_ids") or [],
+        "location_id": slot.get("location_id"),
+        "chunks": slot.get("chunks") or [],
+        "balloons": slot.get("balloons") or [],
+        "captions": slot.get("captions") or [],
+        "sfx": slot.get("sfx") or [],
+        "locked": bool(slot.get("locked", False)),
+        "active_render_id": active_id,
+        "render_count": len(renders),
+        "active_image_path": active_render.get("image_path") if active_render else None,
+        "crop_512_path": active_render.get("crop_512_path") if active_render else None,
+        "model": (active_render.get("model") if active_render else None) or slot.get("model"),
+    }
+
+
+def _summarize_project(project: dict[str, Any]) -> dict[str, Any]:
+    cast_summary: dict[str, Any] = {}
+    for cid, member in (project.get("cast") or {}).items():
+        cast_summary[cid] = {
+            "id": member.get("id"),
+            "name": member.get("name"),
+            "canonical_hair_lock": member.get("canonical_hair_lock", ""),
+            "default_wardrobe": member.get("default_wardrobe", ""),
+            "art_style": member.get("art_style", ""),
+            "sheet_paths": member.get("sheet_paths") or [],
+            "latest_sheet_score": (member.get("latest_sheet_qa") or {}).get("score"),
+        }
+    pages_summary: list[dict[str, Any]] = []
+    for page in project.get("pages") or []:
+        critic = page.get("critic_report") or {}
+        slots_out = {
+            sid: _compact_slot(sdata)
+            for sid, sdata in (page.get("slots") or {}).items()
+        }
+        pages_summary.append(
+            {
+                "page_number": page.get("page_number"),
+                "template_id": page.get("template_id"),
+                "scene_header": page.get("scene_header"),
+                "cover_meta": page.get("cover_meta"),
+                "composite_path": page.get("composite_path"),
+                "critic": {
+                    "passed": critic.get("passed"),
+                    "score": critic.get("score"),
+                    "issues": critic.get("issues") or [],
+                }
+                if critic
+                else None,
+                "slots": slots_out,
+            }
+        )
+    return {
+        "slug": project.get("slug"),
+        "title": project.get("title"),
+        "subtitle": project.get("subtitle"),
+        "issue_badge": project.get("issue_badge"),
+        "synopsis": project.get("synopsis"),
+        "autonomy_level": project.get("autonomy_level"),
+        "default_image_engine_id": project.get("default_image_engine_id"),
+        "default_writer_engine_id": project.get("default_writer_engine_id"),
+        "render_mode": project.get("render_mode"),
+        "reading_direction": project.get("reading_direction"),
+        "dialogue_font": project.get("dialogue_font"),
+        "sfx_font": project.get("sfx_font"),
+        "title_font": project.get("title_font"),
+        "cast": cast_summary,
+        "pages": pages_summary,
+        "exports": {
+            "pdf_path": project.get("pdf_path"),
+            "cbz_path": project.get("cbz_path"),
+            "webtoon_zip_path": project.get("webtoon_zip_path"),
+            "webtoon_slice_paths": project.get("webtoon_slice_paths") or [],
+        },
+        "action_plans_count": len(project.get("action_plans") or []),
+    }
+
+
+def _validate_rel_path(rel_path: str) -> str:
+    cleaned = str(rel_path or "").strip()
+    if not cleaned:
+        raise ValueError("rel_path is required")
+    if cleaned.startswith("/") or "\\" in cleaned or "\x00" in cleaned:
+        raise ValueError(f"Invalid relative project file path: {rel_path!r}")
+    parts = [p for p in cleaned.split("/") if p]
+    if not parts or any(part in {".", ".."} for part in parts):
+        raise ValueError(f"Path traversal segments are not allowed: {rel_path!r}")
+    return "/".join(parts)
+
+
+def _clamp_int(val: Any, *, default: int, lo: int, hi: int, name: str) -> int:
+    if val is None:
+        return default
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be an integer between {lo} and {hi}")
+    parsed = int(val)
+    return max(lo, min(hi, parsed))
+
+
+def _text_result(payload: Any, *, is_error: bool = False) -> dict[str, Any]:
+    text = payload if isinstance(payload, str) else json.dumps(payload, indent=2)
+    return {
+        "content": [{"type": "text", "text": text}],
+        "isError": is_error,
+    }
+
+
+def _extract_error_detail(resp: httpx.Response) -> Any:
+    try:
+        data = resp.json()
+        if isinstance(data, dict):
+            return data.get("detail") or data.get("error") or data
+        return data
+    except Exception:
+        return (resp.text or f"HTTP {resp.status_code}")[:600]
+
+
+def _tool_spec(
+    name: str,
+    description: str,
+    properties: dict[str, Any],
+    required: list[str] | None = None,
+) -> dict[str, Any]:
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": properties,
+    }
+    if required:
+        schema["required"] = required
+    return {
+        "name": name,
+        "description": description,
+        "inputSchema": schema,
+    }
+
+
+MCP_TOOLS: list[dict[str, Any]] = [
+    _tool_spec(
+        "list_engines",
+        "List configured image, writer/VLM, and TTS engines, their online status, active models, and whether human UI approval is currently active.",
+        {},
+    ),
+    _tool_spec(
+        "list_projects",
+        "List all comic projects in the studio workspace.",
+        {},
+    ),
+    _tool_spec(
+        "get_project",
+        "Fetch a project's cast, pages, slots, rendered paths, critic reports, and exports. Keep full=false for a compact summary.",
+        {
+            "slug": {"type": "string", "description": "Project slug (e.g. 'neon-circuit')."},
+            "full": {
+                "type": "boolean",
+                "description": "Return full raw ProjectState JSON when true; compact summary when false (default).",
+            },
+        },
+        required=["slug"],
+    ),
+    _tool_spec(
+        "create_project",
+        "Create a new comic or manga project with template, reading direction (ltr/rtl), color vs bw_manga mode, fonts, and default engines.",
+        {
+            "title": {"type": "string", "description": "Comic title."},
+            "slug": {"type": "string", "description": "Optional URL-safe slug."},
+            "subtitle": {"type": "string", "description": "Optional subtitle."},
+            "issue_badge": {"type": "string", "description": "Cover issue badge, e.g. 'ISSUE #01'."},
+            "synopsis": {"type": "string", "description": "Story synopsis / back-cover blurb."},
+            "page_count": {"type": "integer", "description": "Initial page count (1..64, default 1)."},
+            "include_covers": {
+                "type": "boolean",
+                "description": "Add front_cover_hero and back_cover_dossier pages.",
+            },
+            "initial_template": {
+                "type": "string",
+                "description": "Interior Koma-Wari template ID (e.g. 'turning_point_4panel', 'escalation_hero_insets').",
+            },
+            "render_mode": {
+                "type": "string",
+                "enum": ["color", "bw_manga"],
+                "description": "'color' (default) or 'bw_manga' monochrome halftone.",
+            },
+            "reading_direction": {
+                "type": "string",
+                "enum": ["ltr", "rtl"],
+                "description": "'ltr' (default) or 'rtl' for Japanese manga reading order.",
+            },
+            "default_image_engine_id": {"type": "string", "description": "Image engine ID (e.g. 'blueprint-local')."},
+            "default_writer_engine_id": {"type": "string", "description": "Optional Writer/VLM engine ID."},
+            "autonomy_level": {"type": "integer", "description": "Showrunner autonomy 1..5 (default 2)."},
+            "style_preset": {"type": "string", "description": "Optional built-in style preset ID."},
+        },
+    ),
+    _tool_spec(
+        "load_sample_issue",
+        "Load or create the built-in zero-GPU sample issue ('neon-circuit-sample') for immediate exploration.",
+        {},
+    ),
+    _tool_spec(
+        "director_chat",
+        "Have a non-mutating conversation with PanelPress's built-in Director / Showrunner LLM to brainstorm plot, beats, or edits.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "prompt": {"type": "string", "description": "Message or creative direction for the Director."},
+            "engine_id": {"type": "string", "description": "Optional writer engine override."},
+            "model": {"type": "string", "description": "Optional writer model override."},
+            "thread_id": {"type": "string", "description": "Optional chat thread ID."},
+            "active_page_number": {"type": "integer", "description": "Currently focused page number."},
+            "active_slot_id": {"type": "string", "description": "Currently focused slot ID (e.g. 's1')."},
+        },
+        required=["slug", "prompt"],
+    ),
+    _tool_spec(
+        "director_turn",
+        "Send a structured instruction to PanelPress's autonomous AI Showrunner to draft cast, script panels, render, composite, or run QA according to autonomy_level.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "prompt": {"type": "string", "description": "Production directive for the Showrunner."},
+            "autonomy_level": {"type": "integer", "description": "Optional override 1..5."},
+            "engine_id": {"type": "string", "description": "Optional writer engine override."},
+            "model": {"type": "string", "description": "Optional writer model override."},
+            "thread_id": {"type": "string", "description": "Optional chat thread ID."},
+            "active_page_number": {"type": "integer", "description": "Currently focused page number."},
+            "active_slot_id": {"type": "string", "description": "Currently focused slot ID."},
+            "max_steps": {"type": "integer", "description": "Max tool steps (1..18, default 14)."},
+        },
+        required=["slug", "prompt"],
+    ),
+    _tool_spec(
+        "manage_plan",
+        "List pending/applied Showrunner ActionPlans or approve, reject, or cancel a specific plan_id.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "action": {
+                "type": "string",
+                "enum": ["list", "approve", "reject", "cancel"],
+                "description": "Operation to perform on project ActionPlans.",
+            },
+            "plan_id": {"type": "string", "description": "Required when action is approve, reject, or cancel."},
+            "reason": {"type": "string", "description": "Optional rejection reason."},
+            "override_locked": {"type": "boolean", "description": "Override locked slots during approval (default false)."},
+        },
+        required=["slug", "action"],
+    ),
+    _tool_spec(
+        "upsert_cast",
+        "Create or update a Cast Bible character profile in a project without overwriting existing characters or reference sheets.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "profile_id": {"type": "string", "description": "Character ID slug (e.g. 'nova-lin')."},
+            "name": {"type": "string", "description": "Character display name."},
+            "canonical_hair_lock": {"type": "string", "description": "Exact locked hair style and color."},
+            "default_wardrobe": {"type": "string", "description": "Canonical outfit description."},
+            "accessories": {"type": "string", "description": "Distinctive props, eyewear, cybernetics, etc."},
+            "art_style": {"type": "string", "description": "Per-character rendering style lock."},
+            "palette_locks": {"type": "array", "items": {"type": "string"}, "description": "Locked color/trait tokens."},
+            "sheet_layout": {
+                "type": "string",
+                "enum": ["auto", "portrait", "turnaround"],
+                "description": "Reference sheet layout mode.",
+            },
+            "sheet_notes": {"type": "string", "description": "Extra character design guidance."},
+            "voice_description": {"type": "string", "description": "Voice casting description for Audio Drama."},
+        },
+        required=["slug", "profile_id", "name"],
+    ),
+    _tool_spec(
+        "render_cast_sheet",
+        "Generate (or pin) a Cast Bible reference turnaround/portrait sheet for character identity consistency.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "profile_id": {"type": "string", "description": "Cast profile ID."},
+            "engine_id": {"type": "string", "description": "Image engine ID."},
+            "model": {"type": "string", "description": "Optional model override."},
+            "sheet_layout": {"type": "string", "enum": ["auto", "portrait", "turnaround"]},
+            "art_style": {"type": "string", "description": "Optional art style override."},
+            "sheet_notes": {"type": "string", "description": "Optional extra notes."},
+            "seed": {"type": "integer", "description": "Optional RNG seed."},
+            "auto_qa": {"type": "boolean", "description": "Run Cast-Sheet QA automatically (default true)."},
+            "auto_heal": {"type": "boolean", "description": "Auto-heal failed sheets (default true)."},
+        },
+        required=["slug", "profile_id"],
+    ),
+    _tool_spec(
+        "add_page",
+        "Add a new comic page (or clone an existing page) to a project.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "page_number": {"type": "integer", "description": "Target page index (1-based)."},
+            "template_id": {"type": "string", "description": "Koma-Wari template ID (default 'escalation_hero_insets')."},
+            "scene_header": {"type": "string", "description": "Running folio scene header text."},
+            "clone_from_page": {"type": "integer", "description": "Optional existing page number to clone."},
+        },
+        required=["slug", "page_number"],
+    ),
+    _tool_spec(
+        "update_page_slots",
+        "Patch a page's template_id, scene_header, cover_meta, and/or individual slot prompts (4-element chunks), cast refs, balloons, captions, SFX, and crop_center.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "page_number": {"type": "integer", "description": "Target 1-based page number."},
+            "template_id": {"type": "string", "description": "Optional new Koma-Wari template ID."},
+            "scene_header": {"type": "string", "description": "Optional running folio header."},
+            "cover_meta": {"type": "object", "description": "Optional cover/back-cover metadata fields."},
+            "slots": {
+                "type": "object",
+                "description": "Map of slot_id ('s1', 's2', ...) to partial updates (chunks[4], panel_type, shot_scale, character_profile_ids, balloons, captions, sfx, crop_center, model).",
+            },
+        },
+        required=["slug", "page_number"],
+    ),
+    _tool_spec(
+        "render_slot",
+        "Render artwork for a single panel slot (or specify page_number when slot_id is 's1' etc.). Returns take info or status='approval_needed' if human UI approval is required.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "slot_id": {"type": "string", "description": "Slot ID ('s1') or panel ID ('p1_s1')."},
+            "page_number": {"type": "integer", "description": "1-based page number (recommended when passing 's1')."},
+            "engine_id": {"type": "string", "description": "Optional image engine override."},
+            "model": {"type": "string", "description": "Optional model checkpoint override."},
+            "seed": {"type": "integer", "description": "Optional RNG seed."},
+            "steps": {"type": "integer", "description": "Optional inference steps (1..150)."},
+            "cfg_scale": {"type": "number", "description": "Optional CFG scale."},
+            "run_qa": {"type": "boolean", "description": "Run panel Vision QA immediately after render."},
+            "override_locked": {"type": "boolean", "description": "Allow overwriting a locked slot."},
+        },
+        required=["slug", "slot_id"],
+    ),
+    _tool_spec(
+        "inpaint_slot",
+        "Perform localized Directive-5 masked inpainting on a panel's active render. Requires valid >=64x64 mask with >=100 active pixels (>127 alpha/luma) via mask_b64 (or mask_path).",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "slot_id": {"type": "string", "description": "Slot ID ('s1') or panel ID ('p1_s1')."},
+            "page_number": {"type": "integer", "description": "1-based page number."},
+            "mask_b64": {"type": "string", "description": "Base64-encoded PNG alpha/luma mask (white > 127 = edit area)."},
+            "mask_path": {"type": "string", "description": "Project-relative mask image path (alternative to mask_b64)."},
+            "prompt": {"type": "string", "description": "Localized replacement/edit prompt."},
+            "negative_prompt": {"type": "string", "description": "Optional negative prompt."},
+            "strength": {"type": "number", "description": "Denoise strength (0.01..1.0, default 0.42)."},
+            "auto_align": {"type": "boolean", "description": "Auto-align mask to active panel dimensions / 64px."},
+            "engine_id": {"type": "string", "description": "Optional image engine override."},
+            "model": {"type": "string", "description": "Optional model override."},
+            "seed": {"type": "integer", "description": "Optional RNG seed."},
+        },
+        required=["slug", "slot_id"],
+    ),
+    _tool_spec(
+        "switch_take",
+        "Switch a slot's active render take (rollback or choose between previous renders / inpaints).",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "slot_id": {"type": "string", "description": "Slot ID ('s1') or panel ID ('p1_s1')."},
+            "render_id": {"type": "string", "description": "Target render_id to activate."},
+            "page_number": {"type": "integer", "description": "1-based page number."},
+        },
+        required=["slug", "slot_id", "render_id"],
+    ),
+    _tool_spec(
+        "composite_page",
+        "Composite a page's Koma-Wari panels, lettering balloons, captions, SFX, and masthead/dossier chrome into a 1280x1816 print-ready page PNG.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "page_number": {"type": "integer", "description": "1-based page number."},
+            "save_snapshot": {"type": "boolean", "description": "Save a page snapshot before compositing."},
+        },
+        required=["slug", "page_number"],
+    ),
+    _tool_spec(
+        "run_page_critic",
+        "Run Page Critic checks (balloon/face overlap, tail bounds, reading order, SFX spelling, cross-panel consistency) on a composited page.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "page_number": {"type": "integer", "description": "1-based page number."},
+            "use_vlm": {"type": "boolean", "description": "Include online VLM spread inspection when available (default true)."},
+        },
+        required=["slug", "page_number"],
+    ),
+    _tool_spec(
+        "inspect_image",
+        "Fetch a rendered panel, cast sheet, audit crop, or composited page PNG from a project and return it as a native image block so you can visually inspect it for defects.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "rel_path": {
+                "type": "string",
+                "description": "Project-relative path (e.g. 'pages/page_001.png', 'panels/p1_s1_ren_abc.png', 'cast/hero_sheet_ren_abc.png').",
+            },
+            "max_dim": {
+                "type": "integer",
+                "description": "Resize longest edge to at most max_dim px (128..2048, default 1024) for compact transport.",
+            },
+        },
+        required=["slug", "rel_path"],
+    ),
+    _tool_spec(
+        "export_issue",
+        "Export a comic project as a 300 DPI Tankobon PDF, ComicInfo.xml CBZ archive, or 800px Webtoon vertical-scroll ZIP.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "format": {
+                "type": "string",
+                "enum": ["pdf", "cbz", "webtoon"],
+                "description": "Export format ('pdf', 'cbz', or 'webtoon').",
+            },
+            "page_numbers": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "Optional subset of 1-based page numbers.",
+            },
+            "webtoon_mode": {
+                "type": "string",
+                "enum": ["panels", "pages"],
+                "description": "For webtoon export: 'panels' (default) or 'pages'.",
+            },
+        },
+        required=["slug", "format"],
+    ),
+]
+
+
+class PanelPressMCPServer:
+    """Stateless JSON-RPC 2.0 dispatcher backed by any PanelPress HTTP client."""
+
+    def __init__(self, client_factory: Callable[[], httpx.AsyncClient]) -> None:
+        self._client_factory = client_factory
+
+    def list_tools(self) -> list[dict[str, Any]]:
+        return list(MCP_TOOLS)
+
+    async def handle_jsonrpc(self, payload: Any) -> Any:
+        """Handle a single JSON-RPC message or batch list; return None for notifications."""
+        if isinstance(payload, list):
+            if not payload:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": "Invalid Request: empty batch"},
+                }
+            responses = [await self._handle_one(item) for item in payload]
+            filtered = [r for r in responses if r is not None]
+            return filtered or None
+        return await self._handle_one(payload)
+
+    async def _handle_one(self, msg: Any) -> dict[str, Any] | None:
+        if not isinstance(msg, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request"},
+            }
+        req_id = msg.get("id")
+        method = msg.get("method")
+        params = msg.get("params")
+        if not isinstance(method, str) or not method:
+            if req_id is None:
+                return None
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32600, "message": "Invalid Request: missing method"},
+            }
+
+        # Notifications (no id) never produce a JSON-RPC response.
+        if req_id is None or method.startswith("notifications/"):
+            return None
+
+        if method == "initialize":
+            client_proto = (
+                str(params.get("protocolVersion") or PROTOCOL_VERSION)
+                if isinstance(params, dict)
+                else PROTOCOL_VERSION
+            )
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": client_proto,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "panelpress", "version": __version__},
+                    "instructions": SERVER_INSTRUCTIONS,
+                },
+            }
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+        if method == "tools/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+        if method == "tools/call":
+            if not isinstance(params, dict) or not isinstance(params.get("name"), str):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Invalid params: 'name' is required"},
+                }
+            tool_name = params["name"]
+            args = params.get("arguments")
+            if args is None:
+                args = {}
+            if not isinstance(args, dict):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Invalid params: 'arguments' must be an object"},
+                }
+            known = {t["name"] for t in MCP_TOOLS}
+            if tool_name not in known:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": f"Unknown tool: {tool_name!r}"},
+                }
+            result = await self.call_tool(tool_name, args)
+            return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"Method not found: {method!r}"},
+        }
+
+    async def call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            async with self._client_factory() as client:
+                return await self._dispatch_tool(client, name, args)
+        except ValueError as exc:
+            return _text_result({"ok": False, "error": str(exc)}, is_error=True)
+        except httpx.HTTPError as exc:
+            return _text_result(
+                {"ok": False, "error": f"PanelPress HTTP transport error: {exc}"},
+                is_error=True,
+            )
+        except Exception as exc:
+            return _text_result({"ok": False, "error": str(exc)}, is_error=True)
+
+    async def _request_json(
+        self,
+        client: httpx.AsyncClient,
+        method: str,
+        path: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> tuple[int, Any, bool]:
+        resp = await client.request(
+            method,
+            path,
+            json=json_body,
+            params=params,
+            headers=AGENT_HEADERS,
+        )
+        if resp.status_code == 202:
+            data = resp.json()
+            if isinstance(data, dict) and data.get("approval_needed"):
+                engine_id = data.get("engine_id") or "protected-engine"
+                guidance = {
+                    "ok": False,
+                    "status": "approval_needed",
+                    "approval_needed": True,
+                    "engine_id": engine_id,
+                    "panel_id": data.get("panel_id"),
+                    "error": data.get("error") or "Human UI approval required.",
+                    "action_required": (
+                        f"Protected engine '{engine_id}' requires human-only approval. "
+                        "Ask the human user to open the PanelPress UI -> Engines drawer and click "
+                        "Approve (+60m / 8h / 24h), then retry this call. Agents cannot grant approvals."
+                    ),
+                }
+                return 202, guidance, False
+            return 202, data, False
+        if resp.status_code >= 400:
+            return (
+                resp.status_code,
+                {"ok": False, "status_code": resp.status_code, "detail": _extract_error_detail(resp)},
+                True,
+            )
+        return resp.status_code, resp.json(), False
+
+    async def _dispatch_tool(
+        self,
+        client: httpx.AsyncClient,
+        name: str,
+        args: dict[str, Any],
+    ) -> dict[str, Any]:
+        if name == "list_engines":
+            _, data, is_err = await self._request_json(client, "GET", "/api/engines")
+            return _text_result(data, is_error=is_err)
+
+        if name == "list_projects":
+            _, data, is_err = await self._request_json(client, "GET", "/api/projects")
+            return _text_result(data, is_error=is_err)
+
+        if name == "load_sample_issue":
+            _, data, is_err = await self._request_json(client, "POST", "/api/projects/sample")
+            if not is_err and isinstance(data, dict) and isinstance(data.get("project"), dict):
+                data = {"ok": True, "created": data.get("created"), "project": _summarize_project(data["project"])}
+            return _text_result(data, is_error=is_err)
+
+        if name == "create_project":
+            payload = {k: v for k, v in args.items() if v is not None}
+            _, data, is_err = await self._request_json(client, "POST", "/api/projects", json_body=payload)
+            if not is_err and isinstance(data, dict) and isinstance(data.get("project"), dict):
+                data = {"ok": True, "project": _summarize_project(data["project"])}
+            return _text_result(data, is_error=is_err)
+
+        slug = validate_slug(str(args.get("slug") or ""))
+
+        if name == "get_project":
+            _, data, is_err = await self._request_json(client, "GET", f"/api/projects/{slug}")
+            if (
+                not is_err
+                and not bool(args.get("full", False))
+                and isinstance(data, dict)
+                and isinstance(data.get("project"), dict)
+            ):
+                data = {"ok": True, "project": _summarize_project(data["project"])}
+            return _text_result(data, is_error=is_err)
+
+        if name == "director_chat":
+            prompt = str(args.get("prompt") or "").strip()
+            if not prompt:
+                raise ValueError("prompt is required")
+            payload = {
+                k: v
+                for k, v in args.items()
+                if k != "slug" and v is not None
+            }
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/director/chat", json_body=payload
+            )
+            if not is_err and isinstance(data, dict):
+                compact = {
+                    "ok": data.get("ok", True),
+                    "mode": data.get("mode"),
+                    "model": data.get("model"),
+                    "content": data.get("content"),
+                    "plan_preview": data.get("plan_preview"),
+                }
+                return _text_result(compact)
+            return _text_result(data, is_error=is_err)
+
+        if name == "director_turn":
+            prompt = str(args.get("prompt") or "").strip()
+            if not prompt:
+                raise ValueError("prompt is required")
+            payload = {k: v for k, v in args.items() if k != "slug" and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/showrunner/turn", json_body=payload
+            )
+            if not is_err and isinstance(data, dict):
+                compact = {
+                    k: v
+                    for k, v in data.items()
+                    if k != "project"
+                }
+                return _text_result(compact)
+            return _text_result(data, is_error=is_err)
+
+        if name == "manage_plan":
+            action = str(args.get("action") or "").strip().lower()
+            if action not in {"list", "approve", "reject", "cancel"}:
+                raise ValueError("action must be one of: list, approve, reject, cancel")
+            if action == "list":
+                _, data, is_err = await self._request_json(client, "GET", f"/api/projects/{slug}/plans")
+                return _text_result(data, is_error=is_err)
+            plan_id = str(args.get("plan_id") or "").strip()
+            if not plan_id:
+                raise ValueError("plan_id is required for approve, reject, or cancel")
+            body: dict[str, Any] = {}
+            if action == "approve" and "override_locked" in args:
+                body["override_locked"] = bool(args["override_locked"])
+            elif action == "reject" and args.get("reason") is not None:
+                body["reason"] = str(args["reason"])
+            _, data, is_err = await self._request_json(
+                client,
+                "POST",
+                f"/api/projects/{slug}/plans/{plan_id}/{action}",
+                json_body=body or None,
+            )
+            if not is_err and isinstance(data, dict) and "project" in data:
+                data = {k: v for k, v in data.items() if k != "project"}
+            return _text_result(data, is_error=is_err)
+
+        if name == "upsert_cast":
+            profile_id = str(args.get("profile_id") or "").strip()
+            char_name = str(args.get("name") or "").strip()
+            if not profile_id or not char_name:
+                raise ValueError("profile_id and name are required")
+            _, get_data, is_err = await self._request_json(client, "GET", f"/api/projects/{slug}")
+            if is_err:
+                return _text_result(get_data, is_error=True)
+            existing_cast = dict((get_data.get("project") or {}).get("cast") or {})
+            entry = dict(existing_cast.get(profile_id) or {})
+            entry["id"] = profile_id
+            entry["name"] = char_name
+            for field in (
+                "canonical_hair_lock",
+                "default_wardrobe",
+                "accessories",
+                "art_style",
+                "palette_locks",
+                "sheet_layout",
+                "sheet_notes",
+                "voice_description",
+            ):
+                if field in args and args[field] is not None:
+                    entry[field] = args[field]
+            existing_cast[profile_id] = entry
+            _, patch_data, patch_err = await self._request_json(
+                client, "PATCH", f"/api/projects/{slug}", json_body={"cast": existing_cast}
+            )
+            if not patch_err and isinstance(patch_data, dict):
+                saved_member = ((patch_data.get("project") or {}).get("cast") or {}).get(profile_id, entry)
+                return _text_result({"ok": True, "profile_id": profile_id, "member": saved_member})
+            return _text_result(patch_data, is_error=patch_err)
+
+        if name == "render_cast_sheet":
+            profile_id = str(args.get("profile_id") or "").strip()
+            if not profile_id:
+                raise ValueError("profile_id is required")
+            payload = {
+                "generate": True,
+                **{k: v for k, v in args.items() if k not in {"slug", "profile_id"} and v is not None},
+            }
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/cast/{profile_id}/sheet", json_body=payload
+            )
+            return _text_result(data, is_error=is_err)
+
+        if name == "add_page":
+            page_num = _clamp_int(args.get("page_number"), default=1, lo=1, hi=128, name="page_number")
+            payload = {
+                k: v for k, v in args.items() if k not in {"slug", "page_number"} and v is not None
+            }
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/pages/{page_num}", json_body=payload or None
+            )
+            if not is_err and isinstance(data, dict) and "project" in data:
+                data = {"ok": True, "page_number": (data.get("page") or {}).get("page_number", page_num)}
+            return _text_result(data, is_error=is_err)
+
+        if name == "update_page_slots":
+            page_num = _clamp_int(args.get("page_number"), default=1, lo=1, hi=128, name="page_number")
+            payload = {
+                k: v for k, v in args.items() if k not in {"slug", "page_number"} and v is not None
+            }
+            _, data, is_err = await self._request_json(
+                client, "PATCH", f"/api/projects/{slug}/pages/{page_num}", json_body=payload
+            )
+            if not is_err and isinstance(data, dict) and isinstance(data.get("page"), dict):
+                pg = data["page"]
+                data = {
+                    "ok": True,
+                    "page_number": pg.get("page_number"),
+                    "template_id": pg.get("template_id"),
+                    "scene_header": pg.get("scene_header"),
+                    "slots": {sid: _compact_slot(s) for sid, s in (pg.get("slots") or {}).items()},
+                }
+            return _text_result(data, is_error=is_err)
+
+        if name == "render_slot":
+            slot_id = str(args.get("slot_id") or "").strip()
+            if not slot_id:
+                raise ValueError("slot_id is required")
+            payload = {k: v for k, v in args.items() if k not in {"slug", "slot_id"} and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/slots/{slot_id}/render", json_body=payload
+            )
+            return _text_result(data, is_error=is_err)
+
+        if name == "inpaint_slot":
+            slot_id = str(args.get("slot_id") or "").strip()
+            if not slot_id:
+                raise ValueError("slot_id is required")
+            payload: dict[str, Any] = {}
+            aliases = {
+                "mask_base64": "mask_b64",
+                "prompt_override": "prompt",
+                "denoise_strength": "strength",
+            }
+            for k, v in args.items():
+                if k in {"slug", "slot_id"} or v is None:
+                    continue
+                target_k = aliases.get(k, k)
+                payload.setdefault(target_k, v)
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/slots/{slot_id}/inpaint", json_body=payload
+            )
+            return _text_result(data, is_error=is_err)
+
+        if name == "switch_take":
+            slot_id = str(args.get("slot_id") or "").strip()
+            render_id = str(args.get("render_id") or "").strip()
+            if not slot_id or not render_id:
+                raise ValueError("slot_id and render_id are required")
+            payload = {k: v for k, v in args.items() if k not in {"slug", "slot_id"} and v is not None}
+            _, data, is_err = await self._request_json(
+                client,
+                "POST",
+                f"/api/projects/{slug}/slots/{slot_id}/active-render",
+                json_body=payload,
+            )
+            if not is_err and isinstance(data, dict) and isinstance(data.get("project"), dict):
+                data = {k: v for k, v in data.items() if k != "project"}
+            return _text_result(data, is_error=is_err)
+
+        if name == "composite_page":
+            page_num = _clamp_int(args.get("page_number"), default=1, lo=1, hi=128, name="page_number")
+            payload = {
+                k: v for k, v in args.items() if k not in {"slug", "page_number"} and v is not None
+            }
+            _, data, is_err = await self._request_json(
+                client,
+                "POST",
+                f"/api/projects/{slug}/pages/{page_num}/composite",
+                json_body=payload or None,
+            )
+            if not is_err and isinstance(data, dict) and "project" in data:
+                data = {k: v for k, v in data.items() if k != "project"}
+            return _text_result(data, is_error=is_err)
+
+        if name == "run_page_critic":
+            page_num = _clamp_int(args.get("page_number"), default=1, lo=1, hi=128, name="page_number")
+            payload = {"use_vlm": bool(args.get("use_vlm", True))}
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/pages/{page_num}/critic", json_body=payload
+            )
+            if not is_err and isinstance(data, dict) and "project" in data:
+                data = {k: v for k, v in data.items() if k != "project"}
+            return _text_result(data, is_error=is_err)
+
+        if name == "inspect_image":
+            rel_path = _validate_rel_path(str(args.get("rel_path") or ""))
+            max_dim = _clamp_int(args.get("max_dim"), default=1024, lo=128, hi=2048, name="max_dim")
+            resp = await client.get(f"/api/projects/{slug}/files/{rel_path}", headers=AGENT_HEADERS)
+            if resp.status_code >= 400:
+                return _text_result(
+                    {
+                        "ok": False,
+                        "status_code": resp.status_code,
+                        "detail": _extract_error_detail(resp),
+                    },
+                    is_error=True,
+                )
+            try:
+                with Image.open(io.BytesIO(resp.content)) as im:
+                    orig_w, orig_h = im.size
+                    rgb = im.convert("RGB")
+                    if max(rgb.size) > max_dim:
+                        rgb.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+                    out_w, out_h = rgb.size
+                    buf = io.BytesIO()
+                    rgb.save(buf, format="PNG")
+                    png_bytes = buf.getvalue()
+            except UnidentifiedImageError as exc:
+                raise ValueError(f"File {rel_path!r} is not a supported image") from exc
+            b64 = base64.b64encode(png_bytes).decode("ascii")
+            meta = {
+                "ok": True,
+                "slug": slug,
+                "rel_path": rel_path,
+                "original_size": [orig_w, orig_h],
+                "returned_size": [out_w, out_h],
+                "bytes": len(png_bytes),
+            }
+            return {
+                "content": [
+                    {"type": "text", "text": json.dumps(meta)},
+                    {"type": "image", "data": b64, "mimeType": "image/png"},
+                ],
+                "isError": False,
+            }
+
+        if name == "export_issue":
+            fmt = str(args.get("format") or "pdf").strip().lower()
+            if fmt not in {"pdf", "cbz", "webtoon"}:
+                raise ValueError("format must be 'pdf', 'cbz', or 'webtoon'")
+            body: dict[str, Any] = {}
+            if args.get("page_numbers") is not None:
+                body["page_numbers"] = args["page_numbers"]
+            if fmt == "webtoon" and args.get("webtoon_mode"):
+                body["mode"] = str(args["webtoon_mode"])
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/export/{fmt}", json_body=body or None
+            )
+            if not is_err and isinstance(data, dict) and "project" in data:
+                data = {k: v for k, v in data.items() if k != "project"}
+            return _text_result(data, is_error=is_err)
+
+        raise ValueError(f"Unhandled tool {name!r}")
+
+
+async def run_stdio_loop(
+    server: PanelPressMCPServer,
+    stdin: Any = None,
+    stdout: Any = None,
+) -> int:
+    """Process newline-delimited JSON-RPC 2.0 MCP requests over stdin/stdout."""
+    in_stream = stdin if stdin is not None else sys.stdin
+    out_stream = stdout if stdout is not None else sys.stdout
+
+    while True:
+        raw_line = await asyncio.to_thread(in_stream.readline)
+        if not raw_line:
+            return 0
+        line = raw_line.strip()
+        if not line:
+            continue
+        req_id: Any = None
+        try:
+            payload = json.loads(line)
+            if isinstance(payload, dict):
+                req_id = payload.get("id")
+        except json.JSONDecodeError as exc:
+            err_resp = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": f"Parse error: {exc}"},
+            }
+            out_stream.write(json.dumps(err_resp) + "\n")
+            out_stream.flush()
+            continue
+
+        try:
+            response = await server.handle_jsonrpc(payload)
+        except Exception as exc:  # pragma: no cover - defensive guard
+            if isinstance(payload, dict) and req_id is None:
+                continue
+            response = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32603, "message": f"Internal error: {exc}"},
+            }
+        if response is not None:
+            out_stream.write(json.dumps(response) + "\n")
+            out_stream.flush()
+
+
+def build_mcp_server_for_url(url: str) -> PanelPressMCPServer:
+    clean_url = url.strip().rstrip("/")
+    if not (clean_url.startswith("http://") or clean_url.startswith("https://")):
+        raise ValueError("PanelPress MCP --url must start with http:// or https://")
+
+    def _factory() -> httpx.AsyncClient:
+        return httpx.AsyncClient(base_url=clean_url, headers=AGENT_HEADERS, timeout=600.0)
+
+    return PanelPressMCPServer(_factory)
+
+
+def build_mcp_server_for_app(app: Any) -> PanelPressMCPServer:
+    def _factory() -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://panelpress.local",
+            headers=AGENT_HEADERS,
+            timeout=600.0,
+        )
+
+    return PanelPressMCPServer(_factory)
+
+
+def run_mcp_stdio(
+    *,
+    url: str | None = None,
+    config_path: str | Path | None = None,
+    local_config_path: str | Path | None = None,
+    projects_dir: str | Path | None = None,
+) -> int:
+    """Entry point for `panelpress mcp`."""
+    if url:
+        server = build_mcp_server_for_url(url)
+    else:
+        from panelpress.app import create_app
+
+        app = create_app(
+            config_path=config_path,
+            local_config_path=local_config_path,
+            projects_dir=projects_dir,
+        )
+        # Keep stdout strictly reserved for JSON-RPC frames.
+        server = build_mcp_server_for_app(app)
+
+    coro = run_stdio_loop(server)
+    if inspect.iscoroutine(coro):
+        return asyncio.run(coro)
+    return 0

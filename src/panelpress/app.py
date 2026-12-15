@@ -93,6 +93,7 @@ def create_app(
         "panelpress.api.slots_render",
         "panelpress.api.audio",
         "panelpress.api.chapters",
+        "panelpress.api.mcp",
     ):
         if importlib.util.find_spec(optional_mod) is not None:
             mod = importlib.import_module(optional_mod)
@@ -115,7 +116,12 @@ def create_app(
 
     @app.get("/{full_path:path}", include_in_schema=False)
     def serve_spa_fallback(full_path: str) -> FileResponse:
-        if full_path.startswith("api/") or full_path == "api":
+        if (
+            full_path.startswith("api/")
+            or full_path == "api"
+            or full_path.startswith("mcp/")
+            or full_path == "mcp"
+        ):
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
         if STATIC_DIR.is_dir() and full_path:
             candidate = resolve_safe_repo_path(full_path, STATIC_DIR)

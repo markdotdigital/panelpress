@@ -69,6 +69,26 @@ curl -fsS http://127.0.0.1:8090/api/health
 
 ---
 
+## Drive PanelPress with Your AI Agent (MCP)
+
+Use PanelPress from **Claude Code, Antigravity, Codex, Cursor, OpenClaw, or local agents** over its built-in **Model Context Protocol (MCP)** server — either co-directing the built-in Showrunner (`director_chat` / `director_turn`) or driving the entire comic & visual-QA loop directly (`inspect_image` returns rendered PNGs natively). Protected GPUs and paid cloud keys remain gated behind human-only UI approval leases.
+
+- **Stdio MCP** (proxies a running studio or launches embedded):
+  ```json
+  {
+    "mcpServers": {
+      "panelpress": {
+        "command": "uv",
+        "args": ["run", "panelpress", "mcp", "--url", "http://127.0.0.1:8090"]
+      }
+    }
+  }
+  ```
+- **Streamable HTTP MCP & Discovery:** `POST http://127.0.0.1:8090/mcp` and `GET http://127.0.0.1:8090/llms.txt`
+- **Official Agent Skill:** Install or copy [`skills/panelpress/SKILL.md`](skills/panelpress/SKILL.md) so your agent follows the full Cast Sheet -> Render -> `inspect_image` QA -> `300 DPI` export workflow automatically.
+
+---
+
 ## Running on Tiiny AI Pocket Lab
 
 PanelPress auto-registers a single-device `tiiny-pocket` engine (`role: both`) when launched with standard environment variables (including [`tiinyapp.farm`](https://tiinyapp.farm) launcher env vars `TIINY_BASE`, `TIINY_KEY`, `TIINYAPP_PORT`, and `FARM_DATA_DIR`):
@@ -137,7 +157,7 @@ engines:
 # Backend lint + strict unit/E2E suite + assert-stripped suite
 uv run ruff check src tests
 PANELPRESS_E2E_STRICT=1 uv run pytest -v
-uv run python -O -m pytest tests/test_core_store.py tests/test_koma_compositor.py tests/test_drawthings_grpc.py tests/test_tiiny_adapter.py tests/test_protected_node_gate.py tests/test_tier5_adversarial.py tests/test_mac_memory_orchestration.py tests/test_mlx_and_tts_native.py tests/test_cloud_image_adapters.py tests/test_comfyui_adapter.py
+uv run python -O -m pytest tests/test_core_store.py tests/test_koma_compositor.py tests/test_drawthings_grpc.py tests/test_tiiny_adapter.py tests/test_protected_node_gate.py tests/test_tier5_adversarial.py tests/test_mac_memory_orchestration.py tests/test_mlx_and_tts_native.py tests/test_cloud_image_adapters.py tests/test_comfyui_adapter.py tests/test_mcp_server.py
 
 # Frontend typecheck, Vitest unit tests, and production bundle
 npm --prefix frontend run typecheck

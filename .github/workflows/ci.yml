@@ -44,7 +44,8 @@ jobs:
             tests/test_qa_and_plans.py \
             tests/test_showrunner.py \
             tests/test_fonts_and_ux_sprint.py \
-            tests/test_launch_prep.py
+            tests/test_launch_prep.py \
+            tests/test_mcp_server.py
 
   frontend:
     runs-on: ubuntu-latest
