@@ -6074,6 +6074,8 @@ def _maybe_auto_composite_rendered_pages(
 
 _ACTIVE_PLAN_CANCELS_LOCK = threading.Lock()
 _ACTIVE_PLAN_CANCELS: dict[tuple[str, str], threading.Event] = {}
+_ACTIVE_TURN_CANCELS_LOCK = threading.Lock()
+_ACTIVE_TURN_CANCELS: dict[str, dict[str, threading.Event]] = {}
 
 
 def cancel_active_plan(slug: str, plan_id: str) -> bool:
@@ -6085,6 +6087,30 @@ def cancel_active_plan(slug: str, plan_id: str) -> bool:
         return False
     ev.set()
     return True
+
+
+def cancel_active_turn(slug: str, turn_id: str | None = None) -> int:
+    """Signal cancellation for active Showrunner turn(s) and in-flight plans on a project."""
+    clean_slug = validate_slug(slug)
+    target_tid = turn_id.strip() if isinstance(turn_id, str) and turn_id.strip() else None
+    signalled = 0
+    with _ACTIVE_TURN_CANCELS_LOCK:
+        slug_turns = _ACTIVE_TURN_CANCELS.get(clean_slug) or {}
+        if target_tid is not None:
+            ev = slug_turns.get(target_tid)
+            if ev is not None:
+                ev.set()
+                signalled += 1
+        else:
+            for ev in slug_turns.values():
+                ev.set()
+                signalled += 1
+    with _ACTIVE_PLAN_CANCELS_LOCK:
+        for (plan_slug, _pid), plan_ev in _ACTIVE_PLAN_CANCELS.items():
+            if plan_slug == clean_slug:
+                plan_ev.set()
+                signalled += 1
+    return signalled
 
 
 def _render_qa_dedup_key(act: PlannedAction) -> tuple[Any, ...] | None:
@@ -7675,6 +7701,47 @@ def run_showrunner_turn(
     render_service: RenderService,
 ) -> dict[str, Any]:
     clean_slug = validate_slug(slug)
+    req_turn_id = (
+        req.turn_id.strip()
+        if isinstance(req.turn_id, str) and req.turn_id.strip()
+        else f"turn_{uuid4().hex[:8]}"
+    )
+    turn_cancel_ev = threading.Event()
+    with _ACTIVE_TURN_CANCELS_LOCK:
+        _ACTIVE_TURN_CANCELS.setdefault(clean_slug, {})[req_turn_id] = turn_cancel_ev
+    try:
+        return _run_showrunner_turn_inner(
+            slug=clean_slug,
+            req=req,
+            config_manager=config_manager,
+            project_store=project_store,
+            sse_bus=sse_bus,
+            engine_registry=engine_registry,
+            render_service=render_service,
+            turn_cancel_ev=turn_cancel_ev,
+        )
+    finally:
+        with _ACTIVE_TURN_CANCELS_LOCK:
+            slug_map = _ACTIVE_TURN_CANCELS.get(clean_slug)
+            if slug_map is not None:
+                if slug_map.get(req_turn_id) is turn_cancel_ev:
+                    slug_map.pop(req_turn_id, None)
+                if not slug_map:
+                    _ACTIVE_TURN_CANCELS.pop(clean_slug, None)
+
+
+def _run_showrunner_turn_inner(
+    *,
+    slug: str,
+    req: ShowrunnerTurnRequest,
+    config_manager: ConfigManager,
+    project_store: ProjectStore,
+    sse_bus: SSEBus,
+    engine_registry: EngineRegistry,
+    render_service: RenderService,
+    turn_cancel_ev: threading.Event,
+) -> dict[str, Any]:
+    clean_slug = validate_slug(slug)
     persisted_project = project_store.get_project(clean_slug)
     target_thread_id = req.thread_id or persisted_project.active_thread_id
     target_thread = next(
@@ -7733,6 +7800,7 @@ def run_showrunner_turn(
     mutation_nudge_attempted = False
     unverified_mutation_warning: str | None = None
     last_hallucinated_reply: str | None = None
+    turn_cancelled = False
 
     if selected_engine is not None and writer_adapter is not None:
         installed_loras = _get_installed_lora_names(
@@ -7859,6 +7927,10 @@ def run_showrunner_turn(
             ]
 
         for step_idx in range(1, eff_max_steps + 1):
+            if turn_cancel_ev.is_set():
+                turn_cancelled = True
+                ended_with_tools = False
+                break
             loop_messages = list(base_history)
             if len(step_turn_groups) > 4:
                 older_count = len(step_turn_groups) - 4
@@ -7952,6 +8024,10 @@ def run_showrunner_turn(
 
             had_successful_llm_step = True
             steps_taken = step_idx
+            if turn_cancel_ev.is_set():
+                turn_cancelled = True
+                ended_with_tools = False
+                break
             mode = str(reply.get("mode") or selected_engine.adapter)
             model_name = str(reply.get("model") or model_name)
 
@@ -8075,6 +8151,9 @@ def run_showrunner_turn(
                 )
 
             for tc_i, tc in enumerate(tool_calls, start=1):
+                if turn_cancel_ev.is_set():
+                    turn_cancelled = True
+                    break
                 if not isinstance(tc, dict):
                     continue
                 tc_id = str(tc.get("id") or f"call_{step_idx}_{tc_i}")
@@ -8376,6 +8455,11 @@ def run_showrunner_turn(
             step_turn_groups.append([assistant_tc_msg, *tool_msgs])
             completed_step_summaries.append(step_summaries)
 
+            if turn_cancelled or turn_cancel_ev.is_set():
+                turn_cancelled = True
+                ended_with_tools = False
+                break
+
             if dup_blocked:
                 final_content = (
                     f"Stopped loop after duplicate read-only call (duplicate_call_blocked) at step {step_idx}."
@@ -8413,7 +8497,16 @@ def run_showrunner_turn(
             f"(Autonomy L{autonomy}). Staged 0 actions for: {user_text}"
         )
 
-    if not final_content:
+    if turn_cancelled or turn_cancel_ev.is_set():
+        turn_cancelled = True
+        staged_actions = []
+        final_content = "⏹️ Stopped by director."
+        sse_bus.publish(
+            clean_slug,
+            "showrunner.cancelled",
+            {"project_slug": clean_slug, **turn_id_extra},
+        )
+    elif not final_content:
         final_content = "Showrunner turn completed."
 
     # Finalize Showrunner turn: run deterministic R4 script lint on working_project
@@ -8471,7 +8564,13 @@ def run_showrunner_turn(
     user_turn = ChatTurn(role="user", content=user_text)
 
     with _get_plan_execution_lock(clean_slug):
-        if not plan.actions:
+        if turn_cancelled or turn_cancel_ev.is_set():
+            turn_cancelled = True
+            plan.actions = []
+            plan.requires_approval = False
+            plan.status = "expired"
+            auto_applied = False
+        elif not plan.actions:
             plan.requires_approval = False
             plan.status = "applied"
         elif not plan.requires_approval:
@@ -8485,6 +8584,7 @@ def run_showrunner_turn(
                     sse_bus=sse_bus,
                     engine_registry=engine_registry,
                     render_service=render_service,
+                    cancel_event=turn_cancel_ev,
                     lint_report_out=applied_lint_out,
                 )
                 plan.status = "applied"
@@ -8500,31 +8600,44 @@ def run_showrunner_turn(
                 OSError,
                 LookupError,
             ) as exc:
-                is_expected_policy_pause = isinstance(
-                    exc,
-                    (
-                        ApprovalRequiredError,
-                        SlotLockedError,
-                        HeadroomIneligibleError,
-                        EngineUnavailableError,
-                        TiinyBusyError,
-                        RenderCancelledError,
-                    ),
-                )
-                latest_project = project_store.get_project(clean_slug)
-                evaluate_plan(
-                    plan,
-                    autonomy,
-                    latest_project,
-                    config_manager=config_manager,
-                    engine_registry=engine_registry,
-                )
-                plan.requires_approval = True
-                plan.approval_reasons = list(dict.fromkeys(plan.approval_reasons + [str(exc)]))
-                plan.status = "proposed"
-                auto_applied = False
-                if not is_expected_policy_pause and str(exc) and str(exc) not in final_content:
-                    final_content = f"⚠️ Auto-apply failed: {exc}\n\n{final_content}".strip()
+                if isinstance(exc, RenderCancelledError) and turn_cancel_ev.is_set():
+                    turn_cancelled = True
+                    plan.actions = []
+                    plan.requires_approval = False
+                    plan.status = "expired"
+                    auto_applied = False
+                    final_content = "⏹️ Stopped by director."
+                    sse_bus.publish(
+                        clean_slug,
+                        "showrunner.cancelled",
+                        {"project_slug": clean_slug, **turn_id_extra},
+                    )
+                else:
+                    is_expected_policy_pause = isinstance(
+                        exc,
+                        (
+                            ApprovalRequiredError,
+                            SlotLockedError,
+                            HeadroomIneligibleError,
+                            EngineUnavailableError,
+                            TiinyBusyError,
+                            RenderCancelledError,
+                        ),
+                    )
+                    latest_project = project_store.get_project(clean_slug)
+                    evaluate_plan(
+                        plan,
+                        autonomy,
+                        latest_project,
+                        config_manager=config_manager,
+                        engine_registry=engine_registry,
+                    )
+                    plan.requires_approval = True
+                    plan.approval_reasons = list(dict.fromkeys(plan.approval_reasons + [str(exc)]))
+                    plan.status = "proposed"
+                    auto_applied = False
+                    if not is_expected_policy_pause and str(exc) and str(exc) not in final_content:
+                        final_content = f"⚠️ Auto-apply failed: {exc}\n\n{final_content}".strip()
 
         _PAUSED_BANNER_MENTION_TOKENS = (
             "apply plan",
@@ -8616,6 +8729,7 @@ def run_showrunner_turn(
     return sanitize_for_json(
         {
             "ok": True,
+            "cancelled": turn_cancelled,
             "thread_id": target_thread_id,
             "turn": assistant_turn.model_dump(mode="json"),
             "plan": plan_payload,

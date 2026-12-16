@@ -4,6 +4,7 @@ import asyncio
 import base64
 import io
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -556,3 +557,75 @@ def test_field_test_fixes_probe_templates_async_cv_seeds_and_defaults(tmp_path: 
     assert final_job["status"] == "completed"
     assert final_job["result"]["render"]["seed"] != rs1["render"]["seed"]
     assert final_job["result"]["render"]["qa_report"]["mean_luma"] > 0.0
+
+
+def test_showrunner_turn_cancel_stops_active_turn_before_mutations(tmp_path: Path) -> None:
+    writer_yaml = (
+        "  - id: fake-writer\n"
+        "    name: Fake Writer\n"
+        "    role: writer\n"
+        "    adapter: lm_studio\n"
+        "    endpoint: http://127.0.0.1:1234\n"
+        "    default_model: mock-writer\n"
+        "    enabled: true\n"
+    )
+    client = _make_studio_client(tmp_path, extra_engines_yaml=writer_yaml)
+    client.post(
+        "/api/projects",
+        json={"slug": "cancel-sr", "title": "Cancel Test", "autonomy_level": 4, "default_writer_engine_id": "fake-writer"},
+    )
+
+    step1_started = threading.Event()
+    allow_step1_return = threading.Event()
+
+    class _SlowWriter:
+        adapter_type = "lm_studio"
+
+        def chat(self, engine: Any, messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+            step1_started.set()
+            allow_step1_return.wait(timeout=5.0)
+            return {
+                "mode": "lm_studio",
+                "model": "mock-writer",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "manage_character_profile",
+                            "arguments": json.dumps(
+                                {"action": "upsert", "profile_id": "should-not-apply", "name": "Ghost"}
+                            ),
+                        },
+                    }
+                ],
+            }
+
+    client.app.state.engine_registry.register_writer_adapter("lm_studio", _SlowWriter())
+
+    out: dict[str, Any] = {}
+
+    def _run() -> None:
+        r = client.post(
+            "/api/projects/cancel-sr/showrunner/turn",
+            json={"prompt": "Create cast", "turn_id": "sr_cancel_test"},
+        )
+        out["status"] = r.status_code
+        out["body"] = r.json()
+
+    worker = threading.Thread(target=_run)
+    worker.start()
+    assert step1_started.wait(timeout=3.0)
+
+    cancel_res = client.post("/api/projects/cancel-sr/showrunner/cancel", json={"turn_id": "sr_cancel_test"})
+    assert cancel_res.status_code == 200
+    assert cancel_res.json()["cancelled"] is True
+    allow_step1_return.set()
+    worker.join(timeout=5.0)
+
+    assert out["status"] == 200, out.get("body")
+    assert out["body"]["cancelled"] is True
+    assert out["body"]["auto_applied"] is False
+    assert "Stopped by director" in out["body"]["content"]
+    assert "should-not-apply" not in out["body"]["project"]["cast"]

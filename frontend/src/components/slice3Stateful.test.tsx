@@ -4158,4 +4158,288 @@ describe("Slice 3 stateful regression tests", () => {
     expect(optionValues).not.toContain("orcarouter/Qwen4-35B-A3B-Uncensored");
     expect(optionValues.some((v) => v.includes("VoiceDesign"))).toBe(false);
   });
+
+  it("DirectorChatPane quick-reply chips prefill without sending and Stop buttons halt active turns", async () => {
+    harness = await setupDom();
+    let sentPrompts: string[] = [];
+    let stopCount = 0;
+    let resolveTurn!: () => void;
+
+    const project: ProjectState = { ...makeProject({}, []), cast: {} };
+
+    await act(async () => {
+      harness!.root.render(
+        <DirectorChatPane
+          project={project}
+          engines={[]}
+          activePageNumber={1}
+          activeSlotId="s1"
+          lastPlanPreview={null}
+          showrunnerStream={{
+            active: false,
+            currentStep: 0,
+            thoughts: [],
+            tokens: "",
+            toolCalls: [],
+            latestPlan: null,
+            autoApplied: false,
+          }}
+          onChangeAutonomy={async () => {}}
+          onChangeWriterEngine={async () => {}}
+          onSendChat={async (txt) => {
+            sentPrompts.push(txt);
+            await new Promise<void>((res) => {
+              resolveTurn = res;
+            });
+          }}
+          onStopChat={async () => {
+            stopCount += 1;
+            resolveTurn?.();
+          }}
+        />
+      );
+    });
+
+    // Clicking Draft Cast & Premise must prefill the input, NEVER auto-send
+    const draftChip = harness.container.querySelector('[data-testid="director-chip-draft-cast"]')!;
+    await act(async () => {
+      draftChip.click();
+    });
+    expect(sentPrompts).toEqual([]);
+    const inputEl = harness.container.querySelector(
+      '[data-testid="director-chat-input"]'
+    ) as MiniHTMLInputElement;
+    expect(inputEl.value).toContain("Draft a 2-character cast");
+
+    // Submit the edited prompt, then verify both Stop buttons appear and clicking Stop halts it
+    const formEl = harness.container.querySelector("form")!;
+    await act(async () => {
+      formEl.dispatchEvent(new MiniEvent("submit", { bubbles: true, cancelable: true }));
+    });
+    const stopBtn = harness.container.querySelector('[data-testid="director-chat-stop"]')!;
+    expect(stopBtn).not.toBeNull();
+    // While sending, showrunner-live-stream renders immediately with bouncing thinking dots
+    const dotsWhileSending = harness.container.querySelector(
+      '[data-testid="showrunner-thinking-dots"]'
+    );
+    expect(dotsWhileSending).not.toBeNull();
+    await act(async () => {
+      stopBtn.click();
+    });
+    expect(stopCount).toBe(1);
+    expect(harness.container.querySelector('[data-testid="director-chat-send"]')).not.toBeNull();
+    expect(harness.container.querySelector('[data-testid="showrunner-thinking-dots"]')).toBeNull();
+  });
+
+  it("collapses resolved ActionPlans, keeps proposed plans expanded, and keeps latest turns at bottom of feed", async () => {
+    harness = await setupDom();
+
+    const appliedPlan: ActionPlan = {
+      plan_id: "plan_applied_1",
+      summary: "Updated P1 s1 prompt",
+      autonomy_level: 4,
+      actions: [
+        {
+          action_id: "act_applied_1",
+          kind: "edit_text_prompt",
+          target_page: 1,
+          target_slot_id: "s1",
+          targets_locked_or_approved: false,
+          requires_protected_node: false,
+          summary: "Update s1 dialogue",
+          diff_preview: {},
+          tool_name: "update_panel_slot",
+          tool_args: {},
+        },
+      ],
+      requires_approval: false,
+      approval_reasons: [],
+      status: "applied",
+      created_at: "2026-12-01T00:00:00Z",
+    };
+
+    const proposedPlan: ActionPlan = {
+      plan_id: "plan_proposed_2",
+      summary: "Render P1 s2 draft",
+      autonomy_level: 1,
+      actions: [
+        {
+          action_id: "act_prop_2",
+          kind: "render_empty_or_draft",
+          target_page: 1,
+          target_slot_id: "s2",
+          targets_locked_or_approved: false,
+          requires_protected_node: false,
+          summary: "Render s2 draft",
+          diff_preview: {},
+          tool_name: "render_slot",
+          tool_args: {},
+        },
+      ],
+      requires_approval: true,
+      approval_reasons: ["Manual L1 review"],
+      status: "proposed",
+      created_at: "2026-12-01T00:01:00Z",
+    };
+
+    const otherThreadPlan: ActionPlan = {
+      plan_id: "plan_other_thread",
+      summary: "Other thread plan",
+      autonomy_level: 1,
+      actions: [
+        {
+          action_id: "act_other_1",
+          kind: "edit_text_prompt",
+          target_page: 2,
+          target_slot_id: "s1",
+          targets_locked_or_approved: false,
+          requires_protected_node: false,
+          summary: "Edit page 2",
+          diff_preview: {},
+          tool_name: "update_panel_slot",
+          tool_args: {},
+        },
+      ],
+      requires_approval: true,
+      approval_reasons: [],
+      status: "proposed",
+      created_at: "2026-12-01T00:02:00Z",
+    };
+
+    const project: ProjectState = {
+      ...makeProject({}, [appliedPlan, proposedPlan, otherThreadPlan]),
+      active_thread_id: "thr_main",
+      chat_threads: [
+        {
+          thread_id: "thr_main",
+          title: "Main",
+          created_at: "2026-12-01T00:00:00Z",
+          updated_at: "2026-12-01T00:00:00Z",
+          messages: [
+            {
+              turn_id: "turn_1",
+              role: "assistant",
+              content: "Done updating s1.",
+              model: "test-writer",
+              engine_id: "writer-1",
+              mode: "tool_loop",
+              elapsed_sec: 1.0,
+              reasoning: null,
+              tool_trace: [],
+              plan_id: "plan_applied_1",
+              created_at: "2026-12-01T00:00:00Z",
+            },
+          ],
+        },
+        {
+          thread_id: "thr_other",
+          title: "Other",
+          created_at: "2026-12-01T00:02:00Z",
+          updated_at: "2026-12-01T00:02:00Z",
+          messages: [
+            {
+              turn_id: "turn_other",
+              role: "assistant",
+              content: "Staged page 2",
+              model: "test-writer",
+              engine_id: "writer-1",
+              mode: "tool_loop",
+              elapsed_sec: 1.0,
+              reasoning: null,
+              tool_trace: [],
+              plan_id: "plan_other_thread",
+              created_at: "2026-12-01T00:02:00Z",
+            },
+          ],
+        },
+      ],
+    };
+
+    let resolveChat!: () => void;
+
+    await act(async () => {
+      harness!.root.render(
+        <DirectorChatPane
+          project={project}
+          engines={[]}
+          activePageNumber={1}
+          activeSlotId="s1"
+          lastPlanPreview={null}
+          showrunnerStream={{
+            active: false,
+            currentStep: 0,
+            thoughts: [],
+            tokens: "",
+            toolCalls: [],
+            latestPlan: null,
+            autoApplied: false,
+          }}
+          onChangeAutonomy={async () => {}}
+          onChangeWriterEngine={async () => {}}
+          onSendChat={async () => {
+            await new Promise<void>((res) => {
+              resolveChat = res;
+            });
+          }}
+          onApprovePlan={async () => ({ status: 200 })}
+          onRejectPlan={async () => {}}
+        />
+      );
+    });
+
+    // Applied plan renders collapsed by default (no Plan ID detail rendered), proposed plan expanded
+    const appliedToggle = harness.container.querySelector(
+      '[data-testid="action-plan-toggle-plan_applied_1"]'
+    )!;
+    expect(appliedToggle.getAttribute("aria-expanded")).toBe("false");
+    const appliedCard = harness.container.querySelector('[data-plan-id="plan_applied_1"]')!;
+    expect(appliedCard.textContent).not.toContain("Plan ID: plan_applied_1");
+
+    // Clicking toggle expands the applied plan details
+    await act(async () => {
+      appliedToggle.click();
+    });
+    expect(appliedToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(appliedCard.textContent).toContain("Plan ID: plan_applied_1");
+
+    // Proposed plan starts expanded and can toggle closed
+    const proposedToggle = harness.container.querySelector(
+      '[data-testid="action-plan-toggle-plan_proposed_2"]'
+    )!;
+    expect(proposedToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(harness.container.querySelector('[data-testid="plan-approve-plan_proposed_2"]')).not.toBeNull();
+
+    // Plan linked to another thread MUST NOT leak into active thread
+    expect(harness.container.querySelector('[data-plan-id="plan_other_thread"]')).toBeNull();
+
+    // Submit a new message: unlinked proposed plan MUST appear BEFORE pending user bubble and thinking dots
+    const inputEl = harness.container.querySelector(
+      '[data-testid="director-chat-input"]'
+    ) as MiniHTMLInputElement;
+    await act(async () => {
+      setInputValue(inputEl, "Continue scene 3");
+    });
+    const formEl = harness.container.querySelector("form")!;
+    await act(async () => {
+      formEl.dispatchEvent(new MiniEvent("submit", { bubbles: true, cancelable: true }));
+    });
+
+    const feed = harness.container.querySelector('[data-testid="director-message-feed"]')!;
+    const directIds = feed.children.map(
+      (el) => el.getAttribute("data-plan-id") || el.getAttribute("data-testid") || ""
+    );
+    const planIdx = directIds.indexOf("plan_proposed_2");
+    const pendingIdx = directIds.indexOf("chat-turn-user-pending");
+    const liveIdx = directIds.indexOf("showrunner-live-stream");
+    expect(planIdx).toBeGreaterThan(-1);
+    expect(pendingIdx).toBeGreaterThan(planIdx);
+    expect(liveIdx).toBeGreaterThan(pendingIdx);
+    expect(
+      feed.children[liveIdx].querySelector('[data-testid="showrunner-thinking-dots"]')
+    ).not.toBeNull();
+
+    await act(async () => {
+      resolveChat();
+    });
+  });
 });

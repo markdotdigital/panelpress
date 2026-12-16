@@ -600,15 +600,32 @@ export async function sendDirectorChat(
 
 export async function runShowrunnerTurn(
   slug: string,
-  payload: ShowrunnerTurnRequest
+  payload: ShowrunnerTurnRequest,
+  signal?: AbortSignal
 ): Promise<ShowrunnerTurnResponse> {
   const { data } = await requestJson<ShowrunnerTurnResponse>(
     `/api/projects/${encodeURIComponent(slug)}/showrunner/turn`,
     {
       method: "POST",
       body: JSON.stringify(payload),
+      signal,
     }
   );
+  return data;
+}
+
+export async function cancelShowrunnerTurn(
+  slug: string,
+  turnId?: string
+): Promise<{ ok: boolean; cancelled: boolean; cancelled_count: number }> {
+  const { data } = await requestJson<{
+    ok: boolean;
+    cancelled: boolean;
+    cancelled_count: number;
+  }>(`/api/projects/${encodeURIComponent(slug)}/showrunner/cancel`, {
+    method: "POST",
+    body: JSON.stringify(turnId ? { turn_id: turnId } : {}),
+  });
   return data;
 }
 

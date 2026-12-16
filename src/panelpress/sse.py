@@ -36,6 +36,7 @@ SSE_EVENT_TYPES: tuple[str, ...] = (
     "showrunner.tool_call",
     "showrunner.plan_proposed",
     "showrunner.plan_progress",
+    "showrunner.cancelled",
 )
 
 

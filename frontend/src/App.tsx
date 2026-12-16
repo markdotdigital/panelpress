@@ -140,6 +140,12 @@ export function App() {
     }, kind === "error" ? 10000 : 4500);
   }, []);
 
+  const activeTurnRef = useRef<{
+    slug: string;
+    turnId: string;
+    controller: AbortController;
+  } | null>(null);
+
   useEffect(() => {
     const onResize = () => setIsDesktop(window.innerWidth >= 1024);
     window.addEventListener("resize", onResize);
@@ -2059,18 +2065,25 @@ export function App() {
               typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
                 ? `sr_${crypto.randomUUID()}`
                 : `sr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+            const controller = new AbortController();
+            activeTurnRef.current = { slug: project.slug, turnId, controller };
+            setLastPlanPreview(null);
             beginShowrunnerTurn(turnId);
             try {
-              const res = await api.runShowrunnerTurn(project.slug, {
-                prompt: text,
-                engine_id: project.default_writer_engine_id,
-                thread_id: project.active_thread_id ?? undefined,
-                active_page_number: activePage.page_number,
-                active_slot_id: activeSlot?.slot_id ?? null,
-                attach_active_slot_image: true,
-                autonomy_level: project.autonomy_level,
-                turn_id: turnId,
-              });
+              const res = await api.runShowrunnerTurn(
+                project.slug,
+                {
+                  prompt: text,
+                  engine_id: project.default_writer_engine_id,
+                  thread_id: project.active_thread_id ?? undefined,
+                  active_page_number: activePage.page_number,
+                  active_slot_id: activeSlot?.slot_id ?? null,
+                  attach_active_slot_image: true,
+                  autonomy_level: project.autonomy_level,
+                  turn_id: turnId,
+                },
+                controller.signal
+              );
               setProject(res.project);
               setLastPlanPreview(res.plan);
               if (res.auto_applied) {
@@ -2078,9 +2091,42 @@ export function App() {
               }
               completeShowrunnerTurn(true, turnId);
             } catch (err) {
+              const aborted =
+                (err instanceof DOMException && err.name === "AbortError") ||
+                (typeof err === "object" &&
+                  err !== null &&
+                  "name" in err &&
+                  (err as { name?: string }).name === "AbortError");
               completeShowrunnerTurn(false, turnId);
+              if (aborted) {
+                return;
+              }
               handleApiError(err, "Showrunner turn failed");
               throw err;
+            } finally {
+              if (activeTurnRef.current?.turnId === turnId) {
+                activeTurnRef.current = null;
+              }
+            }
+          },
+          onStopChat: async () => {
+            const active = activeTurnRef.current;
+            const targetTurnId = active?.turnId;
+            if (active) {
+              active.controller.abort();
+            }
+            completeShowrunnerTurn(false, targetTurnId);
+            pushToast("info", "Stopped Showrunner");
+            try {
+              await api.cancelShowrunnerTurn(project.slug, targetTurnId);
+            } catch {
+              // Ignore cancel network errors when aborting locally
+            }
+            try {
+              const latest = await api.getProject(project.slug);
+              setProject(latest);
+            } catch {
+              // Ignore refresh errors immediately after cancel
             }
           },
           onApprovePlan: handleApprovePlan,

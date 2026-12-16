@@ -63,6 +63,7 @@ from panelpress.showrunner import (
     EmptyPromptError,
     approve_plan,
     cancel_active_plan,
+    cancel_active_turn,
     reject_plan,
     run_showrunner_turn,
 )
@@ -639,6 +640,27 @@ def showrunner_turn_endpoint(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"Showrunner turn failed: {exc}",
         ) from exc
+
+
+@router.post("/api/projects/{slug}/showrunner/cancel")
+def cancel_showrunner_turn_endpoint(
+    slug: str,
+    body: dict[str, Any] | None = Body(default=None),
+) -> dict[str, Any]:
+    raw_tid = body.get("turn_id") if isinstance(body, dict) else None
+    turn_id = str(raw_tid).strip() if isinstance(raw_tid, str) and raw_tid.strip() else None
+    try:
+        count = cancel_active_turn(slug, turn_id)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    return {
+        "ok": True,
+        "cancelled": count > 0,
+        "cancelled_count": count,
+    }
 
 
 @router.get("/api/projects/{slug}/plans")

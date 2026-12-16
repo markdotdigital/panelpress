@@ -19,6 +19,7 @@ import {
   ShieldAlert,
   SlidersHorizontal,
   Sparkles,
+  Square,
   Trash2,
   Wrench,
   XCircle,
@@ -59,6 +60,7 @@ export interface DirectorChatPaneProps {
   onChangeAutonomy: (level: AutonomyLevel) => Promise<void>;
   onChangeWriterEngine: (engineId: string | null) => Promise<void>;
   onSendChat: (prompt: string) => Promise<void>;
+  onStopChat?: () => Promise<void> | void;
   onApprovePlan?: (
     planId: string,
     opts?: ActionPlanApproveRequest
@@ -105,6 +107,32 @@ interface ActionPlanCardProps {
   onPlayComic?: () => void;
 }
 
+function ThinkingDots({ label }: { label?: string }) {
+  return (
+    <div
+      data-testid="showrunner-thinking-dots"
+      aria-label={label || "Showrunner is thinking"}
+      className="flex items-center gap-2 pt-0.5 text-[11px] text-[#8C93A3]"
+    >
+      <span className="inline-flex items-center gap-1" aria-hidden="true">
+        <span
+          className="w-1.5 h-1.5 rounded-full bg-[#E5484D] thinking-dot"
+          style={{ animationDelay: "0ms" }}
+        />
+        <span
+          className="w-1.5 h-1.5 rounded-full bg-[#E5484D] thinking-dot"
+          style={{ animationDelay: "160ms" }}
+        />
+        <span
+          className="w-1.5 h-1.5 rounded-full bg-[#E5484D] thinking-dot"
+          style={{ animationDelay: "320ms" }}
+        />
+      </span>
+      <span className="truncate">{label || "Thinking"}</span>
+    </div>
+  );
+}
+
 function ActionPlanCard({
   plan,
   isPrimaryPreview,
@@ -115,12 +143,18 @@ function ActionPlanCard({
   onRejectPlan,
   onCancelPlan,
 }: ActionPlanCardProps) {
+  const isResolved =
+    plan.status === "applied" || plan.status === "rejected" || plan.status === "expired";
+  const isNoOpPlan = plan.actions.length === 0;
+  const canAct = plan.status === "proposed" || plan.status === "approved";
+
   const [selectedActionIds, setSelectedActionIds] = useState<string[]>(() =>
     plan.actions.map((a) => a.action_id)
   );
   const [overrideLocked, setOverrideLocked] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [notice, setNotice] = useState<PlanNotice | null>(() => externalNotice ?? null);
+  const [expanded, setExpanded] = useState<boolean>(() => !isResolved && !isNoOpPlan);
   const [expandedDiffs, setExpandedDiffs] = useState<Record<string, boolean>>({});
   const actionIdsKey = JSON.stringify(plan.actions.map((a) => a.action_id));
 
@@ -131,21 +165,33 @@ function ActionPlanCard({
   useEffect(() => {
     if (externalNotice !== undefined) {
       setNotice(externalNotice);
+      if (externalNotice && canAct) {
+        setExpanded(true);
+      }
     }
-  }, [externalNotice]);
+  }, [externalNotice, canAct]);
 
   useEffect(() => {
-    if (plan.status === "applied" || plan.status === "rejected" || plan.status === "expired") {
-      setNotice(null);
+    if (canAct && (isBusy || planProgress?.status === "running")) {
+      setExpanded(true);
     }
-  }, [plan.status]);
+  }, [canAct, isBusy, planProgress?.status]);
 
-  const canAct = plan.status === "proposed" || plan.status === "approved";
-  const isNoOpPlan = plan.actions.length === 0;
+  useEffect(() => {
+    if (isResolved) {
+      setNotice(null);
+      setExpanded(false);
+    }
+  }, [isResolved]);
+
   const showCheckboxes = plan.status === "proposed" && plan.actions.length > 1;
   const anyTargetsLocked = plan.actions.some((a) => a.targets_locked_or_approved);
   const showOverrideToggle =
     canAct && (anyTargetsLocked || notice?.kind === "conflict");
+  const displaySummary =
+    isNoOpPlan && plan.summary.startsWith("No mutations staged")
+      ? "Read-only reply — no edits or renders were staged."
+      : plan.summary;
 
   const handleToggleAction = (actionId: string) => {
     setSelectedActionIds((prev) =>
@@ -203,24 +249,46 @@ function ActionPlanCard({
       data-testid={isPrimaryPreview ? "plan-preview-card" : `action-plan-card-${plan.plan_id}`}
       data-plan-id={plan.plan_id}
       className={
-        isNoOpPlan
-          ? "p-3 rounded-xl bg-[#14171D] border border-white/[0.08] space-y-2.5 min-w-0"
-          : "p-3 rounded-xl bg-[#181B22] border border-[#E5484D]/45 space-y-2.5 min-w-0"
+        !expanded
+          ? "px-2.5 py-1.5 rounded-lg bg-[#14171D] border border-white/[0.08] min-w-0"
+          : isNoOpPlan
+            ? "p-3 rounded-xl bg-[#14171D] border border-white/[0.08] space-y-2.5 min-w-0"
+            : "p-3 rounded-xl bg-[#181B22] border border-[#E5484D]/45 space-y-2.5 min-w-0"
       }
     >
       <div
         data-testid={`action-plan-${plan.plan_id}`}
-        className="flex items-start justify-between gap-2 min-w-0"
+        className="flex items-center justify-between gap-2 min-w-0"
       >
-        <div className="flex items-center gap-1.5 min-w-0">
+        <button
+          type="button"
+          data-testid={`action-plan-toggle-${plan.plan_id}`}
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+          className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer"
+        >
+          {expanded ? (
+            <ChevronDown className="w-3.5 h-3.5 text-[#8C93A3] shrink-0" />
+          ) : (
+            <ChevronRight className="w-3.5 h-3.5 text-[#8C93A3] shrink-0" />
+          )}
           <ShieldAlert
-            className={`w-4 h-4 shrink-0 ${isNoOpPlan ? "text-[#8C93A3]" : "text-[#E5484D]"}`}
+            className={`w-3.5 h-3.5 shrink-0 ${
+              isNoOpPlan || isResolved ? "text-[#8C93A3]" : "text-[#E5484D]"
+            }`}
           />
-          <span className="text-xs font-semibold text-[#E6E8EC] truncate">
-            ActionPlan
-          </span>
-        </div>
+          {!expanded ? (
+            <span className="text-[11px] text-[#E6E8EC] truncate">{displaySummary}</span>
+          ) : (
+            <span className="text-xs font-semibold text-[#E6E8EC] truncate">ActionPlan</span>
+          )}
+        </button>
         <div className="flex items-center gap-1 shrink-0 flex-wrap justify-end">
+          {!expanded && plan.actions.length > 0 && (
+            <span className="px-1.5 py-0.5 rounded bg-[#0B0C0F] border border-white/[0.08] text-[10px] font-mono text-[#8C93A3]">
+              {plan.actions.length} {plan.actions.length === 1 ? "action" : "actions"}
+            </span>
+          )}
           {isNoOpPlan ? (
             <span
               data-testid={`plan-noop-badge-${plan.plan_id}`}
@@ -243,11 +311,11 @@ function ActionPlanCard({
         </div>
       </div>
 
-      <p className="text-xs text-[#E6E8EC] leading-relaxed break-words">
-        {isNoOpPlan && plan.summary.startsWith("No mutations staged")
-          ? "Read-only reply — no edits or renders were staged."
-          : plan.summary}
-      </p>
+      {expanded && (
+        <>
+          <p className="text-xs text-[#E6E8EC] leading-relaxed break-words">
+            {displaySummary}
+          </p>
 
       <div className="text-[10px] font-mono text-[#8C93A3] truncate">
         Plan ID: {plan.plan_id}
@@ -271,7 +339,7 @@ function ActionPlanCard({
               action.diff_preview && Object.keys(action.diff_preview).length > 0;
             const diffExpanded = Boolean(expandedDiffs[action.action_id]);
 
-            return (
+  return (
               <div
                 key={action.action_id}
                 className="p-2 rounded-lg bg-[#0B0C0F] border border-white/[0.08] space-y-1.5 min-w-0"
@@ -433,6 +501,8 @@ function ActionPlanCard({
           </button>
         </div>
       )}
+        </>
+      )}
     </div>
   );
 }
@@ -452,6 +522,7 @@ export function DirectorChatPane({
   onChangeAutonomy,
   onChangeWriterEngine,
   onSendChat,
+  onStopChat,
   onApprovePlan,
   onRejectPlan,
   onCancelPlan,
@@ -479,6 +550,7 @@ export function DirectorChatPane({
   const [notesDraft, setNotesDraft] = useState(project.director_notes ?? "");
   const [notesBusy, setNotesBusy] = useState(false);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
   const shouldAutoScrollRef = useRef(true);
 
   useEffect(() => {
@@ -516,7 +588,7 @@ export function DirectorChatPane({
     const turnPlanIds = new Set(
       activeMessages.map((m) => m.plan_id).filter((id): id is string => Boolean(id))
     );
-    return (project.action_plans ?? []).filter(
+  return (project.action_plans ?? []).filter(
       (p) =>
         (p.status === "proposed" || p.status === "approved") &&
         (turnPlanIds.has(p.plan_id) || threads.length <= 1)
@@ -541,19 +613,21 @@ export function DirectorChatPane({
     return map;
   }, [mergedPlans]);
 
-  const linkedPlanIds = useMemo(() => {
+  const allThreadLinkedPlanIds = useMemo(() => {
     const set = new Set<string>();
-    for (const turn of activeMessages) {
-      if (turn.plan_id && plansById.has(turn.plan_id)) {
-        set.add(turn.plan_id);
+    for (const t of threads) {
+      for (const turn of t.messages) {
+        if (turn.plan_id) {
+          set.add(turn.plan_id);
+        }
       }
     }
     return set;
-  }, [activeMessages, plansById]);
+  }, [threads]);
 
   const unlinkedPlans = useMemo(
-    () => mergedPlans.filter((p) => !linkedPlanIds.has(p.plan_id)),
-    [mergedPlans, linkedPlanIds]
+    () => mergedPlans.filter((p) => !allThreadLinkedPlanIds.has(p.plan_id)),
+    [mergedPlans, allThreadLinkedPlanIds]
   );
 
   const primaryPreviewPlanId = useMemo(() => {
@@ -566,8 +640,10 @@ export function DirectorChatPane({
     return null;
   }, [unlinkedPlans, mergedPlans]);
 
+  const isLiveWorking = sending || stream.active;
+
   const showLiveStreamCard =
-    stream.active ||
+    isLiveWorking ||
     stream.thoughts.length > 0 ||
     stream.tokens.length > 0 ||
     stream.toolCalls.length > 0;
@@ -598,14 +674,24 @@ export function DirectorChatPane({
   useEffect(() => {
     if (!shouldAutoScrollRef.current) return;
     scrollToBottom();
+    if (typeof requestAnimationFrame === "function") {
+      const rafId = requestAnimationFrame(() => {
+        if (shouldAutoScrollRef.current) {
+          scrollToBottom();
+        }
+      });
+      return () => cancelAnimationFrame(rafId);
+    }
   }, [
     activeMessages.length,
     pendingUserMessage,
+    sending,
     stream.active,
     stream.currentStep,
     stream.thoughts.length,
     stream.toolCalls.length,
     stream.tokens,
+    unlinkedPlans.length,
     mergedPlans.length,
     scrollToBottom,
   ]);
@@ -669,7 +755,7 @@ export function DirectorChatPane({
         id: "draft-cast",
         label: "Draft Cast & Premise",
         prompt:
-          "Draft a 2-character cast & story premise with distinctive looks and voices, then plan the pages.",
+          "Draft a 2-character cast & story premise for this issue: ",
       });
     }
     if (hasCast && hasUnrenderedCurrent) {
@@ -716,6 +802,14 @@ export function DirectorChatPane({
       ),
     [project.pages]
   );
+
+  const handleStop = async () => {
+    if (!onStopChat) return;
+    setSending(false);
+    setPendingUserMessage(null);
+    setError(null);
+    await onStopChat();
+  };
 
   return (
     <div
@@ -1116,7 +1210,7 @@ export function DirectorChatPane({
             const showTools = Boolean(expandedTools[turn.turn_id]);
             const linkedPlan = turn.plan_id ? plansById.get(turn.plan_id) ?? null : null;
 
-            return (
+  return (
               <div key={turn.turn_id} className="space-y-2 min-w-0">
                 <div
                   data-testid={`chat-turn-${turn.role}`}
@@ -1269,6 +1363,21 @@ export function DirectorChatPane({
           })
         )}
 
+        {/* Unlinked / Live ActionPlan Cards (kept above newest turn & live thinking indicator) */}
+        {unlinkedPlans.map((plan) => (
+          <ActionPlanCard
+            key={plan.plan_id}
+            plan={plan}
+            isPrimaryPreview={plan.plan_id === primaryPreviewPlanId}
+            isBusy={busyPlanId === plan.plan_id}
+            externalNotice={planNotices ? (planNotices[plan.plan_id] ?? null) : undefined}
+            planProgress={planProgress ? (planProgress[plan.plan_id] ?? null) : null}
+            onApprovePlan={onApprovePlan}
+            onRejectPlan={onRejectPlan}
+            onCancelPlan={onCancelPlan}
+          />
+        ))}
+
         {/* Optimistic User Turn while Showrunner runs */}
         {showPendingUserBubble && pendingUserMessage && (
           <div
@@ -1297,14 +1406,14 @@ export function DirectorChatPane({
               <div className="flex items-center gap-2 min-w-0">
                 <span
                   className={`w-2 h-2 rounded-full shrink-0 ${
-                    stream.active ? "bg-[#E5484D] animate-pulse" : "bg-[#8C93A3]"
+                    isLiveWorking ? "bg-[#E5484D] animate-pulse" : "bg-[#8C93A3]"
                   }`}
                 />
                 <span className="font-semibold text-[#E6E8EC] truncate">
-                  {stream.active ? "Showrunner Live" : "Showrunner Trace"} · Step{" "}
+                  {isLiveWorking ? "Showrunner Live" : "Showrunner Trace"} · Step{" "}
                   {Math.max(1, stream.currentStep)}
                 </span>
-                {stream.active && stream.stepLabel && (
+                {isLiveWorking && stream.stepLabel && (
                   <span
                     data-testid="showrunner-live-step-label"
                     className="px-1.5 py-0.5 rounded bg-[#E5484D]/15 border border-[#E5484D]/40 text-[10px] font-mono text-[#ff9ea2] truncate"
@@ -1313,9 +1422,22 @@ export function DirectorChatPane({
                   </span>
                 )}
               </div>
-              <span className="font-mono text-[#8C93A3] shrink-0">
-                {stream.toolCalls.length} tools
-              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="font-mono text-[#8C93A3]">
+                  {stream.toolCalls.length} tools
+                </span>
+                {isLiveWorking && onStopChat && (
+                  <button
+                    type="button"
+                    data-testid="showrunner-live-stop"
+                    onClick={() => void handleStop()}
+                    className="min-h-[28px] px-2.5 rounded-lg bg-[#E5484D] hover:bg-[#d63b40] text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer shrink-0"
+                  >
+                    <Square className="w-3 h-3 fill-current" />
+                    <span>Stop</span>
+                  </button>
+                )}
+              </div>
             </div>
 
             {stream.thoughts.length > 0 && (
@@ -1375,23 +1497,10 @@ export function DirectorChatPane({
                 {stream.tokens}
               </pre>
             )}
+
+            {isLiveWorking && <ThinkingDots label={stream.stepLabel || "Thinking"} />}
           </div>
         )}
-
-        {/* Unlinked / Live ActionPlan Fallback Cards */}
-        {unlinkedPlans.map((plan) => (
-          <ActionPlanCard
-            key={plan.plan_id}
-            plan={plan}
-            isPrimaryPreview={plan.plan_id === primaryPreviewPlanId}
-            isBusy={busyPlanId === plan.plan_id}
-            externalNotice={planNotices ? (planNotices[plan.plan_id] ?? null) : undefined}
-            planProgress={planProgress ? (planProgress[plan.plan_id] ?? null) : null}
-            onApprovePlan={onApprovePlan}
-            onRejectPlan={onRejectPlan}
-            onCancelPlan={onCancelPlan}
-          />
-        ))}
         </div>
 
         {showJumpToLatest && (
@@ -1422,7 +1531,11 @@ export function DirectorChatPane({
             type="button"
             disabled={sending}
             data-testid={`director-chip-${chip.id}`}
-            onClick={() => void sendPromptText(chip.prompt, false)}
+            onClick={() => {
+              setPrompt(chip.prompt);
+              setError(null);
+              inputRef.current?.focus();
+            }}
             className="min-h-[30px] px-2.5 rounded-full bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.1] hover:border-[#E5484D]/60 text-[11px] font-medium text-[#E6E8EC] whitespace-nowrap disabled:opacity-45 cursor-pointer shrink-0 transition-colors"
           >
             {chip.label}
@@ -1453,6 +1566,7 @@ export function DirectorChatPane({
         )}
         <div className="flex items-center gap-2 min-w-0">
           <input
+            ref={inputRef}
             type="text"
             data-testid="director-chat-input"
             disabled={sending}
@@ -1465,15 +1579,28 @@ export function DirectorChatPane({
             }
             className="flex-1 min-w-0 min-h-[44px] px-3 rounded-xl bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D] disabled:opacity-55 disabled:cursor-not-allowed"
           />
-          <button
-            type="submit"
-            disabled={sending || !prompt.trim()}
-            data-testid="director-chat-send"
-            aria-label="Send Director note"
-            className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-[#E5484D] hover:bg-[#d63b40] disabled:opacity-45 text-white flex items-center justify-center cursor-pointer shrink-0"
-          >
-            <Send className="w-4 h-4" />
-          </button>
+          {sending && onStopChat ? (
+            <button
+              type="button"
+              onClick={() => void handleStop()}
+              data-testid="director-chat-stop"
+              aria-label="Stop Showrunner"
+              className="min-h-[44px] px-3 rounded-xl bg-[#E5484D] hover:bg-[#d63b40] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+            >
+              <Square className="w-3.5 h-3.5 fill-current" />
+              <span>Stop</span>
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={sending || !prompt.trim()}
+              data-testid="director-chat-send"
+              aria-label="Send Director note"
+              className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-[#E5484D] hover:bg-[#d63b40] disabled:opacity-45 text-white flex items-center justify-center cursor-pointer shrink-0"
+            >
+              <Send className="w-4 h-4" />
+            </button>
+          )}
         </div>
       </form>
     </div>
