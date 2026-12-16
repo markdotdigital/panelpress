@@ -2,16 +2,162 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import os
+import threading
+import time
+import urllib.parse
 from typing import Any
+from uuid import uuid4
 
 from fastapi import APIRouter, Request, Response, status
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from panelpress import __version__
+from panelpress.api.responses import McpDiscoveryResponse
 from panelpress.mcp_server import MCP_TOOLS, build_mcp_server_for_app
 
 router = APIRouter(tags=["mcp"])
+
+_CGNAT_NET = ipaddress.IPv4Network((0x64400000, 10))
+_MAX_MCP_SESSIONS = 1024
+_SESSION_INIT_LOCK = threading.Lock()
+
+
+def _untrusted_origin_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=status.HTTP_403_FORBIDDEN,
+        content={"detail": "Untrusted MCP Origin"},
+    )
+
+
+def _invalid_session_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=status.HTTP_404_NOT_FOUND,
+        content={
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32001, "message": "Unknown or expired MCP session"},
+        },
+    )
+
+
+def is_allowed_mcp_origin(origin: str | None, request: Request) -> bool:
+    if origin is None or not origin.strip():
+        return True
+    raw = origin.strip()
+    if raw.lower() == "null":
+        return False
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except ValueError:
+        return False
+    scheme = (parsed.scheme or "").lower()
+    host = parsed.hostname
+    if scheme not in {"http", "https"} or not host:
+        return False
+    host_low = host.strip().lower()
+    if not host_low:
+        return False
+
+    origin_norm = f"{scheme}://{parsed.netloc.lower()}".rstrip("/")
+    env_raw = os.environ.get("PANELPRESS_ALLOWED_ORIGINS") or ""
+    allowed_env = [
+        item.strip().rstrip("/").lower()
+        for item in env_raw.split(",")
+        if item.strip()
+    ]
+    if "*" in allowed_env or origin_norm in allowed_env:
+        return True
+
+    req_hosts: set[str] = set()
+    if request.url.hostname:
+        req_hosts.add(request.url.hostname.strip().lower())
+    for hdr_name in ("host", "x-forwarded-host"):
+        hdr_val = request.headers.get(hdr_name)
+        if not hdr_val:
+            continue
+        for part in hdr_val.split(","):
+            part_clean = part.strip()
+            if not part_clean:
+                continue
+            try:
+                extracted = urllib.parse.urlparse(f"http://{part_clean}").hostname
+            except ValueError:
+                extracted = None
+            if extracted:
+                req_hosts.add(extracted.strip().lower())
+    if host_low in req_hosts:
+        return True
+
+    if host_low in {"localhost", "127.0.0.1", "::1"} or host_low.endswith(".local"):
+        return True
+
+    try:
+        ip = ipaddress.ip_address(host_low)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        if (
+            not ip.is_unspecified
+            and not ip.is_multicast
+            and (
+                ip.is_loopback
+                or ip.is_private
+                or ip.is_link_local
+                or (isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET)
+            )
+        ):
+            return True
+
+    return False
+
+
+def _get_session_store(app: Any) -> tuple[dict[str, float], threading.Lock]:
+    with _SESSION_INIT_LOCK:
+        sessions = getattr(app.state, "mcp_sessions", None)
+        if sessions is None:
+            sessions = {}
+            app.state.mcp_sessions = sessions
+        lock = getattr(app.state, "mcp_sessions_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            app.state.mcp_sessions_lock = lock
+        return sessions, lock
+
+
+def _mint_mcp_session(app: Any) -> str:
+    sessions, lock = _get_session_store(app)
+    sid = uuid4().hex
+    now = time.monotonic()
+    with lock:
+        if len(sessions) >= _MAX_MCP_SESSIONS:
+            overflow = len(sessions) - _MAX_MCP_SESSIONS + 1
+            oldest = sorted(sessions.items(), key=lambda kv: kv[1])[:overflow]
+            for old_sid, _ in oldest:
+                sessions.pop(old_sid, None)
+        sessions[sid] = now
+    return sid
+
+
+def _validate_present_session(
+    request: Request,
+    *,
+    touch: bool = True,
+) -> tuple[str | None, JSONResponse | None]:
+    if "mcp-session-id" not in request.headers:
+        return None, None
+    raw_sid = (request.headers.get("mcp-session-id") or "").strip()
+    if not raw_sid:
+        return None, _invalid_session_response()
+    sessions, lock = _get_session_store(request.app)
+    with lock:
+        if raw_sid not in sessions:
+            return None, _invalid_session_response()
+        if touch:
+            sessions[raw_sid] = time.monotonic()
+    return raw_sid, None
 
 
 def build_llms_txt() -> str:
@@ -21,20 +167,34 @@ def build_llms_txt() -> str:
         f"Version: {__version__}\n"
         "Summary: Mobile-first, open-source comic, manga, and audio-drama production studio.\n"
         "\n"
-        "## Agent Transports\n"
-        "- Streamable HTTP MCP endpoint: POST /mcp (discovery: GET /mcp)\n"
+        "## Agent Transports & Auth\n"
+        "- Streamable HTTP MCP endpoint: POST /mcp (discovery: GET /mcp, close session: DELETE /mcp; supports Mcp-Session-Id)\n"
         "- Stdio MCP server CLI: uv --directory /path/to/panelpress run panelpress mcp --url http://127.0.0.1:8090\n"
         "- Embedded stdio MCP (no separate server): uv --directory /path/to/panelpress run panelpress mcp\n"
         "- OpenAPI REST schema: GET /openapi.json\n"
         "- Official Agent Skill: skills/panelpress/SKILL.md\n"
+        "- Optional Bearer Auth: off by default for zero-config local/Tiiny use. When PANELPRESS_API_TOKEN is set on the server, pass `Authorization: Bearer <token>` on `/mcp` and `/api/*` requests (except `/api/health`; `panelpress mcp --url` forwards PANELPRESS_API_TOKEN automatically). When PANELPRESS_ALLOWED_ORIGINS is set, cross-origin requests are restricted to that comma-separated allowlist.\n"
         "\n"
-        "## Two Ways Agents Drive PanelPress\n"
-        "1. Agent-to-Director: Call director_chat / director_turn / manage_plan to guide "
+        "## Workflows\n"
+        "1. Agent-to-Director: Call director_chat / director_turn (cancel with cancel_director_turn) / manage_plan to guide "
         "PanelPress's built-in Showrunner and review ActionPlans.\n"
-        "2. Agent-as-Showrunner: Drive production directly with create_project -> upsert_cast -> "
-        "render_cast_sheet -> list_templates -> update_page_slots -> render_slot (or async_mode=true + "
-        "get_job_status) / inpaint_slot -> composite_page -> run_page_critic -> inspect_image -> "
-        "export_issue (pdf | cbz | webtoon).\n"
+        "2. Agent-as-Showrunner (Single Issue / Granular Studio): Drive production directly with create_project / update_project -> "
+        "upsert_cast -> render_cast_sheet (supports async_mode=true) -> list_templates -> update_page_slots -> lint_script -> "
+        "render_slot / inpaint_slot (both support async_mode=true + get_job_status / cancel_job) -> run_slot_qa / autofix_slot / "
+        "crop_slot / lock_slot -> composite_page -> run_page_critic -> inspect_image -> export_issue (pdf | cbz | webtoon). "
+        "Use delete_page or delete_project (REST: DELETE /api/projects/{slug}) for cleanup.\n"
+        "3. Longform Chapter Engine: Manage persistent settings via list_locations / upsert_location / delete_location / "
+        "render_location_sheet (supports async_mode=true), author beats & world state with get_chapter_outline / "
+        "put_chapter_outline and get_chapter_continuity / put_chapter_continuity, orchestrate multi-page runs with "
+        "start_chapter -> get_chapter_status -> greenlight_chapter / pause_chapter / resume_chapter / cancel_chapter, and "
+        "branch sequels via clone_chapter.\n"
+        "4. Audio Drama Playback: Auto-assign cast voices with auto_cast_voices, compile beat scripts via get_playback_script, "
+        "and synthesize cached dialogue/SFX/ambient stems via synthesize_playback.\n"
+        "\n"
+        "## Async Jobs & Cancellation\n"
+        "- Pass `async_mode=true` to `render_slot`, `inpaint_slot`, `render_cast_sheet`, or `render_location_sheet` to receive HTTP 202 / `job_id` immediately.\n"
+        "- Poll job progress via `get_job_status(job_id)` (REST: `GET /api/jobs/{job_id}`).\n"
+        "- Abort running jobs via `cancel_job(job_id)` (REST: `DELETE /api/jobs/{job_id}`) or abort active Showrunner turns via `cancel_director_turn(slug, turn_id?)`.\n"
         "\n"
         "## Slot & Lettering Schema (`update_page_slots`)\n"
         "- `panel_type`: `'character'` (default — applies Cast Bible reference sheets & LoRAs) | `'environment'` (disables character locks).\n"
@@ -51,12 +211,12 @@ def build_llms_txt() -> str:
         "## Non-Negotiable Safety, Timing & Quality Rules\n"
         "- If `list_engines` reports `status: 'unknown'` on an enabled engine, call `probe_engine` or `list_engines(probe=true)`.\n"
         "- Protected local GPUs and paid cloud engines enforce human-only UI approval "
-        "(POST/DELETE /api/engines/{id}/approval blocks agent callers with HTTP 403).\n"
+        "(POST/DELETE /api/engines/{id}/approval, engine CRUD POST/PATCH/DELETE /api/engines, and /api/onboarding/apply block agent callers with HTTP 403).\n"
         "- When a render returns status='approval_needed' (HTTP 202), ask the human user to "
         "grant a timed lease in the PanelPress UI Engines drawer and retry.\n"
         "- Shared-NPU Tiiny devices automatically unload/swap co-resident chat models during "
         "character-locked Qwen-Image-2.1 renders (5-6 min) and restore them afterward; pass "
-        "`async_mode=true` to `render_slot` and poll `get_job_status` to avoid client timeouts.\n"
+        "`async_mode=true` to `render_slot`, `inpaint_slot`, `render_cast_sheet`, or `render_location_sheet` and poll `get_job_status` (`GET /api/jobs/{job_id}`) to avoid client timeouts.\n"
         "- Always visually inspect rendered panels and composited pages with inspect_image "
         "before exporting final issues.\n"
         "\n"
@@ -71,27 +231,55 @@ def get_llms_txt() -> PlainTextResponse:
     return PlainTextResponse(build_llms_txt(), media_type="text/plain; charset=utf-8")
 
 
-@router.get("/mcp")
-def mcp_discovery() -> dict[str, Any]:
-    return {
-        "ok": True,
-        "protocol": "mcp",
-        "transport": "streamable-http",
-        "endpoint": "/mcp",
-        "llms_txt": "/llms.txt",
-        "version": __version__,
-        "tools_count": len(MCP_TOOLS),
-        "tools": [t["name"] for t in MCP_TOOLS],
-    }
+@router.get("/mcp", response_model=McpDiscoveryResponse)
+def mcp_discovery(request: Request) -> JSONResponse:
+    if not is_allowed_mcp_origin(request.headers.get("origin"), request):
+        return _untrusted_origin_response()
+    session_id, session_err = _validate_present_session(request, touch=True)
+    if session_err is not None:
+        return session_err
+    headers = {"Mcp-Session-Id": session_id} if session_id else None
+    return JSONResponse(
+        status_code=status.HTTP_200_OK,
+        content={
+            "ok": True,
+            "protocol": "mcp",
+            "transport": "streamable-http",
+            "endpoint": "/mcp",
+            "llms_txt": "/llms.txt",
+            "version": __version__,
+            "tools_count": len(MCP_TOOLS),
+            "tools": [t["name"] for t in MCP_TOOLS],
+        },
+        headers=headers,
+    )
 
 
-@router.delete("/mcp")
-def mcp_close_session() -> Response:
+@router.delete("/mcp", response_model=None)
+def mcp_close_session(request: Request) -> Response:
+    if not is_allowed_mcp_origin(request.headers.get("origin"), request):
+        return _untrusted_origin_response()
+    if "mcp-session-id" in request.headers:
+        raw_sid = (request.headers.get("mcp-session-id") or "").strip()
+        if not raw_sid:
+            return _invalid_session_response()
+        sessions, lock = _get_session_store(request.app)
+        with lock:
+            if raw_sid not in sessions:
+                return _invalid_session_response()
+            sessions.pop(raw_sid, None)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-@router.post("/mcp")
+@router.post("/mcp", response_model=None)
 async def mcp_endpoint(request: Request) -> Response:
+    if not is_allowed_mcp_origin(request.headers.get("origin"), request):
+        return _untrusted_origin_response()
+    session_id, session_err = _validate_present_session(request, touch=True)
+    if session_err is not None:
+        return session_err
+    headers = {"Mcp-Session-Id": session_id} if session_id else None
+
     raw = await request.body()
     try:
         payload = json.loads(raw.decode("utf-8"))
@@ -103,10 +291,20 @@ async def mcp_endpoint(request: Request) -> Response:
                 "id": None,
                 "error": {"code": -32700, "message": f"Parse error: {exc}"},
             },
+            headers=headers,
         )
 
     server = build_mcp_server_for_app(request.app)
     result = await server.handle_jsonrpc(payload)
+    if (
+        session_id is None
+        and isinstance(payload, dict)
+        and payload.get("method") == "initialize"
+        and payload.get("id") is not None
+    ):
+        session_id = _mint_mcp_session(request.app)
+        headers = {"Mcp-Session-Id": session_id}
+
     if result is None:
-        return Response(status_code=status.HTTP_202_ACCEPTED)
-    return JSONResponse(status_code=status.HTTP_200_OK, content=result)
+        return Response(status_code=status.HTTP_202_ACCEPTED, headers=headers)
+    return JSONResponse(status_code=status.HTTP_200_OK, content=result, headers=headers)

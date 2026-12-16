@@ -2,27 +2,36 @@
 
 from __future__ import annotations
 
+import hmac
 import importlib
 import importlib.util
+import os
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, status
-from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import ValidationError
 
 from panelpress import __version__
 from panelpress.adapters.registry import EngineRegistry
 from panelpress.api import engines, health, projects
+from panelpress.api.errors import register_exception_handlers
 from panelpress.config import ConfigManager
-from panelpress.json_utils import sanitize_for_json, validation_error_detail
+from panelpress.json_utils import sanitize_for_json
 from panelpress.project_store import ProjectStore, resolve_safe_repo_path
 from panelpress.sse import SSEBus
 from panelpress.telemetry import install_access_log_filter
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _sanitize_for_json = sanitize_for_json
+
+
+def parse_allowed_origins(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    return [item.strip() for item in raw.split(",") if item.strip()]
 
 
 def create_app(
@@ -72,15 +81,43 @@ def create_app(
     app.state.render_service = render_service
     app.state.chapter_manager = chapter_manager
 
-    @app.exception_handler(RequestValidationError)
-    @app.exception_handler(ValidationError)
-    async def validation_exception_handler(
-        request: Request, exc: RequestValidationError | ValidationError
-    ) -> JSONResponse:
-        del request
-        return JSONResponse(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            content={"detail": validation_error_detail(exc)},
+    register_exception_handlers(app)
+
+    api_token = (os.environ.get("PANELPRESS_API_TOKEN") or "").strip()
+    if api_token:
+
+        @app.middleware("http")
+        async def bearer_auth_middleware(request: Request, call_next: Any) -> Any:
+            path = request.url.path
+            is_protected = path.startswith("/api/") or path == "/mcp" or path.startswith("/mcp/")
+            is_exempt = request.method.upper() == "OPTIONS" or (
+                request.method.upper() == "GET" and path == "/api/health"
+            )
+            if is_protected and not is_exempt:
+                auth_header = (request.headers.get("authorization") or "").strip()
+                scheme, _, token_part = auth_header.partition(" ")
+                supplied = token_part.strip()
+                if (
+                    scheme.lower() != "bearer"
+                    or not supplied
+                    or not hmac.compare_digest(supplied, api_token)
+                ):
+                    return JSONResponse(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        content={"detail": "Invalid or missing bearer token"},
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
+            return await call_next(request)
+
+    allowed_origins = parse_allowed_origins(os.environ.get("PANELPRESS_ALLOWED_ORIGINS"))
+    if allowed_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=allowed_origins,
+            allow_credentials=False,
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=["*"],
+            expose_headers=["Mcp-Session-Id"],
         )
 
     app.include_router(health.router)

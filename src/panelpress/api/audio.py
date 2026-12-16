@@ -8,6 +8,13 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 
+from panelpress.api.errors import CENTRALIZED_VALUE_EXCEPTIONS
+from panelpress.api.responses import (
+    AutoCastVoicesResponse,
+    PlaybackScriptResponse,
+    PlaybackSynthesizeResponse,
+    VoicePreviewResponse,
+)
 from panelpress.audio_service import (
     auto_cast_project_voices,
     build_playback_script,
@@ -15,7 +22,7 @@ from panelpress.audio_service import (
     ensure_sfx_stinger_wav,
     synthesize_text_cached,
 )
-from panelpress.project_store import ProjectNotFoundError, resolve_safe_repo_path, validate_slug
+from panelpress.project_store import resolve_safe_repo_path, validate_slug
 
 router = APIRouter()
 
@@ -58,7 +65,7 @@ class AutoCastRequest(BaseModel):
     overwrite: bool = False
 
 
-@router.get("/api/projects/{slug}/playback/script")
+@router.get("/api/projects/{slug}/playback/script", response_model=PlaybackScriptResponse)
 def get_playback_script(
     request: Request,
     slug: str,
@@ -75,10 +82,10 @@ def get_playback_script(
         clean_slug = validate_slug(slug)
         project = store.get_project(clean_slug)
         pdir = store.project_dir(clean_slug)
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except ProjectNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
     return build_playback_script(
         project,
@@ -93,7 +100,7 @@ def get_playback_script(
     )
 
 
-@router.post("/api/projects/{slug}/playback/synthesize")
+@router.post("/api/projects/{slug}/playback/synthesize", response_model=PlaybackSynthesizeResponse)
 def synthesize_playback_beats(
     request: Request,
     slug: str,
@@ -106,10 +113,10 @@ def synthesize_playback_beats(
         clean_slug = validate_slug(slug)
         project = store.get_project(clean_slug)
         pdir = store.project_dir(clean_slug)
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except ProjectNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
     target_ids: list[str] = []
     if body.beat_id:
@@ -239,7 +246,7 @@ def synthesize_playback_beats(
     }
 
 
-@router.post("/api/projects/{slug}/playback/voice-preview")
+@router.post("/api/projects/{slug}/playback/voice-preview", response_model=VoicePreviewResponse)
 def preview_character_voice(
     request: Request,
     slug: str,
@@ -252,10 +259,10 @@ def preview_character_voice(
         clean_slug = validate_slug(slug)
         project = store.get_project(clean_slug)
         pdir = store.project_dir(clean_slug)
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except ProjectNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
     instruct = body.instruct.strip()
     speaker = body.speaker.strip()
@@ -285,6 +292,8 @@ def preview_character_voice(
             ref_audio=ref_audio_path,
             ref_text=ref_text,
         )
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -292,7 +301,11 @@ def preview_character_voice(
         ) from exc
 
 
-@router.post("/api/projects/{slug}/playback/auto-cast-voices")
+@router.post(
+    "/api/projects/{slug}/playback/auto-cast-voices",
+    response_model=AutoCastVoicesResponse,
+    response_model_by_alias=False,
+)
 def auto_cast_voices_endpoint(
     request: Request,
     slug: str,
@@ -310,7 +323,7 @@ def auto_cast_voices_endpoint(
             engine_registry=engine_registry,
             overwrite=bool(body.overwrite) if body else False,
         )
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except ProjectNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

@@ -18,6 +18,7 @@ import base64
 import inspect
 import io
 import json
+import os
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -30,11 +31,20 @@ from panelpress import __version__
 from panelpress.project_store import validate_slug
 
 PROTOCOL_VERSION = "2025-03-26"
+SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-03-26", "2024-11-05")
 
 AGENT_HEADERS: dict[str, str] = {
     "X-Agent-Caller": "panelpress-mcp",
     "User-Agent": f"panelpress-mcp/{__version__}",
 }
+
+
+def _build_client_headers() -> dict[str, str]:
+    headers = dict(AGENT_HEADERS)
+    token = (os.environ.get("PANELPRESS_API_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
 
 SERVER_INSTRUCTIONS = (
     "PanelPress Studio MCP server. You can either delegate to the built-in Director "
@@ -151,6 +161,19 @@ def _validate_rel_path(rel_path: str) -> str:
     return "/".join(parts)
 
 
+def _validate_identifier(val: Any, *, name: str) -> str:
+    cleaned = str(val or "").strip()
+    if not cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned or "\x00" in cleaned:
+        raise ValueError(f"{name} is required and must be a safe identifier")
+    return cleaned
+
+
+def _strip_project_blob(data: Any) -> Any:
+    if isinstance(data, dict) and "project" in data:
+        return {k: v for k, v in data.items() if k != "project"}
+    return data
+
+
 def _clamp_int(val: Any, *, default: int, lo: int, hi: int, name: str) -> int:
     if val is None:
         return default
@@ -183,6 +206,12 @@ def _tool_spec(
     description: str,
     properties: dict[str, Any],
     required: list[str] | None = None,
+    *,
+    annotations: dict[str, bool] | None = None,
+    read_only: bool = False,
+    destructive: bool = False,
+    idempotent: bool = False,
+    open_world: bool = False,
 ) -> dict[str, Any]:
     schema: dict[str, Any] = {
         "type": "object",
@@ -190,10 +219,25 @@ def _tool_spec(
     }
     if required:
         schema["required"] = required
+    if annotations is not None:
+        resolved_annotations = {
+            "readOnlyHint": bool(annotations.get("readOnlyHint", read_only)),
+            "destructiveHint": bool(annotations.get("destructiveHint", destructive)),
+            "idempotentHint": bool(annotations.get("idempotentHint", idempotent)),
+            "openWorldHint": bool(annotations.get("openWorldHint", open_world)),
+        }
+    else:
+        resolved_annotations = {
+            "readOnlyHint": bool(read_only),
+            "destructiveHint": bool(destructive),
+            "idempotentHint": bool(idempotent),
+            "openWorldHint": bool(open_world),
+        }
     return {
         "name": name,
         "description": description,
         "inputSchema": schema,
+        "annotations": resolved_annotations,
     }
 
 
@@ -207,6 +251,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "description": "When true, actively probes all enabled non-blueprint engines before returning live statuses (default false).",
             },
         },
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=True,
     ),
     _tool_spec(
         "probe_engine",
@@ -217,16 +265,28 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "description": "Optional engine ID (e.g. 'tiiny-pocket', 'mac-drawthings'). Omit to probe all enabled engines.",
             },
         },
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=True,
     ),
     _tool_spec(
         "list_templates",
         "List all Koma-Wari page and cover templates with their descriptions, slot IDs, roles, floating inset flags, and native pixel dimensions.",
         {},
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
     ),
     _tool_spec(
         "list_projects",
         "List all comic projects in the studio workspace.",
         {},
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
     ),
     _tool_spec(
         "get_project",
@@ -239,6 +299,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
         },
         required=["slug"],
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
     ),
     _tool_spec(
         "create_project",
@@ -273,11 +337,19 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "autonomy_level": {"type": "integer", "description": "Showrunner autonomy 1..5 (default 2)."},
             "style_preset": {"type": "string", "description": "Optional built-in style preset ID."},
         },
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=False,
     ),
     _tool_spec(
         "load_sample_issue",
         "Load or create the built-in zero-GPU sample issue ('neon-circuit-sample') for immediate exploration.",
         {},
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
     ),
     _tool_spec(
         "director_chat",
@@ -292,6 +364,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "active_slot_id": {"type": "string", "description": "Currently focused slot ID (e.g. 's1')."},
         },
         required=["slug", "prompt"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=True,
     ),
     _tool_spec(
         "director_turn",
@@ -308,6 +384,23 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "max_steps": {"type": "integer", "description": "Max tool steps (1..18, default 14)."},
         },
         required=["slug", "prompt"],
+        read_only=False,
+        destructive=True,
+        idempotent=False,
+        open_world=True,
+    ),
+    _tool_spec(
+        "cancel_director_turn",
+        "Cancel an active autonomous director_turn (Showrunner) execution on a project.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "turn_id": {"type": "string", "description": "Optional specific turn_id to cancel."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=True,
+        idempotent=True,
+        open_world=False,
     ),
     _tool_spec(
         "manage_plan",
@@ -324,6 +417,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "override_locked": {"type": "boolean", "description": "Override locked slots during approval (default false)."},
         },
         required=["slug", "action"],
+        read_only=False,
+        destructive=True,
+        idempotent=False,
+        open_world=True,
     ),
     _tool_spec(
         "upsert_cast",
@@ -346,6 +443,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "voice_description": {"type": "string", "description": "Voice casting description for Audio Drama."},
         },
         required=["slug", "profile_id", "name"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
     ),
     _tool_spec(
         "render_cast_sheet",
@@ -361,8 +462,17 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "seed": {"type": "integer", "description": "Optional RNG seed."},
             "auto_qa": {"type": "boolean", "description": "Run Cast-Sheet QA automatically (default true)."},
             "auto_heal": {"type": "boolean", "description": "Auto-heal failed sheets (default true)."},
+            "async_mode": {
+                "type": "boolean",
+                "default": False,
+                "description": "Queue cast sheet generation in background and immediately return job_id for get_job_status polling (default false).",
+            },
         },
         required=["slug", "profile_id"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=True,
     ),
     _tool_spec(
         "add_page",
@@ -375,6 +485,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "clone_from_page": {"type": "integer", "description": "Optional existing page number to clone."},
         },
         required=["slug", "page_number"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=False,
     ),
     _tool_spec(
         "update_page_slots",
@@ -407,6 +521,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
         },
         required=["slug", "page_number"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
     ),
     _tool_spec(
         "render_slot",
@@ -428,14 +546,34 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
         },
         required=["slug", "slot_id"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=True,
     ),
     _tool_spec(
         "get_job_status",
-        "Poll an asynchronous render_slot job created with async_mode=true.",
+        "Poll an asynchronous render_slot, inpaint_slot, render_cast_sheet, or render_location_sheet job created with async_mode=true.",
         {
-            "job_id": {"type": "string", "description": "Job ID returned by render_slot(async_mode=true)."},
+            "job_id": {"type": "string", "description": "Job ID returned by an async_mode=true job."},
         },
         required=["job_id"],
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "cancel_job",
+        "Cancel an active asynchronous render, inpaint, cast-sheet, or location-sheet job.",
+        {
+            "job_id": {"type": "string", "description": "Job ID returned by an async_mode=true job."},
+        },
+        required=["job_id"],
+        read_only=False,
+        destructive=True,
+        idempotent=True,
+        open_world=False,
     ),
     _tool_spec(
         "inpaint_slot",
@@ -453,8 +591,17 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "engine_id": {"type": "string", "description": "Optional image engine override."},
             "model": {"type": "string", "description": "Optional model override."},
             "seed": {"type": "integer", "description": "Optional RNG seed."},
+            "async_mode": {
+                "type": "boolean",
+                "default": False,
+                "description": "Queue inpaint in background and immediately return job_id for get_job_status polling (default false).",
+            },
         },
         required=["slug", "slot_id"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=True,
     ),
     _tool_spec(
         "switch_take",
@@ -466,6 +613,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "page_number": {"type": "integer", "description": "1-based page number."},
         },
         required=["slug", "slot_id", "render_id"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
     ),
     _tool_spec(
         "composite_page",
@@ -476,6 +627,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "save_snapshot": {"type": "boolean", "description": "Save a page snapshot before compositing."},
         },
         required=["slug", "page_number"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
     ),
     _tool_spec(
         "run_page_critic",
@@ -486,6 +641,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "use_vlm": {"type": "boolean", "description": "Include online VLM spread inspection when available (default true)."},
         },
         required=["slug", "page_number"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=True,
     ),
     _tool_spec(
         "inspect_image",
@@ -502,6 +661,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
         },
         required=["slug", "rel_path"],
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
     ),
     _tool_spec(
         "export_issue",
@@ -525,6 +688,442 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
         },
         required=["slug", "format"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "update_project",
+        "Update project metadata, autonomy level, reading direction, render mode, typography fonts, chrome colors, or default engines.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "title": {"type": "string", "description": "Updated comic title."},
+            "subtitle": {"type": "string", "description": "Updated subtitle."},
+            "issue_badge": {"type": "string", "description": "Updated cover issue badge."},
+            "synopsis": {"type": "string", "description": "Updated story synopsis."},
+            "autonomy_level": {"type": "integer", "description": "Showrunner autonomy 1..5."},
+            "default_image_engine_id": {"type": "string", "description": "Default image engine ID (or null to clear)."},
+            "default_writer_engine_id": {"type": "string", "description": "Default writer/VLM engine ID (or null to clear)."},
+            "director_notes": {"type": "string", "description": "Persistent director notes."},
+            "render_mode": {"type": "string", "enum": ["color", "bw_manga"], "description": "Color or B&W manga mode."},
+            "reading_direction": {"type": "string", "enum": ["ltr", "rtl"], "description": "Panel/balloon reading order."},
+            "narrator_voice_description": {"type": "string", "description": "Audio Drama narrator voice prompt."},
+            "telemetry_enabled": {"type": "boolean", "description": "Enable local telemetry logging."},
+            "dialogue_font": {"type": "string", "description": "Dialogue lettering font ID."},
+            "sfx_font": {"type": "string", "description": "SFX lettering font ID."},
+            "title_font": {"type": "string", "description": "Title/chrome font ID."},
+            "style_preset": {"type": "string", "description": "Built-in style preset ID (or null to clear)."},
+            "page_chrome": {"type": "object", "description": "Page chrome colors, border_width, and border_style."},
+            "tone_harmonization": {"type": "boolean", "description": "Harmonize panel tones during compositing."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "delete_project",
+        "Permanently delete a comic project directory from the studio workspace (refuses 409 if jobs or Showrunner turns are running).",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=True,
+        idempotent=False,
+        open_world=False,
+    ),
+    _tool_spec(
+        "delete_page",
+        "Delete an existing 1-based page from a project and renumber remaining pages.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "page_number": {"type": "integer", "description": "Exact 1-based page number to delete (>= 1)."},
+        },
+        required=["slug", "page_number"],
+        read_only=False,
+        destructive=True,
+        idempotent=False,
+        open_world=False,
+    ),
+    _tool_spec(
+        "run_slot_qa",
+        "Run deterministic CV + optional VLM Quality Assurance audit (with optional auto-reroll) on a slot's active render.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "slot_id": {"type": "string", "description": "Slot ID ('s1') or panel ID ('p1_s1')."},
+            "page_number": {"type": "integer", "description": "1-based page number."},
+            "use_vlm": {"type": "boolean", "description": "Use VLM vision inspection when available (default true)."},
+            "vlm_model": {"type": "string", "description": "Optional VLM model override."},
+            "engine_id": {"type": "string", "description": "Optional engine override."},
+            "auto_reroll": {"type": "boolean", "description": "Automatically reroll if QA fails (default false)."},
+            "max_rerolls": {"type": "integer", "description": "Max auto-reroll attempts (0..3, default 2)."},
+            "seed_bump": {"type": "integer", "description": "Seed increment per reroll (default 17)."},
+            "override_locked": {"type": "boolean", "description": "Allow QA/reroll on locked slots (default false)."},
+        },
+        required=["slug", "slot_id"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=True,
+    ),
+    _tool_spec(
+        "autofix_slot",
+        "Automatically run Directive-5 masked inpainting to repair defects identified by the slot's latest QA report.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "slot_id": {"type": "string", "description": "Slot ID ('s1') or panel ID ('p1_s1')."},
+            "page_number": {"type": "integer", "description": "1-based page number."},
+            "engine_id": {"type": "string", "description": "Optional image engine override."},
+            "override_locked": {"type": "boolean", "description": "Allow autofix on locked slots (default false)."},
+        },
+        required=["slug", "slot_id"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=True,
+    ),
+    _tool_spec(
+        "lock_slot",
+        "Lock or unlock a panel slot or set its approval_state ('draft', 'approved').",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "slot_id": {"type": "string", "description": "Slot ID ('s1') or panel ID ('p1_s1')."},
+            "page_number": {"type": "integer", "description": "1-based page number."},
+            "locked": {"type": "boolean", "description": "Explicit lock state (omit to toggle)."},
+            "approval_state": {
+                "type": "string",
+                "enum": ["draft", "approved"],
+                "description": "Optional approval state ('draft' or 'approved').",
+            },
+        },
+        required=["slug", "slot_id"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "crop_slot",
+        "Extract a 100% native-resolution 512x512 audit crop around normalized [x, y] coordinates for a slot's render.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "slot_id": {"type": "string", "description": "Slot ID ('s1') or panel ID ('p1_s1')."},
+            "page_number": {"type": "integer", "description": "1-based page number."},
+            "crop_center": {
+                "type": "array",
+                "items": {"type": "number"},
+                "minItems": 2,
+                "maxItems": 2,
+                "description": "Normalized [x, y] crop center in [0.0, 1.0] (default [0.5, 0.35]).",
+            },
+            "render_id": {"type": "string", "description": "Optional specific render_id to crop (defaults to active render)."},
+        },
+        required=["slug", "slot_id"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "lint_script",
+        "Lint project panel scripts, balloons, captions, and character/location references; optionally auto-clean non-blocking hygiene issues.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "auto_clean": {"type": "boolean", "description": "Automatically clean fixable script issues (default true)."},
+            "strict": {"type": "boolean", "description": "Return HTTP 422 if blocking lint issues remain (default false)."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "list_locations",
+        "List all Location Bible entries (recurring environments, lighting moods, and reference sheets) in a project.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+        },
+        required=["slug"],
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "upsert_location",
+        "Create or update a Location Bible entry in a project while preserving existing location reference sheets.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "name": {"type": "string", "description": "Location display name."},
+            "id": {"type": "string", "description": "Optional location ID slug (derived from name if omitted)."},
+            "visual_description": {"type": "string", "description": "Architectural and environmental visual details."},
+            "lighting_mood": {"type": "string", "description": "Canonical lighting and atmosphere."},
+            "ambient_mood": {"type": "string", "description": "Audio Drama ambient soundbed mood."},
+            "art_style": {"type": "string", "description": "Per-location art style override."},
+            "notes": {"type": "string", "description": "Extra continuity/staging notes."},
+        },
+        required=["slug", "name"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "delete_location",
+        "Delete a Location Bible entry from a project and clear references to it on panel slots.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "location_id": {"type": "string", "description": "Location ID to delete."},
+        },
+        required=["slug", "location_id"],
+        read_only=False,
+        destructive=True,
+        idempotent=False,
+        open_world=False,
+    ),
+    _tool_spec(
+        "render_location_sheet",
+        "Generate an environment establishing reference sheet for a Location Bible entry. Supports async_mode=true for slow local/Tiiny NPU renders.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "location_id": {"type": "string", "description": "Location ID."},
+            "engine_id": {"type": "string", "description": "Optional image engine override."},
+            "model": {"type": "string", "description": "Optional model override."},
+            "seed": {"type": "integer", "description": "Optional RNG seed."},
+            "width": {"type": "integer", "description": "Image width (256..2048, default 1024)."},
+            "height": {"type": "integer", "description": "Image height (256..2048, default 640)."},
+            "async_mode": {
+                "type": "boolean",
+                "default": False,
+                "description": "Queue location sheet render in background and immediately return job_id for get_job_status polling (default false).",
+            },
+        },
+        required=["slug", "location_id"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=True,
+    ),
+    _tool_spec(
+        "get_chapter_outline",
+        "Fetch the Longform Chapter Engine scene beat outline for a project.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+        },
+        required=["slug"],
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "put_chapter_outline",
+        "Replace a project's Longform Chapter Engine scene beat outline.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "scenes": {
+                "type": "array",
+                "items": {"type": "object"},
+                "description": "Ordered list of ChapterSceneBeat objects (title, page_start, page_end, act, location_id, character_ids, dramatic_goal, pacing_mode, beat_summary).",
+            },
+        },
+        required=["slug", "scenes"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "get_chapter_continuity",
+        "Fetch the Longform Chapter Engine continuity state (time of day, weather, active location, character states, plot facts).",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+        },
+        required=["slug"],
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "put_chapter_continuity",
+        "Update a project's Longform Chapter Engine continuity state.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "current_time_of_day": {"type": "string", "description": "Current scene time of day."},
+            "weather": {"type": "string", "description": "Current weather/atmosphere."},
+            "active_location_id": {"type": "string", "description": "Active Location Bible ID (or empty string to clear)."},
+            "character_states": {"type": "object", "description": "Map of character_id -> current status/wardrobe/injury state."},
+            "plot_facts": {"type": "array", "items": {"type": "string"}, "description": "Established continuity facts."},
+            "last_updated_page": {"type": "integer", "description": "1-based page number last updated."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "start_chapter",
+        "Start the autonomous Longform Chapter Production pipeline (cast/location sheets, panel rendering, QA/autofix, compositing, critic, audio, PDF export).",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "routing_mode": {"type": "string", "enum": ["hybrid", "project_default"], "description": "Engine routing strategy."},
+            "engine_id": {"type": "string", "description": "Optional image engine override."},
+            "cast_sheet_model": {"type": "string", "description": "Optional cast-sheet model override."},
+            "greenlight_checkpoint": {"type": "boolean", "description": "Pause after reference sheets for greenlight_chapter approval."},
+            "pipeline_mode": {"type": "string", "enum": ["overlapped", "sequential"], "description": "Pipeline execution mode."},
+            "auto_clean_script": {"type": "boolean", "description": "Auto-clean lint issues before rendering (default true)."},
+            "strict_lint": {"type": "boolean", "description": "Abort if blocking script lint issues exist (default false)."},
+            "audit_existing_cast_sheets": {"type": "boolean", "description": "Audit pre-existing cast sheets before rendering."},
+            "run_qa": {"type": "boolean", "description": "Run slot QA during chapter production (default true)."},
+            "max_autofix_per_slot": {"type": "integer", "description": "Max autofix attempts per slot (0..2, default 1)."},
+            "run_audio": {"type": "boolean", "description": "Synthesize audio drama tracks during production (default true)."},
+            "export_pdf": {"type": "boolean", "description": "Export 300 DPI Tankobon PDF upon completion (default true)."},
+            "force_rerender": {"type": "boolean", "description": "Force rerendering already-rendered slots (default false)."},
+            "page_start": {"type": "integer", "description": "Optional starting 1-based page number."},
+            "page_end": {"type": "integer", "description": "Optional ending 1-based page number."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=True,
+    ),
+    _tool_spec(
+        "get_chapter_status",
+        "Check the current progress, stage, and status of a project's Longform Chapter Production job.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+        },
+        required=["slug"],
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "pause_chapter",
+        "Pause a running Longform Chapter Production job.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "resume_chapter",
+        "Resume a paused Longform Chapter Production job.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=True,
+    ),
+    _tool_spec(
+        "greenlight_chapter",
+        "Approve the greenlight checkpoint on a paused Longform Chapter Production job so interior page rendering proceeds.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=True,
+    ),
+    _tool_spec(
+        "cancel_chapter",
+        "Cancel an active or paused Longform Chapter Production job.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=True,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "clone_chapter",
+        "Clone an existing project into a sequential next-chapter project carrying over cast, locations, and optional continuity/wardrobe updates.",
+        {
+            "slug": {"type": "string", "description": "Source project slug."},
+            "new_slug": {"type": "string", "description": "Optional slug for the cloned next chapter."},
+            "title": {"type": "string", "description": "Optional title for the cloned chapter."},
+            "subtitle": {"type": "string", "description": "Optional subtitle."},
+            "issue_badge": {"type": "string", "description": "Optional issue badge (e.g. 'ISSUE #02')."},
+            "synopsis": {"type": "string", "description": "Optional synopsis."},
+            "page_count": {"type": "integer", "description": "Initial page count (1..64, default 1)."},
+            "include_covers": {"type": "boolean", "description": "Include front/back cover pages."},
+            "initial_template": {"type": "string", "description": "Initial interior template ID (default 'establishing_5panel')."},
+            "carry_character_states": {"type": "boolean", "description": "Carry continuity character_states (default true)."},
+            "wardrobe_updates": {"type": "object", "description": "Map of profile_id -> updated default_wardrobe."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=False,
+    ),
+    _tool_spec(
+        "get_playback_script",
+        "Compile the ordered Audio Drama playback beat script (dialogue, narration, SFX, ambient mood) for a project.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "voice_mode": {"type": "string", "enum": ["cast", "single"], "description": "Use Cast Bible voices ('cast', default) or a single narrator voice."},
+            "single_voice_instruct": {"type": "string", "description": "Voice prompt when voice_mode='single'."},
+            "include_sfx": {"type": "boolean", "description": "Include SFX stinger beats (default true)."},
+            "start_page": {"type": "integer", "description": "1-based starting page (default 1)."},
+            "engine_id": {"type": "string", "description": "Optional TTS engine override."},
+        },
+        required=["slug"],
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "synthesize_playback",
+        "Synthesize cached WAV audio for one or up to 6 Audio Drama playback beats (pass beat_id or beat_ids from get_playback_script).",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "beat_id": {"type": "string", "description": "Single playback beat_id to synthesize."},
+            "beat_ids": {"type": "array", "items": {"type": "string"}, "description": "Up to 6 playback beat_ids to synthesize."},
+            "voice_mode": {"type": "string", "enum": ["cast", "single"], "description": "Cast voices ('cast', default) or single narrator."},
+            "single_voice_instruct": {"type": "string", "description": "Voice prompt when voice_mode='single'."},
+            "include_sfx": {"type": "boolean", "description": "Include SFX stinger beats (default true)."},
+            "start_page": {"type": "integer", "description": "1-based starting page (default 1)."},
+            "engine_id": {"type": "string", "description": "Optional TTS engine override."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=True,
+    ),
+    _tool_spec(
+        "auto_cast_voices",
+        "Automatically assign expressive Audio Drama voice_description profiles to Cast Bible characters in a project.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "overwrite": {"type": "boolean", "description": "Overwrite existing character voice descriptions (default false)."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=True,
     ),
 ]
 
@@ -534,6 +1133,71 @@ class PanelPressMCPServer:
 
     def __init__(self, client_factory: Callable[[], httpx.AsyncClient]) -> None:
         self._client_factory = client_factory
+        self._client: httpx.AsyncClient | None = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
+        self._client_token: str | None = None
+        self._client_lock: asyncio.Lock | None = None
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
+
+    async def _get_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        current_token = (os.environ.get("PANELPRESS_API_TOKEN") or "").strip()
+        if self._client_lock is None or self._lock_loop is not loop:
+            self._client_lock = asyncio.Lock()
+            self._lock_loop = loop
+        async with self._client_lock:
+            if self._client is not None:
+                is_closed = bool(getattr(self._client, "is_closed", False))
+                same_loop = self._client_loop is loop and not loop.is_closed()
+                same_token = self._client_token == current_token
+                if not is_closed and same_loop and same_token:
+                    return self._client
+                old_client = self._client
+                old_loop = self._client_loop
+                self._client = None
+                self._client_loop = None
+                self._client_token = None
+                if old_loop is loop and not bool(getattr(old_client, "is_closed", False)):
+                    try:
+                        if hasattr(old_client, "__aexit__"):
+                            await old_client.__aexit__(None, None, None)
+                        else:
+                            await old_client.aclose()
+                    except Exception:
+                        pass
+
+            client = self._client_factory()
+            if hasattr(client, "__aenter__"):
+                entered = await client.__aenter__()
+                if entered is not None:
+                    client = entered
+            self._client = client
+            self._client_loop = loop
+            self._client_token = current_token
+            return self._client
+
+    async def aclose(self) -> None:
+        client = self._client
+        loop = self._client_loop
+        self._client = None
+        self._client_loop = None
+        self._client_token = None
+        if client is None:
+            return
+        running_loop: asyncio.AbstractEventLoop | None = None
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if loop is not None and loop.is_closed():
+            return
+        if running_loop is not None and loop is not None and loop is not running_loop:
+            return
+        if not bool(getattr(client, "is_closed", False)):
+            if hasattr(client, "__aexit__"):
+                await client.__aexit__(None, None, None)
+            else:
+                await client.aclose()
 
     def list_tools(self) -> list[dict[str, Any]]:
         return list(MCP_TOOLS)
@@ -576,16 +1240,17 @@ class PanelPressMCPServer:
             return None
 
         if method == "initialize":
-            client_proto = (
-                str(params.get("protocolVersion") or PROTOCOL_VERSION)
-                if isinstance(params, dict)
+            requested = params.get("protocolVersion") if isinstance(params, dict) else None
+            negotiated = (
+                requested
+                if (isinstance(requested, str) and requested in SUPPORTED_PROTOCOL_VERSIONS)
                 else PROTOCOL_VERSION
             )
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "protocolVersion": client_proto,
+                    "protocolVersion": negotiated,
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "panelpress", "version": __version__},
                     "instructions": SERVER_INSTRUCTIONS,
@@ -630,8 +1295,8 @@ class PanelPressMCPServer:
 
     async def call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         try:
-            async with self._client_factory() as client:
-                return await self._dispatch_tool(client, name, args)
+            client = await self._get_client()
+            return await self._dispatch_tool(client, name, args)
         except ValueError as exc:
             return _text_result({"ok": False, "error": str(exc)}, is_error=True)
         except httpx.HTTPError as exc:
@@ -768,9 +1433,16 @@ class PanelPressMCPServer:
 
         if name == "get_job_status":
             job_id = str(args.get("job_id") or "").strip()
-            if not job_id:
-                raise ValueError("job_id is required")
+            if not job_id or "/" in job_id or "\\" in job_id or ".." in job_id or "\x00" in job_id:
+                raise ValueError("job_id is required and must be a safe identifier")
             _, data, is_err = await self._request_json(client, "GET", f"/api/jobs/{job_id}")
+            return _text_result(data, is_error=is_err)
+
+        if name == "cancel_job":
+            job_id = str(args.get("job_id") or "").strip()
+            if not job_id or "/" in job_id or "\\" in job_id or ".." in job_id or "\x00" in job_id:
+                raise ValueError("job_id is required and must be a safe identifier")
+            _, data, is_err = await self._request_json(client, "DELETE", f"/api/jobs/{job_id}")
             return _text_result(data, is_error=is_err)
 
         if name == "list_projects":
@@ -843,6 +1515,18 @@ class PanelPressMCPServer:
                 return _text_result(compact)
             return _text_result(data, is_error=is_err)
 
+        if name == "cancel_director_turn":
+            raw_turn_id = args.get("turn_id")
+            turn_id = str(raw_turn_id).strip() if raw_turn_id is not None else ""
+            body = {"turn_id": turn_id} if turn_id else {}
+            _, data, is_err = await self._request_json(
+                client,
+                "POST",
+                f"/api/projects/{slug}/showrunner/cancel",
+                json_body=body,
+            )
+            return _text_result(data, is_error=is_err)
+
         if name == "manage_plan":
             action = str(args.get("action") or "").strip().lower()
             if action not in {"list", "approve", "reject", "cancel"}:
@@ -873,33 +1557,36 @@ class PanelPressMCPServer:
             char_name = str(args.get("name") or "").strip()
             if not profile_id or not char_name:
                 raise ValueError("profile_id and name are required")
-            _, get_data, is_err = await self._request_json(client, "GET", f"/api/projects/{slug}")
-            if is_err:
-                return _text_result(get_data, is_error=True)
-            existing_cast = dict((get_data.get("project") or {}).get("cast") or {})
-            entry = dict(existing_cast.get(profile_id) or {})
-            entry["id"] = profile_id
-            entry["name"] = char_name
+            payload: dict[str, Any] = {"name": char_name}
             for field in (
                 "canonical_hair_lock",
+                "palette_locks",
+                "negative_hair_bans",
                 "default_wardrobe",
                 "accessories",
-                "art_style",
-                "palette_locks",
-                "sheet_layout",
-                "sheet_notes",
                 "voice_description",
+                "voice_ref_audio_path",
+                "voice_ref_text",
+                "lora_name",
+                "lora_strength",
+                "art_style",
+                "sheet_layout",
+                "sheet_pose",
+                "sheet_notes",
             ):
                 if field in args and args[field] is not None:
-                    entry[field] = args[field]
-            existing_cast[profile_id] = entry
-            _, patch_data, patch_err = await self._request_json(
-                client, "PATCH", f"/api/projects/{slug}", json_body={"cast": existing_cast}
+                    payload[field] = args[field]
+            _, data, is_err = await self._request_json(
+                client,
+                "PUT",
+                f"/api/projects/{slug}/cast/{profile_id}",
+                json_body=payload,
             )
-            if not patch_err and isinstance(patch_data, dict):
-                saved_member = ((patch_data.get("project") or {}).get("cast") or {}).get(profile_id, entry)
-                return _text_result({"ok": True, "profile_id": profile_id, "member": saved_member})
-            return _text_result(patch_data, is_error=patch_err)
+            if not is_err and isinstance(data, dict) and "cast_member" in data:
+                return _text_result(
+                    {"ok": True, "profile_id": profile_id, "member": data["cast_member"]}
+                )
+            return _text_result(data, is_error=is_err)
 
         if name == "render_cast_sheet":
             profile_id = str(args.get("profile_id") or "").strip()
@@ -1074,6 +1761,226 @@ class PanelPressMCPServer:
                 data = {k: v for k, v in data.items() if k != "project"}
             return _text_result(data, is_error=is_err)
 
+        if name == "update_project":
+            nullable_fields = {"default_image_engine_id", "default_writer_engine_id", "style_preset"}
+            payload = {
+                k: v
+                for k, v in args.items()
+                if k != "slug" and (v is not None or k in nullable_fields)
+            }
+            _, data, is_err = await self._request_json(
+                client, "PATCH", f"/api/projects/{slug}", json_body=payload
+            )
+            if not is_err and isinstance(data, dict) and isinstance(data.get("project"), dict):
+                data = {"ok": data.get("ok", True), "project": _summarize_project(data["project"])}
+            return _text_result(data, is_error=is_err)
+
+        if name == "delete_project":
+            _, data, is_err = await self._request_json(client, "DELETE", f"/api/projects/{slug}")
+            return _text_result(data, is_error=is_err)
+
+        if name == "delete_page":
+            raw_page = args.get("page_number")
+            if isinstance(raw_page, bool) or not isinstance(raw_page, int) or raw_page < 1:
+                raise ValueError("page_number must be an integer >= 1")
+            _, data, is_err = await self._request_json(
+                client, "DELETE", f"/api/projects/{slug}/pages/{raw_page}"
+            )
+            if not is_err:
+                data = _strip_project_blob(data)
+            return _text_result(data, is_error=is_err)
+
+        if name == "run_slot_qa":
+            slot_id = _validate_identifier(args.get("slot_id"), name="slot_id")
+            payload = {k: v for k, v in args.items() if k not in {"slug", "slot_id"} and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/slots/{slot_id}/qa", json_body=payload
+            )
+            if not is_err:
+                data = _strip_project_blob(data)
+            return _text_result(data, is_error=is_err)
+
+        if name == "autofix_slot":
+            slot_id = _validate_identifier(args.get("slot_id"), name="slot_id")
+            payload = {k: v for k, v in args.items() if k not in {"slug", "slot_id"} and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/slots/{slot_id}/autofix", json_body=payload
+            )
+            if not is_err:
+                data = _strip_project_blob(data)
+            return _text_result(data, is_error=is_err)
+
+        if name == "lock_slot":
+            slot_id = _validate_identifier(args.get("slot_id"), name="slot_id")
+            payload = {k: v for k, v in args.items() if k not in {"slug", "slot_id"} and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/slots/{slot_id}/lock", json_body=payload
+            )
+            if not is_err:
+                data = _strip_project_blob(data)
+            return _text_result(data, is_error=is_err)
+
+        if name == "crop_slot":
+            slot_id = _validate_identifier(args.get("slot_id"), name="slot_id")
+            payload = {k: v for k, v in args.items() if k not in {"slug", "slot_id"} and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/slots/{slot_id}/crop", json_body=payload
+            )
+            if not is_err:
+                data = _strip_project_blob(data)
+            return _text_result(data, is_error=is_err)
+
+        if name == "lint_script":
+            payload = {k: v for k, v in args.items() if k != "slug" and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/script/lint", json_body=payload
+            )
+            if not is_err:
+                data = _strip_project_blob(data)
+            return _text_result(data, is_error=is_err)
+
+        if name == "list_locations":
+            _, data, is_err = await self._request_json(client, "GET", f"/api/projects/{slug}/locations")
+            return _text_result(data, is_error=is_err)
+
+        if name == "upsert_location":
+            loc_name = str(args.get("name") or "").strip()
+            if not loc_name:
+                raise ValueError("name is required")
+            payload = {k: v for k, v in args.items() if k != "slug" and v is not None}
+            payload["name"] = loc_name
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/locations", json_body=payload
+            )
+            if not is_err:
+                data = _strip_project_blob(data)
+            return _text_result(data, is_error=is_err)
+
+        if name == "delete_location":
+            location_id = _validate_identifier(args.get("location_id"), name="location_id")
+            _, data, is_err = await self._request_json(
+                client, "DELETE", f"/api/projects/{slug}/locations/{location_id}"
+            )
+            if not is_err:
+                data = _strip_project_blob(data)
+            return _text_result(data, is_error=is_err)
+
+        if name == "render_location_sheet":
+            location_id = _validate_identifier(args.get("location_id"), name="location_id")
+            payload = {
+                k: v for k, v in args.items() if k not in {"slug", "location_id"} and v is not None
+            }
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/locations/{location_id}/sheet", json_body=payload
+            )
+            if not is_err:
+                data = _strip_project_blob(data)
+            return _text_result(data, is_error=is_err)
+
+        if name == "get_chapter_outline":
+            _, data, is_err = await self._request_json(
+                client, "GET", f"/api/projects/{slug}/chapter/outline"
+            )
+            return _text_result(data, is_error=is_err)
+
+        if name == "put_chapter_outline":
+            scenes = args.get("scenes")
+            if not isinstance(scenes, list):
+                raise ValueError("scenes must be an array")
+            _, data, is_err = await self._request_json(
+                client,
+                "PUT",
+                f"/api/projects/{slug}/chapter/outline",
+                json_body={"scenes": scenes},
+            )
+            if not is_err:
+                data = _strip_project_blob(data)
+            return _text_result(data, is_error=is_err)
+
+        if name == "get_chapter_continuity":
+            _, data, is_err = await self._request_json(
+                client, "GET", f"/api/projects/{slug}/chapter/continuity"
+            )
+            return _text_result(data, is_error=is_err)
+
+        if name == "put_chapter_continuity":
+            payload = {k: v for k, v in args.items() if k != "slug" and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "PUT", f"/api/projects/{slug}/chapter/continuity", json_body=payload
+            )
+            if not is_err:
+                data = _strip_project_blob(data)
+            return _text_result(data, is_error=is_err)
+
+        if name == "start_chapter":
+            payload = {k: v for k, v in args.items() if k != "slug" and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/chapter/start", json_body=payload
+            )
+            return _text_result(data, is_error=is_err)
+
+        if name == "get_chapter_status":
+            _, data, is_err = await self._request_json(
+                client, "GET", f"/api/projects/{slug}/chapter/status"
+            )
+            return _text_result(data, is_error=is_err)
+
+        if name == "pause_chapter":
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/chapter/pause"
+            )
+            return _text_result(data, is_error=is_err)
+
+        if name == "resume_chapter":
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/chapter/resume"
+            )
+            return _text_result(data, is_error=is_err)
+
+        if name == "greenlight_chapter":
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/chapter/greenlight"
+            )
+            return _text_result(data, is_error=is_err)
+
+        if name == "cancel_chapter":
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/chapter/cancel"
+            )
+            return _text_result(data, is_error=is_err)
+
+        if name == "clone_chapter":
+            payload = {k: v for k, v in args.items() if k != "slug" and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/clone-chapter", json_body=payload
+            )
+            if not is_err and isinstance(data, dict) and isinstance(data.get("project"), dict):
+                data = {**data, "project": _summarize_project(data["project"])}
+            return _text_result(data, is_error=is_err)
+
+        if name == "get_playback_script":
+            qparams = {k: v for k, v in args.items() if k != "slug" and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "GET", f"/api/projects/{slug}/playback/script", params=qparams or None
+            )
+            return _text_result(data, is_error=is_err)
+
+        if name == "synthesize_playback":
+            payload = {k: v for k, v in args.items() if k != "slug" and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/playback/synthesize", json_body=payload
+            )
+            return _text_result(data, is_error=is_err)
+
+        if name == "auto_cast_voices":
+            payload = {k: v for k, v in args.items() if k != "slug" and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/playback/auto-cast-voices", json_body=payload
+            )
+            if not is_err:
+                data = _strip_project_blob(data)
+            return _text_result(data, is_error=is_err)
+
         raise ValueError(f"Unhandled tool {name!r}")
 
 
@@ -1086,41 +1993,44 @@ async def run_stdio_loop(
     in_stream = stdin if stdin is not None else sys.stdin
     out_stream = stdout if stdout is not None else sys.stdout
 
-    while True:
-        raw_line = await asyncio.to_thread(in_stream.readline)
-        if not raw_line:
-            return 0
-        line = raw_line.strip()
-        if not line:
-            continue
-        req_id: Any = None
-        try:
-            payload = json.loads(line)
-            if isinstance(payload, dict):
-                req_id = payload.get("id")
-        except json.JSONDecodeError as exc:
-            err_resp = {
-                "jsonrpc": "2.0",
-                "id": None,
-                "error": {"code": -32700, "message": f"Parse error: {exc}"},
-            }
-            out_stream.write(json.dumps(err_resp) + "\n")
-            out_stream.flush()
-            continue
-
-        try:
-            response = await server.handle_jsonrpc(payload)
-        except Exception as exc:  # pragma: no cover - defensive guard
-            if isinstance(payload, dict) and req_id is None:
+    try:
+        while True:
+            raw_line = await asyncio.to_thread(in_stream.readline)
+            if not raw_line:
+                return 0
+            line = raw_line.strip()
+            if not line:
                 continue
-            response = {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32603, "message": f"Internal error: {exc}"},
-            }
-        if response is not None:
-            out_stream.write(json.dumps(response) + "\n")
-            out_stream.flush()
+            req_id: Any = None
+            try:
+                payload = json.loads(line)
+                if isinstance(payload, dict):
+                    req_id = payload.get("id")
+            except json.JSONDecodeError as exc:
+                err_resp = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                }
+                out_stream.write(json.dumps(err_resp) + "\n")
+                out_stream.flush()
+                continue
+
+            try:
+                response = await server.handle_jsonrpc(payload)
+            except Exception as exc:  # pragma: no cover - defensive guard
+                if isinstance(payload, dict) and req_id is None:
+                    continue
+                response = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32603, "message": f"Internal error: {exc}"},
+                }
+            if response is not None:
+                out_stream.write(json.dumps(response) + "\n")
+                out_stream.flush()
+    finally:
+        await server.aclose()
 
 
 def build_mcp_server_for_url(url: str) -> PanelPressMCPServer:
@@ -1129,21 +2039,29 @@ def build_mcp_server_for_url(url: str) -> PanelPressMCPServer:
         raise ValueError("PanelPress MCP --url must start with http:// or https://")
 
     def _factory() -> httpx.AsyncClient:
-        return httpx.AsyncClient(base_url=clean_url, headers=AGENT_HEADERS, timeout=600.0)
+        return httpx.AsyncClient(base_url=clean_url, headers=_build_client_headers(), timeout=600.0)
 
     return PanelPressMCPServer(_factory)
 
 
 def build_mcp_server_for_app(app: Any) -> PanelPressMCPServer:
+    state = getattr(app, "state", None)
+    cached = getattr(state, "mcp_server", None) if state is not None else None
+    if isinstance(cached, PanelPressMCPServer):
+        return cached
+
     def _factory() -> httpx.AsyncClient:
         return httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://panelpress.local",
-            headers=AGENT_HEADERS,
+            headers=_build_client_headers(),
             timeout=600.0,
         )
 
-    return PanelPressMCPServer(_factory)
+    server = PanelPressMCPServer(_factory)
+    if state is not None:
+        state.mcp_server = server
+    return server
 
 
 def run_mcp_stdio(

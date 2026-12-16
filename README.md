@@ -60,7 +60,7 @@ uv run python -m panelpress --host 127.0.0.1 --port 8090
 
 Open `http://127.0.0.1:8090` and click **Load Sample Issue** on the welcome screen (`POST /api/projects/sample`) to explore lettering, masking, and 300 DPI exports immediately with zero GPU hardware. Projects save under `./projects/` by default (pass `--projects-dir /path/to/projects` to store them elsewhere).
 
-> **Security note:** PanelPress has no built-in user authentication. Bind `--host 127.0.0.1` for local use, and expose `--host 0.0.0.0` only behind a firewall or trusted private network.
+> **Security note:** By default, PanelPress runs zero-config with no authentication and permissive local/LAN CORS so local desktop and Tiiny App Farm setups work out of the box. Bind `--host 127.0.0.1` for local use, or expose `--host 0.0.0.0` only behind a firewall or trusted private network. For remote or shared deployments, set optional `PANELPRESS_API_TOKEN` (requires `Authorization: Bearer <token>` on `/api/*` except `/api/health` and `/mcp`) and `PANELPRESS_ALLOWED_ORIGINS` (comma-separated browser CORS / MCP `Origin` allowlist).
 
 ### Docker Compose (Zero Node.js Runtime)
 
@@ -73,9 +73,9 @@ curl -fsS http://127.0.0.1:8090/api/health
 
 ## Drive PanelPress with Your AI Agent (MCP)
 
-Use PanelPress from **Claude Code, Antigravity, Codex, Cursor, OpenClaw, or local agents** over its built-in **Model Context Protocol (MCP)** server — either co-directing the built-in Showrunner (`director_chat` / `director_turn`) or driving the entire comic & visual-QA loop directly (`inspect_image` returns rendered PNGs natively). Protected GPUs and paid cloud keys remain gated behind human-only UI approval leases.
+Use PanelPress from **Claude Code, Antigravity, Codex, Cursor, OpenClaw, or local agents** over its built-in **Model Context Protocol (MCP)** server (**50 tools** with MCP `2025-03-26` annotations & `Mcp-Session-Id` lifecycle) — either co-directing the built-in Showrunner (`director_chat` / `director_turn` / `cancel_director_turn`) or driving the entire comic, Longform Chapter Engine, Audio Drama, and visual-QA loop directly (`inspect_image` returns rendered PNGs natively). Protected GPUs, engine CRUD, and paid cloud keys remain gated behind human-only UI approval leases (`HTTP 403` for agent callers).
 
-- **Stdio MCP** (proxies a running studio or launches embedded; use `--directory` when launching outside the repo):
+- **Stdio MCP** (proxies a running studio or launches embedded; use `--directory` when launching outside the repo, and forwards `PANELPRESS_API_TOKEN` automatically if set):
   ```json
   {
     "mcpServers": {
@@ -86,8 +86,9 @@ Use PanelPress from **Claude Code, Antigravity, Codex, Cursor, OpenClaw, or loca
     }
   }
   ```
-- **Streamable HTTP MCP & Discovery:** `POST http://127.0.0.1:8090/mcp` and `GET http://127.0.0.1:8090/llms.txt`
-- **Long-running renders & live probing:** Call `probe_engine` (or `list_engines(probe=true)`) if an enabled engine reads `status: "unknown"`, and pass `async_mode: true` to `render_slot` + poll `get_job_status` for 5–6 minute local NPU character-locked renders.
+- **Streamable HTTP MCP & Discovery:** `POST http://127.0.0.1:8090/mcp` (with LAN/Tiiny-safe `Origin` protection and `DELETE /mcp` session close) and `GET http://127.0.0.1:8090/llms.txt`
+- **Async parity across slow NPU/GPU ops:** Call `probe_engine` (or `list_engines(probe=true)`) if an enabled engine reads `status: "unknown"`, and pass `async_mode: true` to `render_slot`, `inpaint_slot`, `render_cast_sheet`, or `render_location_sheet` — then poll `get_job_status` (`GET /api/jobs/{job_id}`) or abort anytime with `cancel_job` (`DELETE /api/jobs/{job_id}`).
+- **Full Studio, Chapter & Audio Drama parity:** Manage projects (`update_project`, `delete_page`, `delete_project`), orchestrate multi-page chapters (`list_locations` / `upsert_location` / `render_location_sheet`, `put_chapter_outline`, `put_chapter_continuity`, `start_chapter` / `get_chapter_status` / `greenlight_chapter` / `pause_chapter` / `resume_chapter` / `cancel_chapter`, `clone_chapter`), run granular QA (`lint_script`, `run_slot_qa`, `autofix_slot`, `lock_slot`, `crop_slot`), and synthesize Audio Dramas (`auto_cast_voices`, `get_playback_script`, `synthesize_playback`).
 - **Official Agent Skill:** Install or copy [`skills/panelpress/SKILL.md`](skills/panelpress/SKILL.md) so your agent follows the full Cast Sheet -> Render -> `inspect_image` QA -> `300 DPI` export workflow automatically.
 
 ---

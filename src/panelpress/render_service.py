@@ -1288,7 +1288,10 @@ class RenderService:
         priority: Literal["interactive", "background"] = "interactive",
         precomputed_qa_report: VlmQaReport | None = None,
         override_locked: bool = False,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[Slot, PanelRender]:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RenderCancelledError("Render cancelled before persistence")
         crop_path = pdir / "crops" / f"{panel_id}_crop_{render_id}.png"
         resolved_cc = crop_center
         can_auto_center = (
@@ -1399,7 +1402,11 @@ class RenderService:
         )
 
         try:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RenderCancelledError("Render cancelled before persistence")
             with self.project_store.get_lock(slug):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RenderCancelledError("Render cancelled before persistence")
                 fresh = self.project_store.get_project(slug)
                 _, target_slot = self.project_store.resolve_slot(
                     fresh, slot_id, page_number=page_number
@@ -2082,6 +2089,7 @@ class RenderService:
                         member.id,
                         engine_id=fallback_eid,
                         model=None,
+                        job_id=job_id,
                         cancel_event=cancel_event,
                     )
                     generated_cast_sheets.append(
@@ -2152,6 +2160,7 @@ class RenderService:
             project=project,
             priority=req.priority,
             override_locked=req.override_locked,
+            cancel_event=cancel_event,
         )
         return {
             "ok": True,
@@ -2218,186 +2227,189 @@ class RenderService:
             target_width=width,
             target_height=height,
         )
-
-        engine, adapter = self._resolve_engine(req.engine_id, slot, project)
-        explicit_model = req.model or slot.model
-        extra_img_model = (
-            str((engine.extra or {}).get("default_image_model") or "").strip() or None
-            if engine.role == "both"
-            else None
-        )
-        chosen_model = explicit_model or extra_img_model or engine.default_model
-        if engine.adapter == "tiiny_ai" and chosen_model and not self._is_tiiny_image_model_name(chosen_model):
-            chosen_model = None
-        if is_video_model_name(chosen_model):
-            raise ValueError(
-                f"Video model {chosen_model!r} is rejected for still panel rendering"
+        try:
+            engine, adapter = self._resolve_engine(req.engine_id, slot, project)
+            explicit_model = req.model or slot.model
+            extra_img_model = (
+                str((engine.extra or {}).get("default_image_model") or "").strip() or None
+                if engine.role == "both"
+                else None
             )
+            chosen_model = explicit_model or extra_img_model or engine.default_model
+            if engine.adapter == "tiiny_ai" and chosen_model and not self._is_tiiny_image_model_name(chosen_model):
+                chosen_model = None
+            if is_video_model_name(chosen_model):
+                raise ValueError(
+                    f"Video model {chosen_model!r} is rejected for still panel rendering"
+                )
 
-        prepare_unified_memory_for_image_render(
-            self.config_manager,
-            self.engine_registry,
-            engine,
-            sse_bus=self.sse_bus,
-            slug=clean_slug,
-        )
-        self._check_protected_node(
-            engine=engine,
-            adapter=adapter,
-            model_name=chosen_model,
-            panel_id=slot.panel_id,
-            job_id=job_id,
-            slug=clean_slug,
-            slot_id=slot.slot_id,
-            page_number=page.page_number,
-        )
-
-        pos_prompt, neg_prompt = self._compile_prompts(
-            engine=engine,
-            slot=slot,
-            project=project,
-            model_name=chosen_model,
-            ref_labels=[],
-            override_prompt=req.prompt,
-            override_neg=req.negative_prompt,
-            is_masked_inpaint=bool(is_masked and req.prompt and req.prompt.strip()),
-        )
-
-        out_path = pdir / "panels" / f"{slot.panel_id}_{render_id}.png"
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-
-        def _emit(event_type: str, data: dict[str, Any]) -> None:
-            payload = dict(data)
-            payload.setdefault("job_id", job_id)
-            payload.setdefault("slot_id", slot.slot_id)
-            payload.setdefault("panel_id", slot.panel_id)
-            payload.setdefault("page_number", page.page_number)
-            self.sse_bus.publish(clean_slug, event_type, payload)
-
-        eng_lock = self._get_engine_lock(engine)
-        lock_ctx = (
-            acquire_drawthings_render_lock(
+            prepare_unified_memory_for_image_render(
+                self.config_manager,
+                self.engine_registry,
                 engine,
-                slot.panel_id,
-                cancel_event=cancel_event,
-                model=chosen_model,
+                sse_bus=self.sse_bus,
+                slug=clean_slug,
             )
-            if engine.adapter == "draw_things_grpc"
-            else eng_lock
-        )
-
-        with lock_ctx:
-            self._reverify_protected_node_in_lock(
+            self._check_protected_node(
                 engine=engine,
+                adapter=adapter,
                 model_name=chosen_model,
                 panel_id=slot.panel_id,
                 job_id=job_id,
                 slug=clean_slug,
+                slot_id=slot.slot_id,
+                page_number=page.page_number,
             )
-            if is_masked and mask_path is None and pending_mask_im is not None:
-                masks_dir = pdir / "masks"
-                masks_dir.mkdir(parents=True, exist_ok=True)
-                mask_path = masks_dir / f"{slot.panel_id}_mask_{render_id}.png"
-                pending_mask_im.save(mask_path, format="PNG")
-                pending_mask_im.close()
-                pending_mask_im = None
-            with self.engine_registry.approval_gate.render_cancel_scope(
-                engine.id, cancel_event
-            ) as eff_cancel:
-                inpaint_explicit_knobs: set[str] = set()
-                if req.sampler is not None or slot.sampler is not None:
-                    inpaint_explicit_knobs.add("sampler")
-                if req.steps is not None or slot.steps is not None:
-                    inpaint_explicit_knobs.add("steps")
-                if req.cfg_scale is not None or slot.cfg_scale is not None:
-                    inpaint_explicit_knobs.add("cfg_scale")
-                if req.clip_skip is not None or slot.clip_skip is not None:
-                    inpaint_explicit_knobs.add("clip_skip")
-                if req.shift is not None or slot.shift is not None:
-                    inpaint_explicit_knobs.add("shift")
-                adapter_req = AdapterInpaintRequest(
-                    job_id=job_id,
-                    project_slug=clean_slug,
-                    page_number=page.page_number,
-                    slot_id=slot.slot_id,
-                    panel_id=slot.panel_id,
-                    render_id=render_id,
-                    out_path=out_path,
-                    width=width,
-                    height=height,
-                    chunks=(
-                        slot.chunks[0],
-                        slot.chunks[1],
-                        slot.chunks[2],
-                        slot.chunks[3],
-                    ),
-                    prompt=pos_prompt,
-                    negative_prompt=neg_prompt,
-                    panel_type=slot.panel_type,
-                    shot_scale=slot.shot_scale,
-                    seed=int(req.seed if req.seed is not None else 94105),
+
+            pos_prompt, neg_prompt = self._compile_prompts(
+                engine=engine,
+                slot=slot,
+                project=project,
+                model_name=chosen_model,
+                ref_labels=[],
+                override_prompt=req.prompt,
+                override_neg=req.negative_prompt,
+                is_masked_inpaint=bool(is_masked and req.prompt and req.prompt.strip()),
+            )
+
+            out_path = pdir / "panels" / f"{slot.panel_id}_{render_id}.png"
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+
+            def _emit(event_type: str, data: dict[str, Any]) -> None:
+                payload = dict(data)
+                payload.setdefault("job_id", job_id)
+                payload.setdefault("slot_id", slot.slot_id)
+                payload.setdefault("panel_id", slot.panel_id)
+                payload.setdefault("page_number", page.page_number)
+                self.sse_bus.publish(clean_slug, event_type, payload)
+
+            eng_lock = self._get_engine_lock(engine)
+            lock_ctx = (
+                acquire_drawthings_render_lock(
+                    engine,
+                    slot.panel_id,
+                    cancel_event=cancel_event,
                     model=chosen_model,
-                    sampler=req.sampler or slot.sampler or "DPM++ 2M AYS",
-                    steps=int(req.steps if req.steps is not None else (slot.steps if slot.steps is not None else 24)),
-                    cfg_scale=float(req.cfg_scale if req.cfg_scale is not None else (slot.cfg_scale if slot.cfg_scale is not None else 5.5)),
-                    clip_skip=int(req.clip_skip if req.clip_skip is not None else (slot.clip_skip if slot.clip_skip is not None else 2)),
-                    shift=float(req.shift if req.shift is not None else (slot.shift if slot.shift is not None else 1.0)),
-                    crop_center=slot.crop_center,
-                    force_raw_knobs=req.force_raw_knobs,
-                    explicit_knobs=inpaint_explicit_knobs,
-                    explicit_knobs_tracked=True,
-                    cancel_event=eff_cancel,
-                    init_image_path=init_path,
-                    mask_path=mask_path,
-                    strength=float(req.strength),
-                    is_masked=is_masked,
-                    auto_align=bool(req.auto_align),
                 )
-                try:
-                    with self._track_active_render(
-                        engine_id=engine.id,
+                if engine.adapter == "draw_things_grpc"
+                else eng_lock
+            )
+
+            with lock_ctx:
+                self._reverify_protected_node_in_lock(
+                    engine=engine,
+                    model_name=chosen_model,
+                    panel_id=slot.panel_id,
+                    job_id=job_id,
+                    slug=clean_slug,
+                )
+                if is_masked and mask_path is None and pending_mask_im is not None:
+                    masks_dir = pdir / "masks"
+                    masks_dir.mkdir(parents=True, exist_ok=True)
+                    mask_path = masks_dir / f"{slot.panel_id}_mask_{render_id}.png"
+                    pending_mask_im.save(mask_path, format="PNG")
+                    pending_mask_im.close()
+                    pending_mask_im = None
+                with self.engine_registry.approval_gate.render_cancel_scope(
+                    engine.id, cancel_event
+                ) as eff_cancel:
+                    inpaint_explicit_knobs: set[str] = set()
+                    if req.sampler is not None or slot.sampler is not None:
+                        inpaint_explicit_knobs.add("sampler")
+                    if req.steps is not None or slot.steps is not None:
+                        inpaint_explicit_knobs.add("steps")
+                    if req.cfg_scale is not None or slot.cfg_scale is not None:
+                        inpaint_explicit_knobs.add("cfg_scale")
+                    if req.clip_skip is not None or slot.clip_skip is not None:
+                        inpaint_explicit_knobs.add("clip_skip")
+                    if req.shift is not None or slot.shift is not None:
+                        inpaint_explicit_knobs.add("shift")
+                    adapter_req = AdapterInpaintRequest(
                         job_id=job_id,
-                        slug=clean_slug,
+                        project_slug=clean_slug,
                         page_number=page.page_number,
-                        slot=slot,
+                        slot_id=slot.slot_id,
+                        panel_id=slot.panel_id,
+                        render_id=render_id,
+                        out_path=out_path,
+                        width=width,
+                        height=height,
+                        chunks=(
+                            slot.chunks[0],
+                            slot.chunks[1],
+                            slot.chunks[2],
+                            slot.chunks[3],
+                        ),
+                        prompt=pos_prompt,
+                        negative_prompt=neg_prompt,
+                        panel_type=slot.panel_type,
+                        shot_scale=slot.shot_scale,
+                        seed=int(req.seed if req.seed is not None else 94105),
                         model=chosen_model,
-                        kind="inpaint",
-                    ):
-                        result = adapter.inpaint_panel(engine, adapter_req, emit_event=_emit)
-                    self.engine_registry.clear_wedged(engine.id)
-                except Exception as exc:
-                    wedged = is_drawthings_wedge_error(exc)
-                    is_cancelled = eff_cancel.is_set() or (
-                        "cancelled" in str(exc).lower() or "revoked" in str(exc).lower()
+                        sampler=req.sampler or slot.sampler or "DPM++ 2M AYS",
+                        steps=int(req.steps if req.steps is not None else (slot.steps if slot.steps is not None else 24)),
+                        cfg_scale=float(req.cfg_scale if req.cfg_scale is not None else (slot.cfg_scale if slot.cfg_scale is not None else 5.5)),
+                        clip_skip=int(req.clip_skip if req.clip_skip is not None else (slot.clip_skip if slot.clip_skip is not None else 2)),
+                        shift=float(req.shift if req.shift is not None else (slot.shift if slot.shift is not None else 1.0)),
+                        crop_center=slot.crop_center,
+                        force_raw_knobs=req.force_raw_knobs,
+                        explicit_knobs=inpaint_explicit_knobs,
+                        explicit_knobs_tracked=True,
+                        cancel_event=eff_cancel,
+                        init_image_path=init_path,
+                        mask_path=mask_path,
+                        strength=float(req.strength),
+                        is_masked=is_masked,
+                        auto_align=bool(req.auto_align),
                     )
-                    if wedged and not is_cancelled:
-                        self.engine_registry.mark_wedged(
-                            engine.id, str(exc), panel_id=slot.panel_id
+                    try:
+                        with self._track_active_render(
+                            engine_id=engine.id,
+                            job_id=job_id,
+                            slug=clean_slug,
+                            page_number=page.page_number,
+                            slot=slot,
+                            model=chosen_model,
+                            kind="inpaint",
+                        ):
+                            result = adapter.inpaint_panel(engine, adapter_req, emit_event=_emit)
+                        self.engine_registry.clear_wedged(engine.id)
+                    except Exception as exc:
+                        wedged = is_drawthings_wedge_error(exc)
+                        is_cancelled = eff_cancel.is_set() or (
+                            "cancelled" in str(exc).lower() or "revoked" in str(exc).lower()
                         )
-                        self.sse_bus.publish_all(
-                            "engine.status",
+                        if wedged and not is_cancelled:
+                            self.engine_registry.mark_wedged(
+                                engine.id, str(exc), panel_id=slot.panel_id
+                            )
+                            self.sse_bus.publish_all(
+                                "engine.status",
+                                {
+                                    "engine_id": engine.id,
+                                    "status": "wedged",
+                                    "summary": str(exc)[:200],
+                                },
+                            )
+                        self.sse_bus.publish(
+                            clean_slug,
+                            "render.failed",
                             {
-                                "engine_id": engine.id,
-                                "status": "wedged",
-                                "summary": str(exc)[:200],
+                                "job_id": job_id,
+                                "slot_id": slot.slot_id,
+                                "panel_id": slot.panel_id,
+                                "page_number": page.page_number,
+                                "error": str(exc),
+                                "wedged": wedged and not is_cancelled,
+                                "cancelled": is_cancelled,
                             },
                         )
-                    self.sse_bus.publish(
-                        clean_slug,
-                        "render.failed",
-                        {
-                            "job_id": job_id,
-                            "slot_id": slot.slot_id,
-                            "panel_id": slot.panel_id,
-                            "page_number": page.page_number,
-                            "error": str(exc),
-                            "wedged": wedged and not is_cancelled,
-                            "cancelled": is_cancelled,
-                        },
-                    )
-                    if is_cancelled:
-                        raise RenderCancelledError(str(exc)) from exc
-                    raise
+                        if is_cancelled:
+                            raise RenderCancelledError(str(exc)) from exc
+                        raise
+        finally:
+            if pending_mask_im is not None:
+                pending_mask_im.close()
 
         updated_slot, panel_render = self._finalize_and_persist(
             slug=clean_slug,
@@ -2412,6 +2424,7 @@ class RenderService:
             result=result,
             engine=engine,
             override_locked=req.override_locked,
+            cancel_event=cancel_event,
         )
         return {
             "ok": True,
@@ -2952,6 +2965,7 @@ class RenderService:
         auto_heal: bool = True,
         max_heal_attempts: int = 2,
         use_vlm_qa: bool = True,
+        job_id: str | None = None,
         cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Generate a character sheet with automatic Cast-Sheet QA and bounded self-healing."""
@@ -2981,7 +2995,7 @@ class RenderService:
         adapter = spec["adapter"]
         panel_id: str = spec["panel_id"]
 
-        job_id = f"cast_{uuid4().hex[:8]}"
+        eff_job_id = job_id or f"cast_{uuid4().hex[:8]}"
         prepare_unified_memory_for_image_render(
             self.config_manager,
             self.engine_registry,
@@ -2994,7 +3008,7 @@ class RenderService:
             adapter=adapter,
             model_name=spec["model"],
             panel_id=panel_id,
-            job_id=job_id,
+            job_id=eff_job_id,
             slug=clean_slug,
             slot_id=spec["cast_slot_id"],
             page_number=1,
@@ -3044,14 +3058,14 @@ class RenderService:
                     engine=cand_engine,
                     model_name=cand_model,
                     panel_id=panel_id,
-                    job_id=job_id,
+                    job_id=eff_job_id,
                     slug=clean_slug,
                 )
                 with self.engine_registry.approval_gate.render_cancel_scope(
                     cand_engine.id, cancel_event
                 ) as eff_cancel:
                     adapter_req = AdapterRenderRequest(
-                        job_id=job_id,
+                        job_id=eff_job_id,
                         project_slug=clean_slug,
                         page_number=1,
                         slot_id=cand_spec["cast_slot_id"],
@@ -3081,7 +3095,7 @@ class RenderService:
                     try:
                         with self._track_active_render(
                             engine_id=cand_engine.id,
-                            job_id=job_id,
+                            job_id=eff_job_id,
                             slug=clean_slug,
                             page_number=1,
                             slot=cand_spec["cast_slot"],
@@ -3187,6 +3201,8 @@ class RenderService:
         try:
             init_render_id = f"ren_{uuid4().hex[:10]}"
             result = _render_candidate(spec, init_render_id)
+            if cancel_event is not None and cancel_event.is_set():
+                raise RenderCancelledError("Render cancelled before persistence")
 
             if auto_qa and engine.adapter != "blueprint":
                 from panelpress.qa_service import audit_cast_sheet_image
@@ -3306,8 +3322,12 @@ class RenderService:
                         }
                     )
 
+            if cancel_event is not None and cancel_event.is_set():
+                raise RenderCancelledError("Render cancelled before persistence")
             rel_path = str(result.image_path.resolve().relative_to(pdir.resolve()))
             with self.project_store.get_lock(clean_slug):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RenderCancelledError("Render cancelled before persistence")
                 fresh = self.project_store.get_project(clean_slug)
                 fresh_member = fresh.cast.get(profile_id)
                 if fresh_member is None:
@@ -3747,7 +3767,7 @@ class RenderService:
             "project": saved.model_dump(mode="json"),
         }
 
-    def render_location_sheet(
+    def prepare_location_sheet_spec(
         self,
         slug: str,
         location_id: str,
@@ -3757,9 +3777,8 @@ class RenderService:
         seed: int | None = None,
         width: int = 1024,
         height: int = 640,
-        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
-        """Render a zero-character establishing plate for a Location Bible entry."""
+        """Resolve engine, model, geometry, and prompts for a Location Bible establishing plate."""
         clean_slug = validate_slug(slug)
         clean_lid = str(location_id or "").strip()
         if not clean_lid:
@@ -3819,25 +3838,6 @@ class RenderService:
                 f"Video model {chosen_model!r} is rejected for still location plate rendering"
             )
 
-        job_id = f"loc_{uuid4().hex[:8]}"
-        prepare_unified_memory_for_image_render(
-            self.config_manager,
-            self.engine_registry,
-            engine,
-            sse_bus=self.sse_bus,
-            slug=clean_slug,
-        )
-        self._check_protected_node(
-            engine=engine,
-            adapter=adapter,
-            model_name=chosen_model,
-            panel_id=panel_id,
-            job_id=job_id,
-            slug=clean_slug,
-            slot_id="s1",
-            page_number=1,
-        )
-
         w_aligned = max(64, (int(width) // 64) * 64)
         h_aligned = max(64, (int(height) // 64) * 64)
         style_part = (loc.art_style or "").strip()
@@ -3865,10 +3865,92 @@ class RenderService:
             "people, humans, person, character, crowd, silhouette, "
             "text, watermark, speech bubble, comic border, split panel"
         )
+        eff_seed = (
+            int(seed)
+            if seed is not None
+            else int.from_bytes(os.urandom(4), "big") % 2_000_000_000
+        )
+        return {
+            "clean_slug": clean_slug,
+            "clean_lid": clean_lid,
+            "project": project,
+            "loc": loc,
+            "pdir": pdir,
+            "panel_id": panel_id,
+            "temp_slot": temp_slot,
+            "engine": engine,
+            "adapter": adapter,
+            "engine_id": engine.id,
+            "model": chosen_model,
+            "width": w_aligned,
+            "height": h_aligned,
+            "style_part": style_part,
+            "positive_prompt": positive_prompt,
+            "negative_prompt": negative_prompt,
+            "seed": eff_seed,
+        }
+
+    def render_location_sheet(
+        self,
+        slug: str,
+        location_id: str,
+        *,
+        engine_id: str | None = None,
+        model: str | None = None,
+        seed: int | None = None,
+        width: int = 1024,
+        height: int = 640,
+        job_id: str | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Render a zero-character establishing plate for a Location Bible entry."""
+        spec = self.prepare_location_sheet_spec(
+            slug,
+            location_id,
+            engine_id=engine_id,
+            model=model,
+            seed=seed,
+            width=width,
+            height=height,
+        )
+        clean_slug: str = spec["clean_slug"]
+        clean_lid: str = spec["clean_lid"]
+        loc = spec["loc"]
+        pdir: Path = spec["pdir"]
+        panel_id: str = spec["panel_id"]
+        temp_slot: Slot = spec["temp_slot"]
+        engine: EngineConfig = spec["engine"]
+        adapter = spec["adapter"]
+        chosen_model: str | None = spec["model"]
+        w_aligned: int = spec["width"]
+        h_aligned: int = spec["height"]
+        style_part: str = spec["style_part"]
+        positive_prompt: str = spec["positive_prompt"]
+        negative_prompt: str = spec["negative_prompt"]
+        eff_seed: int = spec["seed"]
+
+        eff_job_id = job_id or f"loc_{uuid4().hex[:8]}"
+        prepare_unified_memory_for_image_render(
+            self.config_manager,
+            self.engine_registry,
+            engine,
+            sse_bus=self.sse_bus,
+            slug=clean_slug,
+        )
+        self._check_protected_node(
+            engine=engine,
+            adapter=adapter,
+            model_name=chosen_model,
+            panel_id=panel_id,
+            job_id=eff_job_id,
+            slug=clean_slug,
+            slot_id="s1",
+            page_number=1,
+        )
+
         render_id = f"loc_{int(time.time())}_{uuid4().hex[:6]}"
         out_path = pdir / "locations" / f"{clean_lid}_plate_{render_id}.png"
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        eff_seed = int(seed) if seed is not None else int.from_bytes(os.urandom(4), "big") % 2_000_000_000
 
         eng_lock = self._get_engine_lock(engine)
         lock_ctx = (
@@ -3887,14 +3969,14 @@ class RenderService:
                     engine=engine,
                     model_name=chosen_model,
                     panel_id=panel_id,
-                    job_id=job_id,
+                    job_id=eff_job_id,
                     slug=clean_slug,
                 )
                 with self.engine_registry.approval_gate.render_cancel_scope(
                     engine.id, cancel_event
                 ) as eff_cancel:
                     adapter_req = AdapterRenderRequest(
-                        job_id=job_id,
+                        job_id=eff_job_id,
                         project_slug=clean_slug,
                         page_number=1,
                         slot_id="s1",
@@ -3925,7 +4007,7 @@ class RenderService:
                     try:
                         with self._track_active_render(
                             engine_id=engine.id,
-                            job_id=job_id,
+                            job_id=eff_job_id,
                             slug=clean_slug,
                             page_number=1,
                             slot=temp_slot,
@@ -3960,8 +4042,12 @@ class RenderService:
             if engine.guard_policy and engine.guard_policy.require_human_approval:
                 self.engine_registry.approval_gate.consume_panel_approval(engine.id, panel_id)
 
+        if cancel_event is not None and cancel_event.is_set():
+            raise RenderCancelledError("Render cancelled before persistence")
         rel_path = str(res.image_path.resolve().relative_to(pdir.resolve()))
         with self.project_store.get_lock(clean_slug):
+            if cancel_event is not None and cancel_event.is_set():
+                raise RenderCancelledError("Render cancelled before persistence")
             fresh = self.project_store.get_project(clean_slug)
             fresh_loc = fresh.locations.get(clean_lid)
             if fresh_loc is None:

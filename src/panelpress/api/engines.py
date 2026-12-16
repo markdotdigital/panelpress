@@ -5,20 +5,34 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request, status
-from fastapi.responses import JSONResponse
-from pydantic import ValidationError
 
 from panelpress.adapters.cloud_image import (
     resolve_effective_max_refs,
     resolve_engine_secret_status,
 )
-from panelpress.approval_gate import (
-    AgentBoundaryError,
-    ApprovalRequiredError,
-    HeadroomIneligibleError,
+from panelpress.api.errors import CENTRALIZED_ALL_SUBCLASSES, CENTRALIZED_VALUE_EXCEPTIONS
+from panelpress.api.responses import (
+    ApprovalRequiredResponse,
+    EngineApprovalResponse,
+    EngineApprovalRevokeResponse,
+    EngineDeleteResponse,
+    EngineModelDownloadResponse,
+    EngineModelDownloadsResponse,
+    EngineModelLoadResponse,
+    EngineModelsResponse,
+    EngineModelUnloadResponse,
+    EngineProbeResponse,
+    EngineResetWedgedResponse,
+    EngineResponse,
+    EnginesListResponse,
+    ModelRecommendResponse,
+    ModelRegistryResponse,
+    OnboardingApplyResponse,
+    OnboardingProbeResponse,
 )
-from panelpress.config import ConfigWriteError, slugify_engine_id
-from panelpress.json_utils import sanitize_for_json, validation_error_detail
+from panelpress.approval_gate import AgentBoundaryError
+from panelpress.config import slugify_engine_id
+from panelpress.json_utils import sanitize_for_json
 from panelpress.model_manager import (
     download_engine_model,
     get_active_downloads,
@@ -45,25 +59,7 @@ from panelpress.onboarding import (
 router = APIRouter(tags=["engines"])
 
 
-def _engine_approval_required_response(exc: ApprovalRequiredError) -> JSONResponse:
-    return JSONResponse(
-        status_code=status.HTTP_202_ACCEPTED,
-        content={
-            "ok": False,
-            "status": "approval_needed",
-            "approval_needed": True,
-            "engine_id": exc.engine_id,
-            "panel_id": exc.panel_id,
-            "job_id": exc.job_id,
-            "scope": exc.scope,
-            "error": exc.reason,
-            "headroom": exc.headroom.model_dump(mode="json") if exc.headroom else None,
-            "approval": exc.approval.model_dump(mode="json") if exc.approval else None,
-        },
-    )
-
-
-@router.get("/api/engines")
+@router.get("/api/engines", response_model=EnginesListResponse)
 def list_engines(request: Request) -> dict[str, Any]:
     config_manager = request.app.state.config_manager
     registry = request.app.state.engine_registry
@@ -100,8 +96,52 @@ def list_engines(request: Request) -> dict[str, Any]:
     return {"ok": True, "engines": items}
 
 
-@router.post("/api/engines", status_code=status.HTTP_201_CREATED)
-def create_engine(request: Request, body: EngineCreateRequest) -> dict[str, Any]:
+def _enforce_engine_mutation_boundary(
+    request: Request,
+    *,
+    body_source: str | None = None,
+    query_source: str | None = None,
+    body_from_tool: bool = False,
+    query_from_tool: bool = False,
+    body_human_confirmed: bool = True,
+    query_human_confirmed: bool = True,
+) -> None:
+    ua = (request.headers.get("user-agent") or "").strip().lower()
+    if ua.startswith("panelpress-mcp"):
+        raise AgentBoundaryError(
+            "Engine configuration cannot be modified by panelpress-mcp callers; human confirmation required."
+        )
+    gate = request.app.state.engine_registry.approval_gate
+    gate.check_agent_boundary(
+        body_source=body_source,
+        query_source=query_source,
+        body_from_tool=body_from_tool,
+        query_from_tool=query_from_tool,
+        body_human_confirmed=body_human_confirmed,
+        query_human_confirmed=query_human_confirmed,
+        header_showrunner_tool=request.headers.get("x-showrunner-tool"),
+        header_agent_caller=request.headers.get("x-agent-caller"),
+        header_tool_caller=request.headers.get("x-tool-caller"),
+    )
+
+
+@router.post("/api/engines", status_code=status.HTTP_201_CREATED, response_model=EngineResponse)
+def create_engine(
+    request: Request,
+    body: EngineCreateRequest,
+    source: str | None = Query(default=None),
+    from_tool: bool = Query(default=False),
+    human_confirmed: bool = Query(default=True),
+) -> dict[str, Any]:
+    _enforce_engine_mutation_boundary(
+        request,
+        body_source=body.source,
+        query_source=source,
+        body_from_tool=body.from_tool,
+        query_from_tool=from_tool,
+        body_human_confirmed=body.human_confirmed,
+        query_human_confirmed=human_confirmed,
+    )
     config_manager = request.app.state.config_manager
     cfg = config_manager.load()
 
@@ -112,54 +152,67 @@ def create_engine(request: Request, body: EngineCreateRequest) -> dict[str, Any]
             detail=f"Engine with id {engine_id!r} already exists",
         )
 
-    payload = body.model_dump()
+    payload = body.model_dump(exclude={"source", "from_tool", "human_confirmed"})
     payload["id"] = engine_id
-    try:
-        engine = EngineConfig.model_validate(payload)
-        updated_cfg = config_manager.upsert_engine(engine)
-    except ValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=validation_error_detail(exc),
-        ) from exc
-    except ConfigWriteError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    engine = EngineConfig.model_validate(payload)
+    updated_cfg = config_manager.upsert_engine(engine)
 
     saved = next(e for e in updated_cfg.engines if e.id == engine.id)
     return {"ok": True, "engine": saved.model_dump(mode="json")}
 
 
-@router.patch("/api/engines/{engine_id}")
+@router.patch("/api/engines/{engine_id}", response_model=EngineResponse)
 def patch_engine(
     request: Request,
     engine_id: str,
     body: EnginePatchRequest,
+    source: str | None = Query(default=None),
+    from_tool: bool = Query(default=False),
+    human_confirmed: bool = Query(default=True),
 ) -> dict[str, Any]:
+    _enforce_engine_mutation_boundary(
+        request,
+        body_source=body.source,
+        query_source=source,
+        body_from_tool=body.from_tool,
+        query_from_tool=from_tool,
+        body_human_confirmed=body.human_confirmed,
+        query_human_confirmed=human_confirmed,
+    )
     config_manager = request.app.state.config_manager
     try:
         updated_cfg = config_manager.patch_engine(
-            engine_id, body.model_dump(exclude_unset=True)
+            engine_id,
+            body.model_dump(exclude_unset=True, exclude={"source", "from_tool", "human_confirmed"}),
         )
-    except KeyError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except ValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=validation_error_detail(exc),
-        ) from exc
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
     except ValueError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
         ) from exc
-    except ConfigWriteError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
     saved = next(e for e in updated_cfg.engines if e.id == engine_id)
     return {"ok": True, "engine": saved.model_dump(mode="json")}
 
 
-@router.delete("/api/engines/{engine_id}")
-def delete_engine(request: Request, engine_id: str) -> dict[str, Any]:
+@router.delete("/api/engines/{engine_id}", response_model=EngineDeleteResponse)
+def delete_engine(
+    request: Request,
+    engine_id: str,
+    source: str | None = Query(default=None),
+    from_tool: bool = Query(default=False),
+    human_confirmed: bool = Query(default=True),
+) -> dict[str, Any]:
+    _enforce_engine_mutation_boundary(
+        request,
+        body_source=None,
+        query_source=source,
+        body_from_tool=False,
+        query_from_tool=from_tool,
+        body_human_confirmed=True,
+        query_human_confirmed=human_confirmed,
+    )
     if engine_id == "blueprint-local":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -168,12 +221,7 @@ def delete_engine(request: Request, engine_id: str) -> dict[str, Any]:
 
     config_manager = request.app.state.config_manager
     registry = request.app.state.engine_registry
-    try:
-        config_manager.delete_engine(engine_id)
-    except KeyError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except ConfigWriteError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    config_manager.delete_engine(engine_id)
 
     registry.approval_gate.revoke_approval(
         engine_id, reason="Engine deleted", registry=registry
@@ -182,7 +230,7 @@ def delete_engine(request: Request, engine_id: str) -> dict[str, Any]:
     return {"ok": True, "deleted_id": engine_id}
 
 
-@router.post("/api/engines/{engine_id}/probe")
+@router.post("/api/engines/{engine_id}/probe", response_model=EngineProbeResponse)
 def probe_engine(request: Request, engine_id: str) -> dict[str, Any]:
     config_manager = request.app.state.config_manager
     registry = request.app.state.engine_registry
@@ -207,7 +255,7 @@ def probe_engine(request: Request, engine_id: str) -> dict[str, Any]:
     return {"ok": True, "probe": probe_result.model_dump(mode="json")}
 
 
-@router.post("/api/engines/{engine_id}/reset-wedged")
+@router.post("/api/engines/{engine_id}/reset-wedged", response_model=EngineResetWedgedResponse)
 def reset_engine_wedged(request: Request, engine_id: str) -> dict[str, Any]:
     config_manager = request.app.state.config_manager
     registry = request.app.state.engine_registry
@@ -254,7 +302,7 @@ def _run_pod_lifecycle(adapter: Any, eng: EngineConfig, action: str) -> dict[str
         return {"mode": "runpod_pod", "action": f"{fn_name}_error", "pod_id": pod_id, "error": str(exc)}
 
 
-@router.post("/api/engines/{engine_id}/approval")
+@router.post("/api/engines/{engine_id}/approval", response_model=EngineApprovalResponse)
 def manage_engine_approval(
     request: Request,
     engine_id: str,
@@ -275,21 +323,18 @@ def manage_engine_approval(
             detail=f"Unknown engine: {engine_id}",
         )
 
-    try:
-        gate.check_agent_boundary(
-            body_source=body.source,
-            query_source=source,
-            body_granted_by=body.granted_by,
-            body_from_tool=body.from_tool,
-            query_from_tool=from_tool,
-            body_human_confirmed=body.human_confirmed,
-            query_human_confirmed=human_confirmed,
-            header_showrunner_tool=request.headers.get("x-showrunner-tool"),
-            header_agent_caller=request.headers.get("x-agent-caller"),
-            header_tool_caller=request.headers.get("x-tool-caller"),
-        )
-    except AgentBoundaryError as exc:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    gate.check_agent_boundary(
+        body_source=body.source,
+        query_source=source,
+        body_granted_by=body.granted_by,
+        body_from_tool=body.from_tool,
+        query_from_tool=from_tool,
+        body_human_confirmed=body.human_confirmed,
+        query_human_confirmed=human_confirmed,
+        header_showrunner_tool=request.headers.get("x-showrunner-tool"),
+        header_agent_caller=request.headers.get("x-agent-caller"),
+        header_tool_caller=request.headers.get("x-tool-caller"),
+    )
 
     adapter = registry.get_image_adapter(eng.adapter)
     lifecycle: dict[str, Any] | None = None
@@ -336,9 +381,11 @@ def manage_engine_approval(
                 granted_by=body.granted_by,
                 extend=extend_flag,
             )
+        except CENTRALIZED_VALUE_EXCEPTIONS:
+            raise
         except ValueError as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
             ) from exc
 
         cached = registry.cached_probe(eng)
@@ -398,7 +445,7 @@ def manage_engine_approval(
     return out_payload
 
 
-@router.delete("/api/engines/{engine_id}/approval")
+@router.delete("/api/engines/{engine_id}/approval", response_model=EngineApprovalRevokeResponse)
 def revoke_engine_approval(
     request: Request,
     engine_id: str,
@@ -419,17 +466,14 @@ def revoke_engine_approval(
             detail=f"Unknown engine: {engine_id}",
         )
 
-    try:
-        gate.check_agent_boundary(
-            query_source=source,
-            query_from_tool=from_tool,
-            query_human_confirmed=human_confirmed,
-            header_showrunner_tool=request.headers.get("x-showrunner-tool"),
-            header_agent_caller=request.headers.get("x-agent-caller"),
-            header_tool_caller=request.headers.get("x-tool-caller"),
-        )
-    except AgentBoundaryError as exc:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    gate.check_agent_boundary(
+        query_source=source,
+        query_from_tool=from_tool,
+        query_human_confirmed=human_confirmed,
+        header_showrunner_tool=request.headers.get("x-showrunner-tool"),
+        header_agent_caller=request.headers.get("x-agent-caller"),
+        header_tool_caller=request.headers.get("x-tool-caller"),
+    )
 
     app_state = gate.revoke_approval(eng.id, reason=reason, registry=registry)
     adapter = registry.get_image_adapter(eng.adapter)
@@ -491,7 +535,7 @@ def revoke_engine_approval(
     return out_payload
 
 
-@router.get("/api/models/registry")
+@router.get("/api/models/registry", response_model=ModelRegistryResponse)
 def get_models_registry(
     request: Request,
     asset_kind: str | None = Query(default=None),
@@ -526,7 +570,7 @@ def get_models_registry(
     )
 
 
-@router.get("/api/models/recommend")
+@router.get("/api/models/recommend", response_model=ModelRecommendResponse)
 def recommend_models_endpoint(
     request: Request,
     genre: str | None = Query(default=None),
@@ -611,7 +655,7 @@ def recommend_models_endpoint(
     )
 
 
-@router.get("/api/engines/{engine_id}/models")
+@router.get("/api/engines/{engine_id}/models", response_model=EngineModelsResponse)
 def get_engine_models(
     request: Request,
     engine_id: str,
@@ -650,7 +694,7 @@ def get_engine_models(
     )
 
 
-@router.get("/api/engines/{engine_id}/models/downloads")
+@router.get("/api/engines/{engine_id}/models/downloads", response_model=EngineModelDownloadsResponse)
 def get_engine_model_downloads(request: Request, engine_id: str) -> dict[str, Any]:
     config_manager = request.app.state.config_manager
     eng = config_manager.get_engine(engine_id)
@@ -662,7 +706,11 @@ def get_engine_model_downloads(request: Request, engine_id: str) -> dict[str, An
     return {"ok": True, "engine_id": eng.id, "downloads": get_active_downloads(eng.id)}
 
 
-@router.post("/api/engines/{engine_id}/models/load")
+@router.post(
+    "/api/engines/{engine_id}/models/load",
+    response_model=EngineModelLoadResponse,
+    responses={202: {"model": ApprovalRequiredResponse}},
+)
 def load_engine_model_endpoint(
     request: Request,
     engine_id: str,
@@ -687,21 +735,15 @@ def load_engine_model_endpoint(
             sse_bus=sse_bus,
             project_store=project_store,
         )
-    except ApprovalRequiredError as exc:
-        return _engine_approval_required_response(exc)
-    except HeadroomIneligibleError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except CENTRALIZED_ALL_SUBCLASSES:
+        raise
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
-    except KeyError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except ConfigWriteError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
     except (RuntimeError, OSError) as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
 
-@router.post("/api/engines/{engine_id}/models/unload")
+@router.post("/api/engines/{engine_id}/models/unload", response_model=EngineModelUnloadResponse)
 def unload_engine_model_endpoint(
     request: Request,
     engine_id: str,
@@ -725,15 +767,20 @@ def unload_engine_model_endpoint(
             registry=registry,
             sse_bus=sse_bus,
         )
+    except CENTRALIZED_ALL_SUBCLASSES:
+        raise
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
-    except ConfigWriteError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
     except (RuntimeError, OSError) as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
 
-@router.post("/api/engines/{engine_id}/models/download")
+@router.post(
+    "/api/engines/{engine_id}/models/download",
+    response_model=EngineModelDownloadResponse,
+    response_model_exclude_none=True,
+    responses={202: {"model": ApprovalRequiredResponse}},
+)
 def download_engine_model_endpoint(
     request: Request,
     engine_id: str,
@@ -756,14 +803,10 @@ def download_engine_model_endpoint(
             registry=registry,
             sse_bus=sse_bus,
         )
-    except ApprovalRequiredError as exc:
-        return _engine_approval_required_response(exc)
-    except HeadroomIneligibleError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except CENTRALIZED_ALL_SUBCLASSES:
+        raise
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
-    except ConfigWriteError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
     except (RuntimeError, OSError) as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -771,41 +814,51 @@ def download_engine_model_endpoint(
         ) from exc
 
 
-@router.get("/api/onboarding/probe")
+@router.get("/api/onboarding/probe", response_model=OnboardingProbeResponse)
 def onboarding_probe_endpoint(request: Request) -> dict[str, Any]:
     config_manager = request.app.state.config_manager
     return sanitize_for_json(probe_onboarding_environment(config_manager))
 
 
-@router.post("/api/onboarding/apply")
+@router.post("/api/onboarding/apply", response_model=OnboardingApplyResponse)
 def onboarding_apply_endpoint(
     request: Request,
     body: OnboardingApplyRequest,
+    source: str | None = Query(default=None),
+    from_tool: bool = Query(default=False),
+    human_confirmed: bool = Query(default=True),
 ) -> dict[str, Any]:
+    _enforce_engine_mutation_boundary(
+        request,
+        body_source=body.source,
+        query_source=source,
+        body_from_tool=body.from_tool,
+        query_from_tool=from_tool,
+        body_human_confirmed=body.human_confirmed,
+        query_human_confirmed=human_confirmed,
+    )
     config_manager = request.app.state.config_manager
     registry = request.app.state.engine_registry
     project_store = getattr(request.app.state, "project_store", None)
     sse_bus = request.app.state.sse_bus
+    clean_body = OnboardingApplyRequest(
+        profile=body.profile,
+        engines=body.engines,
+        probe_applied=body.probe_applied,
+        set_project_defaults_slug=body.set_project_defaults_slug,
+    )
     try:
         result = apply_onboarding_plan(
-            body,
+            clean_body,
             config_manager=config_manager,
             engine_registry=registry,
             project_store=project_store,
         )
-    except ValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=validation_error_detail(exc),
-        ) from exc
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
     except ValueError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=str(exc),
-        ) from exc
-    except ConfigWriteError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
 

@@ -9,6 +9,12 @@ from fastapi.responses import FileResponse
 
 from panelpress import SCHEMA_VERSION, __version__
 from panelpress.adapters.cloud_image import resolve_engine_secret_status
+from panelpress.api.responses import (
+    FontsListResponse,
+    HealthResponse,
+    TelemetryClearResponse,
+    TelemetryRecentResponse,
+)
 from panelpress.charsheet_kit import QWEN_21_CHARSHEET_MODEL
 from panelpress.compositor.fonts import (
     DEFAULT_DIALOGUE_FONT,
@@ -24,7 +30,7 @@ from panelpress.templates_meta import TEMPLATE_ALIASES, serialize_koma_templates
 router = APIRouter(tags=["health"])
 
 
-@router.get("/api/health")
+@router.get("/api/health", response_model=HealthResponse)
 def get_health(
     request: Request,
     probe: bool = Query(default=False),
@@ -83,7 +89,7 @@ def get_health(
     }
 
 
-@router.get("/api/telemetry/recent")
+@router.get("/api/telemetry/recent", response_model=TelemetryRecentResponse)
 def get_recent_telemetry(
     request: Request,
     limit: int = Query(default=50, ge=1, le=500),
@@ -102,7 +108,7 @@ def get_recent_telemetry(
     return {"ok": True, "events": events, "count": len(events)}
 
 
-@router.delete("/api/telemetry/recent")
+@router.delete("/api/telemetry/recent", response_model=TelemetryClearResponse)
 def clear_recent_telemetry(
     request: Request,
     slug: str = Query(...),
@@ -118,7 +124,7 @@ def clear_recent_telemetry(
     return {"ok": True, "slug": clean_slug, "removed": removed}
 
 
-@router.get("/api/fonts")
+@router.get("/api/fonts", response_model=FontsListResponse)
 def get_fonts() -> dict[str, Any]:
     return {
         "ok": True,
@@ -131,7 +137,7 @@ def get_fonts() -> dict[str, Any]:
     }
 
 
-@router.get("/api/fonts/{filename}")
+@router.get("/api/fonts/{filename}", response_model=None)
 def serve_font_file(filename: str) -> FileResponse:
     font_path = resolve_catalog_font_file(filename)
     if font_path is None:

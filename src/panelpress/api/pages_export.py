@@ -13,6 +13,16 @@ from pydantic import BaseModel, ValidationError
 
 from panelpress.adapters.blueprint import BlueprintAdapter, register_blueprint_adapter
 from panelpress.adapters.registry import EngineRegistry
+from panelpress.api.responses import (
+    ActiveRenderResponse,
+    ExportCbzResponse,
+    ExportContinuityResponse,
+    ExportPdfResponse,
+    ExportWebtoonResponse,
+    PageCompositeResponse,
+    PageCriticResponse,
+    SlotCropResponse,
+)
 from panelpress.compositor.export import (
     build_comic_info_xml,
     build_continuity_progression_sheet,
@@ -22,7 +32,6 @@ from panelpress.compositor.export import (
     extract_512_audit_crop,
 )
 from panelpress.compositor.koma import render_koma_page
-from panelpress.json_utils import validation_error_detail
 from panelpress.models import (
     CoverMeta,
     CropRequest,
@@ -33,8 +42,6 @@ from panelpress.models import (
 )
 from panelpress.page_critic import audit_composited_page
 from panelpress.project_store import (
-    AmbiguousSlotError,
-    ProjectNotFoundError,
     SlotNotFoundError,
     resolve_safe_repo_path,
     validate_slug,
@@ -172,7 +179,11 @@ def _count_rendered_slots(project: ProjectState, pdir: Path) -> tuple[int, int]:
     return total_slots, rendered_count
 
 
-@router.post("/api/projects/{slug}/pages/{n}/composite")
+@router.post(
+    "/api/projects/{slug}/pages/{n}/composite",
+    response_model=PageCompositeResponse,
+    response_model_by_alias=False,
+)
 def composite_page(
     request: Request,
     slug: str,
@@ -193,17 +204,7 @@ def composite_page(
     ts_ms = int(time.time() * 1000)
     meta_out: dict[str, Any] = {}
     with store.get_lock(clean_slug):
-        try:
-            project = store.get_project(clean_slug)
-        except ProjectNotFoundError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
-            ) from exc
-        except ValidationError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=validation_error_detail(exc),
-            ) from exc
+        project = store.get_project(clean_slug)
 
         if n < 1 or n > len(project.pages):
             raise HTTPException(
@@ -225,15 +226,8 @@ def composite_page(
                 )
                 target_page.snapshots = (target_page.snapshots + [snap])[-20:]
             validated = ProjectState.model_validate(working.model_dump(mode="python"))
-        except ValidationError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=validation_error_detail(exc),
-            ) from exc
-        except SlotNotFoundError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
-            ) from exc
+        except (ValidationError, SlotNotFoundError):
+            raise
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -259,7 +253,7 @@ def composite_page(
             )
         except (UnidentifiedImageError, OSError) as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"Corrupt or unreadable panel image during composite: {exc}",
             ) from exc
         rel_composite = f"pages/{page_out.name}"
@@ -335,7 +329,11 @@ def composite_page(
     }
 
 
-@router.post("/api/projects/{slug}/pages/{n}/critic")
+@router.post(
+    "/api/projects/{slug}/pages/{n}/critic",
+    response_model=PageCriticResponse,
+    response_model_by_alias=False,
+)
 def run_page_critic_endpoint(
     request: Request,
     slug: str,
@@ -354,17 +352,7 @@ def run_page_critic_endpoint(
         ) from exc
 
     with store.get_lock(clean_slug):
-        try:
-            project = store.get_project(clean_slug)
-        except ProjectNotFoundError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
-            ) from exc
-        except ValidationError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=validation_error_detail(exc),
-            ) from exc
+        project = store.get_project(clean_slug)
 
         if n < 1 or n > len(project.pages):
             raise HTTPException(
@@ -443,7 +431,11 @@ def run_page_critic_endpoint(
     }
 
 
-@router.post("/api/projects/{slug}/slots/{slot_id}/crop")
+@router.post(
+    "/api/projects/{slug}/slots/{slot_id}/crop",
+    response_model=SlotCropResponse,
+    response_model_by_alias=False,
+)
 def recrop_slot_audit(
     request: Request,
     slug: str,
@@ -464,28 +456,10 @@ def recrop_slot_audit(
 
     ts_ms = int(time.time() * 1000)
     with store.get_lock(clean_slug):
-        try:
-            project = store.get_project(clean_slug)
-            page, slot = store.resolve_slot(
-                project, slot_id, page_number=resolved_page
-            )
-        except ProjectNotFoundError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
-            ) from exc
-        except SlotNotFoundError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
-            ) from exc
-        except AmbiguousSlotError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-            ) from exc
-        except ValidationError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=validation_error_detail(exc),
-            ) from exc
+        project = store.get_project(clean_slug)
+        page, slot = store.resolve_slot(
+            project, slot_id, page_number=resolved_page
+        )
 
         target_render = None
         if req.render_id:
@@ -538,7 +512,7 @@ def recrop_slot_audit(
             extract_512_audit_crop(panel_path, req.crop_center, crop_out)
         except (UnidentifiedImageError, OSError, ValueError) as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=str(exc),
             ) from exc
 
@@ -565,7 +539,11 @@ def recrop_slot_audit(
     }
 
 
-@router.post("/api/projects/{slug}/export/pdf")
+@router.post(
+    "/api/projects/{slug}/export/pdf",
+    response_model=ExportPdfResponse,
+    response_model_by_alias=False,
+)
 def export_pdf(
     request: Request,
     slug: str,
@@ -586,17 +564,7 @@ def export_pdf(
     page_urls: list[str] = []
 
     with store.get_lock(clean_slug):
-        try:
-            project = store.get_project(clean_slug)
-        except ProjectNotFoundError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
-            ) from exc
-        except ValidationError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=validation_error_detail(exc),
-            ) from exc
+        project = store.get_project(clean_slug)
 
         if body is not None and body.page_numbers is not None:
             by_num = {p.page_number: p for p in project.pages}
@@ -637,7 +605,7 @@ def export_pdf(
                 )
             except (UnidentifiedImageError, OSError) as exc:
                 raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail=f"Corrupt or unreadable panel image on page {page.page_number}: {exc}",
                 ) from exc
             rel_comp = f"pages/{page_out.name}"
@@ -656,7 +624,7 @@ def export_pdf(
             ) from exc
         except (UnidentifiedImageError, OSError) as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"Failed to compile PDF from rendered pages: {exc}",
             ) from exc
 
@@ -687,7 +655,11 @@ def export_pdf(
     }
 
 
-@router.post("/api/projects/{slug}/export/cbz")
+@router.post(
+    "/api/projects/{slug}/export/cbz",
+    response_model=ExportCbzResponse,
+    response_model_by_alias=False,
+)
 def export_cbz(
     request: Request,
     slug: str,
@@ -707,17 +679,7 @@ def export_cbz(
     ts_ms = int(time.time() * 1000)
     composited_events: list[tuple[int, str]] = []
     with store.get_lock(clean_slug):
-        try:
-            project = store.get_project(clean_slug)
-        except ProjectNotFoundError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
-            ) from exc
-        except ValidationError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=validation_error_detail(exc),
-            ) from exc
+        project = store.get_project(clean_slug)
 
         if req.page_numbers is not None:
             if not req.page_numbers:
@@ -758,7 +720,7 @@ def export_cbz(
                 )
             except (UnidentifiedImageError, OSError) as exc:
                 raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail=f"Corrupt or unreadable panel image on page {page.page_number}: {exc}",
                 ) from exc
             rel_comp = f"pages/{page_out.name}"
@@ -784,7 +746,7 @@ def export_cbz(
             ) from exc
         except (UnidentifiedImageError, OSError) as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"Failed to compile CBZ archive: {exc}",
             ) from exc
 
@@ -815,7 +777,11 @@ def export_cbz(
     }
 
 
-@router.post("/api/projects/{slug}/export/webtoon")
+@router.post(
+    "/api/projects/{slug}/export/webtoon",
+    response_model=ExportWebtoonResponse,
+    response_model_by_alias=False,
+)
 def export_webtoon(
     request: Request,
     slug: str,
@@ -826,7 +792,7 @@ def export_webtoon(
     mode_clean = str(req.mode or "panels").strip().lower()
     if mode_clean not in {"panels", "pages"}:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"Webtoon mode must be 'panels' or 'pages', got {req.mode!r}",
         )
 
@@ -839,17 +805,7 @@ def export_webtoon(
 
     ts_ms = int(time.time() * 1000)
     with store.get_lock(clean_slug):
-        try:
-            project = store.get_project(clean_slug)
-        except ProjectNotFoundError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
-            ) from exc
-        except ValidationError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=validation_error_detail(exc),
-            ) from exc
+        project = store.get_project(clean_slug)
 
         if req.page_numbers is not None:
             if not req.page_numbers:
@@ -893,7 +849,7 @@ def export_webtoon(
                     page.composite_path = f"pages/{page_out.name}"
                 except (UnidentifiedImageError, OSError) as exc:
                     raise HTTPException(
-                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                         detail=f"Corrupt or unreadable panel image on page {page.page_number}: {exc}",
                     ) from exc
             comp_paths.append(page_out)
@@ -918,11 +874,11 @@ def export_webtoon(
             )
         except ValueError as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
             ) from exc
         except (UnidentifiedImageError, OSError) as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"Failed to compile Webtoon strip: {exc}",
             ) from exc
 
@@ -948,7 +904,11 @@ def export_webtoon(
     }
 
 
-@router.post("/api/projects/{slug}/export/continuity")
+@router.post(
+    "/api/projects/{slug}/export/continuity",
+    response_model=ExportContinuityResponse,
+    response_model_by_alias=False,
+)
 def export_continuity(
     request: Request,
     slug: str,
@@ -964,17 +924,7 @@ def export_continuity(
 
     ts_ms = int(time.time() * 1000)
     with store.get_lock(clean_slug):
-        try:
-            project = store.get_project(clean_slug)
-        except ProjectNotFoundError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
-            ) from exc
-        except ValidationError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=validation_error_detail(exc),
-            ) from exc
+        project = store.get_project(clean_slug)
 
         pdir = store.project_dir(clean_slug)
         total_slots, rendered_count = _count_rendered_slots(project, pdir)
@@ -997,7 +947,7 @@ def export_continuity(
             )
         except (UnidentifiedImageError, OSError) as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"Corrupt or unreadable panel image during continuity export: {exc}",
             ) from exc
         rel_sheet = f"exports/{out_path.name}"
@@ -1016,7 +966,11 @@ def export_continuity(
     }
 
 
-@router.post("/api/projects/{slug}/slots/{slot_id}/active-render")
+@router.post(
+    "/api/projects/{slug}/slots/{slot_id}/active-render",
+    response_model=ActiveRenderResponse,
+    response_model_by_alias=False,
+)
 def set_slot_active_render(
     request: Request,
     slug: str,
@@ -1043,28 +997,10 @@ def set_slot_active_render(
     recomposited = False
     composite_url: str | None = None
     with store.get_lock(clean_slug):
-        try:
-            project = store.get_project(clean_slug)
-            page, slot = store.resolve_slot(
-                project, slot_id, page_number=body.page_number
-            )
-        except ProjectNotFoundError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
-            ) from exc
-        except SlotNotFoundError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
-            ) from exc
-        except AmbiguousSlotError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-            ) from exc
-        except ValidationError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=validation_error_detail(exc),
-            ) from exc
+        project = store.get_project(clean_slug)
+        page, slot = store.resolve_slot(
+            project, slot_id, page_number=body.page_number
+        )
 
         if (slot.locked or slot.approval_state == "approved") and not body.override_locked:
             raise HTTPException(
@@ -1109,7 +1045,7 @@ def set_slot_active_render(
                 composite_url = _file_url(clean_slug, rel_comp, ts_ms)
             except (UnidentifiedImageError, OSError) as exc:
                 raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail=f"Corrupt or unreadable panel image during take recomposite: {exc}",
                 ) from exc
 

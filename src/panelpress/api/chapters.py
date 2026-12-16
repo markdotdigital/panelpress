@@ -4,28 +4,32 @@ from __future__ import annotations
 
 import re
 from typing import Any, Literal
+from uuid import uuid4
 
 from fastapi import APIRouter, Body, HTTPException, Request, status
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
 
-from panelpress.adapters.tiiny import TiinyBusyError
-from panelpress.approval_gate import ApprovalRequiredError, HeadroomIneligibleError
-from panelpress.chapter_runner import (
-    ChapterJobConflictError,
-    ChapterProductionManager,
-    GreenlightRequiredError,
+from panelpress.api.errors import CENTRALIZED_ALL_SUBCLASSES, CENTRALIZED_VALUE_EXCEPTIONS
+from panelpress.api.responses import (
+    AsyncJobOrApprovalResponse,
+    ChapterJobResponse,
+    ChapterOutlinePutResponse,
+    ChapterOutlineResponse,
+    ChapterStartResponse,
+    ChapterStatusResponse,
+    ContinuityPutResponse,
+    ContinuityResponse,
+    LocationDeleteResponse,
+    LocationSheetResponse,
+    LocationsListResponse,
+    LocationUpsertResponse,
 )
-from panelpress.json_utils import validation_error_detail
+from panelpress.chapter_runner import ChapterProductionManager
+from panelpress.jobs import get_job_manager
 from panelpress.models import ChapterSceneBeat, ContinuityState, LocationProfile
-from panelpress.project_store import ProjectNotFoundError, validate_slug
-from panelpress.render_service import (
-    EngineUnavailableError,
-    RenderCancelledError,
-    RenderService,
-    UnknownEngineError,
-)
-from panelpress.script_lint import ScriptLintError
+from panelpress.project_store import validate_slug
+from panelpress.render_service import EngineUnavailableError, RenderService
 
 router = APIRouter(prefix="/api/projects/{slug}", tags=["chapters"])
 
@@ -57,24 +61,6 @@ def get_chapter_manager(request: Request) -> ChapterProductionManager:
 def get_render_service(request: Request) -> RenderService:
     mgr = get_chapter_manager(request)
     return mgr.render_service
-
-
-def _approval_required_response(exc: ApprovalRequiredError) -> JSONResponse:
-    return JSONResponse(
-        status_code=status.HTTP_202_ACCEPTED,
-        content={
-            "ok": False,
-            "status": "approval_needed",
-            "approval_needed": True,
-            "engine_id": exc.engine_id,
-            "panel_id": exc.panel_id,
-            "job_id": exc.job_id,
-            "scope": exc.scope,
-            "error": exc.reason,
-            "headroom": exc.headroom.model_dump(mode="json") if exc.headroom else None,
-            "approval": exc.approval.model_dump(mode="json") if exc.approval else None,
-        },
-    )
 
 
 class ChapterStartBody(BaseModel):
@@ -111,6 +97,8 @@ class LocationSheetBody(BaseModel):
     seed: int | None = None
     width: int = Field(default=1024, ge=256, le=2048)
     height: int = Field(default=640, ge=256, le=2048)
+    async_mode: bool = False
+    job_id: str | None = None
 
 
 class ChapterOutlinePutBody(BaseModel):
@@ -126,7 +114,7 @@ class ContinuityPutBody(BaseModel):
     last_updated_page: int | None = Field(default=None, ge=1)
 
 
-@router.get("/chapter/status")
+@router.get("/chapter/status", response_model=ChapterStatusResponse)
 def chapter_status(slug: str, request: Request) -> dict[str, Any]:
     try:
         clean_slug = validate_slug(slug)
@@ -137,13 +125,13 @@ def chapter_status(slug: str, request: Request) -> dict[str, Any]:
             "slug": clean_slug,
             "job": job.model_dump(mode="json") if job is not None else None,
         }
-    except ProjectNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
-@router.post("/chapter/start")
+@router.post("/chapter/start", response_model=ChapterStartResponse)
 def chapter_start(
     slug: str,
     request: Request,
@@ -177,86 +165,72 @@ def chapter_start(
             "job": job.model_dump(mode="json"),
             "lint_report": lint_report.model_dump(mode="json") if lint_report is not None else None,
         }
-    except ScriptLintError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail={
-                "message": str(exc),
-                "lint_report": exc.report.model_dump(mode="json") if exc.report is not None else None,
-            },
-        ) from exc
-    except ChapterJobConflictError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    except ProjectNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
-@router.post("/chapter/pause")
+@router.post("/chapter/pause", response_model=ChapterJobResponse)
 def chapter_pause(slug: str, request: Request) -> dict[str, Any]:
     try:
         clean_slug = validate_slug(slug)
         mgr = get_chapter_manager(request)
         job = mgr.pause(clean_slug)
         return {"ok": True, "slug": clean_slug, "job": job.model_dump(mode="json")}
-    except (ProjectNotFoundError, FileNotFoundError) as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
-@router.post("/chapter/resume")
+@router.post("/chapter/resume", response_model=ChapterJobResponse)
 def chapter_resume(slug: str, request: Request) -> dict[str, Any]:
     try:
         clean_slug = validate_slug(slug)
         mgr = get_chapter_manager(request)
         job = mgr.resume(clean_slug)
         return {"ok": True, "slug": clean_slug, "job": job.model_dump(mode="json")}
-    except (ChapterJobConflictError, GreenlightRequiredError) as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    except (ProjectNotFoundError, FileNotFoundError) as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
-@router.post("/chapter/greenlight")
+@router.post("/chapter/greenlight", response_model=ChapterJobResponse)
 def chapter_greenlight(slug: str, request: Request) -> dict[str, Any]:
     try:
         clean_slug = validate_slug(slug)
         mgr = get_chapter_manager(request)
         job = mgr.approve_greenlight(clean_slug)
         return {"ok": True, "slug": clean_slug, "job": job.model_dump(mode="json")}
-    except ChapterJobConflictError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    except (ProjectNotFoundError, FileNotFoundError) as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
-@router.post("/chapter/cancel")
+@router.post("/chapter/cancel", response_model=ChapterJobResponse)
 def chapter_cancel(slug: str, request: Request) -> dict[str, Any]:
     try:
         clean_slug = validate_slug(slug)
         mgr = get_chapter_manager(request)
         job = mgr.cancel(clean_slug)
         return {"ok": True, "slug": clean_slug, "job": job.model_dump(mode="json")}
-    except (ProjectNotFoundError, FileNotFoundError) as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
-@router.get("/locations")
+@router.get("/locations", response_model=LocationsListResponse)
 def list_locations(slug: str, request: Request) -> dict[str, Any]:
     store = request.app.state.project_store
     try:
         clean_slug = validate_slug(slug)
         project = store.get_project(clean_slug)
-    except ProjectNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return {
@@ -266,7 +240,7 @@ def list_locations(slug: str, request: Request) -> dict[str, Any]:
     }
 
 
-@router.post("/locations")
+@router.post("/locations", response_model=LocationUpsertResponse, response_model_by_alias=False)
 def upsert_location(
     slug: str,
     request: Request,
@@ -283,32 +257,23 @@ def upsert_location(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Valid location id required")
 
     with store.get_lock(clean_slug):
-        try:
-            project = store.get_project(clean_slug)
-        except ProjectNotFoundError as exc:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        project = store.get_project(clean_slug)
 
         existing = project.locations.get(raw_id)
-        try:
-            loc = LocationProfile(
-                id=raw_id,
-                name=body.name.strip(),
-                visual_description=body.visual_description.strip(),
-                lighting_mood=body.lighting_mood.strip(),
-                ambient_mood=(
-                    body.ambient_mood
-                    if body.ambient_mood is not None
-                    else (existing.ambient_mood if existing else "")
-                ).strip(),
-                art_style=body.art_style.strip(),
-                sheet_paths=list(existing.sheet_paths) if existing else [],
-                notes=body.notes.strip(),
-            )
-        except ValidationError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=validation_error_detail(exc),
-            ) from exc
+        loc = LocationProfile(
+            id=raw_id,
+            name=body.name.strip(),
+            visual_description=body.visual_description.strip(),
+            lighting_mood=body.lighting_mood.strip(),
+            ambient_mood=(
+                body.ambient_mood
+                if body.ambient_mood is not None
+                else (existing.ambient_mood if existing else "")
+            ).strip(),
+            art_style=body.art_style.strip(),
+            sheet_paths=list(existing.sheet_paths) if existing else [],
+            notes=body.notes.strip(),
+        )
 
         project.locations[raw_id] = loc
         saved = store.save_project(project)
@@ -320,7 +285,11 @@ def upsert_location(
         }
 
 
-@router.delete("/locations/{location_id}")
+@router.delete(
+    "/locations/{location_id}",
+    response_model=LocationDeleteResponse,
+    response_model_by_alias=False,
+)
 def delete_location(slug: str, location_id: str, request: Request) -> dict[str, Any]:
     store = request.app.state.project_store
     try:
@@ -329,10 +298,7 @@ def delete_location(slug: str, location_id: str, request: Request) -> dict[str, 
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     with store.get_lock(clean_slug):
-        try:
-            project = store.get_project(clean_slug)
-        except ProjectNotFoundError as exc:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        project = store.get_project(clean_slug)
         if location_id not in project.locations:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -352,7 +318,12 @@ def delete_location(slug: str, location_id: str, request: Request) -> dict[str, 
         }
 
 
-@router.post("/locations/{location_id}/sheet")
+@router.post(
+    "/locations/{location_id}/sheet",
+    response_model=LocationSheetResponse,
+    response_model_by_alias=False,
+    responses={202: {"model": AsyncJobOrApprovalResponse}},
+)
 def generate_location_sheet_endpoint(
     slug: str,
     location_id: str,
@@ -360,10 +331,22 @@ def generate_location_sheet_endpoint(
     body: LocationSheetBody = Body(default_factory=LocationSheetBody),
 ) -> Any:
     try:
-        validate_slug(slug)
+        clean_slug = validate_slug(slug)
         svc = get_render_service(request)
-        return svc.render_location_sheet(
-            slug,
+        if not body.async_mode:
+            return svc.render_location_sheet(
+                clean_slug,
+                location_id,
+                engine_id=body.engine_id,
+                model=body.model,
+                seed=body.seed,
+                width=body.width,
+                height=body.height,
+                job_id=body.job_id,
+            )
+
+        spec = svc.prepare_location_sheet_spec(
+            clean_slug,
             location_id,
             engine_id=body.engine_id,
             model=body.model,
@@ -371,12 +354,59 @@ def generate_location_sheet_endpoint(
             width=body.width,
             height=body.height,
         )
-    except ApprovalRequiredError as exc:
-        return _approval_required_response(exc)
-    except (HeadroomIneligibleError, TiinyBusyError, EngineUnavailableError, RenderCancelledError) as exc:
+        job_id = body.job_id or f"ljob_{uuid4().hex[:10]}"
+        svc._check_protected_node(
+            engine=spec["engine"],
+            adapter=spec["adapter"],
+            model_name=spec["model"],
+            panel_id=spec["panel_id"],
+            job_id=job_id,
+            slug=spec["clean_slug"],
+            slot_id="s1",
+            page_number=1,
+        )
+        mgr = get_job_manager(request)
+        mgr.submit(
+            job_id,
+            meta={
+                "kind": "render_location_sheet",
+                "slug": spec["clean_slug"],
+                "slot_id": "s1",
+                "panel_id": spec["panel_id"],
+                "page_number": 1,
+                "location_id": spec["clean_lid"],
+                "engine_id": spec["engine_id"],
+                "_adapter_type": spec["engine"].adapter,
+            },
+            fn=lambda cancel_event: svc.render_location_sheet(
+                spec["clean_slug"],
+                spec["clean_lid"],
+                engine_id=spec["engine_id"],
+                model=spec["model"],
+                seed=spec["seed"],
+                width=body.width,
+                height=body.height,
+                job_id=job_id,
+                cancel_event=cancel_event,
+            ),
+            thread_name=f"panelpress-loc-{job_id}",
+        )
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content={
+                "ok": True,
+                "status": "running",
+                "job_id": job_id,
+                "slug": spec["clean_slug"],
+                "location_id": spec["clean_lid"],
+                "engine_id": spec["engine_id"],
+                "poll_url": f"/api/jobs/{job_id}",
+            },
+        )
+    except EngineUnavailableError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    except (ProjectNotFoundError, UnknownEngineError, FileNotFoundError) as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except CENTRALIZED_ALL_SUBCLASSES:
+        raise
     except ValueError as exc:
         if "not found" in str(exc).lower():
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
@@ -388,14 +418,14 @@ def generate_location_sheet_endpoint(
         ) from exc
 
 
-@router.get("/chapter/outline")
+@router.get("/chapter/outline", response_model=ChapterOutlineResponse)
 def get_chapter_outline(slug: str, request: Request) -> dict[str, Any]:
     store = request.app.state.project_store
     try:
         clean_slug = validate_slug(slug)
         project = store.get_project(clean_slug)
-    except ProjectNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return {
@@ -405,7 +435,11 @@ def get_chapter_outline(slug: str, request: Request) -> dict[str, Any]:
     }
 
 
-@router.put("/chapter/outline")
+@router.put(
+    "/chapter/outline",
+    response_model=ChapterOutlinePutResponse,
+    response_model_by_alias=False,
+)
 def put_chapter_outline(
     slug: str,
     request: Request,
@@ -417,10 +451,7 @@ def put_chapter_outline(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     with store.get_lock(clean_slug):
-        try:
-            project = store.get_project(clean_slug)
-        except ProjectNotFoundError as exc:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        project = store.get_project(clean_slug)
         project.chapter_outline = list(body.scenes)
         saved = store.save_project(project)
         return {
@@ -431,14 +462,14 @@ def put_chapter_outline(
         }
 
 
-@router.get("/chapter/continuity")
+@router.get("/chapter/continuity", response_model=ContinuityResponse)
 def get_chapter_continuity(slug: str, request: Request) -> dict[str, Any]:
     store = request.app.state.project_store
     try:
         clean_slug = validate_slug(slug)
         project = store.get_project(clean_slug)
-    except ProjectNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return {
@@ -448,7 +479,11 @@ def get_chapter_continuity(slug: str, request: Request) -> dict[str, Any]:
     }
 
 
-@router.put("/chapter/continuity")
+@router.put(
+    "/chapter/continuity",
+    response_model=ContinuityPutResponse,
+    response_model_by_alias=False,
+)
 def put_chapter_continuity(
     slug: str,
     request: Request,
@@ -460,10 +495,7 @@ def put_chapter_continuity(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     with store.get_lock(clean_slug):
-        try:
-            project = store.get_project(clean_slug)
-        except ProjectNotFoundError as exc:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        project = store.get_project(clean_slug)
         cur = project.continuity.model_dump(mode="python")
         if body.current_time_of_day is not None:
             cur["current_time_of_day"] = body.current_time_of_day.strip()
@@ -477,13 +509,7 @@ def put_chapter_continuity(
             cur["plot_facts"] = list(body.plot_facts)
         if body.last_updated_page is not None:
             cur["last_updated_page"] = body.last_updated_page
-        try:
-            project.continuity = ContinuityState.model_validate(cur)
-        except ValidationError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=validation_error_detail(exc),
-            ) from exc
+        project.continuity = ContinuityState.model_validate(cur)
         saved = store.save_project(project)
         return {
             "ok": True,

@@ -1,11 +1,11 @@
 ---
 name: panelpress
-description: Drive PanelPress Studio officially via MCP (`panelpress mcp` or `POST /mcp`) to create projects, manage Cast Bibles & turnaround character sheets, coordinate with the built-in Director (`director_chat` / `director_turn`), render & masked-inpaint panels, visually QA every cell via `inspect_image`, run Page Critic, and export 300 DPI Tankobon PDFs, CBZs, and Webtoons.
+description: Drive PanelPress Studio officially via MCP (`panelpress mcp` or `POST /mcp`, 50 tools) to create/update/delete projects, manage Cast Bibles & turnaround character sheets, orchestrate the Longform Chapter Engine (Location Bible, outlines, continuity, chapter runner, sequel cloning), coordinate with the built-in Director (`director_chat` / `director_turn` / `cancel_director_turn`), run async renders & masked inpaints (`async_mode=true` + `get_job_status` / `cancel_job`), audit/autofix/lock/crop slots, synthesize Audio Drama playback, visually QA every cell via `inspect_image`, run Page Critic, and export 300 DPI Tankobon PDFs, CBZs, and Webtoons.
 ---
 
 # PanelPress Studio Agent Skill
 
-Use this skill when driving a local or networked **PanelPress** server via its built-in **Model Context Protocol (MCP)** interface (`panelpress mcp` over stdio or `POST /mcp` over Streamable HTTP) or REST API (`GET /llms.txt`, `GET /openapi.json`).
+Use this skill when driving a local or networked **PanelPress** server via its built-in **Model Context Protocol (MCP)** interface (`panelpress mcp` over stdio or `POST /mcp` over Streamable HTTP with `Mcp-Session-Id`) or REST API (`GET /llms.txt`, `GET /openapi.json`).
 
 ---
 
@@ -27,7 +27,9 @@ Use this skill when driving a local or networked **PanelPress** server via its b
   uv --directory /path/to/panelpress run panelpress mcp
   ```
 - **Option C — Streamable HTTP MCP endpoint:**
-  Point your agent at `http://<host>:8090/mcp` (and read `http://<host>:8090/llms.txt` for live tool & workflow discovery).
+  Point your agent at `http://<host>:8090/mcp` (and read `http://<host>:8090/llms.txt` for live tool & workflow discovery). HTTP `/mcp` supports `Mcp-Session-Id` session management (`initialize` -> `Mcp-Session-Id` header -> `DELETE /mcp`) and LAN/Tiiny-safe `Origin` checks.
+- **Optional Bearer Auth (`PANELPRESS_API_TOKEN`):**
+  Off by default for zero-config local/Tiiny use. If the server sets `PANELPRESS_API_TOKEN`, pass `Authorization: Bearer <token>` on `/mcp` and `/api/*` requests (except `/api/health`); `panelpress mcp --url ...` forwards `PANELPRESS_API_TOKEN` automatically from the environment.
 
 ---
 
@@ -37,14 +39,14 @@ Use this skill when driving a local or networked **PanelPress** server via its b
 Use when the user already has a local Writer/VLM engine configured (`LM Studio`, `Ollama`, `Apple MLX`, `OpenRouter`, or `Tiiny AI Pocket Lab`):
 1. Inspect available engines and project state (`list_engines`, `list_projects`, `get_project`).
 2. Brainstorm beats cleanly without mutating slots via `director_chat`.
-3. Issue structured creative directives via `director_turn`.
+3. Issue structured creative directives via `director_turn` (abort an in-flight turn anytime with `cancel_director_turn(slug, turn_id?)`).
 4. Review proposed actions via `manage_plan(action="list")` and execute or cancel via `manage_plan(action="approve" | "reject" | "cancel")`.
 
 ### Mode B — Agent-as-Showrunner (Direct Studio Control + Multimodal Visual QA)
 Use when you (a vision-capable frontier or local agent) act directly as writer, art director, and QA critic:
 1. **Check Engines & Templates:** Call `list_engines(probe=true)` (or `probe_engine`) if any enabled backend reads `status='unknown'`, and `list_templates` to inspect exact slot IDs, roles, and floating insets.
-2. **Initialize Project:** Call `create_project` (set `render_mode="bw_manga"` & `reading_direction="rtl"` for monochrome right-to-left manga, or `"color"` & `"ltr"`) or `load_sample_issue`.
-3. **Lock the Cast Bible First:** Call `upsert_cast` for every recurring character with explicit `canonical_hair_lock`, `default_wardrobe`, `accessories`, and `art_style`. Call `render_cast_sheet` and inspect each sheet with `inspect_image` before rendering story panels.
+2. **Initialize or Update Project:** Call `create_project` (set `render_mode="bw_manga"` & `reading_direction="rtl"` for monochrome right-to-left manga, or `"color"` & `"ltr"`) or `load_sample_issue`. Adjust project-wide metadata, fonts, autonomy, or default engines anytime via `update_project`. Remove unwanted pages with `delete_page(slug, page_number)` or clean up finished projects with `delete_project(slug)` (blocked with `409` if a render/chapter/Showrunner job is still running).
+3. **Lock the Cast Bible First:** Call `upsert_cast` (backed by atomic `PUT /api/projects/{slug}/cast/{profile_id}`) for every recurring character with explicit `canonical_hair_lock`, `default_wardrobe`, `accessories`, `art_style`, and `voice_description`. Call `render_cast_sheet` (pass `async_mode=true` on slow local/Tiiny NPU devices) and inspect each sheet with `inspect_image` before rendering story panels.
 4. **Author Page Layouts, Slots & Lettering (`update_page_slots`):**
    - `panel_type`: `'character'` (default — required to apply Cast Bible reference sheets & LoRAs) or `'environment'` (disables character locks).
    - `shot_scale`: `'wide_shot' | 'medium_shot' | 'medium_close_up' | 'close_up' | 'extreme_close_up'`.
@@ -56,19 +58,47 @@ Use when you (a vision-capable frontier or local agent) act directly as writer, 
    - Do **not** place speech balloons on `front_cover_hero` or `back_cover_dossier`.
    - Keep `scene_header` clean without redundant `PAGE N -- Scene N:` prefixes.
    - For RTL manga (`reading_direction="rtl"`), put opening beats in top-right (`s2`) ahead of top-left (`s1`).
-5. **Render Panels (`render_slot`):** Pass `page_number` whenever using `'s1'` etc. For slow single-device NPU / character-locked renders (e.g. 5–6 min Qwen-Image-2.1 on Tiiny, which temporarily swaps co-resident chat models and restores them afterward), set `async_mode=true` and poll `get_job_status(job_id)` to avoid client timeouts. Use `switch_take` anytime to roll back cleanly.
-6. **Composite & Audit Visually (Never Skip):**
+   - Run `lint_script(slug, auto_clean=true, strict=false)` before batch rendering to catch and normalize formatting/prompt issues.
+5. **Async Jobs (`render_slot`, `inpaint_slot`, `render_cast_sheet`, `render_location_sheet`):**
+   - Pass `page_number` whenever using `'s1'` etc.
+   - For slow single-device NPU / character-locked operations (e.g., 5–6 min `Qwen-Image-2.1` or `CharacterDesignSheet` on Tiiny, which temporarily swaps co-resident chat models and restores them afterward), set `async_mode=true` on `render_slot`, `inpaint_slot`, `render_cast_sheet`, or `render_location_sheet`.
+   - Poll `get_job_status(job_id)` until `status` is `"completed"`, `"failed"`, `"approval_needed"`, or `"cancelled"`.
+   - Cancel any running job immediately via `cancel_job(job_id)` (REST: `DELETE /api/jobs/{job_id}`), and use `switch_take` anytime to roll back a panel render cleanly.
+6. **Composite, Granular QA & Visual Inspection (Never Skip):**
+   - Run per-slot QA and fixes when needed: `run_slot_qa`, `autofix_slot`, `crop_slot` (re-center `512×512` audit crop), and `lock_slot` (approve/freeze finished cells against accidental re-renders).
    - Call `composite_page(slug, page_number)` and `run_page_critic(slug, page_number)`.
    - Call **`inspect_image`** on `pages/page_00N.png` (and individual panels if diagnosing small details). Look directly at every cell for character/hair/wardrobe drift, extra limbs/accessories, baked-in AI text typos, RTL reading bugs, or balloon-over-face overlaps.
-   - Fix localized flaws with `inpaint_slot` (supplying a valid `>=64x64` PNG mask with `>=100` white `>127` pixels) or redraft copy/balloons with `update_page_slots`, then re-composite and re-inspect until publication quality.
+   - Fix localized flaws with `inpaint_slot` (supplying a valid `>=64x64` PNG mask with `>=100` white `>127` pixels; supports `async_mode=true`) or redraft copy/balloons with `update_page_slots`, then re-composite and re-inspect until publication quality.
 7. **Publish:** Call `export_issue` for `pdf` (`1280×1816` RGB print canvas tagged at `300 DPI`), `cbz` (`ComicInfo.xml`), and/or `webtoon` (`800px` scroll strips).
 
 ---
 
-## 3. Protected Node Human-Only Safety Boundary
+## 3. Longform Chapter Engine
 
-- PanelPress enforces human-only UI approval for protected local GPUs and paid cloud engines (`X-Agent-Caller` calls to `/api/engines/{id}/approval` return HTTP `403`).
-- If `render_slot`, `render_cast_sheet`, or `inpaint_slot` returns `status="approval_needed"`:
+Use these tools to produce multi-page chapters with persistent locations, scene outlines, and continuity tracking:
+1. **Location Bible:** Manage recurring environments with `list_locations`, `upsert_location` (description, lighting/ambient mood, art style), `delete_location`, and `render_location_sheet` (supports `async_mode=true` + `get_job_status` / `cancel_job`).
+2. **Outline & Continuity:** Author scene beats via `get_chapter_outline` / `put_chapter_outline` (`scenes=[...]`) and track time of day, weather, active location, character states, and plot facts via `get_chapter_continuity` / `put_chapter_continuity`.
+3. **Chapter Runner Lifecycle:**
+   - Start autonomous multi-page production with `start_chapter(slug, routing_mode=..., greenlight_checkpoint=..., run_qa=..., run_audio=..., export_pdf=...)`.
+   - Monitor progress with `get_chapter_status(slug)`.
+   - Control execution with `greenlight_chapter(slug)` (when paused at greenlight checkpoint), `pause_chapter(slug)`, `resume_chapter(slug)`, or `cancel_chapter(slug)`.
+4. **Sequel Branching:** Call `clone_chapter(slug, new_slug=..., carry_character_states=true, wardrobe_updates=...)` to spin up the next issue/chapter preserving cast and continuity.
+
+---
+
+## 4. Audio Drama Playback
+
+Turn any scripted comic issue into an interactive voice-acted audio drama:
+1. **Auto-Cast Voices:** Call `auto_cast_voices(slug, overwrite=false)` to assign expressive `voice_description` profiles to cast members lacking one.
+2. **Compile Playback Script:** Call `get_playback_script(slug, voice_mode="cast", include_sfx=true, start_page=1)` to retrieve ordered dialogue, narration, SFX, and ambient mood beats.
+3. **Synthesize Stems:** Call `synthesize_playback(slug, beat_id=... | beat_ids=[...])` to generate cached TTS dialogue, SFX stingers, and ambient beds.
+
+---
+
+## 5. Protected Node Human-Only Safety Boundary
+
+- PanelPress enforces human-only UI approval for protected local GPUs and paid cloud engines (`X-Agent-Caller` / `X-Tool-Caller` calls to `/api/engines/{id}/approval`, `POST/PATCH/DELETE /api/engines`, and `POST /api/onboarding/apply` return HTTP `403`, and MCP never exposes engine CRUD or approval tools).
+- If `render_slot`, `render_cast_sheet`, `render_location_sheet`, or `inpaint_slot` returns `status="approval_needed"`:
   1. **Stop** retrying that engine.
   2. Ask the human user to open the **PanelPress UI -> Engines** drawer and grant a timed approval lease (`60m`, `8h`, or `24h`).
   3. Resume rendering only after the user confirms.

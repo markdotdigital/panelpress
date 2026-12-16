@@ -637,6 +637,24 @@ class CastMember(BaseModel):
         return v
 
 
+class CastMemberUpsertRequest(BaseModel):
+    name: str | None = None
+    canonical_hair_lock: str | None = None
+    palette_locks: list[str] | None = None
+    negative_hair_bans: list[str] | None = None
+    default_wardrobe: str | None = None
+    accessories: str | None = None
+    voice_description: str | None = None
+    voice_ref_audio_path: str | None = None
+    voice_ref_text: str | None = None
+    lora_name: str | None = None
+    lora_strength: float | None = Field(default=None, ge=0.0, le=2.0)
+    art_style: str | None = None
+    sheet_layout: CastSheetLayout | None = None
+    sheet_pose: CastSheetPosePreset | None = None
+    sheet_notes: str | None = None
+
+
 class LocationProfile(BaseModel):
     id: str = Field(min_length=1, max_length=64)
     name: str = Field(min_length=1)
@@ -1206,6 +1224,9 @@ class EngineCreateRequest(BaseModel):
     device_limits: DeviceLimits | None = None
     guard_policy: GuardPolicy | None = None
     extra: dict[str, Any] = Field(default_factory=dict)
+    source: str | None = None
+    from_tool: bool = False
+    human_confirmed: bool = True
 
     @field_validator("name")
     @classmethod
@@ -1226,6 +1247,9 @@ class EnginePatchRequest(BaseModel):
     device_limits: DeviceLimits | None = None
     guard_policy: GuardPolicy | None = None
     extra: dict[str, Any] | None = None
+    source: str | None = None
+    from_tool: bool = False
+    human_confirmed: bool = True
 
     @field_validator("name")
     @classmethod
@@ -1441,6 +1465,7 @@ class InpaintRequest(BaseModel):
     override_locked: bool = False
     job_id: str | None = None
     force_raw_knobs: bool = False
+    async_mode: bool = False
 
 
 class CompositeRequest(BaseModel):
@@ -1607,6 +1632,8 @@ class CastSheetRequest(BaseModel):
     auto_heal: bool = True
     max_heal_attempts: int = Field(default=2, ge=0, le=3)
     use_vlm_qa: bool = True
+    async_mode: bool = False
+    job_id: str | None = None
 
     @field_validator("width", "height")
     @classmethod

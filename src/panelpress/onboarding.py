@@ -75,6 +75,9 @@ class OnboardingApplyRequest(BaseModel):
     engines: list[OnboardingEngineSpec] = Field(default_factory=list)
     probe_applied: bool = True
     set_project_defaults_slug: str | None = None
+    source: str | None = None
+    from_tool: bool = False
+    human_confirmed: bool = True
 
 
 def _probe_http_ok(url: str, timeout: float = 0.3) -> bool:

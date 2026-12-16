@@ -1190,4 +1190,114 @@ def test_config_manager_isolates_sibling_local_yaml(tmp_path: Path, monkeypatch)
     assert not (cwd_dir / "studio.local.yaml").exists()
 
 
+def test_delete_project_store_and_rest_conflict_guards(tmp_path: Path) -> None:
+    """Slice 3 Track 3A: ProjectStore.delete_project and DELETE /api/projects/{slug} guards."""
+    from panelpress.jobs import get_job_manager
+    from panelpress.models import ChapterProductionJob
+    from panelpress.project_store import ProjectNotFoundError
+    from panelpress.showrunner import (
+        _ACTIVE_PLAN_CANCELS,
+        _ACTIVE_PLAN_CANCELS_LOCK,
+        _ACTIVE_TURN_CANCELS,
+        _ACTIVE_TURN_CANCELS_LOCK,
+        has_active_turn_or_plan,
+    )
+
+    client, _cfg_path, _loc_path, proj_dir = _make_client(tmp_path)
+    store: ProjectStore = client.app.state.project_store
+
+    # 1. Store-level delete_project: invalid slug -> ValueError, missing -> ProjectNotFoundError
+    with pytest.raises(ValueError):
+        store.delete_project("../escape")
+    with pytest.raises(ProjectNotFoundError):
+        store.delete_project("does-not-exist")
+
+    store.create_project(slug="store-del", title="Store Delete")
+    assert (proj_dir / "store-del" / "project.json").is_file()
+    assert store.delete_project("store-del") == "store-del"
+    assert not (proj_dir / "store-del").exists()
+
+    # 2. REST DELETE /api/projects/{slug}: 400 invalid slug, 404 missing
+    assert client.delete("/api/projects/bad!slug").status_code == 400
+    assert client.delete("/api/projects/missing-proj").status_code == 404
+
+    # 3. Conflict guards return 409 without deleting project
+    client.post("/api/projects", json={"slug": "guarded-proj", "title": "Guarded"})
+    client.app.state.page_composite_meta = {
+        ("guarded-proj", 1): {"slots": {}},
+        ("other-proj", 1): {"slots": {}},
+    }
+
+    # 3a. Chapter production job running -> 409
+    class _FakeChapterMgr:
+        def get_status(self, slug: str) -> ChapterProductionJob | None:
+            if slug == "guarded-proj":
+                return ChapterProductionJob(slug=slug, status="running")
+            return None
+
+    client.app.state.chapter_manager = _FakeChapterMgr()
+    r_ch = client.delete("/api/projects/guarded-proj")
+    assert r_ch.status_code == 409
+    assert "chapter" in r_ch.json()["detail"].lower()
+    client.app.state.chapter_manager = None
+
+    # 3b. Render job running in JobManager -> 409
+    mgr = get_job_manager(client.app)
+    release_job = threading.Event()
+    entered_job = threading.Event()
+    mgr.submit(
+        "rjob_block_del",
+        meta={"kind": "render_slot", "slug": "guarded-proj", "engine_id": "blueprint-local"},
+        fn=lambda _ev: (entered_job.set(), release_job.wait(timeout=3.0), {"ok": True})[2],
+    )
+    assert entered_job.wait(timeout=2.0)
+    r_rj = client.delete("/api/projects/guarded-proj")
+    assert r_rj.status_code == 409
+    assert "render job" in r_rj.json()["detail"].lower()
+    release_job.set()
+    # Wait for job to finish cleanly
+    for _ in range(50):
+        if not mgr.has_running_for_slug("guarded-proj"):
+            break
+        threading.Event().wait(0.02)
+
+    # 3c. Active Showrunner turn -> 409
+    turn_ev = threading.Event()
+    with _ACTIVE_TURN_CANCELS_LOCK:
+        _ACTIVE_TURN_CANCELS.setdefault("guarded-proj", {})["turn_test_1"] = turn_ev
+    try:
+        assert has_active_turn_or_plan("guarded-proj") is True
+        r_turn = client.delete("/api/projects/guarded-proj")
+        assert r_turn.status_code == 409
+        assert "showrunner" in r_turn.json()["detail"].lower()
+    finally:
+        with _ACTIVE_TURN_CANCELS_LOCK:
+            _ACTIVE_TURN_CANCELS.pop("guarded-proj", None)
+
+    # 3d. Active Showrunner plan -> 409
+    plan_ev = threading.Event()
+    with _ACTIVE_PLAN_CANCELS_LOCK:
+        _ACTIVE_PLAN_CANCELS[("guarded-proj", "plan_test_1")] = plan_ev
+    try:
+        assert has_active_turn_or_plan("guarded-proj") is True
+        r_plan = client.delete("/api/projects/guarded-proj")
+        assert r_plan.status_code == 409
+        assert "showrunner" in r_plan.json()["detail"].lower()
+    finally:
+        with _ACTIVE_PLAN_CANCELS_LOCK:
+            _ACTIVE_PLAN_CANCELS.pop(("guarded-proj", "plan_test_1"), None)
+
+    assert has_active_turn_or_plan("guarded-proj") is False
+
+    # 4. Success: deletes project directory & prunes page_composite_meta for deleted slug only
+    r_ok = client.delete("/api/projects/guarded-proj")
+    assert r_ok.status_code == 200, r_ok.text
+    assert r_ok.json() == {"ok": True, "deleted_slug": "guarded-proj"}
+    assert not (proj_dir / "guarded-proj").exists()
+    assert ("guarded-proj", 1) not in client.app.state.page_composite_meta
+    assert ("other-proj", 1) in client.app.state.page_composite_meta
+    assert client.get("/api/projects/guarded-proj").status_code == 404
+
+
+
 

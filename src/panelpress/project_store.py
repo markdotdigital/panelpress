@@ -15,10 +15,12 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from panelpress.models import (
+    _ENGINE_ID_RE,
     ActionPlan,
     ActionPlanStatus,
     AutonomyLevel,
     CastMember,
+    CastMemberUpsertRequest,
     ChatThread,
     ChatTurn,
     CloneNextChapterRequest,
@@ -464,6 +466,15 @@ class ProjectStore:
         with self.get_lock(clean_slug):
             return self._save_unlocked(project)
 
+    def delete_project(self, slug: str) -> str:
+        clean_slug = validate_slug(slug)
+        with self.get_lock(clean_slug):
+            pdir = self.project_dir(clean_slug)
+            if not (pdir / "project.json").is_file():
+                raise ProjectNotFoundError(f"Project {clean_slug!r} not found")
+            shutil.rmtree(pdir)
+        return clean_slug
+
     def patch_project(
         self,
         slug: str,
@@ -568,6 +579,73 @@ class ProjectStore:
                 data["chat_history"] = list(match_t.get("messages") or [])[-60:]
             updated = ProjectState.model_validate(data)
             return self._save_unlocked(updated)
+
+    def upsert_cast_member(
+        self,
+        slug: str,
+        profile_id: str,
+        patch: CastMemberUpsertRequest | dict[str, Any],
+    ) -> tuple[CastMember, ProjectState]:
+        clean_slug = validate_slug(slug)
+        if not isinstance(profile_id, str) or not _ENGINE_ID_RE.fullmatch(profile_id):
+            raise ValueError(f"Invalid cast id {profile_id!r}")
+
+        nullable_fields = frozenset({"lora_name", "voice_ref_audio_path"})
+        non_nullable_fields = frozenset(
+            {
+                "name",
+                "canonical_hair_lock",
+                "palette_locks",
+                "negative_hair_bans",
+                "default_wardrobe",
+                "accessories",
+                "voice_description",
+                "voice_ref_text",
+                "lora_strength",
+                "art_style",
+                "sheet_layout",
+                "sheet_pose",
+                "sheet_notes",
+            }
+        )
+        allowed_fields = nullable_fields | non_nullable_fields
+
+        if isinstance(patch, CastMemberUpsertRequest):
+            patch_data = patch.model_dump(exclude_unset=True)
+        elif isinstance(patch, dict):
+            patch_data = dict(patch)
+        else:
+            raise ValueError("Cast member payload must be an object")
+
+        with self.get_lock(clean_slug):
+            project = self._load_unlocked(clean_slug)
+            existing = project.cast.get(profile_id)
+
+            for field in non_nullable_fields:
+                if field in patch_data and patch_data[field] is None:
+                    raise ValueError(f"Field {field!r} cannot be null")
+
+            if existing is None:
+                raw_name = patch_data.get("name")
+                if not isinstance(raw_name, str) or not raw_name.strip():
+                    raise ValueError("name is required when creating a cast member")
+                base: dict[str, Any] = {"id": profile_id}
+            else:
+                if "name" in patch_data and (
+                    not isinstance(patch_data["name"], str) or not patch_data["name"].strip()
+                ):
+                    raise ValueError("Field 'name' cannot be empty")
+                base = existing.model_dump(mode="python")
+                base["id"] = profile_id
+
+            for field in allowed_fields:
+                if field in patch_data:
+                    base[field] = patch_data[field]
+
+            member = CastMember.model_validate(base)
+            project.cast[profile_id] = member
+            saved = self._save_unlocked(project)
+            return saved.cast[profile_id], saved
 
     def _auto_next_chapter_slug(
         self, source_slug: str, start_chapter: int

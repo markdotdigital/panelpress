@@ -6113,6 +6113,19 @@ def cancel_active_turn(slug: str, turn_id: str | None = None) -> int:
     return signalled
 
 
+def has_active_turn_or_plan(slug: str) -> bool:
+    """Return True if an active Showrunner turn or executing ActionPlan is running on `slug`."""
+    clean_slug = validate_slug(slug)
+    with _ACTIVE_TURN_CANCELS_LOCK:
+        if bool(_ACTIVE_TURN_CANCELS.get(clean_slug)):
+            return True
+    with _ACTIVE_PLAN_CANCELS_LOCK:
+        for plan_slug, _pid in _ACTIVE_PLAN_CANCELS:
+            if plan_slug == clean_slug:
+                return True
+    return False
+
+
 def _render_qa_dedup_key(act: PlannedAction) -> tuple[Any, ...] | None:
     if act.tool_name == "render_and_composite":
         sub = str((act.tool_args or {}).get("action") or "").strip().lower()

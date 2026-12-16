@@ -3,7 +3,7 @@
   "id": "panelpress",
   "name": "PanelPress",
   "pitch": "Mobile-first comic & manga studio with Koma-Wari print layout, AI Showrunner, MCP, and Tiiny NPU.",
-  "description": "PanelPress is an open-source, mobile-first comic and manga production studio built with FastAPI, Pillow/OpenCV Koma-Wari print compositing, a pre-built React SPA, and a built-in Model Context Protocol (MCP) server (`panelpress mcp` / `POST /mcp` + `/llms.txt`). Create multi-page B5 tankobon issues with 10 dynamic polygon templates, 14 bundled open-source comic fonts, eye-band collision avoidance, touch-draggable balloons/captions/SFX, character cast sheets, take history rollback, and 300 DPI PDF export. Runs zero-GPU via its built-in Blueprint engine, connects to your Tiiny AI Pocket Lab (single-device chat, VLM critic, and image generation via TIINY_BASE/TIINY_KEY) and local OpenAI-compatible/Draw Things backends, or can be driven directly by external AI coding agents over MCP while keeping GPUs behind human-only UI approval leases. Requires Python 3.12+ with fastapi, uvicorn, pydantic, pyyaml, pillow, numpy, opencv-python-headless, grpcio, flatbuffers, fpzip, python-multipart, and httpx installed in the environment (pip install .).",
+  "description": "PanelPress is an open-source, mobile-first comic, manga, and audio-drama production studio built with FastAPI, Pillow/OpenCV Koma-Wari print compositing, a pre-built React SPA, and a built-in 50-tool Model Context Protocol (MCP 2025-03-26) server (`panelpress mcp` / `POST /mcp` + `/llms.txt`). Create multi-page B5 tankobon issues with 10 dynamic polygon templates, 14 bundled open-source comic fonts, eye-band collision avoidance, touch-draggable balloons/captions/SFX, character cast sheets, Longform Chapter Engine (Location Bible, outlines, continuity, sequel cloning), Audio Drama synthesis, async background NPU jobs with cancellation, take history rollback, and 300 DPI PDF/CBZ/Webtoon export. Runs zero-GPU via its built-in Blueprint engine, connects to your Tiiny AI Pocket Lab (single-device chat, VLM critic, image generation, and TTS via TIINY_BASE/TIINY_KEY) and local OpenAI-compatible/Draw Things backends, or can be driven directly by external AI coding agents over MCP (with optional PANELPRESS_API_TOKEN bearer auth and PANELPRESS_ALLOWED_ORIGINS CORS allowlist) while keeping GPUs behind human-only UI approval leases. Requires Python 3.12+ with fastapi, uvicorn, pydantic, pyyaml, pillow, numpy, opencv-python-headless, grpcio, flatbuffers, fpzip, python-multipart, and httpx installed in the environment (pip install .).",
   "version": "0.1.0",
   "author": {
     "name": "piper_sunshine",
@@ -45,7 +45,7 @@
   "tags": ["comics", "manga", "creative", "image", "studio", "mcp"],
   "verified": false,
   "addedAt": "2026-12-02",
-  "updatedAt": "2026-12-15",
+  "updatedAt": "2026-12-16",
   "links": {
     "repo": "https://github.com/markdotdigital/panelpress",
     "homepage": "https://github.com/markdotdigital/panelpress"

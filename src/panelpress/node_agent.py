@@ -139,13 +139,13 @@ def create_node_agent_app(
             dl_url = _validate_url(body.url)
         except ValueError as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
             ) from exc
 
         dest = (root_dir / fname).resolve()
         if not dest.is_relative_to(root_dir):
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="Resolved destination escapes models_dir",
             )
 
@@ -183,7 +183,7 @@ def create_node_agent_app(
             tmp_path = None
         except ValueError as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
             ) from exc
         except Exception as exc:
             raise HTTPException(
@@ -211,7 +211,7 @@ def create_node_agent_app(
             fname = _validate_safe_filename(body.model)
         except ValueError as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
             ) from exc
 
         target = (root_dir / fname).resolve()

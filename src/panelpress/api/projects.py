@@ -10,16 +10,51 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
-from panelpress.adapters.tiiny import TiinyBusyError
 from panelpress.adapters.writer import strip_llm_thinking
-from panelpress.approval_gate import ApprovalRequiredError, HeadroomIneligibleError
-from panelpress.json_utils import validation_error_detail
+from panelpress.api.errors import (
+    CENTRALIZED_ALL_SUBCLASSES,
+    CENTRALIZED_RUNTIME_OS_EXCEPTIONS_NO_PERM,
+    CENTRALIZED_VALUE_EXCEPTIONS,
+)
+from panelpress.api.responses import (
+    ActionPlanListResponse,
+    ApprovalRequiredResponse,
+    ApprovePlanResponse,
+    AsyncJobOrApprovalResponse,
+    CancelPlanResponse,
+    CastMemberUpsertResponse,
+    CastSheetPreviewResponse,
+    CastSheetQaResponse,
+    CastSheetResponse,
+    CastTurnaroundResponse,
+    ChatClearResponse,
+    ChatDistillResponse,
+    ChatThreadDeleteResponse,
+    ChatThreadResponse,
+    ChatThreadsListResponse,
+    CloneChapterResponse,
+    DirectorChatResponse,
+    PageDeleteResponse,
+    PageProjectResponse,
+    ProjectDeleteResponse,
+    ProjectListResponse,
+    ProjectResponse,
+    RejectPlanResponse,
+    SampleProjectResponse,
+    ScriptLintResponse,
+    ShowrunnerCancelResponse,
+    ShowrunnerTurnResponse,
+    SlotLockResponse,
+    StylePresetsResponse,
+)
+from panelpress.jobs import get_job_manager
 from panelpress.models import (
     ActionPlan,
     ActionPlanApproveRequest,
     ActionPlanRejectRequest,
+    CastMemberUpsertRequest,
     CastSheetRequest,
     CastTurnaroundRequest,
     ChatClearRequest,
@@ -38,32 +73,20 @@ from panelpress.models import (
 )
 from panelpress.onboarding import create_or_load_sample_project
 from panelpress.project_store import (
-    ActionPlanNotFoundError,
-    ActionPlanStateError,
-    AmbiguousSlotError,
-    ChatThreadNotFoundError,
-    PendingPlansConflictError,
-    ProjectExistsError,
     ProjectNotFoundError,
-    SlotNotFoundError,
     resolve_safe_repo_path,
     validate_slug,
 )
-from panelpress.qa_service import QaImageValidationError
 from panelpress.render_service import (
     EngineUnavailableError,
-    MaskValidationError,
-    RenderCancelledError,
     RenderService,
-    SlotLockedError,
-    UnknownEngineError,
 )
 from panelpress.script_lint import lint_project_script
 from panelpress.showrunner import (
-    EmptyPromptError,
     approve_plan,
     cancel_active_plan,
     cancel_active_turn,
+    has_active_turn_or_plan,
     reject_plan,
     run_showrunner_turn,
 )
@@ -89,24 +112,6 @@ def _get_render_service(request: Request) -> RenderService:
     )
     request.app.state.render_service = svc
     return svc
-
-
-def _approval_required_response(exc: ApprovalRequiredError) -> JSONResponse:
-    return JSONResponse(
-        status_code=status.HTTP_202_ACCEPTED,
-        content={
-            "ok": False,
-            "status": "approval_needed",
-            "approval_needed": True,
-            "engine_id": exc.engine_id,
-            "panel_id": exc.panel_id,
-            "job_id": exc.job_id,
-            "scope": exc.scope,
-            "error": exc.reason,
-            "headroom": exc.headroom.model_dump(mode="json") if exc.headroom else None,
-            "approval": exc.approval.model_dump(mode="json") if exc.approval else None,
-        },
-    )
 
 
 def _resolve_default_image_engine_id(
@@ -155,18 +160,23 @@ def _resolve_default_writer_engine_id(
     return None
 
 
-@router.get("/api/style-presets")
+@router.get("/api/style-presets", response_model=StylePresetsResponse)
 def get_style_presets() -> dict[str, Any]:
     return {"ok": True, "presets": list_style_presets()}
 
 
-@router.get("/api/projects")
+@router.get("/api/projects", response_model=ProjectListResponse)
 def list_projects(request: Request) -> dict[str, Any]:
     store = request.app.state.project_store
     return {"ok": True, "projects": store.list_projects()}
 
 
-@router.post("/api/projects/sample", status_code=status.HTTP_200_OK)
+@router.post(
+    "/api/projects/sample",
+    status_code=status.HTTP_200_OK,
+    response_model=SampleProjectResponse,
+    response_model_by_alias=False,
+)
 def load_or_create_sample_project(request: Request) -> dict[str, Any]:
     store = request.app.state.project_store
     render_service = _get_render_service(request)
@@ -178,7 +188,12 @@ def load_or_create_sample_project(request: Request) -> dict[str, Any]:
     }
 
 
-@router.post("/api/projects", status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/api/projects",
+    status_code=status.HTTP_201_CREATED,
+    response_model=ProjectResponse,
+    response_model_by_alias=False,
+)
 def create_project(request: Request, body: ProjectCreateRequest) -> dict[str, Any]:
     store = request.app.state.project_store
     config_manager = getattr(request.app.state, "config_manager", None)
@@ -213,27 +228,33 @@ def create_project(request: Request, body: ProjectCreateRequest) -> dict[str, An
             tone_harmonization=body.tone_harmonization,
             explicit_fields=body.model_fields_set,
         )
-    except ProjectExistsError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     return {"ok": True, "project": project.model_dump(mode="json")}
 
 
-@router.get("/api/projects/{slug}")
+@router.get(
+    "/api/projects/{slug}",
+    response_model=ProjectResponse,
+    response_model_by_alias=False,
+)
 def get_project(request: Request, slug: str) -> dict[str, Any]:
     store = request.app.state.project_store
     try:
         project = store.get_project(slug)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except (ProjectNotFoundError, ChatThreadNotFoundError) as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     return {"ok": True, "project": project.model_dump(mode="json")}
 
 
-@router.patch("/api/projects/{slug}")
+@router.patch(
+    "/api/projects/{slug}",
+    response_model=ProjectResponse,
+    response_model_by_alias=False,
+)
 def patch_project(
     request: Request,
     slug: str,
@@ -242,19 +263,95 @@ def patch_project(
     store = request.app.state.project_store
     try:
         project = store.patch_project(slug, body)
-    except ValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=validation_error_detail(exc),
-        ) from exc
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except (ProjectNotFoundError, ChatThreadNotFoundError) as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     return {"ok": True, "project": project.model_dump(mode="json")}
 
 
-@router.post("/api/projects/{slug}/pages/{n}", status_code=status.HTTP_201_CREATED)
+@router.delete("/api/projects/{slug}", response_model=ProjectDeleteResponse)
+def delete_project_endpoint(request: Request, slug: str) -> dict[str, Any]:
+    store = request.app.state.project_store
+    try:
+        clean_slug = validate_slug(slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    chapter_mgr = getattr(request.app.state, "chapter_manager", None)
+    if chapter_mgr is not None:
+        try:
+            ch_job = chapter_mgr.get_status(clean_slug)
+        except ProjectNotFoundError:
+            ch_job = None
+        if ch_job is not None and getattr(ch_job, "status", None) == "running":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot delete project while a chapter production job is running; cancel it first",
+            )
+
+    if get_job_manager(request).has_running_for_slug(clean_slug):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot delete project while a render job is running; cancel it first",
+        )
+
+    if has_active_turn_or_plan(clean_slug):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot delete project while an active Showrunner turn/plan is running; cancel it first",
+        )
+
+    try:
+        deleted_slug = store.delete_project(clean_slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    meta_cache = getattr(request.app.state, "page_composite_meta", None)
+    if isinstance(meta_cache, dict):
+        stale_keys = [
+            k
+            for k in list(meta_cache.keys())
+            if isinstance(k, tuple) and len(k) >= 1 and k[0] == clean_slug
+        ]
+        for k in stale_keys:
+            meta_cache.pop(k, None)
+
+    return {"ok": True, "deleted_slug": deleted_slug}
+
+
+@router.put(
+    "/api/projects/{slug}/cast/{profile_id}",
+    response_model=CastMemberUpsertResponse,
+    response_model_by_alias=False,
+)
+def upsert_cast_member_endpoint(
+    request: Request,
+    slug: str,
+    profile_id: str,
+    body: CastMemberUpsertRequest,
+) -> dict[str, Any]:
+    store = request.app.state.project_store
+    try:
+        member, project = store.upsert_cast_member(slug, profile_id, body)
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return {
+        "ok": True,
+        "profile_id": profile_id,
+        "cast_member": member.model_dump(mode="json"),
+        "project": project.model_dump(mode="json"),
+    }
+
+
+@router.post(
+    "/api/projects/{slug}/pages/{n}",
+    status_code=status.HTTP_201_CREATED,
+    response_model=PageProjectResponse,
+    response_model_by_alias=False,
+)
 def add_or_clone_page(
     request: Request,
     slug: str,
@@ -280,8 +377,6 @@ def add_or_clone_page(
                 insert_at=target_insert,
                 cover_meta=req.cover_meta,
             )
-    except ProjectNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -292,7 +387,11 @@ def add_or_clone_page(
     }
 
 
-@router.patch("/api/projects/{slug}/pages/{n}")
+@router.patch(
+    "/api/projects/{slug}/pages/{n}",
+    response_model=PageProjectResponse,
+    response_model_by_alias=False,
+)
 def patch_page(
     request: Request,
     slug: str,
@@ -302,15 +401,8 @@ def patch_page(
     store = request.app.state.project_store
     try:
         page, project = store.patch_page(slug, n, body)
-    except ProjectNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except SlotNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except ValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=validation_error_detail(exc),
-        ) from exc
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -321,13 +413,15 @@ def patch_page(
     }
 
 
-@router.delete("/api/projects/{slug}/pages/{n}")
+@router.delete(
+    "/api/projects/{slug}/pages/{n}",
+    response_model=PageDeleteResponse,
+    response_model_by_alias=False,
+)
 def delete_page(request: Request, slug: str, n: int) -> dict[str, Any]:
     store = request.app.state.project_store
     try:
         project = store.delete_page(slug, n)
-    except ProjectNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -338,7 +432,11 @@ def delete_page(request: Request, slug: str, n: int) -> dict[str, Any]:
     }
 
 
-@router.post("/api/projects/{slug}/slots/{slot_id}/lock")
+@router.post(
+    "/api/projects/{slug}/slots/{slot_id}/lock",
+    response_model=SlotLockResponse,
+    response_model_by_alias=False,
+)
 def toggle_slot_lock(
     request: Request,
     slug: str,
@@ -357,12 +455,6 @@ def toggle_slot_lock(
             locked=req.locked,
             approval_state=req.approval_state,
         )
-    except ProjectNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except SlotNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except AmbiguousSlotError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -373,7 +465,7 @@ def toggle_slot_lock(
     }
 
 
-@router.get("/api/projects/{slug}/stream")
+@router.get("/api/projects/{slug}/stream", response_model=None)
 async def stream_project_events(
     request: Request,
     slug: str,
@@ -387,8 +479,6 @@ async def stream_project_events(
         store.get_project(clean_slug)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except ProjectNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
     raw_header_id = request.headers.get("last-event-id")
     parsed_last_id: int | None = last_event_id
@@ -431,7 +521,7 @@ async def stream_project_events(
     )
 
 
-@router.get("/api/projects/{slug}/files/{rel_path:path}")
+@router.get("/api/projects/{slug}/files/{rel_path:path}", response_model=None)
 def serve_project_file(request: Request, slug: str, rel_path: str) -> FileResponse:
     store = request.app.state.project_store
     try:
@@ -440,8 +530,6 @@ def serve_project_file(request: Request, slug: str, rel_path: str) -> FileRespon
         pdir = store.project_dir(clean_slug)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except ProjectNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
     resolved = resolve_safe_repo_path(rel_path, pdir)
     if resolved is None:
@@ -460,7 +548,11 @@ def serve_project_file(request: Request, slug: str, rel_path: str) -> FileRespon
     )
 
 
-@router.post("/api/projects/{slug}/director/chat")
+@router.post(
+    "/api/projects/{slug}/director/chat",
+    response_model=DirectorChatResponse,
+    response_model_by_alias=False,
+)
 def director_chat(
     request: Request,
     slug: str,
@@ -474,8 +566,6 @@ def director_chat(
         project = store.get_project(slug)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except ProjectNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
     user_text = (body.prompt or "").strip()
     if not user_text and body.messages:
@@ -485,7 +575,7 @@ def director_chat(
                 break
     if not user_text:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Either 'prompt' or a non-empty user message in 'messages' is required",
         )
 
@@ -572,15 +662,12 @@ def director_chat(
         plan_id=plan_preview.plan_id,
     )
 
-    try:
-        saved = store.append_chat_turns(
-            project.slug,
-            [user_turn, assistant_turn],
-            thread_id=body.thread_id,
-            autonomy_level=body.autonomy_level,
-        )
-    except ChatThreadNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    saved = store.append_chat_turns(
+        project.slug,
+        [user_turn, assistant_turn],
+        thread_id=body.thread_id,
+        autonomy_level=body.autonomy_level,
+    )
 
     return {
         "ok": True,
@@ -594,7 +681,11 @@ def director_chat(
     }
 
 
-@router.post("/api/projects/{slug}/showrunner/turn")
+@router.post(
+    "/api/projects/{slug}/showrunner/turn",
+    response_model=ShowrunnerTurnResponse,
+    response_model_by_alias=False,
+)
 def showrunner_turn_endpoint(
     request: Request,
     slug: str,
@@ -610,29 +701,11 @@ def showrunner_turn_endpoint(
             engine_registry=request.app.state.engine_registry,
             render_service=_get_render_service(request),
         )
-    except EmptyPromptError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=str(exc),
-        ) from exc
-    except (MaskValidationError, QaImageValidationError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=str(exc),
-        ) from exc
-    except ValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=validation_error_detail(exc),
-        ) from exc
+    except CENTRALIZED_ALL_SUBCLASSES:
+        raise
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
-    except (ProjectNotFoundError, ChatThreadNotFoundError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
         ) from exc
     except (RuntimeError, OSError) as exc:
@@ -642,7 +715,10 @@ def showrunner_turn_endpoint(
         ) from exc
 
 
-@router.post("/api/projects/{slug}/showrunner/cancel")
+@router.post(
+    "/api/projects/{slug}/showrunner/cancel",
+    response_model=ShowrunnerCancelResponse,
+)
 def cancel_showrunner_turn_endpoint(
     slug: str,
     body: dict[str, Any] | None = Body(default=None),
@@ -663,7 +739,10 @@ def cancel_showrunner_turn_endpoint(
     }
 
 
-@router.get("/api/projects/{slug}/plans")
+@router.get(
+    "/api/projects/{slug}/plans",
+    response_model=ActionPlanListResponse,
+)
 def list_action_plans_endpoint(request: Request, slug: str) -> dict[str, Any]:
     store = request.app.state.project_store
     try:
@@ -673,18 +752,18 @@ def list_action_plans_endpoint(request: Request, slug: str) -> dict[str, Any]:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
-    except (ProjectNotFoundError, ChatThreadNotFoundError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(exc),
-        ) from exc
     return {
         "ok": True,
         "plans": [p.model_dump(mode="json") for p in plans],
     }
 
 
-@router.post("/api/projects/{slug}/plans/{plan_id}/approve")
+@router.post(
+    "/api/projects/{slug}/plans/{plan_id}/approve",
+    response_model=ApprovePlanResponse,
+    response_model_by_alias=False,
+    responses={202: {"model": ApprovalRequiredResponse}},
+)
 def approve_action_plan_endpoint(
     request: Request,
     slug: str,
@@ -703,47 +782,14 @@ def approve_action_plan_endpoint(
             engine_registry=request.app.state.engine_registry,
             render_service=_get_render_service(request),
         )
-    except ApprovalRequiredError as exc:
-        return _approval_required_response(exc)
-    except (MaskValidationError, QaImageValidationError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=str(exc),
-        ) from exc
-    except ValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=validation_error_detail(exc),
-        ) from exc
-    except (
-        ActionPlanStateError,
-        SlotLockedError,
-        HeadroomIneligibleError,
-        TiinyBusyError,
-        EngineUnavailableError,
-        RenderCancelledError,
-    ) as exc:
+    except EngineUnavailableError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from exc
-    except (
-        ProjectNotFoundError,
-        ActionPlanNotFoundError,
-        SlotNotFoundError,
-        UnknownEngineError,
-        FileNotFoundError,
-    ) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(exc),
-        ) from exc
-    except PermissionError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=str(exc),
-        ) from exc
-    except (AmbiguousSlotError, ValueError, NotImplementedError) as exc:
+    except CENTRALIZED_ALL_SUBCLASSES:
+        raise
+    except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
@@ -755,7 +801,11 @@ def approve_action_plan_endpoint(
         ) from exc
 
 
-@router.post("/api/projects/{slug}/plans/{plan_id}/reject")
+@router.post(
+    "/api/projects/{slug}/plans/{plan_id}/reject",
+    response_model=RejectPlanResponse,
+    response_model_by_alias=False,
+)
 def reject_action_plan_endpoint(
     request: Request,
     slug: str,
@@ -770,16 +820,6 @@ def reject_action_plan_endpoint(
             req=req,
             project_store=request.app.state.project_store,
         )
-    except ActionPlanStateError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=str(exc),
-        ) from exc
-    except (ProjectNotFoundError, ActionPlanNotFoundError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(exc),
-        ) from exc
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -787,7 +827,10 @@ def reject_action_plan_endpoint(
         ) from exc
 
 
-@router.post("/api/projects/{slug}/plans/{plan_id}/cancel")
+@router.post(
+    "/api/projects/{slug}/plans/{plan_id}/cancel",
+    response_model=CancelPlanResponse,
+)
 def cancel_action_plan_endpoint(
     request: Request,
     slug: str,
@@ -804,15 +847,16 @@ def cancel_action_plan_endpoint(
     return {"ok": True, "plan_id": plan_id, "cancelled": cancelled}
 
 
-@router.get("/api/projects/{slug}/chat/threads")
+@router.get(
+    "/api/projects/{slug}/chat/threads",
+    response_model=ChatThreadsListResponse,
+)
 def list_chat_threads_endpoint(request: Request, slug: str) -> dict[str, Any]:
     store = request.app.state.project_store
     try:
         project = store.get_project(slug)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except ProjectNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     return {
         "ok": True,
         "threads": [t.model_dump(mode="json") for t in project.chat_threads],
@@ -821,7 +865,12 @@ def list_chat_threads_endpoint(request: Request, slug: str) -> dict[str, Any]:
     }
 
 
-@router.post("/api/projects/{slug}/chat/threads", status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/api/projects/{slug}/chat/threads",
+    status_code=status.HTTP_201_CREATED,
+    response_model=ChatThreadResponse,
+    response_model_by_alias=False,
+)
 def create_chat_thread_endpoint(
     request: Request,
     slug: str,
@@ -835,8 +884,6 @@ def create_chat_thread_endpoint(
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except ProjectNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     return {
         "ok": True,
         "thread": thread.model_dump(mode="json"),
@@ -844,7 +891,11 @@ def create_chat_thread_endpoint(
     }
 
 
-@router.patch("/api/projects/{slug}/chat/threads/{thread_id}")
+@router.patch(
+    "/api/projects/{slug}/chat/threads/{thread_id}",
+    response_model=ChatThreadResponse,
+    response_model_by_alias=False,
+)
 def patch_chat_thread_endpoint(
     request: Request,
     slug: str,
@@ -856,10 +907,10 @@ def patch_chat_thread_endpoint(
         thread, project = store.update_chat_thread(
             slug, thread_id, title=body.title, activate=body.activate
         )
-    except (ProjectNotFoundError, ChatThreadNotFoundError) as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
     return {
         "ok": True,
         "thread": thread.model_dump(mode="json"),
@@ -867,7 +918,11 @@ def patch_chat_thread_endpoint(
     }
 
 
-@router.delete("/api/projects/{slug}/chat/threads/{thread_id}")
+@router.delete(
+    "/api/projects/{slug}/chat/threads/{thread_id}",
+    response_model=ChatThreadDeleteResponse,
+    response_model_by_alias=False,
+)
 def delete_chat_thread_endpoint(
     request: Request,
     slug: str,
@@ -879,19 +934,16 @@ def delete_chat_thread_endpoint(
         project = store.delete_chat_thread(
             slug, thread_id, expire_pending_plans=expire_pending_plans
         )
-    except PendingPlansConflictError as exc:
-        return JSONResponse(
-            status_code=status.HTTP_409_CONFLICT,
-            content={"detail": str(exc), "pending_plan_ids": exc.pending_plan_ids},
-        )
-    except (ProjectNotFoundError, ChatThreadNotFoundError) as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return {"ok": True, "deleted_thread_id": thread_id, "project": project.model_dump(mode="json")}
 
 
-@router.post("/api/projects/{slug}/chat/clear")
+@router.post(
+    "/api/projects/{slug}/chat/clear",
+    response_model=ChatClearResponse,
+    response_model_by_alias=False,
+)
 def clear_chat_endpoint(
     request: Request,
     slug: str,
@@ -906,19 +958,16 @@ def clear_chat_endpoint(
             turn_id=req.turn_id,
             expire_pending_plans=req.expire_pending_plans,
         )
-    except PendingPlansConflictError as exc:
-        return JSONResponse(
-            status_code=status.HTTP_409_CONFLICT,
-            content={"detail": str(exc), "pending_plan_ids": exc.pending_plan_ids},
-        )
-    except (ProjectNotFoundError, ChatThreadNotFoundError, KeyError) as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return {**summary, "project": project.model_dump(mode="json")}
 
 
-@router.post("/api/projects/{slug}/chat/threads/{thread_id}/distill")
+@router.post(
+    "/api/projects/{slug}/chat/threads/{thread_id}/distill",
+    response_model=ChatDistillResponse,
+    response_model_by_alias=False,
+)
 def distill_chat_thread_endpoint(
     request: Request,
     slug: str,
@@ -933,8 +982,6 @@ def distill_chat_thread_endpoint(
         project = store.get_project(slug)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except ProjectNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
     target_thread = next(
         (t for t in project.chat_threads if t.thread_id == thread_id),
@@ -1028,7 +1075,10 @@ def distill_chat_thread_endpoint(
     }
 
 
-@router.post("/api/projects/{slug}/cast/{profile_id}/sheet/preview")
+@router.post(
+    "/api/projects/{slug}/cast/{profile_id}/sheet/preview",
+    response_model=CastSheetPreviewResponse,
+)
 def preview_cast_sheet_prompt(
     request: Request,
     slug: str,
@@ -1058,13 +1108,18 @@ def preview_cast_sheet_prompt(
         )
     except EngineUnavailableError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
-    except (UnknownEngineError, KeyError, ProjectNotFoundError, FileNotFoundError) as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except (*CENTRALIZED_VALUE_EXCEPTIONS, *CENTRALIZED_RUNTIME_OS_EXCEPTIONS_NO_PERM):
+        raise
     except (ValueError, PermissionError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
-@router.post("/api/projects/{slug}/cast/{profile_id}/sheet/turnaround")
+@router.post(
+    "/api/projects/{slug}/cast/{profile_id}/sheet/turnaround",
+    response_model=CastTurnaroundResponse,
+    response_model_by_alias=False,
+    responses={202: {"model": ApprovalRequiredResponse}},
+)
 def build_stitched_cast_turnaround(
     request: Request,
     slug: str,
@@ -1085,19 +1140,20 @@ def build_stitched_cast_turnaround(
             seed=body.seed,
             allow_insufficient_override=body.allow_insufficient_override,
         )
-    except ApprovalRequiredError as exc:
-        return _approval_required_response(exc)
-    except (HeadroomIneligibleError, RenderCancelledError) as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except EngineUnavailableError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
-    except (UnknownEngineError, KeyError, ProjectNotFoundError, FileNotFoundError) as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except (*CENTRALIZED_VALUE_EXCEPTIONS, *CENTRALIZED_RUNTIME_OS_EXCEPTIONS_NO_PERM):
+        raise
     except (ValueError, PermissionError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
-@router.post("/api/projects/{slug}/cast/{profile_id}/sheet")
+@router.post(
+    "/api/projects/{slug}/cast/{profile_id}/sheet",
+    response_model=CastSheetResponse,
+    response_model_by_alias=False,
+    responses={202: {"model": AsyncJobOrApprovalResponse}},
+)
 def pin_or_generate_cast_sheet(
     request: Request,
     slug: str,
@@ -1109,8 +1165,6 @@ def pin_or_generate_cast_sheet(
         project = store.get_project(slug)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except ProjectNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
     if profile_id not in project.cast:
         raise HTTPException(
@@ -1119,6 +1173,7 @@ def pin_or_generate_cast_sheet(
         )
 
     if body.generate:
+        clean_slug = project.slug
         render_service = _get_render_service(request)
         try:
             cast_kwargs: dict[str, Any] = {
@@ -1139,33 +1194,107 @@ def pin_or_generate_cast_sheet(
                 "auto_heal": body.auto_heal,
                 "use_vlm_qa": body.use_vlm_qa,
             }
+            accepts_var_kw = False
+            accepted_params: set[str] = set()
             try:
                 sig = inspect.signature(render_service.render_cast_sheet)
                 accepts_var_kw = any(
                     p.kind == inspect.Parameter.VAR_KEYWORD
                     for p in sig.parameters.values()
                 )
-                if accepts_var_kw or "use_qwen_charsheet" in sig.parameters:
+                accepted_params = set(sig.parameters.keys())
+                if accepts_var_kw or "use_qwen_charsheet" in accepted_params:
                     cast_kwargs["use_qwen_charsheet"] = body.use_qwen_charsheet
-                if accepts_var_kw or "max_heal_attempts" in sig.parameters:
+                if accepts_var_kw or "max_heal_attempts" in accepted_params:
                     cast_kwargs["max_heal_attempts"] = body.max_heal_attempts
             except (TypeError, ValueError):
                 pass
+
+            if body.async_mode:
+                spec = render_service.build_cast_sheet_spec(
+                    clean_slug,
+                    profile_id,
+                    engine_id=body.engine_id,
+                    model=body.model,
+                    use_qwen_charsheet=body.use_qwen_charsheet,
+                    seed=body.seed,
+                    sheet_layout=body.sheet_layout,
+                    pose_preset=body.pose_preset,
+                    use_pose_controlnet=body.use_pose_controlnet,
+                    art_style=body.art_style,
+                    sheet_notes=body.sheet_notes,
+                    custom_prompt=body.custom_prompt,
+                    custom_negative=body.custom_negative,
+                    width=body.width,
+                    height=body.height,
+                    reference_image_path=body.reference_image_path,
+                )
+                job_id = body.job_id or f"cjob_{uuid4().hex[:10]}"
+                render_service._check_protected_node(
+                    engine=spec["engine"],
+                    adapter=spec["adapter"],
+                    model_name=spec["model"],
+                    panel_id=spec["panel_id"],
+                    job_id=job_id,
+                    slug=clean_slug,
+                    slot_id=spec["cast_slot_id"],
+                    page_number=1,
+                )
+
+                def _run_cast_job(cancel_event: Any) -> dict[str, Any]:
+                    run_kwargs = dict(cast_kwargs)
+                    if accepts_var_kw or "job_id" in accepted_params:
+                        run_kwargs["job_id"] = job_id
+                    if accepts_var_kw or "cancel_event" in accepted_params:
+                        run_kwargs["cancel_event"] = cancel_event
+                    return render_service.render_cast_sheet(
+                        clean_slug,
+                        profile_id,
+                        **run_kwargs,
+                    )
+
+                mgr = get_job_manager(request)
+                mgr.submit(
+                    job_id,
+                    meta={
+                        "kind": "render_cast_sheet",
+                        "slug": clean_slug,
+                        "slot_id": spec["cast_slot_id"],
+                        "panel_id": spec["panel_id"],
+                        "page_number": 1,
+                        "profile_id": profile_id,
+                        "engine_id": spec["engine_id"],
+                        "_adapter_type": spec["engine"].adapter,
+                    },
+                    fn=_run_cast_job,
+                    thread_name=f"panelpress-cast-{job_id}",
+                )
+                return JSONResponse(
+                    status_code=status.HTTP_202_ACCEPTED,
+                    content={
+                        "ok": True,
+                        "status": "running",
+                        "job_id": job_id,
+                        "slug": clean_slug,
+                        "profile_id": profile_id,
+                        "engine_id": spec["engine_id"],
+                        "poll_url": f"/api/jobs/{job_id}",
+                    },
+                )
+
+            if body.job_id is not None and (accepts_var_kw or "job_id" in accepted_params):
+                cast_kwargs["job_id"] = body.job_id
             return render_service.render_cast_sheet(
                 slug,
                 profile_id,
                 **cast_kwargs,
             )
-        except ApprovalRequiredError as exc:
-            return _approval_required_response(exc)
-        except (HeadroomIneligibleError, RenderCancelledError) as exc:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
         except EngineUnavailableError as exc:
             raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        except (*CENTRALIZED_VALUE_EXCEPTIONS, *CENTRALIZED_RUNTIME_OS_EXCEPTIONS_NO_PERM):
+            raise
         except RuntimeError as exc:
             raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
-        except (UnknownEngineError, KeyError, ProjectNotFoundError, FileNotFoundError) as exc:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except (ValueError, PermissionError) as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -1216,7 +1345,11 @@ def pin_or_generate_cast_sheet(
     }
 
 
-@router.delete("/api/projects/{slug}/cast/{profile_id}/sheet")
+@router.delete(
+    "/api/projects/{slug}/cast/{profile_id}/sheet",
+    response_model=CastMemberUpsertResponse,
+    response_model_by_alias=False,
+)
 def delete_cast_sheet(
     request: Request,
     slug: str,
@@ -1252,8 +1385,6 @@ def delete_cast_sheet(
             saved_member = saved.cast[profile_id]
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except ProjectNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     return {
         "ok": True,
         "profile_id": profile_id,
@@ -1262,7 +1393,11 @@ def delete_cast_sheet(
     }
 
 
-@router.post("/api/projects/{slug}/cast/{profile_id}/sheet/qa")
+@router.post(
+    "/api/projects/{slug}/cast/{profile_id}/sheet/qa",
+    response_model=CastSheetQaResponse,
+    response_model_by_alias=False,
+)
 def audit_cast_sheet_endpoint(
     request: Request,
     slug: str,
@@ -1270,7 +1405,7 @@ def audit_cast_sheet_endpoint(
     body: dict[str, Any] | None = Body(default=None),
 ) -> dict[str, Any]:
     """Run deterministic + 6-point VLM quality audit on a character's cast sheet."""
-    from panelpress.qa_service import QaImageValidationError, audit_cast_sheet_image
+    from panelpress.qa_service import audit_cast_sheet_image
 
     payload = body if isinstance(body, dict) else {}
     store = request.app.state.project_store
@@ -1336,10 +1471,8 @@ def audit_cast_sheet_endpoint(
                 saved_member = fresh_member or member
     except HTTPException:
         raise
-    except QaImageValidationError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
-    except ProjectNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except CENTRALIZED_ALL_SUBCLASSES:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -1353,7 +1486,11 @@ def audit_cast_sheet_endpoint(
     }
 
 
-@router.post("/api/projects/{slug}/script/lint")
+@router.post(
+    "/api/projects/{slug}/script/lint",
+    response_model=ScriptLintResponse,
+    response_model_by_alias=False,
+)
 def lint_project_script_endpoint(
     request: Request,
     slug: str,
@@ -1369,17 +1506,7 @@ def lint_project_script_endpoint(
         ) from exc
 
     with store.get_lock(clean_slug):
-        try:
-            project = store.get_project(clean_slug)
-        except ProjectNotFoundError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
-            ) from exc
-        except ValidationError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=validation_error_detail(exc),
-            ) from exc
+        project = store.get_project(clean_slug)
 
         report = lint_project_script(project, auto_clean=req.auto_clean)
         if report.auto_cleaned_count > 0:
@@ -1387,7 +1514,7 @@ def lint_project_script_endpoint(
 
         if req.strict and report.blocking_count > 0:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail={
                     "message": (
                         f"Script lint found {report.blocking_count} blocking issue(s)."
@@ -1403,7 +1530,12 @@ def lint_project_script_endpoint(
     }
 
 
-@router.post("/api/projects/{slug}/clone-chapter", status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/api/projects/{slug}/clone-chapter",
+    status_code=status.HTTP_201_CREATED,
+    response_model=CloneChapterResponse,
+    response_model_by_alias=False,
+)
 def clone_next_chapter_endpoint(
     request: Request,
     slug: str,
@@ -1414,19 +1546,8 @@ def clone_next_chapter_endpoint(
     try:
         clean_slug = validate_slug(slug)
         cloned = store.clone_next_chapter(clean_slug, req)
-    except ProjectExistsError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT, detail=str(exc)
-        ) from exc
-    except ProjectNotFoundError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
-        ) from exc
-    except ValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=validation_error_detail(exc),
-        ) from exc
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
