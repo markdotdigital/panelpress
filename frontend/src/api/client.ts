@@ -27,6 +27,7 @@ import type {
   GuardPolicy,
   HealthResponse,
   KomaTemplateId,
+  McpDiscoveryResponse,
   ModelRecommendResponse,
   NormPoint,
   Page,
@@ -160,6 +161,11 @@ export function projectFileUrl(
 
 export async function fetchHealth(probe = false): Promise<HealthResponse> {
   const { data } = await requestJson<HealthResponse>(`/api/health?probe=${probe ? "true" : "false"}`);
+  return data;
+}
+
+export async function fetchMcpDiscovery(): Promise<McpDiscoveryResponse> {
+  const { data } = await requestJson<McpDiscoveryResponse>("/mcp");
   return data;
 }
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Plus, ShieldAlert, Sparkles, X } from "lucide-react";
+import { Plug, Plus, ShieldAlert, Sparkles, X } from "lucide-react";
 import * as api from "./api/client";
 import { ApiError, isApprovalRequiredResponse, projectFileUrl } from "./api/client";
 import { getSlotRenderProgress, useProjectStream } from "./hooks/useProjectStream";
@@ -61,6 +61,7 @@ import { OnboardingWizardModal } from "./components/OnboardingWizardModal";
 import { PanelQuickDrawer } from "./components/PanelQuickDrawer";
 import { TelemetryDrawer } from "./components/TelemetryDrawer";
 import { ComicPlayerModal } from "./components/ComicPlayerModal";
+import { McpConnectModal } from "./components/McpConnectModal";
 import { DEFAULT_BUNDLED_FONTS, cssFontFamilyFor, ensureFontFacesLoaded } from "./utils/fonts";
 import { countMissingCastSheets, getMissingCastMembersForSlots } from "./utils/castRefs";
 
@@ -111,6 +112,7 @@ export function App() {
   const [playerModalOpen, setPlayerModalOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
+  const [mcpModalOpen, setMcpModalOpen] = useState(false);
   const [sampleLoading, setSampleLoading] = useState(false);
   const [quickDrawerOpen, setQuickDrawerOpen] = useState(false);
   const [bundledFonts, setBundledFonts] = useState<FontCatalogEntry[]>(DEFAULT_BUNDLED_FONTS);
@@ -2207,6 +2209,7 @@ export function App() {
         onOpenProjects={() => setProjectsModalOpen(true)}
         onOpenEngines={() => setEnginesDrawerOpen(true)}
         onOpenActivity={() => setActivityDrawerOpen(true)}
+        onOpenMcp={() => setMcpModalOpen(true)}
         onOpenPlayer={() => setPlayerModalOpen(true)}
       />
 
@@ -2222,7 +2225,7 @@ export function App() {
           <div
             data-testid="approval-alert-banner"
             className={
-              castModalOpen || chapterModalOpen || projectsModalOpen || enginesDrawerOpen
+              castModalOpen || chapterModalOpen || projectsModalOpen || enginesDrawerOpen || mcpModalOpen
                 ? "fixed top-3 left-1/2 -translate-x-1/2 w-[min(96vw,780px)] z-[60] rounded-xl px-3 py-2 bg-[#181B22] border border-[#E5484D]/60 shadow-2xl flex items-center justify-between gap-2 text-xs flex-wrap"
                 : "px-3 py-2 bg-[#E5484D]/15 border-b border-[#E5484D]/50 flex items-center justify-between gap-2 text-xs shrink-0 z-30 flex-wrap"
             }
@@ -2352,6 +2355,15 @@ export function App() {
             >
               <Sparkles className="w-4 h-4" />
               <span>Setup Hardware</span>
+            </button>
+            <button
+              type="button"
+              data-testid="empty-open-mcp-btn"
+              onClick={() => setMcpModalOpen(true)}
+              className="min-h-[44px] px-4 rounded-xl bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.14] text-[#E6E8EC] text-sm font-semibold flex items-center gap-2 cursor-pointer"
+            >
+              <Plug className="w-4 h-4 text-[#00CEC9]" />
+              <span>Connect AI Agent</span>
             </button>
           </div>
         </div>
@@ -2862,6 +2874,10 @@ export function App() {
           setEnginesDrawerOpen(false);
           setOnboardingOpen(true);
         }}
+        onOpenMcpConnect={() => {
+          setEnginesDrawerOpen(false);
+          setMcpModalOpen(true);
+        }}
         onDownloadModel={async (engineId, modelEntry) => {
           const res = await api.downloadEngineModel(engineId, {
             model: modelEntry.file,
@@ -2893,6 +2909,8 @@ export function App() {
           );
         }}
       />
+
+      <McpConnectModal open={mcpModalOpen} onClose={() => setMcpModalOpen(false)} />
 
       {project && activePage && (
         <PanelQuickDrawer

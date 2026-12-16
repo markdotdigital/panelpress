@@ -1,4 +1,4 @@
-import { Activity, ChevronDown, LayoutGrid, MessageSquare, Play } from "lucide-react";
+import { Activity, ChevronDown, LayoutGrid, MessageSquare, Play, Plug } from "lucide-react";
 import type { DotStatus, ProjectState, StudioView } from "../types/api";
 
 interface TopBarProps {
@@ -10,6 +10,7 @@ interface TopBarProps {
   onOpenProjects: () => void;
   onOpenEngines: () => void;
   onOpenActivity?: () => void;
+  onOpenMcp?: () => void;
   onOpenPlayer?: () => void;
 }
 
@@ -29,6 +30,7 @@ export function TopBar({
   onOpenProjects,
   onOpenEngines,
   onOpenActivity,
+  onOpenMcp,
   onOpenPlayer,
 }: TopBarProps) {
   const statusStyle = DOT_STYLES[dotStatus] ?? DOT_STYLES.offline;
@@ -117,6 +119,19 @@ export function TopBar({
           >
             <Activity className="w-3.5 h-3.5 text-[#00CEC9] shrink-0" />
             <span className="hidden md:inline text-xs font-medium text-[#E6E8EC]">Logs</span>
+          </button>
+        )}
+        {onOpenMcp && (
+          <button
+            type="button"
+            onClick={onOpenMcp}
+            data-testid="topbar-mcp-btn"
+            aria-label="Connect AI Agent via MCP"
+            title="Connect AI Agent (MCP)"
+            className="hidden sm:flex min-h-[40px] min-w-[40px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0"
+          >
+            <Plug className="w-3.5 h-3.5 text-[#00CEC9] shrink-0" />
+            <span className="hidden md:inline text-xs font-medium text-[#E6E8EC]">MCP</span>
           </button>
         )}
         <button

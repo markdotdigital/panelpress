@@ -1332,3 +1332,14 @@ export interface SlotAutofixResponse {
   slot: Slot;
   project: ProjectState;
 }
+
+export interface McpDiscoveryResponse {
+  ok: boolean;
+  protocol: string;
+  transport: string;
+  endpoint: string;
+  llms_txt: string;
+  version: string;
+  tools_count: number;
+  tools: string[];
+}

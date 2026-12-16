@@ -6,6 +6,7 @@ import {
   Download,
   Layers,
   Play,
+  Plug,
   Plus,
   RefreshCw,
   ShieldCheck,
@@ -49,6 +50,7 @@ interface EnginesDrawerProps {
   onUnloadModel?: (engineId: string, model?: string) => Promise<void>;
   onDownloadModel?: (engineId: string, model: EngineModelEntry) => Promise<void>;
   onOpenOnboardingWizard?: () => void;
+  onOpenMcpConnect?: () => void;
   defaultExpandedModelsId?: string | null;
   defaultModelTab?: "installed" | "loras" | "catalog" | "support";
   initialModelsByEngine?: Record<string, EngineModelsResponse>;
@@ -437,6 +439,7 @@ export function EnginesDrawer({
   onUnloadModel,
   onDownloadModel,
   onOpenOnboardingWizard,
+  onOpenMcpConnect,
   defaultExpandedModelsId = null,
   defaultModelTab = "installed",
   initialModelsByEngine,
@@ -625,6 +628,19 @@ export function EnginesDrawer({
               >
                 <Sparkles className="w-3.5 h-3.5" />
                 <span>Setup Wizard</span>
+              </button>
+            )}
+            {onOpenMcpConnect && (
+              <button
+                type="button"
+                data-testid="engines-mcp-connect-btn"
+                aria-label="Connect AI Agent via MCP"
+                title="Connect AI Agent (MCP)"
+                onClick={onOpenMcpConnect}
+                className="min-h-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.1] text-[#E6E8EC] text-xs font-semibold flex items-center gap-1 cursor-pointer"
+              >
+                <Plug className="w-3.5 h-3.5 text-[#00CEC9]" />
+                <span>MCP</span>
               </button>
             )}
             <button
