@@ -122,6 +122,7 @@ class _ComfyAcceptanceServer:
         self.interrupt_calls: list[dict[str, Any]] = []
         self._ws_queues: dict[str, asyncio.Queue[tuple[str, Any]]] = {}
         self._history: dict[str, dict[str, Any]] = {}
+        self._prompt_seq = 0
         self._output_png = _make_png_bytes(512, 512)
         self._sock: socket.socket | None = None
         self._srv: uvicorn.Server | None = None
@@ -221,7 +222,8 @@ class _ComfyAcceptanceServer:
             self.requests.append(("POST", request.url.path))
             body = await request.json()
             self.submitted_prompts.append(body)
-            pid = f"pid_{len(self.submitted_prompts)}"
+            self._prompt_seq += 1
+            pid = f"pid_{self._prompt_seq}"
             cid = str(body.get("client_id") or "")
             q = self._ws_queues.get(cid)
 
@@ -278,7 +280,7 @@ class _ComfyAcceptanceServer:
             asyncio.create_task(_drive())
             return JSONResponse(
                 status_code=200,
-                content={"prompt_id": pid, "number": len(self.submitted_prompts)},
+                content={"prompt_id": pid, "number": self._prompt_seq},
             )
 
         @app.get("/history/{prompt_id}")
@@ -767,6 +769,7 @@ def test_wave1_comfyui_http_lifecycle_directive5_and_human_only_cancellation(
         )
         comfy.ws_mode = "hang"
         comfy.submitted_prompts.clear()
+        comfy._history.clear()
         comfy.interrupt_calls.clear()
 
         render_outcome: dict[str, Any] = {}
@@ -774,7 +777,8 @@ def test_wave1_comfyui_http_lifecycle_directive5_and_human_only_cancellation(
 
         def _bg_render() -> None:
             try:
-                resp = client.post(
+                bg_client = TestClient(client.app)
+                resp = bg_client.post(
                     "/api/projects/wave1-comfy-acc/slots/s1/render",
                     json={"page_number": 1, "job_id": "job_acc_cancel", "ensure_cast_sheets": False},
                 )
@@ -790,6 +794,7 @@ def test_wave1_comfyui_http_lifecycle_directive5_and_human_only_cancellation(
         while not comfy.submitted_prompts and time.monotonic() < deadline:
             time.sleep(0.01)
         assert comfy.submitted_prompts
+        assert not done_ev.is_set(), f"bg_render exited before revoke: {render_outcome}"
 
         t0 = time.monotonic()
         cancel_resp = client.delete("/api/engines/comfy-guarded/approval?reason=emergency_stop")
