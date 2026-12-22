@@ -2330,72 +2330,98 @@ def render_panel_lettering(
 
             sfx_coords = sfx_item.get("coords")
             s_pos = _normalize_pos_token(sfx_item.get("position"))
+
+            def _sfx_cost(
+                cname: str,
+                cbox: tuple[float, float, float, float],
+                target_pos: str = s_pos,
+                anchor_pt: tuple[float, float] | None = None,
+            ) -> float:
+                c_area = _rect_area(cbox)
+                score = 0.0
+                has_hit = False
+                for pbox in placed_canvas_boxes:
+                    padded_pbox = (
+                        pbox[0] - 12.0,
+                        pbox[1] - 12.0,
+                        pbox[2] + 12.0,
+                        pbox[3] + 12.0,
+                    )
+                    inter = _rect_intersection_area(cbox, padded_pbox)
+                    if inter > 0.0:
+                        has_hit = True
+                        score += 12000.0 * (inter / max(1.0, min(c_area, _rect_area(padded_pbox)))) + 600.0
+                for fg in sfx_face_chin_guards:
+                    inter = _rect_intersection_area(cbox, fg)
+                    if inter > 0.0:
+                        has_hit = True
+                        score += 10000.0 * (inter / max(1.0, min(c_area, _rect_area(fg)))) + 500.0
+                for eg in all_eye_guards_canvas:
+                    inter = _rect_intersection_area(cbox, eg)
+                    if inter > 0.0:
+                        has_hit = True
+                        score += 9000.0 * (inter / max(1.0, min(c_area, _rect_area(eg)))) + 450.0
+                for tg in sfx_torso_guards:
+                    inter = _rect_intersection_area(cbox, tg)
+                    if inter > 0.0:
+                        has_hit = True
+                        score += 3200.0 * (inter / max(1.0, min(c_area, _rect_area(tg)))) + 180.0
+                if slot_poly_local and len(slot_poly_local) >= 3:
+                    pts = [
+                        (cbox[0] - x0 + 6.0, cbox[1] - y0 + 6.0),
+                        (cbox[2] - x0 - 6.0, cbox[1] - y0 + 6.0),
+                        (cbox[0] - x0 + 6.0, cbox[3] - y0 - 6.0),
+                        (cbox[2] - x0 - 6.0, cbox[3] - y0 - 6.0),
+                    ]
+                    out_cnt = sum(1 for pt in pts if not _point_in_polygon(pt, slot_poly_local))
+                    if out_cnt > 0:
+                        score += out_cnt * 120.0
+                if bottom_caption_present and cname in ("bottom_left", "bottom_center", "bottom_right"):
+                    score += 25.0
+                if target_pos in ("", "auto") or has_hit:
+                    if cname in ("center", "top_center", "mid_left", "mid_right"):
+                        score += 1.2
+                    elif cname == "bottom_center":
+                        score += 0.6
+                if target_pos not in ("", "auto"):
+                    if cname == target_pos and not has_hit:
+                        score -= 4.0
+                    elif cname != target_pos:
+                        score += 0.5
+                elif cname in ("top_right", "top_left", "bottom_right", "bottom_left"):
+                    score -= 0.2
+                if anchor_pt is not None:
+                    cx_b = (cbox[0] + cbox[2]) * 0.5
+                    cy_b = (cbox[1] + cbox[3]) * 0.5
+                    dist_px = ((cx_b - anchor_pt[0]) ** 2 + (cy_b - anchor_pt[1]) ** 2) ** 0.5
+                    score += 0.002 * dist_px
+                return score
+
             if sfx_coords is not None and len(sfx_coords) >= 2:
                 raw_cx = x0 + float(sfx_coords[0]) * pw
                 raw_cy = y0 + float(sfx_coords[1]) * ph
-                chosen_box = _sfx_box_for_center(raw_cx, raw_cy, sfx_w, float(sfx_h))
-                chosen_pos = "coords"
+                req_box = _sfx_box_for_center(raw_cx, raw_cy, sfx_w, float(sfx_h))
+                overlaps_placed = any(
+                    _rect_intersection_area(
+                        req_box,
+                        (pbox[0] - 8.0, pbox[1] - 8.0, pbox[2] + 8.0, pbox[3] + 8.0),
+                    )
+                    > 0.0
+                    for pbox in placed_canvas_boxes
+                )
+                if not overlaps_placed:
+                    chosen_box = req_box
+                    chosen_pos = "coords"
+                else:
+                    cand_items = [("coords", req_box)] + [
+                        (cname, _sfx_box_for_center(pt[0], pt[1], sfx_w, float(sfx_h)))
+                        for cname, pt in pos_map.items()
+                    ]
+                    chosen_pos, chosen_box = min(
+                        cand_items,
+                        key=lambda kv: _sfx_cost(kv[0], kv[1], anchor_pt=(raw_cx, raw_cy)),
+                    )
             else:
-                def _sfx_cost(
-                    cname: str,
-                    cbox: tuple[float, float, float, float],
-                    target_pos: str = s_pos,
-                ) -> float:
-                    c_area = _rect_area(cbox)
-                    score = 0.0
-                    has_hit = False
-                    for pbox in placed_canvas_boxes:
-                        padded_pbox = (
-                            pbox[0] - 12.0,
-                            pbox[1] - 12.0,
-                            pbox[2] + 12.0,
-                            pbox[3] + 12.0,
-                        )
-                        inter = _rect_intersection_area(cbox, padded_pbox)
-                        if inter > 0.0:
-                            has_hit = True
-                            score += 12000.0 * (inter / max(1.0, min(c_area, _rect_area(padded_pbox)))) + 600.0
-                    for fg in sfx_face_chin_guards:
-                        inter = _rect_intersection_area(cbox, fg)
-                        if inter > 0.0:
-                            has_hit = True
-                            score += 10000.0 * (inter / max(1.0, min(c_area, _rect_area(fg)))) + 500.0
-                    for eg in all_eye_guards_canvas:
-                        inter = _rect_intersection_area(cbox, eg)
-                        if inter > 0.0:
-                            has_hit = True
-                            score += 9000.0 * (inter / max(1.0, min(c_area, _rect_area(eg)))) + 450.0
-                    for tg in sfx_torso_guards:
-                        inter = _rect_intersection_area(cbox, tg)
-                        if inter > 0.0:
-                            has_hit = True
-                            score += 3200.0 * (inter / max(1.0, min(c_area, _rect_area(tg)))) + 180.0
-                    if slot_poly_local and len(slot_poly_local) >= 3:
-                        pts = [
-                            (cbox[0] - x0 + 6.0, cbox[1] - y0 + 6.0),
-                            (cbox[2] - x0 - 6.0, cbox[1] - y0 + 6.0),
-                            (cbox[0] - x0 + 6.0, cbox[3] - y0 - 6.0),
-                            (cbox[2] - x0 - 6.0, cbox[3] - y0 - 6.0),
-                        ]
-                        out_cnt = sum(1 for pt in pts if not _point_in_polygon(pt, slot_poly_local))
-                        if out_cnt > 0:
-                            score += out_cnt * 120.0
-                    if bottom_caption_present and cname in ("bottom_left", "bottom_center", "bottom_right"):
-                        score += 25.0
-                    if target_pos in ("", "auto") or has_hit:
-                        if cname in ("center", "top_center", "mid_left", "mid_right"):
-                            score += 1.2
-                        elif cname == "bottom_center":
-                            score += 0.6
-                    if target_pos not in ("", "auto"):
-                        if cname == target_pos and not has_hit:
-                            score -= 4.0
-                        elif cname != target_pos:
-                            score += 0.5
-                    elif cname in ("top_right", "top_left", "bottom_right", "bottom_left"):
-                        score -= 0.2
-                    return score
-
                 cand_items = [
                     (cname, _sfx_box_for_center(pt[0], pt[1], sfx_w, float(sfx_h)))
                     for cname, pt in pos_map.items()

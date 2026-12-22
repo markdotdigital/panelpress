@@ -249,3 +249,13 @@ def test_playback_api_synthesizes_caches_and_falls_back_gracefully(monkeypatch, 
     assert prev_res.status_code == 200
     assert prev_res.json()["fallback_mode"] == "browser_speech"
     assert prev_res.json()["audio_url"] is None
+
+
+def test_rtl_floating_insets_follow_parent_panel_order() -> None:
+    from panelpress.audio_service import _ordered_template_slots
+
+    climax_rtl = [s["slot_id"] for s in _ordered_template_slots("climax_resolution_spread", "rtl")]
+    assert climax_rtl == ["s1", "s2", "s4", "s3"]
+
+    tp_rtl = [s["slot_id"] for s in _ordered_template_slots("turning_point_4panel", "rtl")]
+    assert tp_rtl == ["s2", "s1", "s3", "s4"]

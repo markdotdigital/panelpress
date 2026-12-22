@@ -725,6 +725,8 @@ def _evaluate_extra_face_clone_gate(
     if expected_count < 1:
         return False, 0, expected_count
     boxes = list(face_bboxes or [])
+    if face_detection_method == "stylized_head_eye_cluster":
+        return False, len(boxes), expected_count
     if len(boxes) <= expected_count:
         return False, len(boxes), expected_count
 

@@ -753,3 +753,65 @@ def test_page_critic_vlm_hybrid_coverage_note_clarifies_full_page_review(tmp_pat
     assert report.mode == "vlm_hybrid"
     assert "Full-page visual review (VLM) completed" in report.notes
     assert "0/1 rendered panel(s) individually VLM-audited" in report.notes
+
+
+def test_qa_clone_gate_ignores_stylized_monochrome_heuristic_and_keeps_real_gates() -> None:
+    from panelpress.qa_service import _evaluate_extra_face_clone_gate
+
+    solo = Slot(slot_id="s4", panel_id="p3_s4", character_profile_ids=["saya"])
+    three_boxes = [
+        (0.35, 0.0, 0.70, 0.30),
+        (0.0, 0.02, 0.22, 0.28),
+        (0.72, 0.09, 0.94, 0.34),
+    ]
+    trig_bw, _, _ = _evaluate_extra_face_clone_gate(
+        solo, three_boxes, face_detection_method="stylized_head_eye_cluster"
+    )
+    assert trig_bw is False
+
+    trig_skin, _, _ = _evaluate_extra_face_clone_gate(
+        solo, three_boxes, face_detection_method="skin_focal_cluster"
+    )
+    assert trig_skin is True
+
+    trig_vlm, _, _ = _evaluate_extra_face_clone_gate(
+        solo, three_boxes, face_detection_method="vlm_critic"
+    )
+    assert trig_vlm is True
+
+
+def test_explicit_coords_sfx_slides_off_overlapping_balloon() -> None:
+    im = Image.new("RGB", (1024, 768), (22, 26, 36))
+    slot_bbox = {"bbox": [0, 0, 1024, 768], "polygon": [[0, 0], [1024, 0], [1024, 768], [0, 768]]}
+    pdata = {
+        "slot_id": "s3",
+        "shot_scale": "medium_shot",
+        "character_profile_ids": ["ren"],
+        "face_bboxes": [[0.22, 0.22, 0.45, 0.56]],
+        "balloons": [
+            {
+                "speaker": "Ren",
+                "text": "Wait... that beam isn't the local express.",
+                "style": "thought",
+                "position": "top_right",
+            }
+        ],
+        "sfx": [
+            {
+                "text": "SHHHK",
+                "position": "auto",
+                "coords": [0.76, 0.16],
+                "color": "#FFFFFF",
+                "outline_color": "#000000",
+            }
+        ],
+    }
+    summary = render_panel_lettering(im, slot_bbox, pdata)
+    im.close()
+    assert len(summary["resolved_balloons"]) == 1
+    assert len(summary["resolved_sfx"]) == 1
+    bx0, by0, bx1, by1 = summary["resolved_balloons"][0]["canvas_bbox"]
+    sx0, sy0, sx1, sy1 = summary["resolved_sfx"][0]["canvas_bbox"]
+    inter_w = max(0.0, min(bx1, sx1) - max(bx0, sx0))
+    inter_h = max(0.0, min(by1, sy1) - max(by0, sy0))
+    assert inter_w * inter_h == 0.0

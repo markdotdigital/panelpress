@@ -745,13 +745,39 @@ def _ordered_template_slots(
         if not placed:
             bands.append([s])
 
-    ordered: list[dict[str, Any]] = []
+    ordered_base: list[dict[str, Any]] = []
     bands.sort(key=lambda b: min(item["bbox"][1] for item in b))
     for band in bands:
         band.sort(key=lambda item: -((item["bbox"][0] + item["bbox"][2]) * 0.5))
-        ordered.extend(band)
-    inset_slots.sort(key=lambda item: (item["bbox"][1], -item["bbox"][0]))
-    ordered.extend(inset_slots)
+        ordered_base.extend(band)
+
+    if not inset_slots or not ordered_base:
+        ordered_base.extend(sorted(inset_slots, key=lambda item: (item["bbox"][1], -item["bbox"][0])))
+        return ordered_base
+
+    attached: dict[str, list[dict[str, Any]]] = {str(s["slot_id"]): [] for s in ordered_base}
+    for ins in inset_slots:
+        ix0, iy0, ix1, iy1 = ins["bbox"]
+        icy = (iy0 + iy1) * 0.5
+        best_parent = ordered_base[0]
+        best_key: tuple[int, int] | None = None
+        for base in ordered_base:
+            bx0, by0, bx1, by1 = base["bbox"]
+            inter = max(0, min(ix1, bx1) - max(ix0, bx0)) * max(0, min(iy1, by1) - max(iy0, by0))
+            bcy = (by0 + by1) * 0.5
+            key = (inter, -int(abs(icy - bcy)))
+            if best_key is None or key > best_key:
+                best_key = key
+                best_parent = base
+        attached[str(best_parent["slot_id"])].append(ins)
+
+    ordered: list[dict[str, Any]] = []
+    for base in ordered_base:
+        ordered.append(base)
+        children = attached.get(str(base["slot_id"]), [])
+        if children:
+            children.sort(key=lambda item: (item["bbox"][1], -item["bbox"][0]))
+            ordered.extend(children)
     return ordered
 
 
