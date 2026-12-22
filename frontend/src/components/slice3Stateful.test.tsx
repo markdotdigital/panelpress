@@ -1454,7 +1454,7 @@ describe("Slice 3 stateful regression tests", () => {
     const s2RerollBtn = harness.container.querySelector('[data-testid="slot-qa-reroll-btn"]')!;
     expect(s2QaBtn.disabled).toBe(false);
     expect(s2RerollBtn.disabled).toBe(false);
-    expect(s2QaBtn.textContent).toContain("Run VLM QA");
+    expect(s2QaBtn.textContent).toContain("Check Quality");
 
     // Start QA on s2 while s1 is still in flight
     await act(async () => {
@@ -1768,7 +1768,7 @@ describe("Slice 3 stateful regression tests", () => {
 
     // Override toggle must now be visible even though initialPlan.actions[0].targets_locked_or_approved was false
     const planCard = harness.container.querySelector('[data-plan-id="plan_retry_409"]')!;
-    expect(planCard.textContent).toContain("Override locked/approved slots");
+    expect(planCard.textContent).toContain("Include locked/approved panels");
 
     // Step 3: Check override and re-apply -> succeeds and clears notice
     const overrideCheckbox = planCard.querySelector('input[type="checkbox"]')!;
@@ -2002,7 +2002,7 @@ describe("Slice 3 stateful regression tests", () => {
     });
     const liveCard = harness.container.querySelector('[data-testid="showrunner-live-stream"]');
     expect(liveCard).not.toBeNull();
-    expect(liveCard!.textContent).toContain("Showrunner Live");
+    expect(liveCard!.textContent).toContain("Working Live");
     expect(liveCard!.textContent).toContain("Turn 2 live thinking");
 
     await act(async () => {
@@ -2291,7 +2291,7 @@ describe("Slice 3 stateful regression tests", () => {
 
     const liveCard = harness.container.querySelector('[data-testid="showrunner-live-stream"]');
     expect(liveCard).not.toBeNull();
-    expect(liveCard!.textContent).toContain("Showrunner Live");
+    expect(liveCard!.textContent).toContain("Working Live");
     expect(liveCard!.textContent).toContain("Turn 2 active thinking");
     expect(liveCard!.textContent).not.toContain("delayed Turn 1 thought");
 
@@ -2603,7 +2603,7 @@ describe("Slice 3 stateful regression tests", () => {
     expect(harness.container.querySelector('[data-testid="director-vision-badge"]')).toBeTruthy();
 
     const chatInput = harness.container.querySelector('[data-testid="director-chat-input"]')!;
-    expect(chatInput.getAttribute("placeholder")).toContain("P1 · s1");
+    expect(chatInput.getAttribute("placeholder")).toContain("P1 · S1");
     await act(async () => {
       setInputValue(chatInput, "Fix the bears' uniforms and replace the lamb");
     });

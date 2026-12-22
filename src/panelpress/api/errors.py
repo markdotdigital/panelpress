@@ -78,6 +78,7 @@ CENTRALIZED_ALL_SUBCLASSES: tuple[type[BaseException], ...] = (
 
 
 def approval_required_response(exc: ApprovalRequiredError) -> JSONResponse:
+    reason = str(exc.reason or "").strip() or "Manual approval is required before running this engine."
     return JSONResponse(
         status_code=status.HTTP_202_ACCEPTED,
         content={
@@ -88,15 +89,31 @@ def approval_required_response(exc: ApprovalRequiredError) -> JSONResponse:
             "panel_id": exc.panel_id,
             "job_id": exc.job_id,
             "scope": exc.scope,
-            "error": exc.reason,
+            "error": reason,
             "headroom": exc.headroom.model_dump(mode="json") if exc.headroom else None,
             "approval": exc.approval.model_dump(mode="json") if exc.approval else None,
         },
     )
 
 
-def _json_error(status_code: int, exc: Exception) -> JSONResponse:
-    return JSONResponse(status_code=status_code, content={"detail": str(exc)})
+def _format_exception_detail(exc: Exception, *, fallback_message: str = "Request could not be completed.") -> str:
+    if isinstance(exc, KeyError) and len(exc.args) == 1 and isinstance(exc.args[0], str):
+        detail = exc.args[0].strip()
+    else:
+        detail = str(exc).strip()
+    return detail or fallback_message
+
+
+def _json_error(
+    status_code: int,
+    exc: Exception,
+    *,
+    fallback_message: str = "Request could not be completed.",
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={"detail": _format_exception_detail(exc, fallback_message=fallback_message)},
+    )
 
 
 def register_exception_handlers(app: FastAPI) -> None:
@@ -125,7 +142,11 @@ def register_exception_handlers(app: FastAPI) -> None:
         request: Request, exc: AgentBoundaryError
     ) -> JSONResponse:
         del request
-        return _json_error(status.HTTP_403_FORBIDDEN, exc)
+        return _json_error(
+            status.HTTP_403_FORBIDDEN,
+            exc,
+            fallback_message="Only a human user in the studio UI can change engine approvals.",
+        )
 
     @app.exception_handler(MaskValidationError)
     @app.exception_handler(QaImageValidationError)
@@ -135,7 +156,11 @@ def register_exception_handlers(app: FastAPI) -> None:
         request: Request, exc: Exception
     ) -> JSONResponse:
         del request
-        return _json_error(status.HTTP_422_UNPROCESSABLE_CONTENT, exc)
+        return _json_error(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            exc,
+            fallback_message="Unable to process the provided input. Check the panel details and try again.",
+        )
 
     @app.exception_handler(ScriptLintError)
     async def script_lint_handler(
@@ -146,7 +171,9 @@ def register_exception_handlers(app: FastAPI) -> None:
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             content={
                 "detail": {
-                    "message": str(exc),
+                    "message": _format_exception_detail(
+                        exc, fallback_message="Script checks found issues that need attention."
+                    ),
                     "lint_report": (
                         exc.report.model_dump(mode="json")
                         if exc.report is not None
@@ -164,7 +191,10 @@ def register_exception_handlers(app: FastAPI) -> None:
         return JSONResponse(
             status_code=status.HTTP_409_CONFLICT,
             content={
-                "detail": str(exc),
+                "detail": _format_exception_detail(
+                    exc,
+                    fallback_message="This thread still has pending edit plans waiting for review.",
+                ),
                 "pending_plan_ids": list(exc.pending_plan_ids),
             },
         )
@@ -182,7 +212,11 @@ def register_exception_handlers(app: FastAPI) -> None:
         request: Request, exc: Exception
     ) -> JSONResponse:
         del request
-        return _json_error(status.HTTP_409_CONFLICT, exc)
+        return _json_error(
+            status.HTTP_409_CONFLICT,
+            exc,
+            fallback_message="This action cannot run right now because it conflicts with the current project or engine state.",
+        )
 
     @app.exception_handler(ProjectNotFoundError)
     @app.exception_handler(SlotNotFoundError)
@@ -195,7 +229,11 @@ def register_exception_handlers(app: FastAPI) -> None:
         request: Request, exc: Exception
     ) -> JSONResponse:
         del request
-        return _json_error(status.HTTP_404_NOT_FOUND, exc)
+        return _json_error(
+            status.HTTP_404_NOT_FOUND,
+            exc,
+            fallback_message="The requested item could not be found.",
+        )
 
     @app.exception_handler(AmbiguousSlotError)
     @app.exception_handler(NotImplementedError)
@@ -203,11 +241,19 @@ def register_exception_handlers(app: FastAPI) -> None:
         request: Request, exc: Exception
     ) -> JSONResponse:
         del request
-        return _json_error(status.HTTP_400_BAD_REQUEST, exc)
+        return _json_error(
+            status.HTTP_400_BAD_REQUEST,
+            exc,
+            fallback_message="This request is invalid or not supported for the selected option.",
+        )
 
     @app.exception_handler(PermissionError)
     async def permission_error_handler(
         request: Request, exc: PermissionError
     ) -> JSONResponse:
         del request
-        return _json_error(status.HTTP_403_FORBIDDEN, exc)
+        return _json_error(
+            status.HTTP_403_FORBIDDEN,
+            exc,
+            fallback_message="Access to this resource is not allowed.",
+        )

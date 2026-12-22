@@ -20,7 +20,7 @@ from PIL import Image, UnidentifiedImageError
 
 from panelpress.adapters.base import EngineConfig
 from panelpress.adapters.registry import EngineRegistry
-from panelpress.adapters.tiiny import TiinyBusyError
+from panelpress.adapters.tiiny import TiinyBusyError, is_tiiny_art_mode_active
 from panelpress.adapters.writer import VLM_HEURISTIC_TOKENS, strip_llm_thinking
 from panelpress.approval_gate import ApprovalRequiredError, HeadroomIneligibleError
 from panelpress.charsheet_kit import upsert_character_profile
@@ -56,6 +56,7 @@ from panelpress.models import (
     Balloon,
     Caption,
     CastMember,
+    CastWardrobeState,
     ChapterSceneBeat,
     ChatTurn,
     ContinuityState,
@@ -77,6 +78,7 @@ from panelpress.models import (
     Slot,
     SlotQaRequest,
     ToolTraceEntry,
+    WritingPacingMode,
     utc_now_iso,
 )
 from panelpress.page_critic import audit_composited_page
@@ -281,18 +283,43 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
             "name": "manage_character_profile",
             "description": (
                 "Create, update, delete, or apply a character cast profile (hair locks, "
-                "wardrobe, accessories, negative bans, optional LoRA)."
+                "wardrobe, accessories, negative bans, optional LoRA) or manage per-character "
+                "wardrobe/look states (upsert_state, delete_state)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["upsert", "delete", "apply"],
+                        "enum": ["upsert", "delete", "apply", "upsert_state", "delete_state"],
                         "default": "upsert",
                     },
                     "profile_id": {"type": "string"},
                     "id": {"type": "string"},
+                    "state_id": {
+                        "type": "string",
+                        "description": "Wardrobe/look state ID for upsert_state or delete_state (e.g. 'tactical', 'formal_gala').",
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "Display label for a wardrobe/look state (e.g. 'Tactical Suit').",
+                    },
+                    "wardrobe": {
+                        "type": "string",
+                        "description": "Outfit description for a wardrobe/look state.",
+                    },
+                    "wardrobe_states": {
+                        "type": "object",
+                        "description": "Optional map of state_id -> {id, label, wardrobe, accessories, sheet_notes, sheet_paths}.",
+                    },
+                    "sheet_engine_id": {
+                        "type": "string",
+                        "description": "Optional preferred image engine ID for generating this character's cast sheets.",
+                    },
+                    "sheet_model": {
+                        "type": "string",
+                        "description": "Optional preferred image checkpoint model for generating this character's cast sheets.",
+                    },
                     "name": {"type": "string"},
                     "canonical_hair_lock": {"type": "string"},
                     "palette_locks": {
@@ -620,6 +647,11 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                                     "type": "array",
                                     "items": {"type": "string"},
                                 },
+                                "character_states": {
+                                    "type": "object",
+                                    "additionalProperties": {"type": "string"},
+                                    "description": "Optional map of character profile_id -> wardrobe state_id for this panel.",
+                                },
                                 "location_id": {"type": "string"},
                                 "negative_prompt": {
                                     "type": "string",
@@ -715,6 +747,11 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                         "type": "array",
                         "items": {"type": "string"},
                     },
+                    "character_states": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string"},
+                        "description": "Optional map of character profile_id -> wardrobe state_id for this panel.",
+                    },
                     "location_id": {"type": "string"},
                     "reference_images": {"type": "array", "items": {"type": "string"}},
                     "engine_id": {"type": "string"},
@@ -796,6 +833,10 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                     "page_number": {"type": "integer", "minimum": 1},
                     "slot_id": {"type": "string"},
                     "profile_id": {"type": "string"},
+                    "state_id": {
+                        "type": "string",
+                        "description": "Optional wardrobe/look state ID when action='render_cast_sheet'.",
+                    },
                     "location_id": {"type": "string"},
                     "engine_id": {"type": "string"},
                     "model": {"type": "string"},
@@ -1209,6 +1250,31 @@ def _serialize_tool_result_for_llm(result: Any, max_chars: int = 4800) -> str:
     return encoded
 
 
+_INTERNAL_TOOL_GUIDANCE_RE = re.compile(
+    r"(?:\s*(?:"
+    r"ACTION\s+REQUIRED:[^.]*\.?"
+    r"|WARNING:[^.]*\.?"
+    r"|Next:\s*script\s+page\b[^.]*\.?"
+    r"|All\s+pages\s+are\s+scripted\.?(?:\s*If\s+the\s+user\s+asked[^.]*\.?)?"
+    r"|If\s+the\s+user\s+asked\s+to\s+render\s+panels[^.]*\.?"
+    r"|Stage\s+render_and_composite\([^)]*\)[^.]*\.?"
+    r"|Call\s+write_page_panels\b[^.]*\.?"
+    r"|Stop\s+calling\s+tools\b[^.]*\.?"
+    r"|\(remaining_unscripted_pages=[^)]*\)"
+    r"|\(project\s+total:\s*\d+\s+slots?\)"
+    r"|\bReached\s+step\s+limit\s*\([^)]*\)"
+    r"))",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_staged_summary_for_chat(text: str) -> str:
+    cleaned = _FORGED_SYSTEM_RECEIPT_RE.sub("", str(text or ""))
+    cleaned = _INTERNAL_TOOL_GUIDANCE_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" .;:-")
+    return cleaned
+
+
 def _resolve_tool_name(raw_name: str, raw_args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     clean = raw_name.strip()
     canon = TOOL_NAME_ALIASES.get(clean, clean)
@@ -1410,6 +1476,7 @@ def _sanitize_environment_slot(slot_data: dict[str, Any]) -> None:
     slot_data["lora_name"] = None
     slot_data["lora_strength"] = 0.0
     slot_data["character_profile_ids"] = []
+    slot_data["character_states"] = {}
     chunks = list(slot_data.get("chunks") or ["", "", "", ""])
     while len(chunks) < 4:
         chunks.append("")
@@ -1704,6 +1771,19 @@ def _apply_slot_patch_to_slot(
         cid = str(patch["character_profile_id"]).strip()
         cur["character_profile_ids"] = [cid] if cid else []
         changed["character_profile_ids"] = cur["character_profile_ids"]
+
+    if "character_states" in patch and patch["character_states"] is not None:
+        raw_cs = patch["character_states"]
+        if not isinstance(raw_cs, dict):
+            raise ValueError("character_states must be an object mapping profile_id -> state_id")
+        cleaned_cs: dict[str, str] = {}
+        for k, v in raw_cs.items():
+            ck = str(k or "").strip()
+            cv = str(v or "").strip() if v is not None else ""
+            if ck and cv:
+                cleaned_cs[ck] = cv
+        cur["character_states"] = cleaned_cs
+        changed["character_states"] = dict(cleaned_cs)
 
     if "reference_images" in patch and patch["reference_images"] is not None:
         if not isinstance(patch["reference_images"], (list, tuple, set)):
@@ -2272,6 +2352,27 @@ def _apply_state_mutation_in_place(
         if not pid:
             raise ValueError("profile_id or name is required")
 
+        def _validate_sheet_paths(raw_sheets: Any) -> tuple[list[str], list[str]]:
+            if not isinstance(raw_sheets, (list, tuple)):
+                raise ValueError("sheet_paths must be a list of project-relative paths")
+            cleaned: list[str] = []
+            phantom: list[str] = []
+            for item in raw_sheets:
+                rel = str(item or "").strip().lstrip("/")
+                if not rel:
+                    continue
+                rel_parts = Path(rel).parts
+                if Path(rel).is_absolute() or ".." in rel_parts:
+                    raise ValueError(f"Invalid sheet_paths entry {item!r}: escapes project root")
+                if project_dir is not None:
+                    resolved_sheet = resolve_safe_repo_path(rel, project_dir)
+                    if resolved_sheet is None or not resolved_sheet.is_file():
+                        phantom.append(rel)
+                        continue
+                if rel not in cleaned:
+                    cleaned.append(rel)
+            return cleaned, phantom
+
         if action == "delete":
             if pid not in project.cast:
                 raise ValueError(f"Character profile {pid!r} not found")
@@ -2282,10 +2383,102 @@ def _apply_state_mutation_in_place(
                 "diff_preview": {"deleted_profile_id": pid},
             }
 
+        if action == "upsert_state":
+            if pid not in project.cast:
+                raise ValueError(f"Character profile {pid!r} not found")
+            member = project.cast[pid]
+            sid = str(args.get("state_id") or "").strip()
+            if not sid:
+                raise ValueError("state_id is required for upsert_state")
+            existing_st = member.wardrobe_states.get(sid)
+            label = (
+                str(
+                    args.get("label")
+                    if args.get("label") is not None
+                    else (existing_st.label if existing_st is not None else sid)
+                ).strip()
+                or sid
+            )
+            if args.get("wardrobe") is not None:
+                wardrobe_val = str(args["wardrobe"]).strip()
+            elif args.get("default_wardrobe") is not None:
+                wardrobe_val = str(args["default_wardrobe"]).strip()
+            else:
+                wardrobe_val = existing_st.wardrobe if existing_st is not None else ""
+            accessories_val = (
+                str(args["accessories"]).strip()
+                if args.get("accessories") is not None
+                else (existing_st.accessories if existing_st is not None else "")
+            )
+            sheet_notes_val = (
+                str(args["sheet_notes"]).strip()
+                if args.get("sheet_notes") is not None
+                else (existing_st.sheet_notes if existing_st is not None else "")
+            )
+            final_state_sheets = list(existing_st.sheet_paths) if existing_st is not None else []
+            phantom_state_sheets: list[str] = []
+            if "sheet_paths" in args and args["sheet_paths"] is not None:
+                cleaned_s, phantom_state_sheets = _validate_sheet_paths(args["sheet_paths"])
+                if cleaned_s or not phantom_state_sheets:
+                    final_state_sheets = cleaned_s
+            st_obj = CastWardrobeState(
+                id=sid,
+                label=label,
+                wardrobe=wardrobe_val,
+                accessories=accessories_val,
+                sheet_notes=sheet_notes_val,
+                sheet_paths=final_state_sheets,
+                latest_sheet_qa=existing_st.latest_sheet_qa if existing_st is not None else None,
+            )
+            member.wardrobe_states[sid] = st_obj
+            diff_state: dict[str, Any] = {
+                "profile_id": pid,
+                "state_id": sid,
+                "label": st_obj.label,
+                "wardrobe": st_obj.wardrobe,
+                "accessories": st_obj.accessories,
+                "sheet_paths": list(st_obj.sheet_paths),
+            }
+            if phantom_state_sheets:
+                diff_state["phantom_sheets_ignored"] = phantom_state_sheets
+            out_state: dict[str, Any] = {
+                "ok": True,
+                "summary": f"{'Updated' if existing_st else 'Added'} wardrobe state {sid!r} ({st_obj.label}) on {member.name} ({pid})",
+                "diff_preview": diff_state,
+            }
+            if not st_obj.sheet_paths:
+                out_state["missing_cast_sheet"] = True
+                out_state["next_step_hint"] = (
+                    f"Stage render_and_composite(action='render_cast_sheet', profile_id={pid!r}, state_id={sid!r}) "
+                    f"before rendering panels using this look."
+                )
+            return out_state
+
+        if action == "delete_state":
+            if pid not in project.cast:
+                raise ValueError(f"Character profile {pid!r} not found")
+            member = project.cast[pid]
+            sid = str(args.get("state_id") or "").strip()
+            if not sid:
+                raise ValueError("state_id is required for delete_state")
+            if sid not in member.wardrobe_states:
+                raise ValueError(f"Wardrobe state {sid!r} not found on character {pid!r}")
+            del member.wardrobe_states[sid]
+            return {
+                "ok": True,
+                "summary": f"Deleted wardrobe state {sid!r} from {member.name} ({pid})",
+                "diff_preview": {"profile_id": pid, "deleted_state_id": sid},
+            }
+
         if action == "upsert":
             existing = project.cast.get(pid)
             data = existing.model_dump(mode="python") if existing else {"id": pid, "name": pid}
             data["id"] = pid
+            prev_wardrobe_states = (
+                copy.deepcopy(existing.wardrobe_states) if existing is not None else {}
+            )
+            prev_sheet_engine_id = existing.sheet_engine_id if existing is not None else None
+            prev_sheet_model = existing.sheet_model if existing is not None else None
             if args.get("name") is not None:
                 data["name"] = str(args["name"]).strip() or data.get("name") or pid
             if args.get("canonical_hair_lock") is not None:
@@ -2326,6 +2519,40 @@ def _apply_state_mutation_in_place(
                     data["sheet_pose"] = raw_sp
             if args.get("sheet_notes") is not None:
                 data["sheet_notes"] = str(args["sheet_notes"]).strip()
+            final_sheet_engine_id = (
+                (str(args["sheet_engine_id"]).strip() or None)
+                if "sheet_engine_id" in args
+                else prev_sheet_engine_id
+            )
+            final_sheet_model = (
+                (str(args["sheet_model"]).strip() or None)
+                if "sheet_model" in args
+                else prev_sheet_model
+            )
+            if "wardrobe_states" in args and args["wardrobe_states"] is not None:
+                raw_ws = args["wardrobe_states"]
+                if not isinstance(raw_ws, dict):
+                    raise ValueError("wardrobe_states must be an object mapping state_id -> state")
+                parsed_ws: dict[str, CastWardrobeState] = {}
+                for ws_key, ws_val in raw_ws.items():
+                    clean_k = str(ws_key or "").strip()
+                    if not clean_k:
+                        continue
+                    if isinstance(ws_val, CastWardrobeState):
+                        ws_dict = ws_val.model_dump(mode="python")
+                    elif isinstance(ws_val, dict):
+                        ws_dict = dict(ws_val)
+                    else:
+                        raise ValueError(f"Invalid wardrobe_states[{clean_k!r}] entry")
+                    ws_dict.setdefault("id", clean_k)
+                    ws_dict.setdefault("label", clean_k)
+                    if ws_dict.get("sheet_paths") is not None:
+                        cleaned_ws_paths, _ = _validate_sheet_paths(ws_dict["sheet_paths"])
+                        ws_dict["sheet_paths"] = cleaned_ws_paths
+                    parsed_ws[clean_k] = CastWardrobeState.model_validate(ws_dict)
+                final_wardrobe_states = parsed_ws
+            else:
+                final_wardrobe_states = prev_wardrobe_states
             lora_ignored_reason: str | None = None
             if "lora_name" in args:
                 raw_lora = args["lora_name"]
@@ -2351,24 +2578,7 @@ def _apply_state_mutation_in_place(
                 )
             phantom_sheets_ignored: list[str] = []
             if "sheet_paths" in args and args["sheet_paths"] is not None:
-                raw_sheets = args["sheet_paths"]
-                if not isinstance(raw_sheets, (list, tuple)):
-                    raise ValueError("sheet_paths must be a list of project-relative paths")
-                cleaned_sheets: list[str] = []
-                for item in raw_sheets:
-                    rel = str(item or "").strip().lstrip("/")
-                    if not rel:
-                        continue
-                    rel_parts = Path(rel).parts
-                    if Path(rel).is_absolute() or ".." in rel_parts:
-                        raise ValueError(f"Invalid sheet_paths entry {item!r}: escapes project root")
-                    if project_dir is not None:
-                        resolved_sheet = resolve_safe_repo_path(rel, project_dir)
-                        if resolved_sheet is None or not resolved_sheet.is_file():
-                            phantom_sheets_ignored.append(rel)
-                            continue
-                    if rel not in cleaned_sheets:
-                        cleaned_sheets.append(rel)
+                cleaned_sheets, phantom_sheets_ignored = _validate_sheet_paths(args["sheet_paths"])
                 if cleaned_sheets or not phantom_sheets_ignored:
                     data["sheet_paths"] = cleaned_sheets
                 # If all supplied sheet_paths were phantom/non-existent, preserve any existing valid sheet_paths!
@@ -2380,6 +2590,9 @@ def _apply_state_mutation_in_place(
                 require_palette_locks=bool(args.get("require_palette_locks", False)),
                 allow_monochrome_palette=True,
             )
+            member.wardrobe_states = final_wardrobe_states
+            member.sheet_engine_id = final_sheet_engine_id
+            member.sheet_model = final_sheet_model
             has_sheet = bool(member.sheet_paths) or any(
                 bool(v) for v in (member.variant_sheets or {}).values()
             )
@@ -2391,6 +2604,12 @@ def _apply_state_mutation_in_place(
                 "lora_name": member.lora_name,
                 "sheet_paths": list(member.sheet_paths),
             }
+            if member.wardrobe_states:
+                diff_prev["wardrobe_states"] = list(member.wardrobe_states.keys())
+            if member.sheet_engine_id is not None:
+                diff_prev["sheet_engine_id"] = member.sheet_engine_id
+            if member.sheet_model is not None:
+                diff_prev["sheet_model"] = member.sheet_model
             if lora_ignored_reason:
                 diff_prev["lora_ignored"] = lora_ignored_reason
             if phantom_sheets_ignored:
@@ -4014,6 +4233,12 @@ def _stage_action_from_tool(
                 raise ValueError(f"profile_id is required for {act}")
             if pid not in working_project.cast:
                 raise ValueError(f"Character profile {pid!r} not found")
+            state_id_req = str(args.get("state_id") or "").strip() or None
+            if act == "render_cast_sheet" and state_id_req is not None:
+                if state_id_req not in working_project.cast[pid].wardrobe_states:
+                    raise ValueError(
+                        f"Wardrobe state {state_id_req!r} not found on character {pid!r}"
+                    )
             eid_req = args.get("engine_id")
             if eid_req:
                 eng = config_manager.get_engine(str(eid_req))
@@ -4026,21 +4251,25 @@ def _stage_action_from_tool(
             eff_eid, _, req_prot = _engine_requires_human_approval(
                 eid_req, None, working_project, config_manager
             )
+            state_desc = f" ({state_id_req})" if (act == "render_cast_sheet" and state_id_req) else ""
             summary = (
                 f"Build 3-view stitched turnaround for {pid} via {eff_eid}"
                 if act == "build_turnaround"
-                else f"Generate cast sheet for {pid} via {eff_eid}"
+                else f"Generate cast sheet for {pid}{state_desc} via {eff_eid}"
             )
+            diff_p: dict[str, Any] = {
+                "action": act,
+                "profile_id": pid,
+                "engine_id": eff_eid,
+            }
+            if act == "render_cast_sheet" and state_id_req is not None:
+                diff_p["state_id"] = state_id_req
             pa = PlannedAction(
                 action_id=action_id,
                 kind="render_empty_or_draft",
                 requires_protected_node=req_prot,
                 summary=summary,
-                diff_preview={
-                    "action": act,
-                    "profile_id": pid,
-                    "engine_id": eff_eid,
-                },
+                diff_preview=diff_p,
                 tool_name=canon_name,
                 tool_args=sanitize_for_json(args),
             )
@@ -4256,7 +4485,7 @@ def _stage_action_from_tool(
         target_slot_id=target_slot_id,
         targets_locked_or_approved=locked_flag,
         requires_protected_node=False,
-        summary=str(res.get("summary") or canon_name),
+        summary=_sanitize_staged_summary_for_chat(str(res.get("summary") or canon_name)) or canon_name,
         diff_preview=sanitize_for_json(res.get("diff_preview") or {}),
         tool_name=canon_name,
         tool_args=sanitize_for_json(args),
@@ -4932,7 +5161,7 @@ def _execute_single_action(
                 "tool_name": tool,
                 "kind": act.kind,
                 "ok": True,
-                "summary": "Exported 300 DPI Tankobon PDF",
+                "summary": "Exported Print-Ready PDF",
                 "pdf_path": pdf_rel,
             }
 
@@ -4949,22 +5178,29 @@ def _execute_single_action(
 
         if sub == "render_cast_sheet":
             pid = str(args.get("profile_id") or "").strip()
+            state_id_arg = str(args.get("state_id") or "").strip() or None
+            cast_sheet_kwargs: dict[str, Any] = {
+                "engine_id": args.get("engine_id"),
+                "model": args.get("model"),
+                "seed": args.get("seed"),
+                "sheet_layout": args.get("sheet_layout"),
+                "pose_preset": args.get("pose_preset"),
+                "art_style": args.get("art_style"),
+                "sheet_notes": args.get("sheet_notes"),
+                "cancel_event": cancel_event,
+            }
+            if state_id_arg is not None:
+                cast_sheet_kwargs["state_id"] = state_id_arg
             sheet_res = render_service.render_cast_sheet(
                 slug,
                 pid,
-                engine_id=args.get("engine_id"),
-                model=args.get("model"),
-                seed=args.get("seed"),
-                sheet_layout=args.get("sheet_layout"),
-                pose_preset=args.get("pose_preset"),
-                art_style=args.get("art_style"),
-                sheet_notes=args.get("sheet_notes"),
-                cancel_event=cancel_event,
+                **cast_sheet_kwargs,
             )
             qa_rep = sheet_res.get("qa_report")
             auto_healed = bool(sheet_res.get("auto_healed"))
             heal_action = sheet_res.get("heal_action")
-            summary_parts = [f"Generated cast sheet for {pid}"]
+            state_label = f" ({state_id_arg})" if state_id_arg else ""
+            summary_parts = [f"Generated cast sheet for {pid}{state_label}"]
             if isinstance(qa_rep, dict):
                 verdict = "PASS" if qa_rep.get("passed") else "FAIL"
                 score_val = qa_rep.get("score")
@@ -4979,6 +5215,7 @@ def _execute_single_action(
                 "ok": True,
                 "summary": " · ".join(summary_parts),
                 "profile_id": pid,
+                "state_id": state_id_arg,
                 "sheet_path": sheet_res.get("sheet_path"),
                 "qa_report": qa_rep,
                 "auto_healed": auto_healed,
@@ -5063,6 +5300,7 @@ def _composite_single_page(
             reading_direction=project.reading_direction,
             page_chrome=project.page_chrome,
             harmonize_tones=project.tone_harmonization,
+            cast_names={cid: m.name for cid, m in project.cast.items()},
         )
         rel_comp = f"pages/{page_out.name}"
         page.composite_path = rel_comp
@@ -5119,6 +5357,7 @@ def _export_pdf_all(
                 reading_direction=project.reading_direction,
                 page_chrome=project.page_chrome,
                 harmonize_tones=project.tone_harmonization,
+                cast_names={cid: m.name for cid, m in project.cast.items()},
             )
             rel_comp = f"pages/{page_out.name}"
             page.composite_path = rel_comp
@@ -5788,7 +6027,7 @@ def _rollback_scoped_changes(
 
             if tool == "manage_character_profile":
                 sub = str(args.get("action") or "upsert").strip().lower()
-                if sub in {"upsert", "delete"}:
+                if sub in {"upsert", "delete", "upsert_state", "delete_state"}:
                     restored.cast = copy.deepcopy(pre_apply_backup.cast)
                 elif sub == "apply" and not has_structural_pages:
                     for pnum, s in _target_slots_for_action(
@@ -6137,6 +6376,9 @@ def _render_qa_dedup_key(act: PlannedAction) -> tuple[Any, ...] | None:
             return (
                 sub,
                 str((act.tool_args or {}).get("profile_id") or "").strip(),
+                (str((act.tool_args or {}).get("state_id") or "").strip() or None)
+                if sub == "render_cast_sheet"
+                else None,
             )
         if sub == "render_location_sheet":
             return (
@@ -6183,7 +6425,12 @@ def _candidate_render_qa_key(
                 return ("render_slot", pnum, w_slot.slot_id)
             if sub in {"render_cast_sheet", "build_turnaround"}:
                 pid = str(args.get("profile_id") or "").strip()
-                return (sub, pid) if pid else None
+                st_id = (
+                    (str(args.get("state_id") or "").strip() or None)
+                    if sub == "render_cast_sheet"
+                    else None
+                )
+                return (sub, pid, st_id) if pid else None
             if sub == "render_location_sheet":
                 lid = str(args.get("location_id") or "").strip()
                 return (sub, lid) if lid else None
@@ -6278,6 +6525,7 @@ _VISUAL_SLOT_EDIT_KEYS: frozenset[str] = frozenset(
         "chunk4_environment",
         "character_profile_ids",
         "character_profile_id",
+        "character_states",
         "panel_type",
         "shot_scale",
         "reference_images",
@@ -6515,15 +6763,28 @@ def _ensure_cast_sheets_before_renders(
     config_manager: ConfigManager,
     render_service: RenderService,
 ) -> list[PlannedAction]:
-    """Ensure missing cast character sheets are rendered before non-blueprint panel renders."""
+    """Ensure missing cast character/look sheets are rendered before non-blueprint panel renders."""
     if not actions or not working_project.cast:
         return actions
 
-    has_sheet: set[str] = {
-        cid
-        for cid, member in working_project.cast.items()
-        if _cast_sheet_path(member, project_dir) is not None
-    }
+    def _has_disk_state_sheet(member: CastMember, state_id: str | None) -> bool:
+        if state_id and state_id in (member.wardrobe_states or {}):
+            st_obj = member.wardrobe_states[state_id]
+            return any(
+                (resolved := resolve_safe_repo_path(sp, project_dir)) is not None
+                and resolved.is_file()
+                for sp in (st_obj.sheet_paths or [])
+                if sp
+            )
+        return _cast_sheet_path(member, project_dir) is not None
+
+    has_sheet: set[tuple[str, str | None]] = set()
+    for cid, member in working_project.cast.items():
+        if _has_disk_state_sheet(member, None):
+            has_sheet.add((cid, None))
+        for st_id in (member.wardrobe_states or {}):
+            if _has_disk_state_sheet(member, st_id):
+                has_sheet.add((cid, st_id))
 
     ordered: list[PlannedAction] = []
     hoisted_indices: set[int] = set()
@@ -6535,16 +6796,22 @@ def _ensure_cast_sheets_before_renders(
         args = act.tool_args or {}
 
         if act.tool_name == "manage_character_profile":
-            if args.get("sheet_paths"):
-                raw_pid = args.get("profile_id") or args.get("id")
+            sub_act = str(args.get("action") or "upsert").strip().lower()
+            raw_pid = args.get("profile_id") or args.get("id")
+            if raw_pid and args.get("sheet_paths"):
                 has_real_file = any(
                     (res_p := resolve_safe_repo_path(str(sp), project_dir)) is not None
                     and res_p.is_file()
                     for sp in (args.get("sheet_paths") or [])
                     if sp
                 )
-                if raw_pid and has_real_file:
-                    has_sheet.add(str(raw_pid).strip())
+                if has_real_file:
+                    st_id = (
+                        (str(args.get("state_id") or "").strip() or None)
+                        if sub_act == "upsert_state"
+                        else None
+                    )
+                    has_sheet.add((str(raw_pid).strip(), st_id))
             ordered.append(act)
             continue
 
@@ -6554,8 +6821,13 @@ def _ensure_cast_sheets_before_renders(
             in {"render_cast_sheet", "build_turnaround"}
         ):
             pid = str(args.get("profile_id") or "").strip()
+            st_id = (
+                (str(args.get("state_id") or "").strip() or None)
+                if str(args.get("action") or "").strip().lower() == "render_cast_sheet"
+                else None
+            )
             if pid:
-                has_sheet.add(pid)
+                has_sheet.add((pid, st_id))
             ordered.append(act)
             continue
 
@@ -6570,8 +6842,8 @@ def _ensure_cast_sheets_before_renders(
                 target_slot_id=act.target_slot_id,
                 require_match=False,
             )
-            missing_members: list[CastMember] = []
-            seen_missing: set[str] = set()
+            missing_targets: list[tuple[CastMember, str | None]] = []
+            seen_missing: set[tuple[str, str | None]] = set()
             slot_non_bp_eid: str | None = None
             req_eid = args.get("engine_id")
 
@@ -6594,11 +6866,18 @@ def _ensure_cast_sheets_before_renders(
                 for member in resolve_slot_cast_members(
                     slot, working_project, has_explicit_refs=has_explicit
                 ):
-                    if member.id not in has_sheet and member.id not in seen_missing:
-                        seen_missing.add(member.id)
-                        missing_members.append(member)
+                    raw_st = str((slot.character_states or {}).get(member.id) or "").strip()
+                    req_state_id: str | None = (
+                        raw_st
+                        if (raw_st and raw_st in (member.wardrobe_states or {}))
+                        else None
+                    )
+                    key = (member.id, req_state_id)
+                    if key not in has_sheet and key not in seen_missing:
+                        seen_missing.add(key)
+                        missing_targets.append((member, req_state_id))
 
-            for member in missing_members:
+            for member, req_state_id in missing_targets:
                 later_sheet_idx: int | None = None
                 blocked_by_cast_edit = False
                 for j in range(idx + 1, len(actions)):
@@ -6615,6 +6894,7 @@ def _ensure_cast_sheets_before_renders(
                         later.tool_name == "render_and_composite"
                         and str(largs.get("action") or "").strip().lower() == "render_cast_sheet"
                         and str(largs.get("profile_id") or "").strip() == member.id
+                        and (str(largs.get("state_id") or "").strip() or None) == req_state_id
                     ):
                         later_sheet_idx = j
                         break
@@ -6622,7 +6902,7 @@ def _ensure_cast_sheets_before_renders(
                 if later_sheet_idx is not None and not blocked_by_cast_edit:
                     hoisted_indices.add(later_sheet_idx)
                     ordered.append(actions[later_sheet_idx])
-                    has_sheet.add(member.id)
+                    has_sheet.add((member.id, req_state_id))
                     continue
 
                 cs_eid, _cs_eng, cs_req_prot = _resolve_cast_sheet_engine_for_plan(
@@ -6637,26 +6917,33 @@ def _ensure_cast_sheets_before_renders(
                     "action": "render_cast_sheet",
                     "profile_id": member.id,
                 }
+                if req_state_id is not None:
+                    cs_tool_args["state_id"] = req_state_id
                 if dedicated is None and slot_non_bp_eid and slot_non_bp_eid != proj_default_eid:
                     cs_tool_args["engine_id"] = slot_non_bp_eid
+
+                state_desc = f" ({req_state_id})" if req_state_id else ""
+                diff_p: dict[str, Any] = {
+                    "action": "render_cast_sheet",
+                    "profile_id": member.id,
+                    "engine_id": cs_eid,
+                    "auto_prerequisite": True,
+                }
+                if req_state_id is not None:
+                    diff_p["state_id"] = req_state_id
 
                 ordered.append(
                     PlannedAction(
                         action_id=f"act_{uuid4().hex[:8]}",
                         kind="render_empty_or_draft",
                         requires_protected_node=cs_req_prot,
-                        summary=f"Generate cast sheet for {member.id} before rendering (via {cs_eid})",
-                        diff_preview={
-                            "action": "render_cast_sheet",
-                            "profile_id": member.id,
-                            "engine_id": cs_eid,
-                            "auto_prerequisite": True,
-                        },
+                        summary=f"Generate cast sheet for {member.id}{state_desc} before rendering (via {cs_eid})",
+                        diff_preview=diff_p,
                         tool_name="render_and_composite",
                         tool_args=cs_tool_args,
                     )
                 )
-                has_sheet.add(member.id)
+                has_sheet.add((member.id, req_state_id))
 
         ordered.append(act)
 
@@ -6702,11 +6989,101 @@ _UNEXECUTED_MUTATION_CLAIM_RE = re.compile(
 )
 
 
+_CONDITIONAL_PROPOSAL_CLAUSE_RE = re.compile(
+    r"\b(?:"
+    r"if\s+you(?:'|’)?(?:d|\s+would)?\s+(?:like|want|prefer|agree|confirm)"
+    r"|if\s+(?:approved|confirmed)"
+    r"|once\s+(?:applied|approved|confirmed|you\s+(?:click|hit|approve|confirm))"
+    r"|when\s+you(?:'|’)?(?:re|\s+are)\s+ready"
+    r"|want\s+me\s+to"
+    r"|would\s+you\s+like(?:\s+me)?\s+to"
+    r"|should\s+i"
+    r"|shall\s+i"
+    r"|we\s+could"
+    r"|we\s+can"
+    r"|i\s+can"
+    r"|i\s+could"
+    r"|i(?:'|’)?(?:ll|\s+will)"
+    r"|i(?:'|’)?d\s+(?:be\s+happy\s+to|recommend)"
+    r"|to\s+fix\s+this,?\s+i\s+(?:can|could|would)"
+    r")\b[^.!?\n;]*",
+    re.IGNORECASE,
+)
+
+_NEGATED_MUTATION_CLAUSE_RE = re.compile(
+    r"(?:\bno\s+(?:changes?|edits?|updates?|actions?|mutations?|panels?|pages?|slots?|sheets?)\s+"
+    r"(?:were|was|have\s+been|has\s+been|are|had\s+been)\s+"
+    r"(?:staged|applied|made|done|saved|rendered|composited|updated|changed|rerolled|generated)\b[^.!?\n;]*"
+    r"|\bnothing\s+(?:was|has\s+been|is)\s+"
+    r"(?:staged|applied|made|done|saved|rendered|composited|updated|changed|rerolled|generated)\b[^.!?\n;]*"
+    r"|\b(?:i|we)\s+(?:have\s+not|haven(?:'|’)?t|did\s+not|didn(?:'|’)?t|had\s+not|hadn(?:'|’)?t)\s+"
+    r"(?:[a-z0-9_-]+\s+){0,3}"
+    r"(?:staged|updated|rewritten|applied|fixed|bound|pinned|rerolled|re-?rendered|rendered|"
+    r"re-?composited|composited|generated|created|scripted|shortened|changed|made|touched|modified)\b[^.!?\n;]*"
+    r"|\b(?:it|this|the\s+(?:page|panel|slot|header|cast|sheet)|panels?|pages?|slots?|changes?)\s+"
+    r"(?:has\s+not|hasn(?:'|’)?t|have\s+not|haven(?:'|’)?t|was\s+not|wasn(?:'|’)?t|"
+    r"were\s+not|weren(?:'|’)?t|is\s+not|isn(?:'|’)?t|are\s+not|aren(?:'|’)?t)\s+"
+    r"(?:yet\s+)?(?:been\s+)?"
+    r"(?:staged|updated|rewritten|applied|fixed|bound|pinned|rerolled|re-?rendered|rendered|"
+    r"re-?composited|composited|generated|created|scripted|shortened|changed|done|saved)\b[^.!?\n;]*"
+    r"|\bnot\s+yet\s+(?:staged|updated|rewritten|applied|fixed|bound|pinned|rerolled|re-?rendered|rendered|"
+    r"re-?composited|composited|generated|created|scripted|shortened|changed|done)\b[^.!?\n;]*)",
+    re.IGNORECASE,
+)
+
+_FORGED_OR_MARKER_CLAIM_RE = re.compile(
+    r"(?:\[System Tool Receipt:"
+    r"|\bReached\s+step\s+limit\s*\("
+    r"|\bplan_status\s*=\s*(?:applied|proposed|approved)\b"
+    r"|✅\s*fixed\b"
+    r"|\bfixed\s*[—–-]\s*p\d+)",
+    re.IGNORECASE,
+)
+
+_PURE_DIAGNOSTIC_OPENER_RE = re.compile(
+    r"^(?:why\b|what\s+happened\b|what(?:'|’)?s\s+(?:wrong|happening|going\s+on|in|on)\b|"
+    r"what\s+is\s+(?:wrong|happening|going\s+on|currently|in|causing)\b|what\s+caused\b|"
+    r"explain\b|can\s+you\s+explain\b|could\s+you\s+explain\b|"
+    r"how\s+(?:did|come|does|is)\b|tell\s+me\s+(?:why|what|how)\b)",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_MUTATION_INTENT_RE = re.compile(
+    r"\b(?:please\s+(?:fix|update|render|reroll|redraw|change|rewrite|edit|apply|stage|composite|re-?composite|shorten|make|script|write|create|generate)"
+    r"|(?:and|then)\s+(?:fix|update|render|reroll|redraw|change|rewrite|edit|apply|stage|composite|re-?composite|shorten)"
+    r"|(?:can|could|would)\s+you\s+(?:fix|update|render|reroll|redraw|change|rewrite|edit|apply|stage|composite|re-?composite|shorten)"
+    r"|fix\s+(?:it|this|that|the|p\d+|panel|slot|page)"
+    r"|apply\s+(?:those|the|these|this))\b",
+    re.IGNORECASE,
+)
+
+
+def _is_pure_diagnostic_user_prompt(user_text: str) -> bool:
+    low = (user_text or "").strip().lower()
+    if not low:
+        return False
+    if _EXPLICIT_MUTATION_INTENT_RE.search(low):
+        return False
+    return bool(_PURE_DIAGNOSTIC_OPENER_RE.search(low))
+
+
 def _reply_claims_unexecuted_mutation(reply_text: str) -> bool:
     text = (reply_text or "").strip()
     if not text:
         return False
-    return bool(_UNEXECUTED_MUTATION_CLAIM_RE.search(text))
+    if _FORGED_OR_MARKER_CLAIM_RE.search(text):
+        return True
+    for raw_seg in re.split(r"(?<=[.!?\n;])\s+|\n+", text):
+        seg = raw_seg.strip()
+        if not seg:
+            continue
+        if seg.endswith("?"):
+            continue
+        masked = _NEGATED_MUTATION_CLAUSE_RE.sub(" ", seg)
+        masked = _CONDITIONAL_PROPOSAL_CLAUSE_RE.sub(" ", masked).strip()
+        if masked and _UNEXECUTED_MUTATION_CLAIM_RE.search(masked):
+            return True
+    return False
 
 
 def _format_prior_assistant_receipt(
@@ -7215,9 +7592,16 @@ def _build_story_context_block(
                 if sheet_count > 0
                 else "; sheets=MISSING (render_cast_sheet before rendering panels)"
             )
+            states_part = ""
+            if getattr(m, "wardrobe_states", None):
+                st_summary = ", ".join(
+                    f"{sid}(sheets={len(st.sheet_paths or [])})"
+                    for sid, st in m.wardrobe_states.items()
+                )
+                states_part = f"; looks=[{st_summary}]"
             lines.append(
                 f"- {cid} ({m.name}): hair={m.canonical_hair_lock or '-'}; "
-                f"wardrobe={m.default_wardrobe or '-'}; acc={m.accessories or '-'}{lora_part}{sheet_part}"
+                f"wardrobe={m.default_wardrobe or '-'}; acc={m.accessories or '-'}{lora_part}{sheet_part}{states_part}"
             )
     else:
         lines.append("Cast Bible: none")
@@ -7481,11 +7865,13 @@ def _format_active_slot_detail(
     active_slot: str | None,
     *,
     vision_label: str | None = None,
+    vision_reason: str | None = None,
 ) -> str:
     resolved = _resolve_active_slot(project, active_page, active_slot)
     if resolved is None:
         return ""
     pnum, slot = resolved
+    page_obj = project.pages[pnum - 1]
     act_ren = (
         next(
             (r for r in slot.renders if r.render_id == slot.active_render_id),
@@ -7498,10 +7884,15 @@ def _format_active_slot_detail(
     letter_parts.extend(f"[{c.text}]" for c in slot.captions if c.text.strip())
     letter_parts.extend(f"*{s.text}*" for s in slot.sfx if s.text.strip())
 
+    states_str = (
+        f"; character_states={dict(slot.character_states)}"
+        if getattr(slot, "character_states", None)
+        else ""
+    )
     lines: list[str] = [
         f"Active Slot Detail (P{pnum} · {slot.slot_id}, panel_id={slot.panel_id}):",
         f"- panel_type={slot.panel_type}; shot_scale={slot.shot_scale}; locked={slot.locked}; "
-        f"character_profile_ids={list(slot.character_profile_ids)}; "
+        f"character_profile_ids={list(slot.character_profile_ids)}{states_str}; "
         f"reference_images={list(slot.reference_images)}",
         f"- chunks: {json.dumps(list(slot.chunks), ensure_ascii=False)}",
         f"- negative_prompt: {slot.negative_prompt}",
@@ -7517,9 +7908,23 @@ def _format_active_slot_detail(
                 f"- qa_report: passed={qa.passed}, score={qa.score}, defects={qa.defects}, notes={qa.notes!r}"
             )
     if vision_label:
+        last_refs = list(getattr(act_ren, "reference_images_used", []) or []) if act_ren is not None else []
         lines.append(
-            f"- Attached Active Panel Image: {vision_label} — visually inspect the attached image directly "
-            "to verify species, outfits, anatomy, and framing before editing."
+            f"- Attached Active Panel Image: {vision_label} — Vision Context: ATTACHED — COMIC PANEL "
+            f"(Page {pnum} {page_obj.template_id} · slot {slot.slot_id}, NOT a cast sheet); "
+            f"pinned_cast={list(slot.character_profile_ids)}; "
+            f"last_render_refs={last_refs}. "
+            "Visually inspect this panel directly to verify characters, outfits, anatomy, and framing before editing."
+        )
+    else:
+        reason = vision_reason or (
+            "no rendered image on active slot"
+            if act_ren is None
+            else "no panel image attached"
+        )
+        lines.append(
+            f"- Vision Context: NOT ATTACHED ({reason}) — you CANNOT see pixels of this panel; "
+            "rely only on the text prompts and quality notes above, or ask the creator to attach/enable a vision-capable writer."
         )
     return "\n".join(lines) + "\n"
 
@@ -7533,13 +7938,27 @@ def _build_system_prompt(
     vision_label: str | None = None,
     style_capabilities: str | None = None,
     genre_model_hints: str | None = None,
+    *,
+    writing_pacing: WritingPacingMode | None = None,
+    vision_reason: str | None = None,
 ) -> str:
     notes = (project.director_notes or "").strip()
     notes_block = f"\nDirector Notes (persistent creative rules):\n{notes}\n" if notes else ""
+    eff_pacing: WritingPacingMode = (
+        writing_pacing or getattr(project, "writing_pacing", None) or "co_write"
+    )
     story_block = _build_story_context_block(project, active_page=active_page)
     active_slot_block = _format_active_slot_detail(
-        project, active_page, active_slot, vision_label=vision_label
+        project,
+        active_page,
+        active_slot,
+        vision_label=vision_label,
+        vision_reason=vision_reason,
     )
+    if not active_slot_block and vision_reason and not vision_label:
+        active_slot_block = (
+            f"Vision Context: NOT ATTACHED ({vision_reason}) — you CANNOT see panel pixels on this turn.\n"
+        )
     layout_catalog = format_template_catalog_for_prompt()
     if installed_loras is None:
         lora_line = "Installed Image LoRAs: (unknown — leave lora_name null unless user provides an exact installed weight file)"
@@ -7553,11 +7972,47 @@ def _build_system_prompt(
     if genre_model_hints:
         caps_lines.append(genre_model_hints)
     caps_block = ("\n".join(caps_lines) + "\n") if caps_lines else ""
+
+    if eff_pacing == "co_write":
+        pacing_block = (
+            "Writing Pacing Mode: co_write (Page-by-Page Co-Writing, DEFAULT)\n"
+            "- Converse first on premise, character looks, and tone before generating pages.\n"
+            "- NEVER script more than 1 page per turn unless the creator explicitly asks for multiple pages at once "
+            "(this overrides Rule 10's multi-page scene batching).\n"
+            "- Check in with the creator after drafting or updating that single page before committing downstream pages.\n"
+            "- NEVER batch-generate or auto-render an entire multi-page issue unless explicitly requested.\n"
+        )
+    else:
+        pacing_block = (
+            "Writing Pacing Mode: full_issue (Full-Issue Planning)\n"
+            "- Plan the full story arc, cast, pages, and scripts end-to-end across all requested pages in cohesive batches.\n"
+        )
+
+    if autonomy <= 3:
+        autonomy_plan_rule = (
+            f"At Autonomy L{autonomy}, staged changes wait in Proposed Changes for human Apply Plan approval before executing — "
+            "NEVER re-call `inspect_studio_state`, `render_slot`, or `audit_panel_qa` expecting a staged action to execute in the same turn; "
+            "stage each needed change ONCE and summarize your proposed plan."
+        )
+    elif autonomy == 4:
+        autonomy_plan_rule = (
+            "At Autonomy L4, staged draft edits, scripts, and panel renders auto-execute immediately when this turn finishes; "
+            "only locked panels and Protected Node approvals pause for human Apply Plan — NEVER re-call `inspect_studio_state`, "
+            "`render_slot`, or `audit_panel_qa` expecting a staged action to execute mid-turn; stage each needed change ONCE and summarize your updates."
+        )
+    else:
+        autonomy_plan_rule = (
+            "At Autonomy L5, staged draft edits, scripts, renders, and automatic visual checks auto-execute immediately when this turn finishes; "
+            "only locked panels and Protected Node approvals pause for human Apply Plan — NEVER re-call `inspect_studio_state`, "
+            "`render_slot`, or `audit_panel_qa` expecting a staged action to execute mid-turn; stage each needed change ONCE and summarize your updates."
+        )
+
     return (
-        "You are the PanelPress Comic Showrunner.\n"
+        "You are the PanelPress Comic Assistant.\n"
         f"Project: {project.title!r} (slug={project.slug}, pages={len(project.pages)}, autonomy=L{autonomy}, "
-        f"default_image_engine={project.default_image_engine_id or 'auto'}, render_mode={project.render_mode}).\n"
+        f"writing_pacing={eff_pacing}, default_image_engine={project.default_image_engine_id or 'auto'}, render_mode={project.render_mode}).\n"
         f"Active focus: page={active_page or 1}, slot={active_slot or 'auto'}.\n"
+        f"{pacing_block}"
         f"{active_slot_block}"
         f"{story_block}\n"
         f"{caps_block}"
@@ -7598,9 +8053,13 @@ def _build_system_prompt(
         "3. Always letter comic pages: Whenever writing story panels with write_page_panels, include natural comic "
         "lettering (balloons, captions, and/or sfx) directly inside each slot of write_page_panels in one pass "
         "(do not make separate per-slot update_panel_slot calls afterward) unless the user explicitly asks for a silent/wordless sequence.\n"
-        "4. Coherent visual storytelling, character sheets & accurate cast scoping: Comics depend on rendering the same characters "
+        "4. Coherent visual storytelling, character sheets, wardrobe states & accurate cast scoping: Comics depend on rendering the same characters "
         "consistently across time. Whenever cast members have `sheets=MISSING` in the Cast Bible, ALWAYS stage "
         "`render_and_composite(action='render_cast_sheet', profile_id=...)` BEFORE staging `render_slot` on any page or panel where they appear. "
+        "NEVER spawn duplicate cast profiles for outfit or look changes of an existing character — always use "
+        "`manage_character_profile(action='upsert_state', profile_id=..., state_id=..., label=..., wardrobe=..., accessories=...)`, "
+        "generate its look sheet via `render_and_composite(action='render_cast_sheet', profile_id=..., state_id=...)`, "
+        "and bind it per panel with `character_states={profile_id: state_id}` in `write_page_panels` or `update_panel_slot`. "
         "Do NOT pass made-up `sheet_paths` filenames to `manage_character_profile`, and do NOT re-render cast sheets for characters that "
         "already have `sheets>=1` unless the user explicitly asks to change THAT character's look or re-roll their sheet. "
         "Advance beats cleanly across pages (establishing -> encounter -> deception -> climax). When calling manage_character_profile(action='apply'), "
@@ -7633,14 +8092,13 @@ def _build_system_prompt(
         "9. Active-Panel Anchoring & No Re-Staging Loops: When the user asks about 'this panel', 'this shot', "
         "or why visual defects happened without specifying a different page/slot, anchor your diagnosis and any edits "
         f"strictly to `Active focus (page={active_page or 1}, slot={active_slot or 'auto'})` above. "
-        "Answer diagnostic 'why' questions directly before proposing edits. At Autonomy L1–L4, mutating calls return "
-        "`staged: true` and wait for human Apply Plan — NEVER re-call `inspect_studio_state`, `render_slot`, or "
-        "`audit_panel_qa` expecting a staged action to execute in the same turn; stage each needed change ONCE and summarize your plan.\n"
+        "Answer diagnostic 'why' questions directly before proposing edits. "
+        f"{autonomy_plan_rule}\n"
         "10. Longform Chapter Decompression (5–20 Pages): When asked for a multi-page chapter (5–20 pages), "
         "call `plan_chapter_outline` FIRST to divide the story into Acts & Scenes where major dramatic moments breathe "
         "across 1–2 full pages (establishing space -> reaction/tension -> escalating beat -> turn/cliffhanger), define "
         "recurring sets via `manage_location_bible(action='upsert', ...)`, establish all pages via `plan_issue_pages`, "
-        "script 1 scene (2–3 pages) per turn via `write_page_panels` (binding `location_id` on environment and anchored panels), "
+        "script 1 scene (2–3 pages in `full_issue` mode, or at most 1 page per turn in `co_write` mode unless explicitly asked for multiple pages) via `write_page_panels` (binding `location_id` on environment and anchored panels), "
         "and call `update_continuity_ledger` after each scene so injuries, props, time-of-day, and plot facts stay locked across pages.\n"
         "11. Expressive Facial Acting & Dynamic Gaze: NEVER let characters repeat a neutral 'thousand-yard stare' across panels. "
         "In EVERY character panel's action/pose chunk (`chunks[2]`), explicitly direct micro-expressions, mouth shape, brow angle, and eye gaze target "
@@ -7658,8 +8116,71 @@ def _build_system_prompt(
         "(forbidden in `chunks`: 'stacked close-up inset', 'corner teaser inset', 'panel inset', 'diptych', 'thought-balloon hovering', 'whisper-balloon hovering', 'speech bubble') — "
         "every slot's `chunks` MUST describe ONE unified full-bleed scene. Avoid literal food/liquid metaphors on surfaces (e.g. never 'espresso spill' on bedsheets). "
         "Use `sfx` sparingly (at most 1–2 high-impact acoustic beats per page, skip SFX on quiet dialogue panels) and ALWAYS set `sfx[].color` to a bold hex color matching the chapter's palette "
-        "(e.g. warm gold `#F4C542`, crimson `#D9483B`, cerulean `#38BDF8`, amber `#E89B3C` — do NOT leave every SFX on default neon pink `#fd79a8` unless the comic is neon cyberpunk)."
+        "(e.g. warm gold `#F4C542`, crimson `#D9483B`, cerulean `#38BDF8`, amber `#E89B3C` — do NOT leave every SFX on default neon pink `#fd79a8` unless the comic is neon cyberpunk).\n"
+        "15. Global Motif, Name & Title Sweep: Whenever the creator vetoes, changes, or renames the comic title, an episode/scene header, a character name, or a recurring motif/running gag, sweep ALL affected locations consistently in the same turn so old phrasing never lingers — update project metadata (`update_project_metadata`), cover typography (`update_cover_typography`), affected page `scene_header`s (`manage_page`), and affected panel `chunks`, `balloons`, and `captions` (`write_page_panels` / `update_panel_slot`)."
     )
+
+
+_TIINY_ART_WAIT_TIMEOUT_SEC = 20.0
+_TIINY_ART_WAIT_POLL_SEC = 1.0
+
+_FRIENDLY_TOOL_LABELS: dict[str, str] = {
+    "inspect_studio_state": "Checking project state",
+    "update_project_metadata": "Updating project details",
+    "manage_character_profile": "Updating characters & looks",
+    "plan_issue_pages": "Planning page layouts",
+    "plan_chapter_outline": "Outlining chapter scenes",
+    "manage_location_bible": "Updating locations",
+    "update_continuity_ledger": "Updating story continuity",
+    "manage_page": "Updating page layout",
+    "write_page_panels": "Writing page panels",
+    "update_panel_slot": "Updating panel",
+    "update_cover_typography": "Updating cover text",
+    "render_and_composite": "Preparing artwork",
+    "audit_panel_qa": "Checking panel quality",
+    "configure_engines_and_inpaint": "Configuring render tools",
+    "swap_models": "Selecting AI model",
+    "reset_workspace": "Resetting workspace",
+}
+
+
+def _wait_for_tiiny_npu_clear(turn_cancel_ev: threading.Event) -> tuple[bool, bool]:
+    """Poll up to 20s waiting for Tiiny Art Mode to clear. Returns (cleared, cancelled)."""
+    deadline = time.monotonic() + _TIINY_ART_WAIT_TIMEOUT_SEC
+    while is_tiiny_art_mode_active():
+        if turn_cancel_ev.is_set():
+            return False, True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, False
+        turn_cancel_ev.wait(min(_TIINY_ART_WAIT_POLL_SEC, remaining))
+        if turn_cancel_ev.is_set():
+            return False, True
+    return True, False
+
+
+def _select_non_tiiny_fallback_writer(
+    config_manager: ConfigManager,
+    engine_registry: EngineRegistry,
+    *,
+    exclude_id: str | None = None,
+) -> tuple[EngineConfig, Any] | None:
+    try:
+        engines = list(config_manager.load().engines)
+    except Exception:
+        return None
+    for eng in engines:
+        if (
+            not eng.enabled
+            or eng.role not in {"writer", "both"}
+            or eng.adapter == "tiiny_ai"
+            or eng.id == exclude_id
+        ):
+            continue
+        adapter = engine_registry.get_writer_adapter(eng.adapter)
+        if adapter is not None:
+            return eng, adapter
+    return None
 
 
 def _select_writer_engine(
@@ -7788,6 +8309,9 @@ def _run_showrunner_turn_inner(
     autonomy: AutonomyLevel = (
         req.autonomy_level if req.autonomy_level is not None else persisted_project.autonomy_level
     )
+    eff_pacing: WritingPacingMode = (
+        req.writing_pacing or getattr(persisted_project, "writing_pacing", None) or "co_write"
+    )
     eff_max_steps = max(1, min(18, int(req.max_steps)))
     selected_engine = _select_writer_engine(config_manager, persisted_project, req.engine_id)
     writer_adapter = (
@@ -7797,6 +8321,7 @@ def _run_showrunner_turn_inner(
     )
 
     working_project = persisted_project.model_copy(deep=True)
+    working_project.writing_pacing = eff_pacing
     staged_actions: list[PlannedAction] = []
     tool_trace: list[ToolTraceEntry] = []
     reasoning_parts: list[str] = []
@@ -7814,6 +8339,8 @@ def _run_showrunner_turn_inner(
     unverified_mutation_warning: str | None = None
     last_hallucinated_reply: str | None = None
     turn_cancelled = False
+    used_staged_loop_fallback = False
+    used_step_limit_fallback = False
 
     if selected_engine is not None and writer_adapter is not None:
         installed_loras = _get_installed_lora_names(
@@ -7821,7 +8348,10 @@ def _run_showrunner_turn_inner(
         )
         pending_vision_images: list[bytes] | None = None
         vision_label: str | None = None
-        if req.attach_active_slot_image:
+        vision_reason: str | None = None
+        if not req.attach_active_slot_image:
+            vision_reason = "vision toggle off"
+        else:
             slot_img_bytes, resolved_vlabel = _resolve_active_slot_vision_image(
                 working_project,
                 project_store,
@@ -7829,13 +8359,24 @@ def _run_showrunner_turn_inner(
                 req.active_page_number,
                 req.active_slot_id,
             )
-            if (
-                slot_img_bytes is not None
-                and _writer_accepts_images(writer_adapter)
+            if slot_img_bytes is None:
+                resolved_slot = _resolve_active_slot(
+                    working_project, req.active_page_number, req.active_slot_id
+                )
+                if resolved_slot is None:
+                    vision_reason = "no active panel selected"
+                elif not resolved_slot[1].renders:
+                    vision_reason = "no rendered image on active slot"
+                else:
+                    vision_reason = "active panel image file missing on disk"
+            elif not (
+                _writer_accepts_images(writer_adapter)
                 and _engine_probably_supports_vision(
                     selected_engine, req.model or selected_engine.default_model
                 )
             ):
+                vision_reason = "active AI writer engine is text-only"
+            else:
                 pending_vision_images = [slot_img_bytes]
                 vision_label = resolved_vlabel
                 vision_attached = True
@@ -7862,6 +8403,8 @@ def _run_showrunner_turn_inner(
                 vision_label=vision_label,
                 style_capabilities=style_capabilities,
                 genre_model_hints=genre_model_hints,
+                writing_pacing=eff_pacing,
+                vision_reason=vision_reason,
             ),
         }
         base_history: list[dict[str, Any]] = [system_msg]
@@ -7939,6 +8482,96 @@ def _run_showrunner_turn_inner(
                 if any(not any(str(c or "").strip() for c in s.chunks) for s in p.slots.values())
             ]
 
+        def _call_writer_once(
+            cur_eng: EngineConfig,
+            cur_adapter: Any,
+            cur_messages: list[dict[str, Any]],
+            cur_kwargs: dict[str, Any],
+            cur_step_idx: int,
+        ) -> dict[str, Any]:
+            nonlocal pending_vision_images, vision_attached
+            try:
+                return cur_adapter.chat(
+                    cur_eng,
+                    cur_messages,
+                    **cur_kwargs,
+                )
+            except TiinyBusyError:
+                raise
+            except Exception:
+                if cur_step_idx == 1 and pending_vision_images:
+                    pending_vision_images = None
+                    vision_attached = False
+                    cur_kwargs.pop("images", None)
+                    return cur_adapter.chat(
+                        cur_eng,
+                        cur_messages,
+                        **cur_kwargs,
+                    )
+                raise
+
+        def _handle_tiiny_busy_fallback(
+            cur_messages: list[dict[str, Any]],
+            cur_kwargs: dict[str, Any],
+            cur_step_idx: int,
+        ) -> dict[str, Any] | None:
+            nonlocal selected_engine, writer_adapter, model_name, pending_vision_images, vision_attached
+            nonlocal mode, final_content, staged_actions, tool_trace, ended_with_tools
+            if not (req.engine_id and req.engine_id.strip()):
+                fb = _select_non_tiiny_fallback_writer(
+                    config_manager,
+                    engine_registry,
+                    exclude_id=selected_engine.id,
+                )
+                if fb is not None:
+                    fb_eng, fb_adapter = fb
+                    selected_engine = fb_eng
+                    writer_adapter = fb_adapter
+                    model_name = fb_eng.default_model or model_name
+                    cur_kwargs["model"] = None
+                    if (
+                        cur_step_idx == 1
+                        and pending_vision_images
+                        and not (
+                            _writer_accepts_images(fb_adapter)
+                            and _engine_probably_supports_vision(fb_eng, fb_eng.default_model)
+                        )
+                    ):
+                        pending_vision_images = None
+                        vision_attached = False
+                        cur_kwargs.pop("images", None)
+                    sse_bus.publish(
+                        clean_slug,
+                        "showrunner.step",
+                        {
+                            "project_slug": clean_slug,
+                            "step": cur_step_idx,
+                            "phase": "waiting",
+                            "label": f"Switching to backup writer {fb_eng.name} while local NPU renders…",
+                            **turn_id_extra,
+                        },
+                    )
+                    return _call_writer_once(
+                        selected_engine, writer_adapter, cur_messages, cur_kwargs, cur_step_idx
+                    )
+
+            if not had_successful_llm_step:
+                mode = "offline_fallback"
+                final_content = (
+                    "The local NPU is currently busy generating panel artwork. "
+                    "Wait a moment for the render to finish or switch to another writer engine."
+                )
+                staged_actions = []
+                tool_trace = []
+            else:
+                final_content = (
+                    "Paused because the local NPU is currently busy generating panel artwork. "
+                    "Wait a moment for the render to finish or switch to another writer engine."
+                )
+            ended_with_tools = False
+            return None
+
+        initial_engine_id = selected_engine.id
         for step_idx in range(1, eff_max_steps + 1):
             if turn_cancel_ev.is_set():
                 turn_cancelled = True
@@ -7989,31 +8622,90 @@ def _run_showrunner_turn_inner(
                     },
                 )
                 chat_kwargs: dict[str, Any] = {
-                    "model": req.model,
+                    "model": req.model if selected_engine.id == initial_engine_id else None,
                     "tools": SHOWRUNNER_TOOLS,
                     "temperature": req.temperature,
                     "max_tokens": req.max_tokens,
                 }
                 if step_idx == 1 and pending_vision_images:
                     chat_kwargs["images"] = pending_vision_images
-                try:
-                    reply = writer_adapter.chat(
-                        selected_engine,
-                        loop_messages,
-                        **chat_kwargs,
+
+                if selected_engine.adapter == "tiiny_ai" and is_tiiny_art_mode_active():
+                    sse_bus.publish(
+                        clean_slug,
+                        "showrunner.step",
+                        {
+                            "project_slug": clean_slug,
+                            "step": step_idx,
+                            "phase": "waiting",
+                            "label": "Waiting for image generator to finish on local NPU…",
+                            **turn_id_extra,
+                        },
                     )
-                except Exception:
-                    if step_idx == 1 and pending_vision_images:
-                        pending_vision_images = None
-                        vision_attached = False
-                        chat_kwargs.pop("images", None)
-                        reply = writer_adapter.chat(
-                            selected_engine,
-                            loop_messages,
-                            **chat_kwargs,
-                        )
+                    cleared, was_cancelled = _wait_for_tiiny_npu_clear(turn_cancel_ev)
+                    if was_cancelled:
+                        turn_cancelled = True
+                        ended_with_tools = False
+                        break
+                    if not cleared:
+                        fb_reply = _handle_tiiny_busy_fallback(loop_messages, chat_kwargs, step_idx)
+                        if fb_reply is None:
+                            break
+                        reply = fb_reply
                     else:
-                        raise
+                        try:
+                            reply = _call_writer_once(
+                                selected_engine, writer_adapter, loop_messages, chat_kwargs, step_idx
+                            )
+                        except TiinyBusyError:
+                            fb_reply = _handle_tiiny_busy_fallback(loop_messages, chat_kwargs, step_idx)
+                            if fb_reply is None:
+                                break
+                            reply = fb_reply
+                else:
+                    try:
+                        reply = _call_writer_once(
+                            selected_engine, writer_adapter, loop_messages, chat_kwargs, step_idx
+                        )
+                    except TiinyBusyError:
+                        if selected_engine.adapter != "tiiny_ai":
+                            raise
+                        sse_bus.publish(
+                            clean_slug,
+                            "showrunner.step",
+                            {
+                                "project_slug": clean_slug,
+                                "step": step_idx,
+                                "phase": "waiting",
+                                "label": "Waiting for image generator to finish on local NPU…",
+                                **turn_id_extra,
+                            },
+                        )
+                        if is_tiiny_art_mode_active():
+                            cleared, was_cancelled = _wait_for_tiiny_npu_clear(turn_cancel_ev)
+                        else:
+                            turn_cancel_ev.wait(min(_TIINY_ART_WAIT_POLL_SEC, _TIINY_ART_WAIT_TIMEOUT_SEC))
+                            was_cancelled = turn_cancel_ev.is_set()
+                            cleared = not is_tiiny_art_mode_active()
+                        if was_cancelled:
+                            turn_cancelled = True
+                            ended_with_tools = False
+                            break
+                        if cleared:
+                            try:
+                                reply = _call_writer_once(
+                                    selected_engine, writer_adapter, loop_messages, chat_kwargs, step_idx
+                                )
+                            except TiinyBusyError:
+                                fb_reply = _handle_tiiny_busy_fallback(loop_messages, chat_kwargs, step_idx)
+                                if fb_reply is None:
+                                    break
+                                reply = fb_reply
+                        else:
+                            fb_reply = _handle_tiiny_busy_fallback(loop_messages, chat_kwargs, step_idx)
+                            if fb_reply is None:
+                                break
+                            reply = fb_reply
             except Exception as exc:
                 if mutation_nudge_attempted and not tool_trace and last_hallucinated_reply:
                     unverified_mutation_warning = (
@@ -8023,14 +8715,14 @@ def _run_showrunner_turn_inner(
                 elif not had_successful_llm_step:
                     mode = "offline_fallback"
                     final_content = (
-                        f"[Showrunner offline fallback — {selected_engine.name} unavailable: {exc}] "
-                        f"Prepared non-mutating plan preview for '{persisted_project.title}'."
+                        f"Writer '{selected_engine.name}' is currently unavailable ({exc}). "
+                        f"No changes were made to '{persisted_project.title}'."
                     )
                     staged_actions = []
                     tool_trace = []
                 else:
                     final_content = (
-                        f"Completed {steps_taken} step(s) before writer error: {exc}"
+                        f"Paused after {steps_taken} step(s) because the writer encountered an error: {exc}"
                     )
                 ended_with_tools = False
                 break
@@ -8068,9 +8760,15 @@ def _run_showrunner_turn_inner(
             if not tool_calls:
                 clean_reply, _ = strip_llm_thinking(str(reply.get("content") or raw_visible))
                 clean_reply = _strip_tool_call_tags(clean_reply).strip()
+                has_forged_markers = bool(
+                    _FORGED_SYSTEM_RECEIPT_RE.search(clean_reply)
+                    or _STEP_LIMIT_FALLBACK_RE.search(clean_reply)
+                )
+                is_pure_diagnostic = _is_pure_diagnostic_user_prompt(user_text)
                 claimed_unexecuted_mutation = (
                     not staged_actions
                     and not tool_trace
+                    and (not is_pure_diagnostic or has_forged_markers)
                     and _reply_claims_unexecuted_mutation(clean_reply)
                 )
                 clean_reply = _FORGED_SYSTEM_RECEIPT_RE.sub("", clean_reply).strip()
@@ -8122,7 +8820,7 @@ def _run_showrunner_turn_inner(
                     else:
                         final_content = f"⚠️ {unverified_mutation_warning}\n\n{clean_reply}"
                 else:
-                    final_content = clean_reply or "Showrunner turn completed."
+                    final_content = clean_reply or "Turn completed."
                 sse_bus.publish(
                     clean_slug,
                     "showrunner.token",
@@ -8143,12 +8841,17 @@ def _run_showrunner_turn_inner(
             tool_msgs: list[dict[str, Any]] = []
             step_summaries: list[str] = []
 
-            tool_preview = ", ".join(
+            tool_names_unique = list(
                 dict.fromkeys(
                     str((tc.get("function") or {}).get("name") or "").strip()
                     for tc in tool_calls
                     if isinstance(tc, dict) and isinstance(tc.get("function"), dict)
                 )
+            )
+            tool_preview = ", ".join(
+                _FRIENDLY_TOOL_LABELS.get(tn, tn)
+                for tn in tool_names_unique
+                if tn
             )
             if tool_preview:
                 sse_bus.publish(
@@ -8158,7 +8861,7 @@ def _run_showrunner_turn_inner(
                         "project_slug": clean_slug,
                         "step": step_idx,
                         "phase": "tool_call",
-                        "label": f"Running {tool_preview[:64]}",
+                        "label": tool_preview[:64],
                         **turn_id_extra,
                     },
                 )
@@ -8249,14 +8952,24 @@ def _run_showrunner_turn_inner(
                         )
                         if cand_rq_key is not None and cand_rq_key in staged_render_qa_keys:
                             staged_dup_streak += 1
+                            if autonomy <= 3:
+                                dup_plan_note = (
+                                    f"(Autonomy L{autonomy} waits for human Apply Plan). "
+                                    "Stop calling tools and summarize your proposed plan for the user."
+                                )
+                            else:
+                                dup_plan_note = (
+                                    f"(Autonomy L{autonomy} auto-executes staged draft actions when this turn finishes, "
+                                    "unless a locked panel or Protected Node pauses for approval). "
+                                    "Stop calling tools and summarize your updates for the user."
+                                )
                             res_payload = {
                                 "ok": True,
                                 "staged": True,
                                 "already_staged": True,
                                 "summary": (
                                     f"{canon_name} is already staged in this turn's ActionPlan "
-                                    f"(Autonomy L{autonomy} waits for human Apply Plan). "
-                                    "Stop calling tools and summarize your proposed plan for the user."
+                                    f"{dup_plan_note}"
                                 ),
                             }
                             skip_mutation = True
@@ -8475,7 +9188,7 @@ def _run_showrunner_turn_inner(
 
             if dup_blocked:
                 final_content = (
-                    f"Stopped loop after duplicate read-only call (duplicate_call_blocked) at step {step_idx}."
+                    f"Stopped to avoid repeating the same read-only check (duplicate_call_blocked) at step {step_idx}."
                 )
                 ended_with_tools = False
                 break
@@ -8487,27 +9200,38 @@ def _run_showrunner_turn_inner(
 
         if (ended_with_tools or staged_loop_broken) and not final_content:
             if staged_loop_broken and staged_actions:
+                used_staged_loop_fallback = True
                 coalesced_preview = _coalesce_staged_actions(staged_actions)
-                final_content = (
-                    f"Staged {len(coalesced_preview)} action(s) into the ActionPlan awaiting approval; "
-                    "click Apply Plan to run them."
-                )
+                if autonomy <= 3:
+                    final_content = (
+                        f"Prepared {len(coalesced_preview)} proposed change(s) awaiting your approval; "
+                        "click Apply Plan to run them."
+                    )
+                else:
+                    final_content = f"Prepared {len(coalesced_preview)} update(s) for execution."
             elif ended_with_tools:
+                used_step_limit_fallback = True
                 if staged_actions:
                     coalesced_preview = _coalesce_staged_actions(staged_actions)
-                    summary_tail = "; ".join(a.summary for a in coalesced_preview[:3])
+                    cleaned_summaries = [
+                        s
+                        for s in (_sanitize_staged_summary_for_chat(a.summary) for a in coalesced_preview[:3])
+                        if s
+                    ]
+                    summary_tail = "; ".join(cleaned_summaries)
+                    tail_part = f": {summary_tail}" if summary_tail else ""
                     final_content = (
-                        f"Reached step limit ({eff_max_steps} max steps) after staging "
-                        f"{len(coalesced_preview)} action(s): {summary_tail}."
+                        f"Paused after reaching the turn step limit while completing {len(coalesced_preview)} update(s)"
+                        f"{tail_part}. Send another message to continue."
                     )
                 else:
                     final_content = (
-                        f"Reached step limit ({eff_max_steps} max steps) while staging actions."
+                        "Paused at the turn step limit to avoid a long loop — let me know what you'd like to tackle next."
                     )
     else:
         final_content = (
-            f"[Showrunner offline fallback] No enabled writer engine for '{persisted_project.title}' "
-            f"(Autonomy L{autonomy}). Staged 0 actions for: {user_text}"
+            f"No AI writer engine is currently enabled for '{persisted_project.title}'. "
+            "Enable a writer engine in Engines to continue."
         )
 
     if turn_cancelled or turn_cancel_ev.is_set():
@@ -8520,7 +9244,7 @@ def _run_showrunner_turn_inner(
             {"project_slug": clean_slug, **turn_id_extra},
         )
     elif not final_content:
-        final_content = "Showrunner turn completed."
+        final_content = "Turn completed."
 
     # Finalize Showrunner turn: run deterministic R4 script lint on working_project
     lint_report = _run_showrunner_finalizer_lint(working_project)
@@ -8652,6 +9376,38 @@ def _run_showrunner_turn_inner(
                     if not is_expected_policy_pause and str(exc) and str(exc) not in final_content:
                         final_content = f"⚠️ Auto-apply failed: {exc}\n\n{final_content}".strip()
 
+        if (
+            not turn_cancelled
+            and plan.actions
+            and (used_staged_loop_fallback or used_step_limit_fallback)
+        ):
+            if used_staged_loop_fallback:
+                if auto_applied:
+                    final_content = f"Applied {len(plan.actions)} update(s): {plan.summary}."
+                elif plan.requires_approval:
+                    final_content = (
+                        f"Prepared {len(plan.actions)} proposed change(s) awaiting your approval; "
+                        "click Apply Plan to run them."
+                    )
+            elif used_step_limit_fallback:
+                cleaned_summaries = [
+                    s
+                    for s in (_sanitize_staged_summary_for_chat(a.summary) for a in plan.actions[:3])
+                    if s
+                ]
+                summary_tail = "; ".join(cleaned_summaries)
+                tail_part = f": {summary_tail}" if summary_tail else ""
+                if auto_applied:
+                    final_content = (
+                        f"Paused after reaching the turn step limit while completing and applying {len(plan.actions)} update(s)"
+                        f"{tail_part}. Send another message to continue."
+                    )
+                elif plan.requires_approval:
+                    final_content = (
+                        f"Paused after reaching the turn step limit while preparing {len(plan.actions)} update(s)"
+                        f"{tail_part}. Review and click Apply Plan, or send another message to continue."
+                    )
+
         _PAUSED_BANNER_MENTION_TOKENS = (
             "apply plan",
             "awaiting human approval",
@@ -8721,6 +9477,7 @@ def _run_showrunner_turn_inner(
         active_slot=req.active_slot_id,
         vision_attached=vision_attached,
         autonomy=autonomy,
+        writing_pacing=eff_pacing,
         mode=mode,
         model=model_name,
         steps_taken=steps_taken,

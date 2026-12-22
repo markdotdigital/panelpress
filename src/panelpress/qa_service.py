@@ -567,7 +567,7 @@ def _discover_vlm_candidates(
         if req_eng.adapter == "tiiny_ai" and art_mode_active:
             return (
                 [],
-                "Tiiny Art Mode is active; VLM QA on Tiiny NPU deferred until Art Mode exits.",
+                "Local NPU is busy generating artwork; AI visual check deferred until artwork finishes.",
                 "deferred_tiiny_art_mode",
             )
         all_writer_engines = [req_eng] + [
@@ -674,18 +674,18 @@ def _discover_vlm_candidates(
         if art_mode_active and tiiny_skipped_due_to_art_mode:
             return (
                 [],
-                "Tiiny Art Mode is active and no independent VLM engine is available; VLM audit deferred.",
+                "Local NPU is busy generating artwork and no other vision engine is available; AI visual check deferred.",
                 "deferred_tiiny_art_mode",
             )
         if online_writers == 0:
             return (
                 [],
-                "No online writer/VLM engine reachable; using local CV metrics.",
+                "No vision-capable AI engine is online; ran basic local image checks only.",
                 "local_fallback_offline",
             )
         return (
             [],
-            "Online writer engines expose no vision-capable VLM model; using local CV metrics.",
+            "Connected AI engines do not support vision; ran basic local image checks only.",
             "local_fallback_no_vlm_model",
         )
 
@@ -693,10 +693,62 @@ def _discover_vlm_candidates(
     if requested_clean and not exact_matches:
         chosen_model = candidates[0][1]
         warning = (
-            f"Requested model '{requested_clean}' is text-only or unavailable as vision; "
-            f"auto-selected vision model '{chosen_model}'."
+            f"Model '{requested_clean}' is text-only or unavailable for vision; "
+            f"using '{chosen_model}' instead."
         )
     return candidates, warning, "ok"
+
+
+_CROWD_EXEMPTION_RE = re.compile(
+    r"\b(?:"
+    r"crowd|crowded|bystander|bystanders|spectator|spectators|audience|"
+    r"pedestrian|pedestrians|passerby|passersby|onlooker|onlookers|"
+    r"background\s+people|background\s+figures|extras|group\s+of"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _evaluate_extra_face_clone_gate(
+    slot: Slot | None,
+    face_bboxes: list[tuple[float, float, float, float]] | None,
+) -> tuple[bool, int, int]:
+    """
+    Deterministic check for unexpected extra foreground faces (character clones) on bound slots.
+    Returns `(triggered, counted_faces, expected_count)`.
+    """
+    if slot is None or slot.panel_type == "environment":
+        return False, 0, 0
+    expected_count = len(slot.character_profile_ids or [])
+    if expected_count < 1:
+        return False, 0, expected_count
+    boxes = list(face_bboxes or [])
+    if len(boxes) <= expected_count:
+        return False, len(boxes), expected_count
+
+    prompt_parts = [
+        *(str(c or "") for c in (slot.chunks or [])),
+        str(slot.panel_id or ""),
+        str(getattr(slot, "scene_description", "") or ""),
+    ]
+    prompt_blob = " ".join(p for p in prompt_parts if p.strip())
+    if prompt_blob and _CROWD_EXEMPTION_RE.search(prompt_blob):
+        return False, len(boxes), expected_count
+
+    areas = sorted(
+        (
+            max(0.0, float(b[2]) - float(b[0])) * max(0.0, float(b[3]) - float(b[1]))
+            for b in boxes
+        ),
+        reverse=True,
+    )
+    primary_area = areas[expected_count - 1]
+    counted_faces = expected_count + sum(
+        1
+        for area in areas[expected_count:]
+        if not (area < 0.25 * primary_area and area < 0.015)
+    )
+    return counted_faces > expected_count, counted_faces, expected_count
 
 
 def audit_panel_image(
@@ -737,6 +789,21 @@ def audit_panel_image(
     face_confidence = cv["face_confidence"]
     recommended_crop_center = cv["recommended_crop_center"]
 
+    cv_clone_triggered, cv_counted_faces, cv_expected_faces = _evaluate_extra_face_clone_gate(
+        slot, all_face_bboxes
+    )
+    if cv_clone_triggered:
+        if "unexpected_extra_faces_cv" not in defects:
+            defects.append("unexpected_extra_faces_cv")
+        passed = False
+        facial_coherence_ok = False
+        reroll_recommended = True
+        score = min(score, 48)
+        notes = (
+            f"Detected {cv_counted_faces} prominent face(s) for {cv_expected_faces} "
+            "expected character(s); possible duplicate character or extra foreground figure."
+        )
+
     vlm_mode = "deterministic_local"
     chosen_vlm_model: str | None = None
     vlm_warning: str | None = None
@@ -744,10 +811,10 @@ def audit_panel_image(
     if use_vlm:
         if defer_vlm:
             vlm_mode = "deferred_tiiny_art_mode"
-            vlm_warning = "VLM audit deferred while Tiiny Art Mode is active."
+            vlm_warning = "AI visual check deferred while local NPU is generating artwork; ran basic local image checks only."
         elif config_manager is None or engine_registry is None:
             vlm_mode = "local_fallback_offline"
-            vlm_warning = "Engine registry unavailable; using local CV metrics."
+            vlm_warning = "AI vision engine unavailable; ran basic local image checks only."
         else:
             candidates, disc_warning, status_mode = _discover_vlm_candidates(
                 config_manager,
@@ -815,9 +882,9 @@ def audit_panel_image(
                     else:
                         vlm_mode = "local_fallback_after_vlm_error"
                         vlm_warning = (
-                            f"VLM audit failed ({last_err}); using local CV metrics."
+                            f"AI visual check failed ({last_err}); ran basic local image checks only."
                             if last_err
-                            else "VLM audit failed; using local CV metrics."
+                            else "AI visual check failed; ran basic local image checks only."
                         )
                 else:
                     vlm_mode = _VLM_MODE_BY_ADAPTER.get(used_engine.adapter, "openai_compat_vlm")
@@ -1053,6 +1120,25 @@ def audit_panel_image(
                         or (not identity_match_ok)
                         or (score < 70)
                     )
+
+    post_clone_triggered, post_counted_faces, post_expected_faces = _evaluate_extra_face_clone_gate(
+        slot, all_face_bboxes
+    )
+    if post_clone_triggered and "unexpected_extra_faces_cv" not in defects:
+        defects.append("unexpected_extra_faces_cv")
+    if "unexpected_extra_faces_cv" in defects:
+        passed = False
+        facial_coherence_ok = False
+        reroll_recommended = True
+        score = min(score, 48)
+        eff_counted = post_counted_faces if post_clone_triggered else cv_counted_faces
+        eff_expected = post_expected_faces if post_clone_triggered else cv_expected_faces
+        if "prominent face(s)" not in notes:
+            clone_diag = (
+                f"Detected {eff_counted} prominent face(s) for {eff_expected} "
+                "expected character(s); possible duplicate character or extra foreground figure."
+            )
+            notes = f"{notes} {clone_diag}".strip() if notes else clone_diag
 
     return VlmQaReport(
         passed=passed,
@@ -2053,9 +2139,9 @@ def audit_cast_sheet_image(
             if parsed_vlm is None or used_engine is None:
                 vlm_mode = "local_fallback_after_vlm_error"
                 vlm_warning = (
-                    f"Cast-sheet VLM audit failed ({last_err}); using local CV metrics."
+                    f"Character sheet visual check failed ({last_err}); ran basic local image checks only."
                     if last_err
-                    else "Cast-sheet VLM audit failed; using local CV metrics."
+                    else "Character sheet visual check failed; ran basic local image checks only."
                 )
             else:
                 vlm_mode = _VLM_MODE_BY_ADAPTER.get(used_engine.adapter, "openai_compat_vlm")

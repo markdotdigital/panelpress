@@ -21,6 +21,7 @@ export type ShotScale =
 export type SlotApprovalState = "draft" | "approved";
 export type ApprovalScope = "none" | "panel" | "batch" | "window";
 export type AutonomyLevel = 1 | 2 | 3 | 4 | 5;
+export type WritingPacingMode = "co_write" | "full_issue";
 export type EngineRole = "image" | "writer" | "both" | "tts";
 export type AdapterType =
   | "blueprint"
@@ -162,6 +163,12 @@ export interface PanelRender {
   cfg_scale: number;
   is_inpaint: boolean;
   qa_report: VlmQaReport | null;
+  resolved_cast_ids?: string[];
+  reference_images_used?: string[];
+  compiled_prompt?: string;
+  compiled_negative_prompt?: string;
+  used_reference_labels?: string[];
+  cast_wardrobe_override_mode?: Record<string, string>;
   created_at: string;
 }
 
@@ -179,6 +186,7 @@ export interface Slot {
   chunks: [string, string, string, string];
   negative_prompt: string;
   character_profile_ids: string[];
+  character_states?: Record<string, string>;
   reference_images: string[];
   lora_name: string | null;
   lora_strength: number;
@@ -282,6 +290,16 @@ export interface CastSheetQaReport {
   created_at?: string;
 }
 
+export interface CastWardrobeState {
+  id: string;
+  label: string;
+  wardrobe: string;
+  accessories: string;
+  sheet_notes: string;
+  sheet_paths: string[];
+  latest_sheet_qa?: CastSheetQaReport | null;
+}
+
 export interface CastMember {
   id: string;
   name: string;
@@ -299,15 +317,19 @@ export interface CastMember {
   sheet_layout?: CastSheetLayout;
   sheet_pose?: CastSheetPosePreset;
   sheet_notes?: string;
+  sheet_engine_id?: string | null;
+  sheet_model?: string | null;
   sheet_generation_count?: number;
   sheet_paths: string[];
   variant_sheets: Record<string, string[]>;
+  wardrobe_states?: Record<string, CastWardrobeState>;
   latest_sheet_qa?: CastSheetQaReport | null;
 }
 
 export interface CastSheetRequest {
   image_path?: string | null;
   generate?: boolean;
+  state_id?: string | null;
   engine_id?: string | null;
   model?: string | null;
   use_qwen_charsheet?: boolean;
@@ -598,8 +620,11 @@ export interface ProjectState {
   issue_badge: string;
   synopsis: string;
   autonomy_level: AutonomyLevel;
+  writing_pacing?: WritingPacingMode;
   default_image_engine_id: string | null;
   default_writer_engine_id: string | null;
+  cast_sheet_engine_id?: string | null;
+  cast_sheet_model?: string | null;
   cast: Record<string, CastMember>;
   locations?: Record<string, LocationProfile>;
   chapter_outline?: ChapterSceneBeat[];
@@ -638,8 +663,11 @@ export interface ProjectCreateRequest {
   issue_badge?: string;
   synopsis?: string;
   autonomy_level?: AutonomyLevel;
+  writing_pacing?: WritingPacingMode;
   default_image_engine_id?: string | null;
   default_writer_engine_id?: string | null;
+  cast_sheet_engine_id?: string | null;
+  cast_sheet_model?: string | null;
   initial_template?: KomaTemplateId;
   page_count?: number;
   include_covers?: boolean;
@@ -661,8 +689,11 @@ export interface ProjectPatchRequest {
   issue_badge?: string;
   synopsis?: string;
   autonomy_level?: AutonomyLevel;
+  writing_pacing?: WritingPacingMode;
   default_image_engine_id?: string | null;
   default_writer_engine_id?: string | null;
+  cast_sheet_engine_id?: string | null;
+  cast_sheet_model?: string | null;
   director_notes?: string;
   render_mode?: RenderMode;
   reading_direction?: ReadingDirection;
@@ -871,6 +902,7 @@ export interface ShowrunnerTurnRequest {
   engine_id?: string | null;
   thread_id?: string | null;
   autonomy_level?: AutonomyLevel;
+  writing_pacing?: WritingPacingMode;
   active_page_number?: number | null;
   active_slot_id?: string | null;
   attach_active_slot_image?: boolean;
@@ -1067,6 +1099,7 @@ export interface ApprovalAlert {
   };
   retryCastSheet?: {
     profileId: string;
+    stateId?: string | null;
     engineId: string | null;
     model?: string | null;
     sheetLayout?: CastSheetLayout | null;

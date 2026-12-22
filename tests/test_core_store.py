@@ -1299,5 +1299,287 @@ def test_delete_project_store_and_rest_conflict_guards(tmp_path: Path) -> None:
     assert client.get("/api/projects/guarded-proj").status_code == 404
 
 
+# ---------------------------------------------------------------------------
+# 12. Wave 1/2/4 Schema Backward Compatibility, No-Mutation Read & Store Persistence
+# ---------------------------------------------------------------------------
+
+
+def test_legacy_v1_project_loads_with_defaults_and_read_never_mutates_disk(tmp_path: Path) -> None:
+    """Legacy schema_version=1 project.json files load with Wave 1/2/4 defaults and zero disk writes on read."""
+    projects_dir = tmp_path / "projects"
+    proj_dir = projects_dir / "legacy-v1"
+    proj_dir.mkdir(parents=True)
+    pjson = proj_dir / "project.json"
+
+    legacy_payload = {
+        "schema_version": 1,
+        "slug": "legacy-v1",
+        "title": "Legacy Starlight",
+        "subtitle": "Chapter 1",
+        "issue_badge": "ISSUE #01",
+        "synopsis": "A clean-room legacy fixture.",
+        "autonomy_level": 2,
+        "default_image_engine_id": "blueprint-local",
+        "default_writer_engine_id": None,
+        "cast": {
+            "kai": {
+                "id": "kai",
+                "name": "Kai Mercer",
+                "canonical_hair_lock": "short silver hair",
+                "default_wardrobe": "navy flight jacket",
+                "sheet_paths": ["cast/kai_base.png"],
+                "variant_sheets": {},
+            }
+        },
+        "pages": [
+            {
+                "page_number": 1,
+                "template_id": "establishing_5panel",
+                "scene_header": "ROOFTOP",
+                "slots": {
+                    f"s{i}": {
+                        "slot_id": f"s{i}",
+                        "panel_id": f"p1_s{i}",
+                        "panel_type": "character",
+                        "chunks": ["Kai Mercer", "navy flight jacket", "medium shot", "rooftop"],
+                        "character_profile_ids": ["kai"] if i == 1 else [],
+                        "renders": (
+                            [
+                                {
+                                    "render_id": "ren_legacy_1",
+                                    "image_path": "panels/p1_s1.png",
+                                    "width": 512,
+                                    "height": 512,
+                                    "seed": 7,
+                                    "engine_id": "blueprint-local",
+                                }
+                            ]
+                            if i == 1
+                            else []
+                        ),
+                        "active_render_id": "ren_legacy_1" if i == 1 else None,
+                    }
+                    for i in range(1, 6)
+                },
+            }
+        ],
+    }
+    raw_text = json.dumps(legacy_payload, indent=2)
+    pjson.write_text(raw_text, encoding="utf-8")
+    bytes_before = pjson.read_bytes()
+    mtime_before = pjson.stat().st_mtime_ns
+
+    store = ProjectStore(projects_dir)
+    listed = store.list_projects()
+    assert len(listed) == 1
+    assert listed[0]["slug"] == "legacy-v1"
+
+    loaded = store.get_project("legacy-v1")
+    assert loaded.schema_version == 1
+    assert loaded.writing_pacing == "co_write"
+    assert loaded.cast_sheet_engine_id is None
+    assert loaded.cast_sheet_model is None
+
+    kai = loaded.cast["kai"]
+    assert kai.wardrobe_states == {}
+    assert kai.sheet_engine_id is None
+    assert kai.sheet_model is None
+
+    s1 = loaded.pages[0].slots["s1"]
+    assert s1.character_states == {}
+    r1 = s1.renders[0]
+    assert r1.resolved_cast_ids == []
+    assert r1.reference_images_used == []
+    assert r1.compiled_prompt == ""
+    assert r1.compiled_negative_prompt == ""
+    assert r1.used_reference_labels == []
+    assert r1.cast_wardrobe_override_mode == {}
+
+    # Read operations must never write or mutate project.json on disk
+    assert pjson.read_bytes() == bytes_before
+    assert pjson.stat().st_mtime_ns == mtime_before
+
+
+def test_store_persists_wardrobe_states_cast_style_lock_render_receipt_and_pacing(
+    tmp_path: Path,
+) -> None:
+    """Wave 1/2/4 fields persist cleanly across create, patch, cast upsert, page patch, and chapter clone."""
+    from panelpress.models import CastSheetQaReport, CastWardrobeState, ProjectPatchRequest
+
+    store = ProjectStore(tmp_path / "projects")
+    created = store.create_project(
+        slug="waves-persist",
+        title="Signal Crossing",
+        cast_sheet_engine_id="blueprint-local",
+        cast_sheet_model="flux-dev-sample",
+    )
+    assert created.writing_pacing == "co_write"
+    assert created.cast_sheet_engine_id == "blueprint-local"
+    assert created.cast_sheet_model == "flux-dev-sample"
+
+    # Patch writing_pacing and clear/restore cast_sheet_model
+    patched = store.patch_project(
+        "waves-persist",
+        ProjectPatchRequest(
+            writing_pacing="full_issue",
+            cast_sheet_model=None,
+        ),
+    )
+    assert patched.writing_pacing == "full_issue"
+    assert patched.cast_sheet_engine_id == "blueprint-local"
+    assert patched.cast_sheet_model is None
+
+    with pytest.raises(ValueError, match="cannot be null"):
+        store.patch_project("waves-persist", {"writing_pacing": None})
+
+    # Seed cast sheet + wardrobe state asset files inside source project dir
+    src_dir = store.project_dir("waves-persist")
+    (src_dir / "cast" / "mira_base.png").write_bytes(b"PNG_BASE")
+    (src_dir / "cast" / "mira_formal.png").write_bytes(b"PNG_FORMAL")
+
+    formal_state = CastWardrobeState(
+        id="formal",
+        label="Formal Gala",
+        wardrobe="tailored emerald suit",
+        accessories="silver lapel pin",
+        sheet_notes="keep slicked-back hair",
+        sheet_paths=["cast/mira_formal.png"],
+        latest_sheet_qa=CastSheetQaReport(
+            passed=True,
+            score=94,
+            sheet_path="cast/mira_formal.png",
+        ),
+    )
+    member, _ = store.upsert_cast_member(
+        "waves-persist",
+        "mira",
+        {
+            "name": "Mira Vance",
+            "default_wardrobe": "canvas courier coat",
+            "sheet_engine_id": "blueprint-local",
+            "sheet_model": "model-a",
+            "wardrobe_states": {"formal": formal_state},
+        },
+    )
+    assert member.sheet_engine_id == "blueprint-local"
+    assert member.sheet_model == "model-a"
+    assert "formal" in member.wardrobe_states
+    assert member.wardrobe_states["formal"].label == "Formal Gala"
+
+    # Partial cast upsert preserves wardrobe_states and allows clearing nullable sheet_model
+    member2, _ = store.upsert_cast_member(
+        "waves-persist",
+        "mira",
+        {"accessories": "brass compass", "sheet_model": None},
+    )
+    assert member2.accessories == "brass compass"
+    assert member2.sheet_engine_id == "blueprint-local"
+    assert member2.sheet_model is None
+    assert "formal" in member2.wardrobe_states
+
+    with pytest.raises(ValueError, match="cannot be null"):
+        store.upsert_cast_member("waves-persist", "mira", {"wardrobe_states": None})
+
+    # Persist slot.character_states and PanelRender receipt fields
+    _, after_slot = store.patch_page(
+        "waves-persist",
+        1,
+        {
+            "slots": {
+                "s1": {
+                    "character_profile_ids": ["mira"],
+                    "character_states": {"mira": "formal"},
+                }
+            }
+        },
+    )
+    assert after_slot.pages[0].slots["s1"].character_states == {"mira": "formal"}
+
+    with store.get_lock("waves-persist"):
+        cur = store.get_project("waves-persist")
+        cur.cast["mira"].sheet_paths = ["cast/mira_base.png"]
+        cur.pages[0].slots["s1"].renders.append(
+            PanelRender(
+                render_id="ren_receipt_1",
+                image_path="panels/p1_s1.png",
+                width=512,
+                height=512,
+                seed=123,
+                engine_id="blueprint-local",
+                resolved_cast_ids=["mira"],
+                reference_images_used=["cast/mira_formal.png"],
+                compiled_prompt="Mira Vance in tailored emerald suit",
+                compiled_negative_prompt="bad anatomy",
+                used_reference_labels=["Mira Vance (Formal Gala)"],
+                cast_wardrobe_override_mode={"mira": "state:formal"},
+            )
+        )
+        cur.pages[0].slots["s1"].active_render_id = "ren_receipt_1"
+        store.save_project(cur)
+
+    reloaded = store.get_project("waves-persist")
+    reloaded_render = reloaded.pages[0].slots["s1"].renders[0]
+    assert reloaded_render.resolved_cast_ids == ["mira"]
+    assert reloaded_render.reference_images_used == ["cast/mira_formal.png"]
+    assert reloaded_render.compiled_prompt == "Mira Vance in tailored emerald suit"
+    assert reloaded_render.compiled_negative_prompt == "bad anatomy"
+    assert reloaded_render.used_reference_labels == ["Mira Vance (Formal Gala)"]
+    assert reloaded_render.cast_wardrobe_override_mode == {"mira": "state:formal"}
+
+    # Clone next chapter retains pacing, cast sheet lock, and wardrobe_states assets
+    cloned = store.clone_next_chapter("waves-persist", {"new_slug": "waves-persist-ch2"})
+    assert cloned.writing_pacing == "full_issue"
+    assert cloned.cast_sheet_engine_id == "blueprint-local"
+    cloned_mira = cloned.cast["mira"]
+    assert cloned_mira.sheet_engine_id == "blueprint-local"
+    assert "formal" in cloned_mira.wardrobe_states
+    cloned_formal = cloned_mira.wardrobe_states["formal"]
+    assert cloned_formal.sheet_paths == ["cast/mira_formal.png"]
+    assert (store.project_dir("waves-persist-ch2") / "cast" / "mira_formal.png").is_file()
+    assert cloned_formal.latest_sheet_qa is not None
+    assert cloned_formal.latest_sheet_qa.sheet_path == "cast/mira_formal.png"
+
+
+def test_cast_wardrobe_state_id_and_map_keys_reject_traversal(tmp_path: Path) -> None:
+    """CastWardrobeState.id and CastMember.wardrobe_states keys enforce _ENGINE_ID_RE and key/id match."""
+    from panelpress.models import CastMember, CastMemberUpsertRequest, CastWardrobeState
+
+    for bad_id in ("x/../../escape", "../secret", "bad id", "", "   ", ".hidden"):
+        with pytest.raises(ValidationError):
+            CastWardrobeState(id=bad_id, label="Invalid")
+
+    valid_state = CastWardrobeState(id="formal", label="Formal")
+    with pytest.raises(ValidationError):
+        CastMember(
+            id="mira",
+            name="Mira",
+            wardrobe_states={"x/../../escape": valid_state},
+        )
+    with pytest.raises(ValidationError):
+        CastMember(
+            id="mira",
+            name="Mira",
+            wardrobe_states={"other_key": valid_state},
+        )
+    with pytest.raises(ValidationError):
+        CastMemberUpsertRequest(
+            wardrobe_states={"other_key": valid_state},
+        )
+
+    store = ProjectStore(tmp_path / "projects")
+    store.create_project(slug="wardrobe-sec", title="Wardrobe Security")
+    with pytest.raises(ValidationError):
+        store.upsert_cast_member(
+            "wardrobe-sec",
+            "mira",
+            {
+                "name": "Mira",
+                "wardrobe_states": {"x/../../escape": {"id": "x/../../escape", "label": "Escape"}},
+            },
+        )
+
+
+
+
 
 

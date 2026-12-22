@@ -310,7 +310,7 @@ export function PanelQuickDrawer({
   return (
     <aside
       data-testid="panel-quick-drawer"
-      aria-label={`Quick Reroll and Reference Swap for ${slot.slot_id.toUpperCase()}`}
+      aria-label={`Quick Redraw and Reference Swap for ${slot.slot_id.toUpperCase()}`}
       className="fixed inset-y-0 right-0 z-40 w-full max-w-sm bg-[#12141A]/98 backdrop-blur-md border-l border-white/[0.1] shadow-2xl flex flex-col overscroll-contain"
     >
       {/* Header */}
@@ -320,7 +320,7 @@ export function PanelQuickDrawer({
             P{pageNumber} · {slot.slot_id.toUpperCase()}
           </span>
           <h2 className="text-xs font-semibold text-[#E6E8EC] truncate">
-            Quick Reroll &amp; Ref Swap
+            Quick Redraw &amp; Refs
           </h2>
           {isLocked && (
             <span className="px-1.5 py-0.5 rounded bg-[#E5484D] text-[9px] font-bold text-white flex items-center gap-0.5">
@@ -431,7 +431,7 @@ export function PanelQuickDrawer({
             className="min-h-[40px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center justify-center gap-1 cursor-pointer"
           >
             <SlidersHorizontal className="w-3.5 h-3.5 text-[#8C93A3]" />
-            <span>Full Slot</span>
+            <span>Full Panel</span>
           </button>
         </div>
 
@@ -495,7 +495,7 @@ export function PanelQuickDrawer({
           <div className="flex items-center justify-between">
             <h3 className="text-[11px] font-semibold uppercase tracking-wider text-[#8C93A3] flex items-center gap-1.5">
               <Users className="w-3.5 h-3.5 text-[#E5484D]" />
-              Cast &amp; Location References ({selectedRefs.length})
+              Character &amp; Location References ({selectedRefs.length})
             </h3>
             <button
               type="button"
@@ -510,7 +510,7 @@ export function PanelQuickDrawer({
 
           {castEntries.length === 0 && locationEntries.length === 0 ? (
             <p className="text-[11px] text-[#8C93A3] bg-[#181B22] border border-white/[0.06] rounded-xl p-3">
-              No cast character sheets or location plates yet. Generate sheets in Cast Bible to swap references here.
+              No character sheets or location references yet. Generate character sheets in Characters &amp; Looks to swap references here.
             </p>
           ) : (
             <div className="space-y-2.5">

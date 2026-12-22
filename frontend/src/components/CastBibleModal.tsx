@@ -1,9 +1,24 @@
 import { useEffect, useState } from "react";
-import { Eye, MapPin, Plus, RefreshCw, Save, Sparkles, Trash2, Users, Volume2, X } from "lucide-react";
+import {
+  AlertTriangle,
+  Eye,
+  Lock,
+  MapPin,
+  Plus,
+  RefreshCw,
+  Save,
+  Shirt,
+  Sparkles,
+  Trash2,
+  Users,
+  Volume2,
+  X,
+} from "lucide-react";
 import type {
   CastMember,
   CastSheetLayout,
   CastSheetPosePreset,
+  CastWardrobeState,
   EngineEntry,
   EngineModelEntry,
   LocationProfile,
@@ -15,6 +30,7 @@ import {
   type CastSheetPreviewResponse,
   type CastSheetQaResponse,
   fetchEngineModels,
+  patchProject,
   previewCastSheet,
   previewVoice,
   projectFileUrl,
@@ -23,6 +39,7 @@ import {
 import { filterCompatibleLoras, filterImageCheckpoints } from "../utils/slice3";
 
 export interface CastSheetGenerationOpts {
+  stateId?: string | null;
   engineId?: string | null;
   model?: string | null;
   useQwenCharsheet?: boolean;
@@ -105,7 +122,11 @@ interface CastBibleModalProps {
     opts?: CastTurnaroundOpts
   ) => Promise<void>;
   onGenerateMissingSheets?: (opts?: CastSheetGenerationOpts) => Promise<void>;
-  onRemoveCastSheet: (profileId: string, imagePath: string) => Promise<void>;
+  onRemoveCastSheet: (
+    profileId: string,
+    imagePath: string,
+    stateId?: string | null
+  ) => Promise<void>;
   onProjectUpdated?: (project: ProjectState) => void;
 }
 
@@ -159,8 +180,30 @@ export function CastBibleModal({
   const [addingNew, setAddingNew] = useState(false);
   const [newForm, setNewForm] = useState(emptyCastDraft);
   const [error, setError] = useState<string | null>(null);
-  const [selectedEngineId, setSelectedEngineId] = useState<string>("");
-  const [selectedModel, setSelectedModel] = useState<string>("");
+  const [selectedEngineId, setSelectedEngineId] = useState<string>(
+    () => project.cast_sheet_engine_id ?? ""
+  );
+  const [selectedModel, setSelectedModel] = useState<string>(
+    () => project.cast_sheet_model ?? ""
+  );
+  const [lockedEngineId, setLockedEngineId] = useState<string>(
+    () => project.cast_sheet_engine_id ?? ""
+  );
+  const [lockedModel, setLockedModel] = useState<string>(
+    () => project.cast_sheet_model ?? ""
+  );
+  const [styleLockBusy, setStyleLockBusy] = useState(false);
+  const [rerollMismatchedBusy, setRerollMismatchedBusy] = useState(false);
+  const [lockedEngineModels, setLockedEngineModels] = useState<EngineModelEntry[]>([]);
+  const [addingStateFor, setAddingStateFor] = useState<string | null>(null);
+  const [newStateForm, setNewStateForm] = useState<{
+    id: string;
+    label: string;
+    wardrobe: string;
+    accessories: string;
+    sheet_notes: string;
+  }>({ id: "", label: "", wardrobe: "", accessories: "", sheet_notes: "" });
+  const [busyStateKey, setBusyStateKey] = useState<string | null>(null);
   const [useQwenCharsheet, setUseQwenCharsheet] = useState<boolean>(false);
   const [usePoseControlnet, setUsePoseControlnet] = useState<boolean>(true);
   const [allowInsufficientOverride, setAllowInsufficientOverride] = useState<boolean>(false);
@@ -217,6 +260,28 @@ export function CastBibleModal({
   }, [open, selectedEngineId]);
 
   useEffect(() => {
+    if (!open || !lockedEngineId) {
+      setLockedEngineModels([]);
+      return;
+    }
+    let cancelled = false;
+    fetchEngineModels(lockedEngineId, { includeCatalog: false, includeVideo: false })
+      .then((res) => {
+        if (!cancelled) {
+          setLockedEngineModels(res.models ?? []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLockedEngineModels([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, lockedEngineId]);
+
+  useEffect(() => {
     if (open && !dirty) {
       setDraftCast(structuredClone(project.cast));
     }
@@ -227,6 +292,11 @@ export function CastBibleModal({
       setError(null);
       setDraftCast(structuredClone(project.cast));
       setDirty(false);
+      setLockedEngineId(project.cast_sheet_engine_id ?? "");
+      setLockedModel(project.cast_sheet_model ?? "");
+      setSelectedEngineId(project.cast_sheet_engine_id ?? "");
+      setSelectedModel(project.cast_sheet_model ?? "");
+      setAddingStateFor(null);
       const nextLocMoods: Record<string, string> = {};
       for (const [id, loc] of Object.entries(project.locations ?? {})) {
         nextLocMoods[id] = loc.ambient_mood ?? "";
@@ -234,6 +304,11 @@ export function CastBibleModal({
       setAmbientMoodByLoc(nextLocMoods);
     }
   }, [open, project.slug]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    setLockedEngineId(project.cast_sheet_engine_id ?? "");
+    setLockedModel(project.cast_sheet_model ?? "");
+  }, [project.cast_sheet_engine_id, project.cast_sheet_model]);
 
   useEffect(() => {
     setAmbientMoodByLoc((prev) => {
@@ -265,14 +340,30 @@ export function CastBibleModal({
     const merged: Record<string, CastMember> = {};
     for (const [id, m] of Object.entries(draft)) {
       const live = project.cast[id];
-      merged[id] = live
-        ? {
-            ...m,
-            sheet_paths: live.sheet_paths ?? m.sheet_paths,
-            variant_sheets: live.variant_sheets ?? m.variant_sheets,
-            latest_sheet_qa: live.latest_sheet_qa ?? m.latest_sheet_qa,
-          }
-        : m;
+      if (!live) {
+        merged[id] = m;
+        continue;
+      }
+      const nextStates: Record<string, CastWardrobeState> = {};
+      for (const [sid, st] of Object.entries(m.wardrobe_states ?? {})) {
+        const liveState = live.wardrobe_states?.[sid];
+        nextStates[sid] = liveState
+          ? {
+              ...st,
+              sheet_paths: [...(liveState.sheet_paths ?? [])],
+              latest_sheet_qa: liveState.latest_sheet_qa ?? null,
+            }
+          : st;
+      }
+      merged[id] = {
+        ...m,
+        sheet_paths: live.sheet_paths ?? m.sheet_paths,
+        variant_sheets: live.variant_sheets ?? m.variant_sheets,
+        latest_sheet_qa: live.latest_sheet_qa ?? m.latest_sheet_qa,
+        sheet_engine_id: live.sheet_engine_id ?? m.sheet_engine_id,
+        sheet_model: live.sheet_model ?? m.sheet_model,
+        wardrobe_states: nextStates,
+      };
     }
     return merged;
   };
@@ -287,6 +378,7 @@ export function CastBibleModal({
     (e) => e.enabled && (e.role === "image" || e.role === "both")
   );
   const filteredModels = filterImageCheckpoints(engineModels);
+  const filteredLockedModels = filterImageCheckpoints(lockedEngineModels);
   const activeProjectEngine = engines.find(
     (e) => e.id === project.default_image_engine_id
   );
@@ -296,6 +388,102 @@ export function CastBibleModal({
     activeProjectEngine.extra.default_image_model.trim()
       ? activeProjectEngine.extra.default_image_model.trim()
       : activeProjectEngine?.default_model || activeProjectEngine?.last_probe?.active_model;
+
+  // Detect mixed or mismatched character sheet engines/models across cast
+  const membersWithSheets = members.filter((m) => {
+    const live = project.cast[m.id] ?? m;
+    return (live.sheet_paths ?? []).length > 0;
+  });
+  const distinctModels = new Set(
+    membersWithSheets
+      .map((m) => (project.cast[m.id]?.sheet_model ?? m.sheet_model ?? "").trim())
+      .filter(Boolean)
+  );
+  const distinctEngines = new Set(
+    membersWithSheets
+      .map((m) => (project.cast[m.id]?.sheet_engine_id ?? m.sheet_engine_id ?? "").trim())
+      .filter(Boolean)
+  );
+  const hasMixedSheets = distinctModels.size > 1 || distinctEngines.size > 1;
+  const targetLockedEngine = (
+    lockedEngineId ||
+    project.cast_sheet_engine_id ||
+    project.default_image_engine_id ||
+    ""
+  ).trim();
+  const targetLockedModel = (
+    lockedModel ||
+    project.cast_sheet_model ||
+    activeProjectImageModel ||
+    ""
+  ).trim();
+  const hasExplicitLock = Boolean(
+    lockedEngineId ||
+      lockedModel ||
+      project.cast_sheet_engine_id ||
+      project.cast_sheet_model
+  );
+  const mismatchedMembers = membersWithSheets.filter((m) => {
+    const live = project.cast[m.id] ?? m;
+    const mEng = (live.sheet_engine_id ?? "").trim();
+    const mMod = (live.sheet_model ?? "").trim();
+    if (hasExplicitLock) {
+      const engMismatch = Boolean(lockedEngineId && mEng !== lockedEngineId);
+      const modMismatch = Boolean(lockedModel && mMod !== lockedModel);
+      return engMismatch || modMismatch;
+    }
+    if (!hasMixedSheets) return false;
+    const engDiff = Boolean(targetLockedEngine && mEng && mEng !== targetLockedEngine);
+    const modDiff = Boolean(targetLockedModel && mMod && mMod !== targetLockedModel);
+    return engDiff || modDiff;
+  });
+
+  const handleSaveStyleLock = async (nextEngineId: string, nextModel: string) => {
+    setLockedEngineId(nextEngineId);
+    setLockedModel(nextModel);
+    setSelectedEngineId(nextEngineId);
+    setSelectedModel(nextModel);
+    setStyleLockBusy(true);
+    setError(null);
+    try {
+      const updated = await patchProject(project.slug, {
+        cast_sheet_engine_id: nextEngineId || null,
+        cast_sheet_model: nextModel || null,
+      });
+      onProjectUpdated?.(updated);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save cast sheet style lock");
+    } finally {
+      setStyleLockBusy(false);
+    }
+  };
+
+  const handleRerollMismatched = async () => {
+    if (mismatchedMembers.length === 0) return;
+    setRerollMismatchedBusy(true);
+    setError(null);
+    try {
+      if (dirty) {
+        const merged = mergeLiveCastAssets(draftCast);
+        await onSaveCast(merged);
+        setDraftCast(merged);
+        setDirty(false);
+      }
+      for (const m of mismatchedMembers) {
+        await onGenerateCastSheet(m.id, {
+          ...buildSheetOptsForProfile(m.id),
+          engineId: lockedEngineId || selectedEngineId || null,
+          model: lockedModel || selectedModel || null,
+        });
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to re-roll mismatched character sheets"
+      );
+    } finally {
+      setRerollMismatchedBusy(false);
+    }
+  };
   const compatibleCastLoras = filterCompatibleLoras(
     installedLoras,
     selectedModel || activeProjectImageModel
@@ -412,7 +600,7 @@ export function CastBibleModal({
       setDraftCast(merged);
       setDirty(false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to save Cast Bible");
+      setError(err instanceof Error ? err.message : "Failed to save characters");
     } finally {
       setSaving(false);
     }
@@ -435,7 +623,7 @@ export function CastBibleModal({
       return;
     }
     if (draftCast[rawId]) {
-      setError(`Cast id '${rawId}' already exists.`);
+      setError(`Character ID '${rawId}' already exists.`);
       return;
     }
     const member: CastMember = {
@@ -511,7 +699,7 @@ export function CastBibleModal({
       className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
-      aria-label="Cast Bible"
+      aria-label="Characters & Looks"
     >
       <div className="w-full sm:max-w-2xl bg-[#12141A] border border-white/[0.08] rounded-t-2xl sm:rounded-2xl shadow-2xl max-h-[90dvh] flex flex-col overflow-hidden">
         {/* Header */}
@@ -519,7 +707,7 @@ export function CastBibleModal({
           <div className="flex items-center gap-2 min-w-0">
             <Users className="w-4 h-4 text-[#E5484D] shrink-0" />
             <h2 className="text-sm font-semibold text-[#E6E8EC] truncate">
-              Cast Bible ({members.length})
+              Characters &amp; Looks ({members.length})
             </h2>
           </div>
           <div className="flex items-center gap-1.5 flex-wrap">
@@ -610,7 +798,7 @@ export function CastBibleModal({
             <button
               type="button"
               onClick={onClose}
-              aria-label="Close Cast Bible"
+              aria-label="Close Characters & Looks"
               className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg text-[#8C93A3] hover:text-[#E6E8EC] hover:bg-[#181B22] cursor-pointer"
             >
               <X className="w-4 h-4" />
@@ -619,6 +807,109 @@ export function CastBibleModal({
         </div>
 
         <div className="p-4 overflow-y-auto space-y-3">
+          {/* Wave 2 Project Style & Sheet Consistency Banner */}
+          <div
+            data-testid="cast-style-consistency-banner"
+            className="p-3 rounded-xl bg-[#0B0C0F] border border-white/[0.08] space-y-2"
+          >
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-[#E6E8EC]">
+                <Lock className="w-3.5 h-3.5 text-[#00CEC9] shrink-0" />
+                <span>Character Style &amp; Sheet Consistency</span>
+              </div>
+              <span className="px-2 py-0.5 rounded bg-[#181B22] border border-white/[0.08] text-[10px] font-mono text-[#CBD5E1]">
+                Style: {project.style_preset || "Custom / Default"}
+              </span>
+            </div>
+
+            {imageEngines.length > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div>
+                  <label
+                    htmlFor="cast-locked-engine-select"
+                    className="block text-[10px] text-[#8C93A3] mb-0.5"
+                  >
+                    Locked Sheet Engine
+                  </label>
+                  <select
+                    id="cast-locked-engine-select"
+                    data-testid="cast-locked-engine-select"
+                    disabled={styleLockBusy}
+                    value={lockedEngineId}
+                    onChange={(e) => {
+                      void handleSaveStyleLock(e.target.value, "");
+                    }}
+                    className="w-full h-9 py-1.5 px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                  >
+                    <option value="">Auto (Project Default Engine)</option>
+                    {imageEngines.map((eng) => (
+                      <option key={eng.id} value={eng.id}>
+                        {eng.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label
+                    htmlFor="cast-locked-model-select"
+                    className="block text-[10px] text-[#8C93A3] mb-0.5"
+                  >
+                    Locked Sheet Model
+                  </label>
+                  <select
+                    id="cast-locked-model-select"
+                    data-testid="cast-locked-model-select"
+                    disabled={styleLockBusy}
+                    value={lockedModel}
+                    onChange={(e) => {
+                      void handleSaveStyleLock(lockedEngineId, e.target.value);
+                    }}
+                    className="w-full h-9 py-1.5 px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                  >
+                    <option value="">Auto / Engine Default</option>
+                    {lockedModel &&
+                      !filteredLockedModels.some((m) => m.file === lockedModel) && (
+                        <option value={lockedModel}>{lockedModel}</option>
+                      )}
+                    {filteredLockedModels.map((m) => (
+                      <option key={m.file} value={m.file}>
+                        {m.name || m.file}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            )}
+
+            {(hasMixedSheets || mismatchedMembers.length > 0) && (
+              <div className="p-2 rounded-lg bg-amber-500/15 border border-amber-400/45 flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5 text-[11px] text-amber-200 min-w-0">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-300" />
+                  <span>
+                    {mismatchedMembers.length > 0
+                      ? `${mismatchedMembers.length} character sheet(s) use a different engine/model (${mismatchedMembers
+                          .map((m) => m.name)
+                          .join(", ")}).`
+                      : "Character sheets were generated with mixed engines or models."}
+                  </span>
+                </div>
+                {mismatchedMembers.length > 0 && (
+                  <button
+                    type="button"
+                    data-testid="cast-reroll-mismatched-btn"
+                    disabled={rerollMismatchedBusy || batchBusy || Boolean(busyProfileId)}
+                    onClick={() => void handleRerollMismatched()}
+                    className="min-h-[34px] px-2.5 rounded-lg bg-amber-500/25 hover:bg-amber-500/35 border border-amber-400/60 text-[11px] font-semibold text-amber-100 flex items-center gap-1.5 cursor-pointer disabled:opacity-45 shrink-0"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>
+                      {rerollMismatchedBusy ? "Re-rolling..." : "Re-roll Mismatched Sheets"}
+                    </span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
           <div className="p-2.5 rounded-xl bg-[#181B22] border border-white/[0.08] flex flex-wrap items-center gap-2">
             {imageEngines.length > 0 && (
               <>
@@ -732,7 +1023,7 @@ export function CastBibleModal({
               onSubmit={handleAddMember}
               className="p-3 rounded-xl bg-[#181B22] border border-[#E5484D]/45 space-y-2.5"
             >
-              <div className="text-xs font-semibold text-[#E6E8EC]">Add Cast Profile</div>
+              <div className="text-xs font-semibold text-[#E6E8EC]">Add Character</div>
               <div className="grid grid-cols-2 gap-2">
                 <input
                   type="text"
@@ -830,7 +1121,7 @@ export function CastBibleModal({
 
           {members.length === 0 ? (
             <p className="text-xs text-[#8C93A3] py-6 text-center">
-              No cast profiles yet. Add one above or ask Director Chat to create the cast.
+              No characters yet. Add one above or ask the AI Assistant to create your cast.
             </p>
           ) : (
             members.map((member) => {
@@ -912,7 +1203,7 @@ export function CastBibleModal({
                           type="button"
                           data-testid={`cast-modal-audit-${member.id}`}
                           disabled={isBusy || sheetQaBusyProfileId === member.id}
-                          title="Run 6-point VLM quality audit on this character's primary cast sheet"
+                          title="Check this character sheet for visual consistency"
                           onClick={async () => {
                             setSheetQaBusyProfileId(member.id);
                             setSheetQaErrorByProfile((prev) => ({ ...prev, [member.id]: "" }));
@@ -1339,7 +1630,7 @@ export function CastBibleModal({
                     </div>
                     <div className="sm:col-span-2">
                       <label className="block text-[10px] text-[#8C93A3] mb-0.5">
-                        Sheet Steering Notes (Pose / Framing / Lighting — Sheet Only)
+                        Reference Sheet Notes (Pose / Framing / Lighting)
                       </label>
                       <textarea
                         rows={2}
@@ -1516,6 +1807,327 @@ export function CastBibleModal({
                       </div>
                     </div>
                   </div>
+
+                  {/* Wave 2 Wardrobe / Look States Editor */}
+                  {(() => {
+                    const memberStates = Object.values(member.wardrobe_states ?? {});
+                    const liveStates = liveMember.wardrobe_states ?? {};
+                    const isAddingState = addingStateFor === member.id;
+                    return (
+                      <div
+                        data-testid={`cast-wardrobe-states-${member.id}`}
+                        className="p-2.5 rounded-lg bg-[#12141A] border border-white/[0.08] space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#E6E8EC]">
+                            <Shirt className="w-3.5 h-3.5 text-[#00CEC9]" />
+                            <span>Outfits / Looks ({memberStates.length})</span>
+                          </div>
+                          <button
+                            type="button"
+                            data-testid={`cast-add-state-btn-${member.id}`}
+                            onClick={() => {
+                              if (isAddingState) {
+                                setAddingStateFor(null);
+                              } else {
+                                setAddingStateFor(member.id);
+                                setNewStateForm({
+                                  id: "",
+                                  label: "",
+                                  wardrobe: "",
+                                  accessories: "",
+                                  sheet_notes: "",
+                                });
+                              }
+                            }}
+                            className="min-h-[30px] px-2 rounded-md bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.1] text-[10px] font-medium text-[#E6E8EC] flex items-center gap-1 cursor-pointer"
+                          >
+                            <Plus className="w-3 h-3 text-[#00CEC9]" />
+                            <span>{isAddingState ? "Cancel" : "Add Outfit / Look"}</span>
+                          </button>
+                        </div>
+
+                        <div className="px-2 py-1 rounded bg-[#0B0C0F] border border-white/[0.06] text-[10px] text-[#8C93A3]">
+                          <span className="font-semibold text-[#CBD5E1]">Base Look:</span>{" "}
+                          {member.default_wardrobe || "(default wardrobe not set)"}
+                        </div>
+
+                        {isAddingState && (
+                          <div className="p-2 rounded-lg bg-[#0B0C0F] border border-[#00CEC9]/40 space-y-1.5">
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <input
+                                type="text"
+                                data-testid={`cast-new-state-label-${member.id}`}
+                                placeholder="Look Label (e.g. Raincoat)"
+                                value={newStateForm.label}
+                                onChange={(e) =>
+                                  setNewStateForm((p) => ({ ...p, label: e.target.value }))
+                                }
+                                className="min-h-[32px] px-2 rounded bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                              />
+                              <input
+                                type="text"
+                                data-testid={`cast-new-state-id-${member.id}`}
+                                placeholder="Look ID (optional)"
+                                value={newStateForm.id}
+                                onChange={(e) =>
+                                  setNewStateForm((p) => ({ ...p, id: e.target.value }))
+                                }
+                                className="min-h-[32px] px-2 rounded bg-[#181B22] border border-white/[0.08] text-xs font-mono text-[#E6E8EC]"
+                              />
+                            </div>
+                            <input
+                              type="text"
+                              data-testid={`cast-new-state-wardrobe-${member.id}`}
+                              placeholder="Outfit / wardrobe description"
+                              value={newStateForm.wardrobe}
+                              onChange={(e) =>
+                                setNewStateForm((p) => ({ ...p, wardrobe: e.target.value }))
+                              }
+                              className="w-full min-h-[32px] px-2 rounded bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                            />
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <input
+                                type="text"
+                                placeholder="Accessories (optional)"
+                                value={newStateForm.accessories}
+                                onChange={(e) =>
+                                  setNewStateForm((p) => ({ ...p, accessories: e.target.value }))
+                                }
+                                className="min-h-[32px] px-2 rounded bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                              />
+                              <input
+                                type="text"
+                                placeholder="Look sheet notes (optional)"
+                                value={newStateForm.sheet_notes}
+                                onChange={(e) =>
+                                  setNewStateForm((p) => ({ ...p, sheet_notes: e.target.value }))
+                                }
+                                className="min-h-[32px] px-2 rounded bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                              />
+                            </div>
+                            <div className="flex justify-end">
+                              <button
+                                type="button"
+                                data-testid={`cast-save-new-state-${member.id}`}
+                                onClick={() => {
+                                  const cleanLabel = newStateForm.label.trim();
+                                  if (!cleanLabel) {
+                                    setError("Look label is required.");
+                                    return;
+                                  }
+                                  const stateId =
+                                    newStateForm.id.trim() ||
+                                    cleanLabel
+                                      .toLowerCase()
+                                      .replace(/[^a-z0-9_-]+/g, "_")
+                                      .replace(/^[_-]+|[_-]+$/g, "");
+                                  if (!stateId) {
+                                    setError("Valid Look ID is required.");
+                                    return;
+                                  }
+                                  const created: CastWardrobeState = {
+                                    id: stateId,
+                                    label: cleanLabel,
+                                    wardrobe: newStateForm.wardrobe.trim(),
+                                    accessories: newStateForm.accessories.trim(),
+                                    sheet_notes: newStateForm.sheet_notes.trim(),
+                                    sheet_paths: [],
+                                    latest_sheet_qa: null,
+                                  };
+                                  updateMemberField(member.id, {
+                                    wardrobe_states: {
+                                      ...(member.wardrobe_states ?? {}),
+                                      [stateId]: created,
+                                    },
+                                  });
+                                  setAddingStateFor(null);
+                                }}
+                                className="min-h-[32px] px-2.5 rounded bg-[#00CEC9] text-[#0B0C0F] text-xs font-semibold cursor-pointer"
+                              >
+                                Add Look
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {memberStates.map((st) => {
+                          const liveSt = liveStates[st.id] ?? st;
+                          const stSheets = liveSt.sheet_paths ?? st.sheet_paths ?? [];
+                          const stKey = `${member.id}:${st.id}`;
+                          const isStateBusy = busyStateKey === stKey || isBusy;
+                          return (
+                            <div
+                              key={st.id}
+                              data-testid={`cast-wardrobe-state-${member.id}-${st.id}`}
+                              className="p-2 rounded-lg bg-[#0B0C0F] border border-white/[0.08] space-y-1.5"
+                            >
+                              <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                                <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                                  <span className="px-1.5 py-0.5 rounded bg-[#181B22] text-[10px] font-mono text-[#00CEC9] shrink-0">
+                                    {st.id}
+                                  </span>
+                                  <input
+                                    type="text"
+                                    aria-label={`Look label for ${st.id}`}
+                                    value={st.label}
+                                    onChange={(e) =>
+                                      updateMemberField(member.id, {
+                                        wardrobe_states: {
+                                          ...(member.wardrobe_states ?? {}),
+                                          [st.id]: { ...st, label: e.target.value },
+                                        },
+                                      })
+                                    }
+                                    className="flex-1 min-w-[120px] min-h-[28px] px-1.5 rounded bg-[#181B22] border border-white/[0.08] text-xs font-medium text-[#E6E8EC]"
+                                  />
+                                </div>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    data-testid={`cast-gen-state-sheet-${member.id}-${st.id}`}
+                                    disabled={isStateBusy}
+                                    onClick={async () => {
+                                      setBusyStateKey(stKey);
+                                      setError(null);
+                                      try {
+                                        if (dirty) {
+                                          const merged = mergeLiveCastAssets(draftCast);
+                                          await onSaveCast(merged);
+                                          setDraftCast(merged);
+                                          setDirty(false);
+                                        }
+                                        await onGenerateCastSheet(member.id, {
+                                          ...buildSheetOptsForProfile(member.id),
+                                          stateId: st.id,
+                                        });
+                                      } finally {
+                                        setBusyStateKey(null);
+                                      }
+                                    }}
+                                    className="min-h-[28px] px-2 rounded bg-[#181B22] hover:bg-[#1F232C] border border-[#00CEC9]/45 text-[10px] font-semibold text-[#00CEC9] flex items-center gap-1 cursor-pointer disabled:opacity-45"
+                                  >
+                                    <Sparkles className="w-3 h-3" />
+                                    <span>
+                                      {busyStateKey === stKey
+                                        ? "Generating..."
+                                        : "Generate Look Sheet"}
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    data-testid={`cast-delete-state-${member.id}-${st.id}`}
+                                    aria-label={`Remove look ${st.label}`}
+                                    onClick={() => {
+                                      const nextStates = { ...(member.wardrobe_states ?? {}) };
+                                      delete nextStates[st.id];
+                                      updateMemberField(member.id, {
+                                        wardrobe_states: nextStates,
+                                      });
+                                    }}
+                                    className="min-h-[28px] min-w-[28px] flex items-center justify-center rounded bg-[#181B22] border border-white/[0.08] text-[#8C93A3] hover:text-[#E5484D] cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                <input
+                                  type="text"
+                                  aria-label={`Wardrobe for ${st.label}`}
+                                  placeholder="Outfit / wardrobe"
+                                  value={st.wardrobe}
+                                  onChange={(e) =>
+                                    updateMemberField(member.id, {
+                                      wardrobe_states: {
+                                        ...(member.wardrobe_states ?? {}),
+                                        [st.id]: { ...st, wardrobe: e.target.value },
+                                      },
+                                    })
+                                  }
+                                  className="min-h-[30px] px-2 rounded bg-[#181B22] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                                />
+                                <input
+                                  type="text"
+                                  aria-label={`Accessories for ${st.label}`}
+                                  placeholder="Accessories"
+                                  value={st.accessories}
+                                  onChange={(e) =>
+                                    updateMemberField(member.id, {
+                                      wardrobe_states: {
+                                        ...(member.wardrobe_states ?? {}),
+                                        [st.id]: { ...st, accessories: e.target.value },
+                                      },
+                                    })
+                                  }
+                                  className="min-h-[30px] px-2 rounded bg-[#181B22] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                                />
+                              </div>
+
+                              {stSheets.length > 0 && (
+                                <div className="flex items-center gap-2 flex-wrap pt-1">
+                                  {stSheets.map((sp) => {
+                                    const thumbUrl = projectFileUrl(
+                                      project.slug,
+                                      sp,
+                                      cacheBust
+                                    );
+                                    return (
+                                      <div
+                                        key={sp}
+                                        className="relative rounded overflow-hidden border border-white/[0.12] bg-[#12141A]"
+                                      >
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setLightboxSheet({
+                                              url: thumbUrl,
+                                              name: `${member.name} · ${st.label}`,
+                                              path: sp,
+                                            })
+                                          }
+                                          className="block cursor-zoom-in"
+                                        >
+                                          <img
+                                            src={thumbUrl}
+                                            alt={`${member.name} ${st.label} look sheet`}
+                                            className="w-12 h-12 object-cover block"
+                                          />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          aria-label={`Remove look sheet ${sp}`}
+                                          onClick={() =>
+                                            void onRemoveCastSheet(member.id, sp, st.id)
+                                          }
+                                          className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-black/75 text-white text-[10px] flex items-center justify-center hover:bg-[#E5484D] cursor-pointer"
+                                        >
+                                          ×
+                                        </button>
+                                      </div>
+                                    );
+                                  })}
+                                  {liveSt.latest_sheet_qa && (
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded border text-[10px] font-mono ${
+                                        liveSt.latest_sheet_qa.passed
+                                          ? "bg-emerald-500/10 border-emerald-500/35 text-emerald-200"
+                                          : "bg-[#E5484D]/15 border-[#E5484D]/45 text-[#F3999C]"
+                                      }`}
+                                    >
+                                      {liveSt.latest_sheet_qa.passed ? "PASS" : "CHECK"} ·{" "}
+                                      {liveSt.latest_sheet_qa.score}/100
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
 
                   {inspectOpenByProfile[member.id] && (
                     <div

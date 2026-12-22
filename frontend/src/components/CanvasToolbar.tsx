@@ -113,7 +113,7 @@ export function CanvasToolbar({
         className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
       >
         <Layers className="w-3.5 h-3.5 text-[#8C93A3]" />
-        <span>{busyAction === "composite" ? "Compositing..." : "Composite"}</span>
+        <span>{busyAction === "composite" ? "Assembling..." : "Assemble Page"}</span>
       </button>
 
       <button
@@ -124,7 +124,7 @@ export function CanvasToolbar({
         className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
       >
         <Sparkles className="w-3.5 h-3.5 text-[#8C93A3]" />
-        <span>{busyAction === "blueprint" ? "Blueprinting..." : "Blueprint Page"}</span>
+        <span>{busyAction === "blueprint" ? "Drafting..." : "Layout Preview"}</span>
       </button>
 
       <button
@@ -207,7 +207,7 @@ export function CanvasToolbar({
           type="button"
           data-testid="toolbar-quick-drawer-btn"
           onClick={onOpenQuickDrawer}
-          title="Open One-Click Panel Reroll & Reference-Swap Drawer"
+          title="Regenerate Panel or Swap References"
           className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#E5484D]/15 hover:bg-[#E5484D]/25 border border-[#E5484D]/45 text-[11px] font-semibold text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer"
         >
           <Dices className="w-3.5 h-3.5 text-[#E5484D]" />
@@ -222,8 +222,8 @@ export function CanvasToolbar({
           onClick={onOpenCastBible}
           title={
             missingCastSheetCount > 0
-              ? `${missingCastSheetCount} cast member(s) still need rendered character sheets`
-              : "Open Cast Bible"
+              ? `${missingCastSheetCount} character(s) still need reference sheets`
+              : "Open Character Cast"
           }
           className={`min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer ${
             missingCastSheetCount > 0 ? "border-amber-400/50" : "border-white/[0.08]"
@@ -248,7 +248,7 @@ export function CanvasToolbar({
           data-testid="toolbar-audit-page-btn"
           disabled={Boolean(busyAction)}
           onClick={onAuditPage}
-          title="Run VLM Vision Critic QA audit across all rendered slots on this page"
+          title="Check All Panels on This Page"
           className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-emerald-500/35 text-[11px] font-medium text-emerald-300 flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
         >
           <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
@@ -264,7 +264,7 @@ export function CanvasToolbar({
         className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
       >
         <FileDown className="w-3.5 h-3.5 text-[#8C93A3]" />
-        <span>{busyAction === "pdf" ? "Exporting..." : "300 DPI PDF"}</span>
+        <span>{busyAction === "pdf" ? "Exporting..." : "Print PDF"}</span>
       </button>
 
       {pdfPath && (
@@ -284,7 +284,7 @@ export function CanvasToolbar({
           data-testid="toolbar-export-cbz-btn"
           disabled={Boolean(busyAction)}
           onClick={onExportCbz}
-          title="Export CBZ archive with ComicInfo.xml for Komga, Kavita, and iPad readers"
+          title="Export CBZ Comic Archive"
           className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
         >
           <FileArchive className="w-3.5 h-3.5 text-[#00CEC9]" />
@@ -419,7 +419,7 @@ export function CanvasToolbar({
           data-testid="toolbar-raw-art-toggle"
           aria-pressed={Boolean(showRawArt)}
           onClick={onToggleRawArt}
-          title="Show clean per-panel artwork without baked balloons, captions, or borders"
+          title="Show clean panel artwork without dialogue, captions, or borders"
           className={`min-h-[40px] min-w-[40px] px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 shrink-0 cursor-pointer ${
             showRawArt
               ? "bg-[#E5484D]/20 border-[#E5484D]/55 text-[#E6E8EC]"
@@ -437,7 +437,7 @@ export function CanvasToolbar({
           data-testid="toolbar-toggle-badges-btn"
           aria-pressed={Boolean(showBadges)}
           onClick={onToggleBadges}
-          title="Toggle persistent slot and QA badges on canvas"
+          title="Toggle panel and quality badges on canvas"
           className={`min-h-[40px] min-w-[40px] px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 shrink-0 cursor-pointer ${
             showBadges
               ? "bg-[#1F232C] border-white/[0.2] text-[#E6E8EC]"

@@ -71,6 +71,7 @@ def _compact_slot(slot: dict[str, Any]) -> dict[str, Any]:
         "panel_type": slot.get("panel_type"),
         "shot_scale": slot.get("shot_scale"),
         "character_profile_ids": slot.get("character_profile_ids") or [],
+        "character_states": slot.get("character_states") or {},
         "location_id": slot.get("location_id"),
         "chunks": slot.get("chunks") or [],
         "balloons": slot.get("balloons") or [],
@@ -94,7 +95,10 @@ def _summarize_project(project: dict[str, Any]) -> dict[str, Any]:
             "canonical_hair_lock": member.get("canonical_hair_lock", ""),
             "default_wardrobe": member.get("default_wardrobe", ""),
             "art_style": member.get("art_style", ""),
+            "sheet_engine_id": member.get("sheet_engine_id"),
+            "sheet_model": member.get("sheet_model"),
             "sheet_paths": member.get("sheet_paths") or [],
+            "wardrobe_states": member.get("wardrobe_states") or {},
             "latest_sheet_score": (member.get("latest_sheet_qa") or {}).get("score"),
             "latest_sheet_qa_passed": (member.get("latest_sheet_qa") or {}).get("passed"),
             "latest_sheet_defects": (member.get("latest_sheet_qa") or {}).get("defects") or [],
@@ -130,8 +134,11 @@ def _summarize_project(project: dict[str, Any]) -> dict[str, Any]:
         "issue_badge": project.get("issue_badge"),
         "synopsis": project.get("synopsis"),
         "autonomy_level": project.get("autonomy_level"),
+        "writing_pacing": project.get("writing_pacing"),
         "default_image_engine_id": project.get("default_image_engine_id"),
         "default_writer_engine_id": project.get("default_writer_engine_id"),
+        "cast_sheet_engine_id": project.get("cast_sheet_engine_id"),
+        "cast_sheet_model": project.get("cast_sheet_model"),
         "render_mode": project.get("render_mode"),
         "reading_direction": project.get("reading_direction"),
         "dialogue_font": project.get("dialogue_font"),
@@ -335,6 +342,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "default_image_engine_id": {"type": "string", "description": "Image engine ID (e.g. 'blueprint-local')."},
             "default_writer_engine_id": {"type": "string", "description": "Optional Writer/VLM engine ID."},
             "autonomy_level": {"type": "integer", "description": "Showrunner autonomy 1..5 (default 2)."},
+            "writing_pacing": {"type": "string", "enum": ["co_write", "full_issue"], "description": "Assistant pacing mode ('co_write' default or 'full_issue')."},
+            "cast_sheet_engine_id": {"type": "string", "description": "Optional locked image engine ID for cast sheets."},
+            "cast_sheet_model": {"type": "string", "description": "Optional locked model ID for cast sheets."},
             "style_preset": {"type": "string", "description": "Optional built-in style preset ID."},
         },
         read_only=False,
@@ -441,6 +451,12 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
             "sheet_notes": {"type": "string", "description": "Extra character design guidance."},
             "voice_description": {"type": "string", "description": "Voice casting description for Audio Drama."},
+            "sheet_engine_id": {"type": "string", "description": "Optional locked image engine ID for this character's sheets."},
+            "sheet_model": {"type": "string", "description": "Optional locked model ID for this character's sheets."},
+            "wardrobe_states": {
+                "type": "object",
+                "description": "Map of state_id -> CastWardrobeState ({id, label, wardrobe, accessories, sheet_notes, sheet_paths}).",
+            },
         },
         required=["slug", "profile_id", "name"],
         read_only=False,
@@ -454,6 +470,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
         {
             "slug": {"type": "string", "description": "Target project slug."},
             "profile_id": {"type": "string", "description": "Cast profile ID."},
+            "state_id": {"type": "string", "description": "Optional wardrobe_states look key (anchors to base portrait)."},
             "engine_id": {"type": "string", "description": "Image engine ID."},
             "model": {"type": "string", "description": "Optional model override."},
             "sheet_layout": {"type": "string", "enum": ["auto", "portrait", "turnaround"]},
@@ -515,7 +532,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "([subject_pose, wardrobe_props, lighting_mood, medium_camera]), "
                     "panel_type ('character'|'environment'), "
                     "shot_scale ('wide_shot'|'medium_shot'|'medium_close_up'|'close_up'|'extreme_close_up'), "
-                    "character_profile_ids (list[str]), balloons (list[object]), captions (list[object]), "
+                    "character_profile_ids (list[str]), character_states (object mapping profile_id -> state_id), "
+                    "balloons (list[object]), captions (list[object]), "
                     "sfx (list[object]), crop_center ([x, y] in 0..1), model (str)."
                 ),
             },
@@ -703,8 +721,11 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "issue_badge": {"type": "string", "description": "Updated cover issue badge."},
             "synopsis": {"type": "string", "description": "Updated story synopsis."},
             "autonomy_level": {"type": "integer", "description": "Showrunner autonomy 1..5."},
+            "writing_pacing": {"type": "string", "enum": ["co_write", "full_issue"], "description": "Assistant pacing mode ('co_write' or 'full_issue')."},
             "default_image_engine_id": {"type": "string", "description": "Default image engine ID (or null to clear)."},
             "default_writer_engine_id": {"type": "string", "description": "Default writer/VLM engine ID (or null to clear)."},
+            "cast_sheet_engine_id": {"type": "string", "description": "Locked cast-sheet engine ID (or null to clear)."},
+            "cast_sheet_model": {"type": "string", "description": "Locked cast-sheet model ID (or null to clear)."},
             "director_notes": {"type": "string", "description": "Persistent director notes."},
             "render_mode": {"type": "string", "enum": ["color", "bw_manga"], "description": "Color or B&W manga mode."},
             "reading_direction": {"type": "string", "enum": ["ltr", "rtl"], "description": "Panel/balloon reading order."},
@@ -1573,6 +1594,9 @@ class PanelPressMCPServer:
                 "sheet_layout",
                 "sheet_pose",
                 "sheet_notes",
+                "sheet_engine_id",
+                "sheet_model",
+                "wardrobe_states",
             ):
                 if field in args and args[field] is not None:
                     payload[field] = args[field]
@@ -1762,7 +1786,13 @@ class PanelPressMCPServer:
             return _text_result(data, is_error=is_err)
 
         if name == "update_project":
-            nullable_fields = {"default_image_engine_id", "default_writer_engine_id", "style_preset"}
+            nullable_fields = {
+                "default_image_engine_id",
+                "default_writer_engine_id",
+                "cast_sheet_engine_id",
+                "cast_sheet_model",
+                "style_preset",
+            }
             payload = {
                 k: v
                 for k, v in args.items()

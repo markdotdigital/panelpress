@@ -514,7 +514,7 @@ export function ChapterStudioModal({
                       <div className="flex items-center gap-2 text-xs text-amber-200">
                         <ShieldAlert className="w-4 h-4 shrink-0" />
                         <span>
-                          {chapterJob.paused_reason || "Engine approval lease required to continue."}
+                          {chapterJob.paused_reason || "Engine approval required to continue."}
                         </span>
                       </div>
                       {onOpenEngineApproval && (
@@ -676,7 +676,7 @@ export function ChapterStudioModal({
                       disabled={isRunning}
                       onChange={(e) => setRunQa(e.target.checked)}
                     />
-                    <span>QA Audit + Bounded Autofix</span>
+                    <span>Visual Quality Check + Auto-Repair</span>
                   </label>
                   <label className="flex items-center gap-1.5 cursor-pointer">
                     <input
@@ -694,7 +694,7 @@ export function ChapterStudioModal({
                       disabled={isRunning}
                       onChange={(e) => setExportPdf(e.target.checked)}
                     />
-                    <span>Export 300 DPI Tankobon PDF</span>
+                    <span>Export Print-Ready PDF</span>
                   </label>
                   <label className="flex items-center gap-1.5 cursor-pointer">
                     <input
@@ -847,7 +847,7 @@ export function ChapterStudioModal({
                       Series Continuity — Start Next Chapter
                     </div>
                     <p className="text-[11px] text-[#8C93A3]">
-                      Clone cast sheets, locations, updated wardrobe/props, and rolling continuity ledger into Chapter {(project.series_chapter_number ?? 1) + 1}.
+                      Copy character sheets, locations, outfits, and story continuity into Chapter {(project.series_chapter_number ?? 1) + 1}.
                     </p>
                   </div>
                 </div>
@@ -922,7 +922,7 @@ export function ChapterStudioModal({
                 </h3>
                 {outline.length === 0 ? (
                   <div className="p-4 rounded-xl bg-[#181B22] border border-white/[0.08] text-xs text-[#8C93A3]">
-                    No chapter scene beats recorded yet. Ask the Showrunner to plan a multi-page chapter outline.
+                    No scene outline yet. Ask the AI Assistant to outline your chapters.
                   </div>
                 ) : (
                   <div className="space-y-2">
@@ -1007,7 +1007,7 @@ export function ChapterStudioModal({
             <div className="space-y-4">
               {locations.length === 0 ? (
                 <div className="p-4 rounded-xl bg-[#181B22] border border-white/[0.08] text-xs text-[#8C93A3]">
-                  No locations yet. Add recurring sets here or let the Showrunner create them via manage_location_bible.
+                  No locations yet. Add recurring locations here or ask the AI Assistant to create them.
                 </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1033,7 +1033,7 @@ export function ChapterStudioModal({
                               className="px-2 py-1 rounded bg-[#00CEC9]/15 hover:bg-[#00CEC9]/25 border border-[#00CEC9]/40 text-[10px] font-medium text-[#00CEC9] flex items-center gap-1 cursor-pointer disabled:opacity-50"
                             >
                               <Sparkles className="w-3 h-3" />
-                              <span>{busyLocId === loc.id ? "Rendering..." : "Gen Plate"}</span>
+                              <span>{busyLocId === loc.id ? "Rendering..." : "Generate Image"}</span>
                             </button>
                             <button
                               type="button"

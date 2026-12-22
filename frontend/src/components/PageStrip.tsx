@@ -228,7 +228,7 @@ export function PageStrip({
 
           <div>
             <label className="block text-[11px] font-medium text-[#8C93A3] mb-1.5">
-              Koma-Wari Template (non-destructive)
+              Page Panel Layout (keeps existing art)
             </label>
             <select
               data-testid="template-switcher-select"
@@ -243,7 +243,7 @@ export function PageStrip({
             >
               {Object.entries(templates).map(([id, meta]) => (
                 <option key={id} value={id}>
-                  {id} ({meta.slot_count} slots{meta.is_cover ? ", cover" : ""})
+                  {id} ({meta.slot_count} panels{meta.is_cover ? ", cover" : ""})
                 </option>
               ))}
             </select>

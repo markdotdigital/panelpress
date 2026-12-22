@@ -35,6 +35,7 @@ from panelpress.models import (
     ProjectPatchRequest,
     ProjectState,
     Slot,
+    WritingPacingMode,
     utc_now_iso,
 )
 from panelpress.templates_meta import KOMA_TEMPLATES, resolve_template_id
@@ -346,8 +347,11 @@ class ProjectStore:
         issue_badge: str = "ISSUE #01",
         synopsis: str = "",
         autonomy_level: int = 2,
+        writing_pacing: WritingPacingMode = "co_write",
         default_image_engine_id: str | None = "blueprint-local",
         default_writer_engine_id: str | None = None,
+        cast_sheet_engine_id: str | None = None,
+        cast_sheet_model: str | None = None,
         initial_template: str = "escalation_hero_insets",
         page_count: int = 1,
         include_covers: bool = False,
@@ -430,6 +434,16 @@ class ProjectStore:
             )
 
             now = utc_now_iso()
+            resolved_cast_sheet_engine = (
+                cast_sheet_engine_id.strip()
+                if isinstance(cast_sheet_engine_id, str) and cast_sheet_engine_id.strip()
+                else None
+            )
+            resolved_cast_sheet_model = (
+                cast_sheet_model.strip()
+                if isinstance(cast_sheet_model, str) and cast_sheet_model.strip()
+                else None
+            )
             state = ProjectState(
                 slug=clean_slug,
                 title=title,
@@ -437,8 +451,11 @@ class ProjectStore:
                 issue_badge=issue_badge,
                 synopsis=synopsis,
                 autonomy_level=autonomy_level,  # type: ignore[arg-type]
+                writing_pacing=writing_pacing or "co_write",
                 default_image_engine_id=resolved_image_engine,
                 default_writer_engine_id=default_writer_engine_id,
+                cast_sheet_engine_id=resolved_cast_sheet_engine,
+                cast_sheet_model=resolved_cast_sheet_model,
                 render_mode=resolved_render_mode,  # type: ignore[arg-type]
                 reading_direction=resolved_reading_direction,  # type: ignore[arg-type]
                 narrator_voice_description=narrator_voice_description,
@@ -487,6 +504,7 @@ class ProjectStore:
             "issue_badge",
             "synopsis",
             "autonomy_level",
+            "writing_pacing",
             "cast",
             "render_mode",
             "reading_direction",
@@ -539,8 +557,11 @@ class ProjectStore:
                 "issue_badge",
                 "synopsis",
                 "autonomy_level",
+                "writing_pacing",
                 "default_image_engine_id",
                 "default_writer_engine_id",
+                "cast_sheet_engine_id",
+                "cast_sheet_model",
                 "cast",
                 "director_notes",
                 "render_mode",
@@ -590,7 +611,9 @@ class ProjectStore:
         if not isinstance(profile_id, str) or not _ENGINE_ID_RE.fullmatch(profile_id):
             raise ValueError(f"Invalid cast id {profile_id!r}")
 
-        nullable_fields = frozenset({"lora_name", "voice_ref_audio_path"})
+        nullable_fields = frozenset(
+            {"lora_name", "voice_ref_audio_path", "sheet_engine_id", "sheet_model"}
+        )
         non_nullable_fields = frozenset(
             {
                 "name",
@@ -606,6 +629,7 @@ class ProjectStore:
                 "sheet_layout",
                 "sheet_pose",
                 "sheet_notes",
+                "wardrobe_states",
             }
         )
         allowed_fields = nullable_fields | non_nullable_fields
@@ -824,6 +848,37 @@ class ProjectStore:
                             else:
                                 cloned_member.latest_sheet_qa = qa_copy
 
+                        for wstate in cloned_member.wardrobe_states.values():
+                            rebased_w_sheets: list[str] = []
+                            for sp in wstate.sheet_paths:
+                                rebased = self._copy_safe_asset(
+                                    sp,
+                                    src_dir=src_dir,
+                                    dst_dir=dst_dir,
+                                    target_subdir="cast",
+                                    copied_by_src=copied_by_src,
+                                )
+                                if rebased is not None and rebased not in rebased_w_sheets:
+                                    rebased_w_sheets.append(rebased)
+                            wstate.sheet_paths = rebased_w_sheets
+                            if wstate.latest_sheet_qa is not None:
+                                wqa_copy = wstate.latest_sheet_qa.model_copy(deep=True)
+                                if wqa_copy.sheet_path:
+                                    rebased_wqa_path = self._copy_safe_asset(
+                                        wqa_copy.sheet_path,
+                                        src_dir=src_dir,
+                                        dst_dir=dst_dir,
+                                        target_subdir="cast",
+                                        copied_by_src=copied_by_src,
+                                    )
+                                    if rebased_wqa_path is not None:
+                                        wqa_copy.sheet_path = rebased_wqa_path
+                                        wstate.latest_sheet_qa = wqa_copy
+                                    else:
+                                        wstate.latest_sheet_qa = None
+                                else:
+                                    wstate.latest_sheet_qa = wqa_copy
+
                         if parsed_req.carry_character_states:
                             wardrobe_override = str(
                                 parsed_req.wardrobe_updates.get(cid) or ""
@@ -898,8 +953,11 @@ class ProjectStore:
                         issue_badge=new_issue_badge,
                         synopsis=parsed_req.synopsis,
                         autonomy_level=source.autonomy_level,
+                        writing_pacing=source.writing_pacing,
                         default_image_engine_id=source.default_image_engine_id,
                         default_writer_engine_id=source.default_writer_engine_id,
+                        cast_sheet_engine_id=source.cast_sheet_engine_id,
+                        cast_sheet_model=source.cast_sheet_model,
                         cast=cloned_cast,
                         locations=cloned_locations,
                         chapter_outline=[],
@@ -1338,8 +1396,8 @@ class ProjectStore:
             raise SlotNotFoundError(f"Slot {slot_id_or_panel_id!r} not found")
         if len(matches) > 1:
             raise AmbiguousSlotError(
-                f"Slot {slot_id_or_panel_id!r} is ambiguous across {len(matches)} pages; "
-                "pass 'page_number' or use unique 'panel_id'."
+                f"Panel {slot_id_or_panel_id!r} appears on {len(matches)} pages; "
+                "specify 'page_number' or use its unique 'panel_id'."
             )
         return matches[0]
 
@@ -1571,7 +1629,7 @@ class ProjectStore:
             )
             if pending_ids and not expire_pending_plans:
                 raise PendingPlansConflictError(
-                    f"Thread {thread_id!r} has {len(pending_ids)} pending ActionPlan(s)",
+                    f"Thread {thread_id!r} has {len(pending_ids)} pending edit plan(s) waiting for review",
                     pending_plan_ids=pending_ids,
                 )
             for plan in project.action_plans:
@@ -1635,7 +1693,7 @@ class ProjectStore:
 
             if pending_ids and not expire_pending_plans:
                 raise PendingPlansConflictError(
-                    f"Clearing thread {target.thread_id!r} would orphan {len(pending_ids)} pending ActionPlan(s)",
+                    f"Clearing thread {target.thread_id!r} would leave {len(pending_ids)} pending edit plan(s) unattached",
                     pending_plan_ids=pending_ids,
                 )
 

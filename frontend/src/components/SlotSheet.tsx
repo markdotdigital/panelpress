@@ -1,12 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Copy,
   Crosshair,
   Dices,
   Eye,
+  FileText,
   Lock,
   LockOpen,
   MessageSquare,
@@ -15,6 +19,7 @@ import {
   RefreshCw,
   Save,
   ShieldCheck,
+  Shirt,
   Sparkles,
   Trash2,
   Users,
@@ -23,6 +28,7 @@ import {
 } from "lucide-react";
 import type {
   Balloon,
+  BalloonStyle,
   Caption,
   EngineEntry,
   EngineModelEntry,
@@ -37,7 +43,11 @@ import type {
 } from "../types/api";
 import { isQaPassed, isVlmAudited } from "../types/api";
 import { fetchEngineModels, projectFileUrl } from "../api/client";
-import { getMissingCastMembersForSlots } from "../utils/castRefs";
+import {
+  getMissingCastMembersForSlots,
+  previewSlotReferencePaths,
+  resolveSlotCastMembers,
+} from "../utils/castRefs";
 import { clamp } from "../utils/geometry";
 import {
   filterCompatibleLoras,
@@ -113,7 +123,12 @@ interface SlotSheetProps {
   ) => Promise<void>;
 }
 
-const CHUNK_LABELS = ["Identity", "Wardrobe", "Acc / POV", "Environment"] as const;
+const CHUNK_LABELS = [
+  "Subject & Pose",
+  "Outfit & Props",
+  "Expression & Action",
+  "Scene & Lighting",
+] as const;
 
 export function SlotSheet({
   slug,
@@ -157,6 +172,9 @@ export function SlotSheet({
   const [snapExpanded, setSnapExpanded] = useState(false);
   const [previewMode, setPreviewMode] = useState<"full" | "crop">("full");
   const [recenterArmed, setRecenterArmed] = useState(false);
+  const [aimingBalloonIdx, setAimingBalloonIdx] = useState<number | null>(null);
+  const [receiptOpen, setReceiptOpen] = useState(false);
+  const [copiedPromptKind, setCopiedPromptKind] = useState<null | "pos" | "neg">(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [lockConfirmAction, setLockConfirmAction] = useState<
     null | "render" | "blueprint" | "reroll" | "qa_reroll"
@@ -199,6 +217,10 @@ export function SlotSheet({
     }
     if (slotChanged) {
       setLockConfirmAction(null);
+      setAimingBalloonIdx(null);
+      setRecenterArmed(false);
+      setReceiptOpen(false);
+      setCopiedPromptKind(null);
     }
   }, [slot, pageNumber, dirty]);
 
@@ -294,6 +316,7 @@ export function SlotSheet({
         chunks: draft.chunks,
         negative_prompt: draft.negative_prompt,
         character_profile_ids: draft.character_profile_ids,
+        character_states: draft.character_states ?? {},
         reference_images: draft.reference_images,
         lora_name: draft.panel_type === "environment" ? null : draft.lora_name,
         lora_strength: draft.panel_type === "environment" ? 0.0 : draft.lora_strength,
@@ -388,7 +411,7 @@ export function SlotSheet({
         engineId,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "VLM QA failed";
+      const msg = err instanceof Error ? err.message : "Quality check failed";
       if (sheetKeyRef.current === reqKey) {
         setQaErrorByKey((prev) => ({ ...prev, [reqKey]: msg }));
       }
@@ -409,7 +432,7 @@ export function SlotSheet({
     if (isLocked) {
       setQaErrorByKey((prev) => ({
         ...prev,
-        [reqKey]: "Unlock slot first before running Auto-Fix Defects.",
+        [reqKey]: "Unlock this panel first before running Repair & Re-check.",
       }));
       return;
     }
@@ -447,6 +470,25 @@ export function SlotSheet({
   const qaPassed = isQaPassed(qaReport);
 
   const handlePreviewTap = async (e: React.MouseEvent<HTMLDivElement>) => {
+    if (aimingBalloonIdx !== null && previewMode === "full") {
+      const rect = e.currentTarget.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const x = clamp((e.clientX - rect.left) / rect.width, 0.02, 0.98);
+      const y = clamp((e.clientY - rect.top) / rect.height, 0.02, 0.98);
+      const nextPt: NormPoint = [
+        Math.round(x * 1000) / 1000,
+        Math.round(y * 1000) / 1000,
+      ];
+      const targetIdx = aimingBalloonIdx;
+      setAimingBalloonIdx(null);
+      updateDraft((prev) => ({
+        ...prev,
+        balloons: prev.balloons.map((item, i) =>
+          i === targetIdx ? { ...item, tail_target: nextPt } : item
+        ),
+      }));
+      return;
+    }
     if (!recenterArmed || !activeRender) return;
     const rect = e.currentTarget.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
@@ -542,7 +584,7 @@ export function SlotSheet({
             type="button"
             data-testid="slot-sheet-close-btn"
             onClick={onClose}
-            aria-label="Close slot sheet"
+            aria-label="Close panel inspector"
             className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg bg-[#181B22] border border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC] cursor-pointer"
           >
             <X className="w-4 h-4" />
@@ -579,7 +621,7 @@ export function SlotSheet({
             }`}
           >
             <MessageSquare className="w-3.5 h-3.5 text-[#E5484D]" />
-            <span>Director</span>
+            <span>Assistant</span>
             {directorChatProps.showrunnerStream?.active && (
               <span className="w-2 h-2 rounded-full bg-[#E5484D] animate-pulse" />
             )}
@@ -664,6 +706,7 @@ export function SlotSheet({
                 data-testid="preview-mode-crop"
                 onClick={() => {
                   setRecenterArmed(false);
+                  setAimingBalloonIdx(null);
                   setPreviewMode("crop");
                 }}
                 className={`min-h-[40px] min-w-[40px] px-2.5 rounded-md text-[11px] font-medium cursor-pointer ${
@@ -688,14 +731,17 @@ export function SlotSheet({
                   className="min-h-[40px] px-2.5 rounded-lg bg-[#E5484D]/15 hover:bg-[#E5484D]/25 border border-[#E5484D]/50 text-[11px] font-semibold text-[#E6E8EC] flex items-center gap-1 cursor-pointer"
                 >
                   <MessageSquare className="w-3.5 h-3.5 text-[#E5484D]" />
-                  <span>Fix w/ Director</span>
+                  <span>Edit w/ Assistant</span>
                 </button>
               )}
               {activeRender && previewMode === "full" && (
                 <button
                   type="button"
                   data-testid="recenter-crop-btn"
-                  onClick={() => setRecenterArmed((v) => !v)}
+                  onClick={() => {
+                    setAimingBalloonIdx(null);
+                    setRecenterArmed((v) => !v);
+                  }}
                   className={`min-h-[40px] min-w-[40px] px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1 cursor-pointer ${
                     recenterArmed
                       ? "bg-[#E5484D] border-[#E5484D] text-white"
@@ -709,11 +755,32 @@ export function SlotSheet({
             </div>
           </div>
 
+          {aimingBalloonIdx !== null && previewMode === "full" && (
+            <div
+              data-testid="slot-aim-tail-banner"
+              className="px-3 py-1.5 border-b border-[#00CEC9]/40 bg-[#00CEC9]/15 flex items-center justify-between gap-2 text-[11px] text-[#E6E8EC]"
+            >
+              <span>
+                Tap the preview image to point Balloon #{aimingBalloonIdx + 1}&apos;s tail.
+              </span>
+              <button
+                type="button"
+                onClick={() => setAimingBalloonIdx(null)}
+                className="px-2 py-0.5 rounded bg-[#181B22] border border-white/[0.12] text-[10px] text-[#E6E8EC] cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+
           {/* Preview Stage */}
           <div
+            data-testid="slot-preview-stage"
             onClick={handlePreviewTap}
             className={`relative w-full min-h-[160px] max-h-[280px] flex items-center justify-center bg-[#0B0C0F] ${
-              recenterArmed ? "cursor-crosshair" : ""
+              recenterArmed || (aimingBalloonIdx !== null && previewMode === "full")
+                ? "cursor-crosshair"
+                : ""
             }`}
           >
             {livePreviewSrc ? (
@@ -743,7 +810,7 @@ export function SlotSheet({
               <div className="relative inline-block">
                 <img
                   src={fullImageUrl}
-                  alt={`Slot ${slot.slot_id}`}
+                  alt={`Panel ${slot.slot_id}`}
                   className="max-h-[260px] w-auto object-contain"
                 />
                 {/* Crop center reticle */}
@@ -754,10 +821,28 @@ export function SlotSheet({
                   }}
                   className="absolute -translate-x-1/2 -translate-y-1/2 w-4 h-4 rounded-full border-2 border-[#E5484D] pointer-events-none shadow"
                 />
+                {/* Balloon tail targets */}
+                {draft.balloons.map((b, idx) =>
+                  b.tail_target ? (
+                    <span
+                      key={`tail-dot-${b.id}`}
+                      title={`Balloon #${idx + 1} tail`}
+                      style={{
+                        left: `${b.tail_target[0] * 100}%`,
+                        top: `${b.tail_target[1] * 100}%`,
+                      }}
+                      className={`absolute -translate-x-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full border-2 pointer-events-none shadow ${
+                        aimingBalloonIdx === idx
+                          ? "bg-[#00CEC9] border-white scale-125"
+                          : "bg-[#00CEC9]/80 border-[#0B0C0F]"
+                      }`}
+                    />
+                  ) : null
+                )}
               </div>
             ) : (
               <div className="py-10 text-xs text-[#8C93A3]">
-                Empty slot — use Render or Blueprint below.
+                Empty panel — use Render or Blueprint below.
               </div>
             )}
           </div>
@@ -918,7 +1003,7 @@ export function SlotSheet({
           <div className="p-2.5 rounded-xl bg-[#E5484D]/15 border border-[#E5484D]/60 space-y-2">
             <p className="text-xs text-[#E6E8EC]">
               Panel is Locked/Approved. Override lock to run{" "}
-              {lockConfirmAction === "qa_reroll" ? "QA + Auto-Reroll" : lockConfirmAction}?
+              {lockConfirmAction === "qa_reroll" ? "Check & Redo if Flawed" : lockConfirmAction}?
             </p>
             <div className="flex items-center gap-2">
               <button
@@ -1027,12 +1112,194 @@ export function SlotSheet({
           </button>
         </div>
 
-        {/* VLM Panel QA & Auto-Reroll Controls */}
+        {/* Collapsible Last Render Receipt (Wave 1) */}
+        {activeRender && (
+          <div
+            data-testid="slot-render-receipt"
+            className="rounded-xl bg-[#0B0C0F] border border-white/[0.08] overflow-hidden"
+          >
+            <button
+              type="button"
+              data-testid="slot-render-receipt-toggle"
+              aria-expanded={receiptOpen}
+              onClick={() => setReceiptOpen((v) => !v)}
+              className="w-full min-h-[40px] px-3 py-2 flex items-center justify-between gap-2 text-xs font-semibold text-[#E6E8EC] hover:bg-[#12141A] cursor-pointer"
+            >
+              <span className="flex items-center gap-1.5 min-w-0">
+                <FileText className="w-3.5 h-3.5 text-[#00CEC9] shrink-0" />
+                <span>Last Render Receipt</span>
+                <span className="text-[10px] font-mono font-normal text-[#8C93A3]">
+                  ({(activeRender.resolved_cast_ids ?? []).length} cast ·{" "}
+                  {(activeRender.reference_images_used ?? []).length} ref)
+                </span>
+              </span>
+              {receiptOpen ? (
+                <ChevronDown className="w-4 h-4 text-[#8C93A3] shrink-0" />
+              ) : (
+                <ChevronRight className="w-4 h-4 text-[#8C93A3] shrink-0" />
+              )}
+            </button>
+            {receiptOpen && (
+              <div
+                data-testid="slot-render-receipt-body"
+                className="p-2.5 pt-2 border-t border-white/[0.06] space-y-2 text-[11px]"
+              >
+                <div className="flex flex-wrap gap-1.5 font-mono text-[10px] text-[#8C93A3]">
+                  <span className="px-1.5 py-0.5 rounded bg-[#181B22] border border-white/[0.06]">
+                    {activeRender.engine_id} · {shortModelLabel(activeRender.model)}
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded bg-[#181B22] border border-white/[0.06]">
+                    Seed {activeRender.seed}
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded bg-[#181B22] border border-white/[0.06]">
+                    {activeRender.width}×{activeRender.height}
+                  </span>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="text-[10px] font-semibold text-[#8C93A3]">
+                    Characters Used
+                  </div>
+                  {(activeRender.resolved_cast_ids ?? []).length > 0 ? (
+                    <div className="flex flex-wrap gap-1">
+                      {(activeRender.resolved_cast_ids ?? []).map((cid) => {
+                        const memberName = project?.cast[cid]?.name;
+                        const overrideMode = activeRender.cast_wardrobe_override_mode?.[cid];
+                        return (
+                          <span
+                            key={cid}
+                            className="px-1.5 py-0.5 rounded bg-[#181B22] border border-white/[0.08] text-[10px] font-mono text-[#E6E8EC]"
+                          >
+                            {memberName ? `${memberName} (${cid})` : cid}
+                            {overrideMode ? ` · ${overrideMode}` : ""}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="text-[10px] text-[#8C93A3]">None</div>
+                  )}
+                </div>
+
+                {activeRender.cast_wardrobe_override_mode &&
+                  Object.keys(activeRender.cast_wardrobe_override_mode).length > 0 && (
+                    <div className="text-[10px] font-mono text-[#8C93A3]">
+                      Outfit mode:{" "}
+                      {Object.entries(activeRender.cast_wardrobe_override_mode)
+                        .map(([cid, mode]) => `${cid}=${mode}`)
+                        .join(", ")}
+                    </div>
+                  )}
+
+                <div className="space-y-1">
+                  <div className="text-[10px] font-semibold text-[#8C93A3]">
+                    Reference Images Sent ({(activeRender.reference_images_used ?? []).length})
+                  </div>
+                  {(activeRender.reference_images_used ?? []).length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {(activeRender.reference_images_used ?? []).map((refPath, i) => {
+                        const refLabel = activeRender.used_reference_labels?.[i];
+                        return (
+                          <div
+                            key={`${refPath}-${i}`}
+                            className="flex items-center gap-1.5 p-1 rounded-lg bg-[#12141A] border border-white/[0.08] max-w-full"
+                          >
+                            <img
+                              src={projectFileUrl(slug, refPath, cacheBust)}
+                              alt={refLabel || refPath}
+                              className="w-7 h-7 rounded object-cover shrink-0"
+                            />
+                            <div className="min-w-0">
+                              {refLabel && (
+                                <div className="text-[10px] font-medium text-[#E6E8EC] truncate max-w-[180px]">
+                                  {refLabel}
+                                </div>
+                              )}
+                              <div className="text-[9px] font-mono text-[#8C93A3] truncate max-w-[180px]">
+                                {refPath}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="text-[10px] text-[#8C93A3]">No reference images sent</div>
+                  )}
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-semibold text-[#8C93A3]">
+                      Compiled Prompt
+                    </span>
+                    {activeRender.compiled_prompt && (
+                      <button
+                        type="button"
+                        data-testid="slot-receipt-copy-prompt"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(activeRender.compiled_prompt ?? "");
+                          setCopiedPromptKind("pos");
+                          window.setTimeout(() => setCopiedPromptKind(null), 1500);
+                        }}
+                        className="px-1.5 py-0.5 rounded bg-[#181B22] border border-white/[0.08] text-[10px] text-[#E6E8EC] flex items-center gap-1 cursor-pointer"
+                      >
+                        {copiedPromptKind === "pos" ? (
+                          <Check className="w-2.5 h-2.5 text-emerald-300" />
+                        ) : (
+                          <Copy className="w-2.5 h-2.5 text-[#8C93A3]" />
+                        )}
+                        <span>{copiedPromptKind === "pos" ? "Copied" : "Copy"}</span>
+                      </button>
+                    )}
+                  </div>
+                  <pre className="p-2 rounded bg-[#12141A] border border-white/[0.06] text-[10px] font-mono text-[#E6E8EC] whitespace-pre-wrap break-words">
+                    {activeRender.compiled_prompt || "(not recorded)"}
+                  </pre>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-semibold text-[#8C93A3]">
+                      Compiled Negative Prompt
+                    </span>
+                    {activeRender.compiled_negative_prompt && (
+                      <button
+                        type="button"
+                        data-testid="slot-receipt-copy-negative"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(
+                            activeRender.compiled_negative_prompt ?? ""
+                          );
+                          setCopiedPromptKind("neg");
+                          window.setTimeout(() => setCopiedPromptKind(null), 1500);
+                        }}
+                        className="px-1.5 py-0.5 rounded bg-[#181B22] border border-white/[0.08] text-[10px] text-[#E6E8EC] flex items-center gap-1 cursor-pointer"
+                      >
+                        {copiedPromptKind === "neg" ? (
+                          <Check className="w-2.5 h-2.5 text-emerald-300" />
+                        ) : (
+                          <Copy className="w-2.5 h-2.5 text-[#8C93A3]" />
+                        )}
+                        <span>{copiedPromptKind === "neg" ? "Copied" : "Copy"}</span>
+                      </button>
+                    )}
+                  </div>
+                  <pre className="p-2 rounded bg-[#12141A] border border-white/[0.06] text-[10px] font-mono text-[#8C93A3] whitespace-pre-wrap break-words">
+                    {activeRender.compiled_negative_prompt || "(none)"}
+                  </pre>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Panel Quality Check & Auto-Redraw Controls */}
         <div className="p-2.5 rounded-xl bg-[#0B0C0F] border border-white/[0.08] space-y-2 min-w-0">
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-[#E6E8EC]">
               <ShieldCheck className="w-4 h-4 text-[#E5484D] shrink-0" />
-              <span>VLM Panel QA</span>
+              <span>Panel Quality Check</span>
             </div>
             <label className="min-h-[40px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] flex items-center gap-2 text-[11px] text-[#E6E8EC] cursor-pointer">
               <input
@@ -1042,7 +1309,7 @@ export function SlotSheet({
                 onChange={(e) => setRunQaOnRender(e.target.checked)}
                 className="w-4 h-4 accent-[#E5484D] cursor-pointer shrink-0"
               />
-              <span>Run VLM QA on render</span>
+              <span>Auto-check after render</span>
             </label>
           </div>
 
@@ -1055,7 +1322,7 @@ export function SlotSheet({
               className="min-h-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] disabled:opacity-45 text-xs font-medium text-[#E6E8EC] flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <ShieldCheck className="w-3.5 h-3.5 text-[#8C93A3] shrink-0" />
-              <span>{localQaBusy === "qa" ? "Running QA..." : "Run VLM QA"}</span>
+              <span>{localQaBusy === "qa" ? "Checking..." : "Check Quality"}</span>
             </button>
             <button
               type="button"
@@ -1065,7 +1332,9 @@ export function SlotSheet({
               className="min-h-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-[#E5484D]/45 disabled:opacity-45 text-xs font-semibold text-[#E6E8EC] flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <RefreshCw className="w-3.5 h-3.5 text-[#E5484D] shrink-0" />
-              <span>{localQaBusy === "reroll" ? "Rerolling..." : "QA + Auto-Reroll"}</span>
+              <span>
+                {localQaBusy === "reroll" ? "Redrawing..." : "Check & Redo if Flawed"}
+              </span>
             </button>
           </div>
 
@@ -1080,8 +1349,8 @@ export function SlotSheet({
               <Sparkles className="w-3.5 h-3.5 shrink-0" />
               <span>
                 {localQaBusy === "autofix"
-                  ? "Repairing & Re-auditing..."
-                  : "Auto-Fix Defects (Keep Only If Better)"}
+                  ? "Repairing & Re-checking..."
+                  : "Repair & Re-check (Keep Best)"}
               </span>
             </button>
           )}
@@ -1096,10 +1365,9 @@ export function SlotSheet({
           )}
 
           {qaReport && (() => {
+            const vlmAudited = isVlmAudited(qaReport);
             const isBlueprintRender = Boolean(
-              activeRender &&
-                activeRender.model === "blueprint-grid-v1" &&
-                !isVlmAudited(qaReport)
+              activeRender && activeRender.model === "blueprint-grid-v1" && !vlmAudited
             );
             return (
               <div
@@ -1118,6 +1386,24 @@ export function SlotSheet({
                           className="text-[11px] font-mono text-[#8C93A3]"
                         >
                           Placeholder wireframe
+                        </span>
+                      </>
+                    ) : !vlmAudited ? (
+                      <>
+                        <span
+                          className={`px-2 py-0.5 rounded-full border text-[10px] font-mono font-semibold ${
+                            qaPassed
+                              ? "bg-cyan-500/15 border-cyan-400/40 text-cyan-200"
+                              : "bg-[#E5484D]/20 border-[#E5484D] text-[#E5484D]"
+                          }`}
+                        >
+                          {qaPassed ? "CV CHECK ONLY" : "CV FAIL"}
+                        </span>
+                        <span
+                          data-testid="slot-qa-score"
+                          className="text-xs font-mono font-semibold text-[#E6E8EC]"
+                        >
+                          {qaReport.score}/100
                         </span>
                       </>
                     ) : (
@@ -1139,16 +1425,16 @@ export function SlotSheet({
                     )}
                     {!isBlueprintRender && qaReport.reroll_recommended && (
                       <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/50 text-[10px] font-mono text-amber-200">
-                        Reroll Suggested
+                        Redraw Suggested
                       </span>
                     )}
                   </div>
                   <span className="px-2 py-0.5 rounded bg-[#181B22] border border-white/[0.08] text-[10px] font-mono text-[#8C93A3]">
                     {isBlueprintRender
-                      ? "Blueprint wireframe — render on GPU before QA"
-                      : isVlmAudited(qaReport)
+                      ? "Layout sketch — render final art before checking quality"
+                      : vlmAudited
                       ? qaReport.vlm_mode
-                      : `${qaReport.vlm_mode} · Tech Only (VLM not run)`}
+                      : "Local check only (AI visual check not run)"}
                   </span>
                 </div>
 
@@ -1172,18 +1458,24 @@ export function SlotSheet({
                     className="px-2 py-1 rounded bg-[#181B22] border border-white/[0.06] flex items-center justify-between gap-1"
                   >
                     <span className="text-[#8C93A3]">{label}</span>
-                    <span
-                      className={`inline-flex items-center gap-1 font-mono text-[10px] ${
-                        ok ? "text-emerald-300" : "text-[#E5484D]"
-                      }`}
-                    >
-                      {ok ? (
-                        <CheckCircle2 className="w-3 h-3" />
-                      ) : (
-                        <XCircle className="w-3 h-3" />
-                      )}
-                      {ok ? "OK" : "FAIL"}
-                    </span>
+                    {!vlmAudited ? (
+                      <span className="inline-flex items-center gap-1 font-mono text-[10px] text-[#8C93A3]">
+                        — Not run
+                      </span>
+                    ) : (
+                      <span
+                        className={`inline-flex items-center gap-1 font-mono text-[10px] ${
+                          ok ? "text-emerald-300" : "text-[#E5484D]"
+                        }`}
+                      >
+                        {ok ? (
+                          <CheckCircle2 className="w-3 h-3" />
+                        ) : (
+                          <XCircle className="w-3 h-3" />
+                        )}
+                        {ok ? "OK" : "FAIL"}
+                      </span>
+                    )}
                   </div>
                 ))}
               </div>
@@ -1259,8 +1551,29 @@ export function SlotSheet({
           </div>
         </div>
 
-        {/* Cast & Visual References Card */}
-        {project && (
+        {/* Characters & Visual References Card */}
+        {project && (() => {
+          const draftSlotForPreview: Slot = {
+            ...slot,
+            panel_type: draft.panel_type,
+            shot_scale: draft.shot_scale,
+            chunks: draft.chunks,
+            character_profile_ids: draft.character_profile_ids,
+            character_states: draft.character_states ?? {},
+            reference_images: draft.reference_images,
+            balloons: draft.balloons,
+            location_id: draft.location_id,
+          };
+          const resolvedCast = resolveSlotCastMembers(draftSlotForPreview, project.cast);
+          const plannedRefs = previewSlotReferencePaths(
+            draftSlotForPreview,
+            project.cast,
+            project.locations
+          );
+          const hasTurnaroundFallback = plannedRefs.some((item) => item.isTurnaroundFallback);
+          const missingRefItems = plannedRefs.filter((item) => item.missingSheet);
+
+          return (
           <div
             data-testid="slot-references-card"
             className="p-2.5 rounded-xl bg-[#0B0C0F] border border-white/[0.08] space-y-2.5 min-w-0"
@@ -1268,7 +1581,7 @@ export function SlotSheet({
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-[#E6E8EC]">
                 <Users className="w-3.5 h-3.5 text-[#E5484D] shrink-0" />
-                <span>Cast & Visual References</span>
+                <span>Characters &amp; Visual References</span>
               </div>
               <span className="text-[10px] font-mono text-[#8C93A3]">
                 {draft.character_profile_ids.length} cast · {draft.reference_images.length} ref
@@ -1281,61 +1594,163 @@ export function SlotSheet({
                   {Object.values(project.cast).map((member) => {
                     const bound = draft.character_profile_ids.includes(member.id);
                     const refCount = (member.sheet_paths ?? []).length;
+                    const wardrobeStates = Object.values(member.wardrobe_states ?? {});
+                    const activeStateId = (draft.character_states ?? {})[member.id] ?? "";
                     return (
-                      <button
-                        key={member.id}
-                        type="button"
-                        data-testid={`slot-cast-pill-${member.id}`}
-                        onClick={() =>
-                          updateDraft((prev) => {
-                            const exists = prev.character_profile_ids.includes(member.id);
-                            return {
-                              ...prev,
-                              character_profile_ids: exists
-                                ? prev.character_profile_ids.filter((id) => id !== member.id)
-                                : [...prev.character_profile_ids, member.id],
-                            };
-                          })
-                        }
-                        className={`min-h-[34px] px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 cursor-pointer transition-colors ${
-                          bound
-                            ? "bg-[#E5484D]/20 border-[#E5484D] text-[#E6E8EC]"
-                            : "bg-[#181B22] border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC]"
-                        }`}
-                      >
-                        <span>{member.name}</span>
-                        {refCount > 0 ? (
-                          <span className="px-1 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[9px] font-mono">
-                            {refCount} ref
-                          </span>
-                        ) : (
-                          <span
-                            data-testid={`slot-cast-nosheet-${member.id}`}
-                            className={`px-1 py-0.5 rounded text-[9px] font-mono ${
-                              bound
-                                ? "bg-amber-500/20 text-amber-300"
-                                : "bg-white/[0.06] text-[#8C93A3]"
-                            }`}
-                          >
-                            no sheet
-                          </span>
+                      <div key={member.id} className="inline-flex items-center gap-1 flex-wrap">
+                        <button
+                          type="button"
+                          data-testid={`slot-cast-pill-${member.id}`}
+                          onClick={() =>
+                            updateDraft((prev) => {
+                              const exists = prev.character_profile_ids.includes(member.id);
+                              return {
+                                ...prev,
+                                character_profile_ids: exists
+                                  ? prev.character_profile_ids.filter((id) => id !== member.id)
+                                  : [...prev.character_profile_ids, member.id],
+                              };
+                            })
+                          }
+                          className={`min-h-[34px] px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 cursor-pointer transition-colors ${
+                            bound
+                              ? "bg-[#E5484D]/20 border-[#E5484D] text-[#E6E8EC]"
+                              : "bg-[#181B22] border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC]"
+                          }`}
+                        >
+                          <span>{member.name}</span>
+                          {refCount > 0 ? (
+                            <span className="px-1 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[9px] font-mono">
+                              {refCount} ref
+                            </span>
+                          ) : (
+                            <span
+                              data-testid={`slot-cast-nosheet-${member.id}`}
+                              className={`px-1 py-0.5 rounded text-[9px] font-mono ${
+                                bound
+                                  ? "bg-amber-500/20 text-amber-300"
+                                  : "bg-white/[0.06] text-[#8C93A3]"
+                              }`}
+                            >
+                              no sheet
+                            </span>
+                          )}
+                        </button>
+                        {bound && wardrobeStates.length > 0 && (
+                          <label className="inline-flex items-center gap-1">
+                            <Shirt className="w-3 h-3 text-[#00CEC9] shrink-0" />
+                            <select
+                              data-testid={`slot-cast-state-${member.id}`}
+                              aria-label={`Outfit or look for ${member.name}`}
+                              value={activeStateId}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                updateDraft((prev) => {
+                                  const nextStates = { ...(prev.character_states ?? {}) };
+                                  if (val) {
+                                    nextStates[member.id] = val;
+                                  } else {
+                                    delete nextStates[member.id];
+                                  }
+                                  return { ...prev, character_states: nextStates };
+                                });
+                              }}
+                              className="min-h-[30px] max-w-[140px] px-1.5 rounded-lg bg-[#181B22] border border-[#00CEC9]/40 text-[10px] text-[#E6E8EC]"
+                            >
+                              <option value="">Default Look</option>
+                              {wardrobeStates.map((st) => (
+                                <option key={st.id} value={st.id}>
+                                  {st.label}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
                         )}
-                      </button>
+                      </div>
                     );
                   })}
                 </div>
 
+                {/* Wave 1 Pre-Render Reference Preview Strip */}
+                <div
+                  data-testid="slot-prerefs-strip"
+                  className="p-2 rounded-lg bg-[#12141A] border border-white/[0.06] space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[10px]">
+                    <span className="font-semibold text-[#CBD5E1]">
+                      Next Render References ({plannedRefs.length})
+                    </span>
+                    {resolvedCast.length > 0 && (
+                      <span className="font-mono text-[#8C93A3] truncate">
+                        Cast: {resolvedCast.map((m) => m.name).join(", ")}
+                      </span>
+                    )}
+                  </div>
+                  {plannedRefs.length === 0 ? (
+                    <div className="text-[10px] font-mono text-[#8C93A3]">
+                      Text-only (no visual references)
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap gap-1.5">
+                      {plannedRefs.map((item, idx) => (
+                        <div
+                          key={`${item.kind}-${item.path || item.profileId || idx}`}
+                          className={`flex items-center gap-1.5 px-1.5 py-1 rounded-lg border text-[10px] max-w-full ${
+                            item.missingSheet || item.isTurnaroundFallback
+                              ? "bg-amber-500/10 border-amber-400/45 text-amber-200"
+                              : "bg-[#181B22] border-white/[0.08] text-[#E6E8EC]"
+                          }`}
+                        >
+                          {item.path && !item.missingSheet ? (
+                            <img
+                              src={projectFileUrl(slug, item.path, cacheBust)}
+                              alt={item.label}
+                              className="w-6 h-6 rounded object-cover shrink-0 border border-white/10"
+                            />
+                          ) : (
+                            <span className="w-6 h-6 rounded bg-amber-500/15 border border-amber-400/40 flex items-center justify-center shrink-0">
+                              <AlertTriangle className="w-3 h-3 text-amber-300" />
+                            </span>
+                          )}
+                          <div className="min-w-0">
+                            <div className="font-medium truncate max-w-[140px]">
+                              {item.label}
+                              {item.stateId ? ` (${item.stateId})` : ""}
+                            </div>
+                            <div className="text-[9px] font-mono opacity-80 truncate max-w-[140px]">
+                              {item.missingSheet
+                                ? "no sheet"
+                                : item.isTurnaroundFallback
+                                ? "turnaround fallback"
+                                : item.kind}
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {(hasTurnaroundFallback || missingRefItems.length > 0) && (
+                    <div
+                      data-testid="slot-prerefs-warning"
+                      className="p-1.5 rounded bg-amber-500/15 border border-amber-400/45 text-[10px] text-amber-200 flex items-start gap-1.5 leading-snug"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-300" />
+                      <span>
+                        {hasTurnaroundFallback
+                          ? "Turnaround composite fallback — generate a single-figure portrait for best consistency."
+                          : ""}
+                        {hasTurnaroundFallback && missingRefItems.length > 0 ? " " : ""}
+                        {missingRefItems.length > 0
+                          ? `Missing sheet for ${missingRefItems.map((m) => m.label).join(", ")}.`
+                          : ""}
+                      </span>
+                    </div>
+                  )}
+                </div>
+
                 {draft.panel_type !== "environment" && (() => {
-                  const slotWithDraftCast: Slot = {
-                    ...slot,
-                    panel_type: draft.panel_type,
-                    chunks: draft.chunks,
-                    character_profile_ids: draft.character_profile_ids,
-                    reference_images: draft.reference_images,
-                    balloons: draft.balloons,
-                  };
                   const missingForSlot = getMissingCastMembersForSlots(
-                    [slotWithDraftCast],
+                    [draftSlotForPreview],
                     project.cast
                   );
                   if (missingForSlot.length === 0) return null;
@@ -1439,14 +1854,14 @@ export function SlotSheet({
               </div>
             ) : (
               <p className="text-[11px] text-[#8C93A3]">
-                No cast bible profiles yet — Director Chat can create them.
+                No characters yet — the AI Assistant can create them.
               </p>
             )}
 
-            {/* Slot Explicit Reference Images */}
+            {/* Panel Explicit Reference Images */}
             <div className="pt-1.5 border-t border-white/[0.06] space-y-1.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] text-[#8C93A3]">Slot Reference Panels</span>
+                <span className="text-[11px] text-[#8C93A3]">Panel Visual References</span>
                 <select
                   data-testid="slot-add-ref-panel-select"
                   value=""
@@ -1509,12 +1924,13 @@ export function SlotSheet({
               )}
             </div>
           </div>
-        )}
+        );
+        })()}
 
-        {/* 4-Chunk CLIP Prompt Editor */}
+        {/* Panel Prompt (4 Parts) Editor */}
         <div className="space-y-2">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-[#8C93A3]">
-            4-Chunk CLIP Prompt
+            Panel Prompt (4 Parts)
           </div>
           {CHUNK_LABELS.map((label, idx) => (
             <div key={label}>
@@ -1536,7 +1952,7 @@ export function SlotSheet({
                     return { ...prev, chunks: nextChunks };
                   });
                 }}
-                placeholder={`${label} tags...`}
+                placeholder={`${label}...`}
                 className="w-full p-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
               />
             </div>
@@ -1576,6 +1992,7 @@ export function SlotSheet({
                         id: `bal_${Date.now().toString(36)}`,
                         speaker: "Character",
                         text: "Line of dialogue...",
+                        style: "speech",
                         position: "auto",
                         coords: null,
                         lock_coords: false,
@@ -1612,12 +2029,13 @@ export function SlotSheet({
                   />
                   <button
                     type="button"
-                    onClick={() =>
+                    onClick={() => {
+                      if (aimingBalloonIdx === idx) setAimingBalloonIdx(null);
                       updateDraft((prev) => ({
                         ...prev,
                         balloons: prev.balloons.filter((_, i) => i !== idx),
-                      }))
-                    }
+                      }));
+                    }}
                     aria-label="Remove balloon"
                     className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded bg-[#12141A] border border-white/[0.08] text-[#8C93A3] hover:text-[#E5484D] cursor-pointer"
                   >
@@ -1637,6 +2055,113 @@ export function SlotSheet({
                   }
                   className="w-full min-h-[40px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
                 />
+                <div className="grid grid-cols-2 gap-1.5">
+                  <div>
+                    <label
+                      htmlFor={`balloon-style-${idx}`}
+                      className="block text-[10px] text-[#8C93A3] mb-0.5"
+                    >
+                      Style
+                    </label>
+                    <select
+                      id={`balloon-style-${idx}`}
+                      data-testid={`balloon-style-${idx}`}
+                      aria-label={`Balloon ${idx + 1} style`}
+                      value={b.style ?? "speech"}
+                      onChange={(e) => {
+                        const nextStyle = e.target.value as BalloonStyle;
+                        updateDraft((prev) => ({
+                          ...prev,
+                          balloons: prev.balloons.map((item, i) =>
+                            i === idx ? { ...item, style: nextStyle } : item
+                          ),
+                        }));
+                      }}
+                      className="w-full min-h-[34px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                    >
+                      <option value="speech">Speech</option>
+                      <option value="thought">Thought</option>
+                      <option value="shout">Shout</option>
+                      <option value="whisper">Whisper</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label
+                      htmlFor={`balloon-position-${idx}`}
+                      className="block text-[10px] text-[#8C93A3] mb-0.5"
+                    >
+                      Position
+                    </label>
+                    <select
+                      id={`balloon-position-${idx}`}
+                      data-testid={`balloon-position-${idx}`}
+                      aria-label={`Balloon ${idx + 1} position`}
+                      value={b.position || "auto"}
+                      onChange={(e) => {
+                        const nextPos = e.target.value;
+                        updateDraft((prev) => ({
+                          ...prev,
+                          balloons: prev.balloons.map((item, i) =>
+                            i === idx ? { ...item, position: nextPos } : item
+                          ),
+                        }));
+                      }}
+                      className="w-full min-h-[34px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                    >
+                      <option value="auto">Auto</option>
+                      <option value="top_left">Top Left</option>
+                      <option value="top_right">Top Right</option>
+                      <option value="bottom_left">Bottom Left</option>
+                      <option value="bottom_right">Bottom Right</option>
+                      <option value="top_center">Top Center</option>
+                      <option value="bottom_center">Bottom Center</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-1.5 flex-wrap pt-0.5">
+                  <span className="text-[10px] font-mono text-[#8C93A3]">
+                    Tail:{" "}
+                    {b.tail_target
+                      ? `[${b.tail_target[0].toFixed(2)}, ${b.tail_target[1].toFixed(2)}]`
+                      : "Auto"}
+                  </span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      data-testid={`balloon-aim-tail-${idx}`}
+                      onClick={() => {
+                        setRecenterArmed(false);
+                        setPreviewMode("full");
+                        setAimingBalloonIdx((cur) => (cur === idx ? null : idx));
+                      }}
+                      className={`min-h-[30px] px-2 rounded border text-[10px] font-medium flex items-center gap-1 cursor-pointer ${
+                        aimingBalloonIdx === idx
+                          ? "bg-[#00CEC9]/20 border-[#00CEC9] text-[#00CEC9]"
+                          : "bg-[#12141A] border-white/[0.08] text-[#E6E8EC] hover:border-[#00CEC9]/50"
+                      }`}
+                    >
+                      <Crosshair className="w-3 h-3" />
+                      <span>{aimingBalloonIdx === idx ? "Tap Preview…" : "Aim Tail"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`balloon-reset-tail-${idx}`}
+                      disabled={!b.tail_target}
+                      onClick={() => {
+                        if (aimingBalloonIdx === idx) setAimingBalloonIdx(null);
+                        updateDraft((prev) => ({
+                          ...prev,
+                          balloons: prev.balloons.map((item, i) =>
+                            i === idx ? { ...item, tail_target: null } : item
+                          ),
+                        }));
+                      }}
+                      className="min-h-[30px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-[10px] text-[#8C93A3] hover:text-[#E6E8EC] disabled:opacity-40 cursor-pointer"
+                    >
+                      Reset
+                    </button>
+                  </div>
+                </div>
               </div>
             ))}
           </div>
@@ -1830,7 +2355,7 @@ export function SlotSheet({
                 </label>
                 <select
                   data-testid="slot-model-override"
-                  aria-label="Slot Model Override"
+                  aria-label="Panel Model Override"
                   value={draft.model ?? ""}
                   onChange={(e) =>
                     updateDraft((prev) => ({

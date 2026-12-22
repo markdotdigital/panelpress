@@ -98,7 +98,7 @@ export function CoverMetaModal({
       <div className="w-full sm:max-w-lg bg-[#12141A] border border-white/[0.08] rounded-t-2xl sm:rounded-2xl max-h-[90dvh] flex flex-col overflow-hidden">
         <div className="px-4 py-3 border-b border-white/[0.08] flex items-center justify-between">
           <h2 className="text-sm font-semibold text-[#E6E8EC]">
-            {coverRole === "back" ? "Back Cover Dossier" : "Front Cover Masthead"}
+            {coverRole === "back" ? "Back Cover Blurb & Credits" : "Front Cover Title & Credits"}
           </h2>
           <button
             type="button"
@@ -170,7 +170,7 @@ export function CoverMetaModal({
           ) : (
             <>
               <div>
-                <label className="block text-[11px] text-[#8C93A3] mb-1">Dossier Subject</label>
+                <label className="block text-[11px] text-[#8C93A3] mb-1">Back Cover Header</label>
                 <input
                   type="text"
                   value={form.dossier_subject}
@@ -189,7 +189,7 @@ export function CoverMetaModal({
               </div>
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
-                  <span className="text-[11px] text-[#8C93A3]">Dossier Fields (max 6)</span>
+                  <span className="text-[11px] text-[#8C93A3]">Info Rows (max 6)</span>
                   {form.dossier_fields.length < 6 && (
                     <button
                       type="button"

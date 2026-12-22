@@ -694,7 +694,7 @@ export function ProjectModal({
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5 text-xs font-semibold text-[#E6E8EC]">
                         <BookCopy className="w-3.5 h-3.5 text-[#00CEC9]" />
-                        <span>Series Continuity · Next Chapter</span>
+                        <span>Series · Next Chapter</span>
                       </div>
                       <span className="text-[10px] font-mono text-[#8C93A3]">
                         Ch #{activeProject.series_chapter_number ?? 1}
@@ -704,7 +704,7 @@ export function ProjectModal({
                       </span>
                     </div>
                     <p className="text-[11px] text-[#8C93A3]">
-                      Clones cast sheets, locations, updated wardrobe/props, style preset, and continuity ledger into Chapter {nextChapterNum}.
+                      Copies character sheets, locations, outfits, visual style, and story continuity into Chapter {nextChapterNum}.
                     </p>
                     <div className="flex flex-col sm:flex-row gap-2">
                       <input
@@ -735,7 +735,7 @@ export function ProjectModal({
                         onChange={(e) => setCloneCarryStates(e.target.checked)}
                         className="accent-[#00CEC9] w-3.5 h-3.5"
                       />
-                      <span>Carry updated wardrobe/prop states from continuity ledger</span>
+                      <span>Carry over updated character outfits &amp; story props</span>
                     </label>
                   </div>
 
@@ -745,7 +745,7 @@ export function ProjectModal({
                         Project Activity Logs
                       </div>
                       <div className="text-[11px] text-[#8C93A3]">
-                        Save Showrunner &amp; render diagnostics for {activeProject.title}
+                        Save AI assistant &amp; render diagnostics for {activeProject.title}
                       </div>
                     </div>
                     <input
@@ -827,7 +827,7 @@ export function ProjectModal({
 
               <div>
                 <label className="block text-[11px] font-medium text-[#8C93A3] mb-1">
-                  Genre Style Preset (Typography &amp; Page Chrome)
+                  Genre Style Preset (Fonts &amp; Panel Borders)
                 </label>
                 <select
                   data-testid="new-project-style-preset"
@@ -984,7 +984,7 @@ export function ProjectModal({
                   onChange={(e) => setIncludeCovers(e.target.checked)}
                   className="accent-[#E5484D] w-4 h-4"
                 />
-                <span className="text-xs text-[#E6E8EC]">Include Front & Back Tankobon Covers</span>
+                <span className="text-xs text-[#E6E8EC]">Include Front &amp; Back Covers</span>
               </label>
 
               <label className="min-h-[40px] flex items-center gap-2.5 px-3 rounded-lg bg-[#181B22] border border-white/[0.08] cursor-pointer">
@@ -995,7 +995,7 @@ export function ProjectModal({
                   onChange={(e) => setNewTelemetryEnabled(e.target.checked)}
                   className="accent-[#E5484D] w-4 h-4"
                 />
-                <span className="text-xs text-[#E6E8EC]">Save project activity logs (telemetry)</span>
+                <span className="text-xs text-[#E6E8EC]">Save project activity logs</span>
               </label>
 
               <div className="p-2.5 rounded-xl bg-[#181B22]/70 border border-white/[0.08] space-y-2">
@@ -1072,7 +1072,7 @@ export function ProjectModal({
               <div className="p-2.5 rounded-xl bg-[#181B22]/70 border border-white/[0.08] space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <div className="text-[11px] font-semibold text-[#E6E8EC]">
-                    Page Chrome &amp; Tone Cohesion
+                    Panel Borders &amp; Color Cohesion
                   </div>
                   <label className="flex items-center gap-1.5 text-[11px] text-[#E6E8EC] cursor-pointer">
                     <input
@@ -1243,7 +1243,7 @@ export function ProjectModal({
                   onChange={(e) => setEditTelemetryEnabled(e.target.checked)}
                   className="accent-[#E5484D] w-4 h-4"
                 />
-                <span className="text-xs text-[#E6E8EC]">Save project activity logs (telemetry)</span>
+                <span className="text-xs text-[#E6E8EC]">Save project activity logs</span>
               </label>
 
               <div className="p-2.5 rounded-xl bg-[#181B22]/70 border border-white/[0.08] space-y-2">
@@ -1320,7 +1320,7 @@ export function ProjectModal({
               <div className="p-2.5 rounded-xl bg-[#181B22]/70 border border-white/[0.08] space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <div className="text-[11px] font-semibold text-[#E6E8EC]">
-                    Genre Style Preset &amp; Page Chrome
+                    Genre Style Preset &amp; Panel Borders
                   </div>
                   <label className="flex items-center gap-1.5 text-[11px] text-[#E6E8EC] cursor-pointer">
                     <input

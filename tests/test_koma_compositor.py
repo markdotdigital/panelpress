@@ -1544,7 +1544,9 @@ def test_normalize_interior_scene_label_deduplicates_scene_prefix() -> None:
     from panelpress.compositor.koma import _normalize_interior_scene_label
 
     assert _normalize_interior_scene_label("PAGE 2 -- Scene 2: Rain", None, 3) == "SCENE 2: RAIN"
-    assert _normalize_interior_scene_label("PAGE 3 - Scene 3 - Alley", None, 4) == "SCENE 3 -- ALLEY"
+    assert _normalize_interior_scene_label("PAGE 3 - Scene 3 - Alley", None, 4) == "SCENE 3 — ALLEY"
+    assert _normalize_interior_scene_label("PAGE 3 — Scene 3 — Alley", None, 4) == "SCENE 3 — ALLEY"
+    assert _normalize_interior_scene_label("PAGE 3 – Scene 3 – Alley", None, 4) == "SCENE 3 — ALLEY"
     assert (
         _normalize_interior_scene_label("PAGE 2 -- Rooftop Escape", None, 3)
         == "SCENE 2 -- ROOFTOP ESCAPE"
@@ -1554,6 +1556,41 @@ def test_normalize_interior_scene_label_deduplicates_scene_prefix() -> None:
         == "SCENE 2: THE DROP"
     )
     assert _normalize_interior_scene_label("PAGE 2 -- Opening Beat", None, 2) == "PAGE 2 -- OPENING BEAT"
+
+
+def test_bundled_fonts_render_em_and_en_dashes_natively() -> None:
+    """All bundled SIL OFL / Apache-2.0 fonts render native Unicode '—' and '–' without tofu or crashes."""
+    from PIL import ImageFont
+
+    from panelpress.compositor.fonts import FONT_CATALOG, resolve_catalog_font_file
+    from panelpress.compositor.lettering import sanitize_comic_text
+
+    assert sanitize_comic_text("Hold on—wait a beat–just two seconds!") == "Hold on—wait a beat–just two seconds!"
+    assert sanitize_comic_text("*Stop—now!*") == "Stop—now!"
+
+    font_files = sorted(
+        {
+            fname
+            for entry in FONT_CATALOG
+            for fname in (entry.get("regular_file"), entry.get("bold_file"))
+            if isinstance(fname, str) and fname
+        }
+    )
+    assert len(font_files) >= 14
+    for fname in font_files:
+        fpath = resolve_catalog_font_file(fname)
+        assert fpath is not None and fpath.is_file(), f"Missing bundled font {fname}"
+        font = ImageFont.truetype(str(fpath), 24)
+        for dash in ("—", "–"):
+            im = Image.new("RGB", (80, 60), (255, 255, 255))
+            draw = ImageDraw.Draw(im)
+            draw.text((10, 10), dash, font=font, fill=(0, 0, 0))
+            arr = np.asarray(im)
+            # Non-empty dark ink pixels confirm glyph rendered (not blank missing glyph)
+            assert int(np.sum(arr < 200)) > 0, f"{fname} failed to render {dash!r}"
+            bbox = font.getbbox(dash)
+            assert bbox[2] > bbox[0], f"{fname} returned zero-width bbox for {dash!r}"
+            im.close()
 
 
 def test_letter_mode_reach_exact_tail_and_explicit_box_font_scaling() -> None:
@@ -1645,8 +1682,8 @@ def test_bw_manga_back_cover_clamps_cyan_dossier_accents_to_monochrome(tmp_path:
         arr = np.asarray(im, dtype=np.int16)
         for region in (
             arr[10:66, 20:1260],
-            arr[1046:1330, 40:794],
-            arr[1356:1670, 40:1240],
+            arr[1046:1422, 40:794],
+            arr[1448:1670, 40:1240],
             arr[1694:1782, 40:1240],
         ):
             max_chroma = int(

@@ -169,7 +169,7 @@ const ADAPTER_META: Record<
     placeholder: "https://openrouter.ai/api/v1",
   },
   mlx_local: {
-    label: "Apple MLX (Local Mac Brain & VLM)",
+    label: "Apple MLX (Local Mac Writer & Vision)",
     defaultRole: "writer",
     roles: ["writer"],
     placeholder: "local://mlx",
@@ -616,7 +616,7 @@ export function EnginesDrawer({
         <div className="px-4 py-3 border-b border-white/[0.08] flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2">
             <Activity className="w-4 h-4 text-[#E5484D]" />
-            <h2 className="text-sm font-semibold text-[#E6E8EC]">Engines & Nodes</h2>
+            <h2 className="text-sm font-semibold text-[#E6E8EC]">AI Engines &amp; Devices</h2>
           </div>
           <div className="flex items-center gap-1.5">
             {onOpenOnboardingWizard && (
@@ -906,7 +906,7 @@ export function EnginesDrawer({
                   onClick={() => setShowGuard((v) => !v)}
                   className="w-full min-h-[40px] px-3 flex items-center justify-between text-xs font-medium text-[#E6E8EC] cursor-pointer"
                 >
-                  <span>Protected Node GuardPolicy (optional)</span>
+                  <span>Manual Approval Guard (optional)</span>
                   {showGuard ? (
                     <ChevronDown className="w-4 h-4 text-[#8C93A3]" />
                   ) : (
@@ -922,7 +922,7 @@ export function EnginesDrawer({
                         onChange={(e) => setRequireApproval(e.target.checked)}
                         className="accent-[#E5484D]"
                       />
-                      <span>Require Human Approval Lease</span>
+                      <span>Require Manual Approval Before Running</span>
                     </label>
                     <div>
                       <label className="block text-[11px] text-[#8C93A3] mb-1">
@@ -1540,7 +1540,7 @@ export function EnginesDrawer({
 
                             {isDrawThings && modelTab === "loras" && (
                               <div className="text-[10px] text-[#8C93A3]">
-                                Attach installed LoRAs per panel or character in Slot Inspector / Cast.
+                                Attach installed LoRAs per panel or character in Panel Inspector / Characters.
                               </div>
                             )}
 
@@ -1985,7 +1985,7 @@ export function EnginesDrawer({
                                 eng.adapter === "fal_ai" ||
                                 eng.adapter === "gemini_image"
                                   ? "Cloud Spend Lease ($0 Idle)"
-                                  : "Protected Node Lease"}
+                                  : "Active Approval Session"}
                               </span>
                             </div>
                             {approval?.approved ? (

@@ -211,8 +211,11 @@ def create_project(request: Request, body: ProjectCreateRequest) -> dict[str, An
             issue_badge=body.issue_badge,
             synopsis=body.synopsis,
             autonomy_level=body.autonomy_level,
+            writing_pacing=body.writing_pacing,
             default_image_engine_id=resolved_image_engine_id,
             default_writer_engine_id=resolved_writer_engine_id,
+            cast_sheet_engine_id=body.cast_sheet_engine_id,
+            cast_sheet_model=body.cast_sheet_model,
             initial_template=body.initial_template,
             page_count=body.page_count,
             include_covers=body.include_covers,
@@ -1090,6 +1093,7 @@ def preview_cast_sheet_prompt(
         return render_service.preview_cast_sheet(
             slug,
             profile_id,
+            state_id=body.state_id,
             engine_id=body.engine_id,
             model=body.model,
             use_qwen_charsheet=body.use_qwen_charsheet,
@@ -1207,6 +1211,8 @@ def pin_or_generate_cast_sheet(
                     cast_kwargs["use_qwen_charsheet"] = body.use_qwen_charsheet
                 if accepts_var_kw or "max_heal_attempts" in accepted_params:
                     cast_kwargs["max_heal_attempts"] = body.max_heal_attempts
+                if body.state_id is not None and (accepts_var_kw or "state_id" in accepted_params):
+                    cast_kwargs["state_id"] = body.state_id
             except (TypeError, ValueError):
                 pass
 
@@ -1214,6 +1220,7 @@ def pin_or_generate_cast_sheet(
                 spec = render_service.build_cast_sheet_spec(
                     clean_slug,
                     profile_id,
+                    state_id=body.state_id,
                     engine_id=body.engine_id,
                     model=body.model,
                     use_qwen_charsheet=body.use_qwen_charsheet,
@@ -1316,7 +1323,8 @@ def pin_or_generate_cast_sheet(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Reference image not found: {raw_path}",
         )
-    rel_path = str(resolved.relative_to(pdir.resolve()))
+    rel_path = resolved.relative_to(pdir.resolve()).as_posix()
+    clean_state_id = (body.state_id or "").strip() or None
     with store.get_lock(slug):
         fresh = store.get_project(slug)
         member = fresh.cast.get(profile_id)
@@ -1325,20 +1333,38 @@ def pin_or_generate_cast_sheet(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Cast profile {profile_id!r} not found",
             )
-        member.sheet_paths = [
-            rel_path,
-            *[sp for sp in (member.sheet_paths or []) if sp != rel_path],
-        ]
-        if (
-            member.latest_sheet_qa is not None
-            and (member.latest_sheet_qa.sheet_path or "").lstrip("/") != rel_path.lstrip("/")
-        ):
-            member.latest_sheet_qa = None
+        if clean_state_id is not None:
+            st_obj = (member.wardrobe_states or {}).get(clean_state_id)
+            if st_obj is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Wardrobe state {clean_state_id!r} not found for cast profile {profile_id!r}",
+                )
+            st_obj.sheet_paths = [
+                rel_path,
+                *[sp for sp in (st_obj.sheet_paths or []) if sp != rel_path],
+            ]
+            if (
+                st_obj.latest_sheet_qa is not None
+                and (st_obj.latest_sheet_qa.sheet_path or "").lstrip("/") != rel_path.lstrip("/")
+            ):
+                st_obj.latest_sheet_qa = None
+        else:
+            member.sheet_paths = [
+                rel_path,
+                *[sp for sp in (member.sheet_paths or []) if sp != rel_path],
+            ]
+            if (
+                member.latest_sheet_qa is not None
+                and (member.latest_sheet_qa.sheet_path or "").lstrip("/") != rel_path.lstrip("/")
+            ):
+                member.latest_sheet_qa = None
         saved = store.save_project(fresh)
         saved_member = saved.cast[profile_id]
     return {
         "ok": True,
         "profile_id": profile_id,
+        "state_id": clean_state_id,
         "sheet_path": rel_path,
         "cast_member": saved_member.model_dump(mode="json"),
         "project": saved.model_dump(mode="json"),
@@ -1355,8 +1381,10 @@ def delete_cast_sheet(
     slug: str,
     profile_id: str,
     image_path: str | None = Query(default=None),
+    state_id: str | None = Query(default=None),
 ) -> dict[str, Any]:
     store = request.app.state.project_store
+    clean_state_id = (state_id or "").strip() or None
     try:
         clean_slug = validate_slug(slug)
         with store.get_lock(clean_slug):
@@ -1367,7 +1395,28 @@ def delete_cast_sheet(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"Cast profile {profile_id!r} not found",
                 )
-            if image_path is not None and image_path.strip():
+            if clean_state_id is not None:
+                st_obj = (member.wardrobe_states or {}).get(clean_state_id)
+                if st_obj is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail=f"Wardrobe state {clean_state_id!r} not found for cast profile {profile_id!r}",
+                    )
+                if image_path is not None and image_path.strip():
+                    target = image_path.strip().lstrip("/")
+                    st_obj.sheet_paths = [
+                        sp for sp in (st_obj.sheet_paths or []) if sp.lstrip("/") != target
+                    ]
+                    if (
+                        st_obj.latest_sheet_qa is not None
+                        and st_obj.latest_sheet_qa.sheet_path
+                        and st_obj.latest_sheet_qa.sheet_path.lstrip("/") == target
+                    ):
+                        st_obj.latest_sheet_qa = None
+                else:
+                    st_obj.sheet_paths = []
+                    st_obj.latest_sheet_qa = None
+            elif image_path is not None and image_path.strip():
                 target = image_path.strip().lstrip("/")
                 member.sheet_paths = [
                     sp for sp in (member.sheet_paths or []) if sp.lstrip("/") != target
@@ -1411,6 +1460,7 @@ def audit_cast_sheet_endpoint(
     store = request.app.state.project_store
     cfg_mgr = request.app.state.config_manager
     reg = request.app.state.engine_registry
+    clean_state_id = str(payload.get("state_id") or "").strip() or None
     try:
         clean_slug = validate_slug(slug)
         project = store.get_project(clean_slug)
@@ -1420,9 +1470,37 @@ def audit_cast_sheet_endpoint(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Cast profile {profile_id!r} not found",
             )
-        raw_sheet = str(payload.get("sheet_path") or "").strip() or (
-            member.sheet_paths[0] if member.sheet_paths else ""
-        )
+        eval_member = member
+        if clean_state_id is not None:
+            st_obj = (member.wardrobe_states or {}).get(clean_state_id)
+            if st_obj is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Wardrobe state {clean_state_id!r} not found for cast profile {profile_id!r}",
+                )
+            raw_sheet = str(payload.get("sheet_path") or "").strip() or (
+                st_obj.sheet_paths[0] if st_obj.sheet_paths else ""
+            )
+            has_st_clothing = bool(st_obj.wardrobe.strip() or st_obj.accessories.strip())
+            eval_member = member.model_copy(
+                update={
+                    "default_wardrobe": (
+                        st_obj.wardrobe.strip()
+                        if st_obj.wardrobe.strip()
+                        else ("" if st_obj.accessories.strip() else member.default_wardrobe)
+                    ),
+                    "accessories": (
+                        st_obj.accessories.strip() if has_st_clothing else member.accessories
+                    ),
+                    "sheet_notes": ", ".join(
+                        p for p in (member.sheet_notes, st_obj.sheet_notes) if p and p.strip()
+                    ),
+                }
+            )
+        else:
+            raw_sheet = str(payload.get("sheet_path") or "").strip() or (
+                member.sheet_paths[0] if member.sheet_paths else ""
+            )
         if not raw_sheet:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -1442,15 +1520,17 @@ def audit_cast_sheet_endpoint(
             )
         report = audit_cast_sheet_image(
             sheet_path=resolved,
-            member=member,
+            member=eval_member,
             config_manager=cfg_mgr,
             engine_registry=reg,
             use_vlm=bool(payload.get("use_vlm", True)),
             vlm_model=payload.get("vlm_model"),
             vlm_engine_id=payload.get("engine_id"),
             expected_layout=str(payload.get("sheet_layout") or "auto"),
+            render_mode=project.render_mode,
+            project=project,
         )
-        rel_sheet_path = str(resolved.resolve().relative_to(pdir.resolve()))
+        rel_sheet_path = resolved.resolve().relative_to(pdir.resolve()).as_posix()
         from panelpress.models import CastSheetQaReport
 
         qa_model = CastSheetQaReport.model_validate(
@@ -1459,7 +1539,19 @@ def audit_cast_sheet_endpoint(
         with store.get_lock(clean_slug):
             fresh = store.get_project(clean_slug)
             fresh_member = fresh.cast.get(profile_id)
-            if fresh_member is not None and (
+            if clean_state_id is not None and fresh_member is not None:
+                fresh_st = (fresh_member.wardrobe_states or {}).get(clean_state_id)
+                if fresh_st is not None and (
+                    not fresh_st.sheet_paths
+                    or fresh_st.sheet_paths[0].lstrip("/") == rel_sheet_path.lstrip("/")
+                ):
+                    fresh_st.latest_sheet_qa = qa_model
+                    saved = store.save_project(fresh)
+                    saved_member = saved.cast[profile_id]
+                else:
+                    saved = fresh
+                    saved_member = fresh_member
+            elif fresh_member is not None and (
                 not fresh_member.sheet_paths
                 or fresh_member.sheet_paths[0].lstrip("/") == rel_sheet_path.lstrip("/")
             ):

@@ -101,7 +101,7 @@ export function TopBar({
             onClick={onOpenPlayer}
             data-testid="topbar-play-comic-btn"
             aria-label="Play comic with character voices"
-            title="Play Comic (Cinema Reader + Qwen3-VoiceDesign)"
+            title="Play Comic with Character Voices"
             className="min-h-[40px] min-w-[40px] px-2 sm:px-2.5 rounded-lg bg-[#E5484D] hover:bg-[#d63b40] text-white flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0 shadow-[0_0_12px_rgba(229,72,77,0.35)]"
           >
             <Play className="w-3.5 h-3.5 fill-current shrink-0" />
@@ -114,7 +114,7 @@ export function TopBar({
             onClick={onOpenActivity}
             data-testid="activity-log-btn"
             aria-label="Open activity and telemetry log"
-            title="Activity & Telemetry Log"
+            title="Activity Log"
             className="min-h-[40px] min-w-[40px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0"
           >
             <Activity className="w-3.5 h-3.5 text-[#00CEC9] shrink-0" />
@@ -127,7 +127,7 @@ export function TopBar({
             onClick={onOpenMcp}
             data-testid="topbar-mcp-btn"
             aria-label="Connect AI Agent via MCP"
-            title="Connect AI Agent (MCP)"
+            title="Connect External AI"
             className="hidden sm:flex min-h-[40px] min-w-[40px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0"
           >
             <Plug className="w-3.5 h-3.5 text-[#00CEC9] shrink-0" />

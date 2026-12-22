@@ -31,6 +31,7 @@ import type {
   SlotQaResponse,
   StudioView,
   ToastItem,
+  WritingPacingMode,
 } from "./types/api";
 import { isQaPassed } from "./types/api";
 import {
@@ -122,6 +123,9 @@ export function App() {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [busyPlanId, setBusyPlanId] = useState<string | null>(null);
   const [qaBusySlotKey, setQaBusySlotKey] = useState<string | null>(null);
+  const [attachActiveSlotImage, setAttachActiveSlotImage] = useState<boolean>(true);
+  const attachActiveSlotImageRef = useRef<boolean>(true);
+  attachActiveSlotImageRef.current = attachActiveSlotImage;
   const [cacheBust, setCacheBust] = useState<number>(() => Date.now());
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [bootLoading, setBootLoading] = useState(true);
@@ -934,7 +938,7 @@ export function App() {
       await loadProjectBySlug(project.slug);
       return "ok";
     } catch (err) {
-      handleApiError(err, "Slot render failed");
+      handleApiError(err, "Panel render failed");
       if (
         err instanceof api.ApiError &&
         err.status === 409 &&
@@ -1016,7 +1020,7 @@ export function App() {
       if (err instanceof ApiError && err.status === 409) {
         void refreshActiveProject();
       }
-      handleApiError(err, "VLM QA failed");
+      handleApiError(err, "Quality check failed");
       throw err;
     } finally {
       setQaBusySlotKey((prev) => (prev === key ? null : prev));
@@ -1088,7 +1092,7 @@ export function App() {
         );
         const approvalMessage =
           alert.reason ||
-          "Protected node requires human approval — grant lease in the banner above, or wait for automatic retry.";
+          "This engine requires your approval — approve it in the banner above, or wait for automatic retry.";
         setApprovalAlert({
           ...alert,
           retryPlan: { planId, payload: opts ?? {} },
@@ -1107,11 +1111,11 @@ export function App() {
       setLastPlanPreview(approved.plan);
       clearPlanNotice(planId);
       setCacheBust(Date.now());
-      pushToast("success", `ActionPlan ${approved.plan.status}`);
+      pushToast("success", `Changes ${approved.plan.status}`);
       return { status };
     } catch (err) {
       const status = err instanceof ApiError ? err.status : 0;
-      const message = err instanceof Error ? err.message : "Failed to apply ActionPlan";
+      const message = err instanceof Error ? err.message : "Failed to apply changes";
       setPlanNotices((prev) => ({
         ...prev,
         [planId]: {
@@ -1122,7 +1126,7 @@ export function App() {
       if (err instanceof ApiError && err.status === 409) {
         await refreshActiveProject();
       }
-      handleApiError(err, "Failed to apply ActionPlan");
+      handleApiError(err, "Failed to apply changes");
       throw err;
     } finally {
       setBusyPlanId((prev) => (prev === planId ? null : prev));
@@ -1142,10 +1146,10 @@ export function App() {
       setProject(res.project);
       setLastPlanPreview(res.plan);
       clearPlanNotice(planId);
-      pushToast("info", "ActionPlan rejected");
+      pushToast("info", "Changes rejected");
     } catch (err) {
       const status = err instanceof ApiError ? err.status : 0;
-      const message = err instanceof Error ? err.message : "Failed to reject ActionPlan";
+      const message = err instanceof Error ? err.message : "Failed to reject changes";
       setPlanNotices((prev) => ({
         ...prev,
         [planId]: {
@@ -1156,7 +1160,7 @@ export function App() {
       if (err instanceof ApiError && err.status === 409) {
         await refreshActiveProject();
       }
-      handleApiError(err, "Failed to reject ActionPlan");
+      handleApiError(err, "Failed to reject changes");
       throw err;
     } finally {
       setBusyPlanId((prev) => (prev === planId ? null : prev));
@@ -1168,12 +1172,12 @@ export function App() {
     try {
       const res = await api.cancelPlan(project.slug, planId);
       if (res.cancelled) {
-        pushToast("warning", "Cancelling ActionPlan execution...");
+        pushToast("warning", "Cancelling changes...");
       } else {
         pushToast("info", "No active execution to cancel");
       }
     } catch (err) {
-      handleApiError(err, "Failed to cancel ActionPlan");
+      handleApiError(err, "Failed to cancel changes");
     }
   };
 
@@ -1295,7 +1299,7 @@ export function App() {
       await api.compositePage(project.slug, activePage.page_number, false);
       setCacheBust(Date.now());
       await loadProjectBySlug(project.slug);
-      pushToast("success", `Composited Page ${activePage.page_number}`);
+      pushToast("success", `Assembled Page ${activePage.page_number}`);
     } catch (err) {
       handleApiError(err, "Composite page failed");
     } finally {
@@ -1585,7 +1589,7 @@ export function App() {
       await api.exportProjectPdf(project.slug);
       setCacheBust(Date.now());
       await loadProjectBySlug(project.slug);
-      pushToast("success", "300 DPI Tankobon PDF exported");
+      pushToast("success", "Print-ready PDF exported");
     } catch (err) {
       handleApiError(err, "PDF export failed");
     } finally {
@@ -1707,6 +1711,7 @@ export function App() {
             });
           } else if (retryCastSheet && project) {
             await handleGenerateCastSheet(retryCastSheet.profileId, {
+              stateId: retryCastSheet.stateId ?? undefined,
               engineId: retryCastSheet.engineId,
               model: retryCastSheet.model,
               sheetLayout: retryCastSheet.sheetLayout ?? undefined,
@@ -1745,21 +1750,27 @@ export function App() {
     }
   };
 
-  const handleRemoveCastSheet = async (profileId: string, imagePath: string) => {
+  const handleRemoveCastSheet = async (
+    profileId: string,
+    imagePath: string,
+    stateId?: string | null
+  ) => {
     if (!project) return;
     try {
-      const res = await api.removeCastSheet(project.slug, profileId, imagePath);
+      const res = await api.removeCastSheet(project.slug, profileId, imagePath, stateId);
       setProject(res.project);
       setCacheBust(Date.now());
       pushToast("info", `Removed reference from ${profileId}`);
     } catch (err) {
-      handleApiError(err, "Failed to remove cast reference");
+      handleApiError(err, "Failed to remove character reference");
     }
   };
 
   const generateCastSheetWithStatus = async (
     profileId: string,
     opts?: {
+      stateId?: string | null;
+      state_id?: string | null;
       engineId?: string | null;
       model?: string | null;
       useQwenCharsheet?: boolean;
@@ -1775,11 +1786,19 @@ export function App() {
     }
   ): Promise<boolean> => {
     if (!project) return false;
+    const resolvedStateIdRaw = opts?.stateId ?? opts?.state_id ?? null;
+    const resolvedStateId =
+      typeof resolvedStateIdRaw === "string" && resolvedStateIdRaw.trim().length > 0
+        ? resolvedStateIdRaw.trim()
+        : null;
     const requestedEngineId =
       opts?.engineId && opts.engineId.trim().length > 0 ? opts.engineId.trim() : null;
     const requestedModel =
       opts?.model && opts.model.trim().length > 0 ? opts.model.trim() : null;
     const payload: api.CastSheetPayload = { generate: true };
+    if (resolvedStateId) {
+      payload.state_id = resolvedStateId;
+    }
     if (requestedEngineId) {
       payload.engine_id = requestedEngineId;
     }
@@ -1826,6 +1845,7 @@ export function App() {
           ...alert,
           retryCastSheet: {
             profileId,
+            stateId: resolvedStateId,
             engineId: requestedEngineId,
             model:
               requestedModel ??
@@ -1848,7 +1868,12 @@ export function App() {
       setProject(data.project);
       setCacheBust(Date.now());
       const modelLabel = data.model ? ` (${data.model.split("/").pop()})` : "";
-      pushToast("success", `Generated character sheet for ${profileId}${modelLabel}`);
+      pushToast(
+        "success",
+        resolvedStateId
+          ? `Generated look sheet (${resolvedStateId}) for ${profileId}${modelLabel}`
+          : `Generated character sheet for ${profileId}${modelLabel}`
+      );
       return true;
     } catch (err) {
       handleApiError(err, "Failed to generate character sheet");
@@ -1862,6 +1887,8 @@ export function App() {
   const handleGenerateCastSheet = async (
     profileId: string,
     opts?: {
+      stateId?: string | null;
+      state_id?: string | null;
       engineId?: string | null;
       model?: string | null;
       useQwenCharsheet?: boolean;
@@ -1925,7 +1952,7 @@ export function App() {
     if (!project) return;
     try {
       await handlePatchProject(project.slug, { cast: nextCast });
-      pushToast("success", "Saved Cast Bible");
+      pushToast("success", "Saved characters & looks");
     } catch (err) {
       handleApiError(err, "Failed to save cast");
       throw err;
@@ -2030,6 +2057,10 @@ export function App() {
     ).length;
   }, [activePage]);
 
+  const activeSlotHasRender = Boolean(
+    activeSlot && (activeSlot.active_render_id || activeSlot.renders.length > 0)
+  );
+
   const showCanvasPane = isDesktop || studioView === "canvas";
   const showDirectorRail =
     (isDesktop && (studioView === "director" || !slotSheetOpen)) ||
@@ -2062,6 +2093,16 @@ export function App() {
             });
             setProject(updated);
           },
+          onChangeWritingPacing: async (pacing: WritingPacingMode) => {
+            const updated = await api.patchProject(project.slug, {
+              writing_pacing: pacing,
+            });
+            setProject(updated);
+          },
+          attachActiveSlotImage,
+          onToggleAttachActiveSlotImage: (attach: boolean) => {
+            setAttachActiveSlotImage(attach);
+          },
           onSendChat: async (text) => {
             const turnId =
               typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
@@ -2071,17 +2112,19 @@ export function App() {
             activeTurnRef.current = { slug: project.slug, turnId, controller };
             setLastPlanPreview(null);
             beginShowrunnerTurn(turnId);
+            const currentProj = projectRef.current ?? project;
             try {
               const res = await api.runShowrunnerTurn(
                 project.slug,
                 {
                   prompt: text,
-                  engine_id: project.default_writer_engine_id,
-                  thread_id: project.active_thread_id ?? undefined,
+                  engine_id: currentProj.default_writer_engine_id,
+                  thread_id: currentProj.active_thread_id ?? undefined,
                   active_page_number: activePage.page_number,
                   active_slot_id: activeSlot?.slot_id ?? null,
-                  attach_active_slot_image: true,
-                  autonomy_level: project.autonomy_level,
+                  attach_active_slot_image: attachActiveSlotImageRef.current,
+                  autonomy_level: currentProj.autonomy_level,
+                  writing_pacing: currentProj.writing_pacing ?? "co_write",
                   turn_id: turnId,
                 },
                 controller.signal
@@ -2103,7 +2146,7 @@ export function App() {
               if (aborted) {
                 return;
               }
-              handleApiError(err, "Showrunner turn failed");
+              handleApiError(err, "AI assistant request failed");
               throw err;
             } finally {
               if (activeTurnRef.current?.turnId === turnId) {
@@ -2118,7 +2161,7 @@ export function App() {
               active.controller.abort();
             }
             completeShowrunnerTurn(false, targetTurnId);
-            pushToast("info", "Stopped Showrunner");
+            pushToast("info", "Stopped AI assistant");
             try {
               await api.cancelShowrunnerTurn(project.slug, targetTurnId);
             } catch {
@@ -2180,14 +2223,14 @@ export function App() {
               append: true,
             });
             setProject(res.project);
-            pushToast("success", "Distilled thread into Director Notes");
+            pushToast("success", "Saved summary to Story Notes");
           },
           onSaveDirectorNotes: async (notes) => {
             const nextProj = await api.patchProject(project.slug, {
               director_notes: notes,
             });
             setProject(nextProj);
-            pushToast("success", "Saved Director Notes");
+            pushToast("success", "Saved Story Notes");
           },
           onPlayComic: () => setPlayerModalOpen(true),
         }
@@ -2315,7 +2358,7 @@ export function App() {
       {/* Main Body */}
       {bootLoading ? (
         <div className="flex-1 flex items-center justify-center text-xs text-[#8C93A3]">
-          Loading Darkroom Studio...
+          Loading Studio...
         </div>
       ) : !project || !activePage || !activeTemplateMeta ? (
         <div className="flex-1 flex flex-col items-center justify-center p-6 text-center space-y-4">
@@ -2363,7 +2406,7 @@ export function App() {
               className="min-h-[44px] px-4 rounded-xl bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.14] text-[#E6E8EC] text-sm font-semibold flex items-center gap-2 cursor-pointer"
             >
               <Plug className="w-4 h-4 text-[#00CEC9]" />
-              <span>Connect AI Agent</span>
+              <span>Connect External AI</span>
             </button>
           </div>
         </div>
@@ -2679,6 +2722,7 @@ export function App() {
                 {...sharedDirectorChatProps}
                 activePageNumber={activePage.page_number}
                 activeSlotId={activeSlot?.slot_id ?? null}
+                activeSlotHasRender={activeSlotHasRender}
               />
             </aside>
           )}
@@ -2850,7 +2894,7 @@ export function App() {
           });
           if (isApprovalRequiredResponse(res.status, res.data)) {
             setApprovalAlert(buildApprovalAlertFrom202(res.data, engineId));
-            pushToast("warning", `Protected node approval required to load ${model}`);
+            pushToast("warning", `Approval required to load ${model}`);
             return;
           }
           await refreshEnginesAndHealth();
@@ -2886,7 +2930,7 @@ export function App() {
           });
           if (isApprovalRequiredResponse(res.status, res.data)) {
             setApprovalAlert(buildApprovalAlertFrom202(res.data, engineId));
-            pushToast("warning", `Protected node approval required to download ${modelEntry.file}`);
+            pushToast("warning", `Approval required to download ${modelEntry.file}`);
             return;
           }
           pushToast("info", `Queued download for ${modelEntry.file}`);

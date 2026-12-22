@@ -35,6 +35,49 @@ _PAGE_TRIM_BOUNDS: tuple[float, float, float, float] = (
 )
 _SLOT_CLIP_TOLERANCE_PX = 2.0
 _CAPTION_SPEAKERS = frozenset({"caption", "narrator", "system"})
+_NON_VLM_QA_MODES = frozenset(
+    {
+        "",
+        "deterministic_local",
+        "local_fallback_offline",
+        "local_fallback_no_vlm_model",
+        "local_fallback_after_vlm_error",
+        "deferred_tiiny_art_mode",
+    }
+)
+
+
+def _get_active_render(slot: Slot) -> Any | None:
+    if not slot.renders:
+        return None
+    if slot.active_render_id:
+        match = next(
+            (r for r in slot.renders if r.render_id == slot.active_render_id),
+            None,
+        )
+        if match is not None:
+            return match
+    return slot.renders[-1]
+
+
+def _is_vlm_audited_qa(qa: Any) -> bool:
+    if qa is None:
+        return False
+    vmode = str(getattr(qa, "vlm_mode", "") or "").strip().lower()
+    if vmode in _NON_VLM_QA_MODES:
+        return False
+    if vmode in {
+        "vision_critic",
+        "tiiny_vlm",
+        "lmstudio_vlm",
+        "mlx_vlm",
+        "ollama_vlm",
+        "openai_compat_vlm",
+        "openrouter_vlm",
+        "vlm_hybrid",
+    }:
+        return True
+    return bool(str(getattr(qa, "vlm_model", "") or "").strip())
 
 
 def _rect_intersection_area(
@@ -663,8 +706,49 @@ def audit_composited_page(
                 )
 
     # ------------------------------------------------------------------
-    # Check 5: Cross-panel character consistency across page / spread
+    # Check 5: Cross-panel character consistency & slot clone propagation
     # ------------------------------------------------------------------
+    from panelpress.qa_service import _evaluate_extra_face_clone_gate
+
+    total_rendered_slots = 0
+    vlm_audited_slots = 0
+    for sid in sorted(page.slots.keys()):
+        slot_obj = page.slots[sid]
+        active_render = _get_active_render(slot_obj)
+        if active_render is None:
+            continue
+        total_rendered_slots += 1
+        qa_rep = active_render.qa_report
+        if qa_rep is None:
+            continue
+        if _is_vlm_audited_qa(qa_rep):
+            vlm_audited_slots += 1
+        has_clone_defect = "unexpected_extra_faces_cv" in (qa_rep.defects or [])
+        clone_triggered, counted_faces, _expected_faces = _evaluate_extra_face_clone_gate(
+            slot_obj, qa_rep.all_face_bboxes
+        )
+        if has_clone_defect or clone_triggered:
+            expected = len(slot_obj.character_profile_ids or [])
+            detected = (
+                counted_faces
+                if clone_triggered
+                else max(expected + 1, len(qa_rep.all_face_bboxes or []))
+            )
+            cross_panel_consistency_ok = False
+            issues.append(
+                PageCriticIssue(
+                    code="slot_clone_or_extra_faces",
+                    severity="error",
+                    slot_id=slot_obj.slot_id,
+                    message=(
+                        f"Panel {slot_obj.slot_id} shows extra foreground faces "
+                        f"({detected} detected vs {expected} expected character(s)); "
+                        "likely duplicate character."
+                    ),
+                    details={"expected_faces": expected, "detected_faces": detected},
+                )
+            )
+
     spread_pages = [page] + ([adjacent_page] if adjacent_page is not None else [])
     char_entries: dict[str, list[tuple[int, Slot, Path]]] = {}
     for spg in spread_pages:
@@ -805,7 +889,15 @@ def audit_composited_page(
     warn_count = sum(1 for iss in issues if iss.severity != "error")
     score = max(0, min(100, 100 - err_count * 18 - warn_count * 8))
     if not issues and not notes_parts:
-        notes_parts.append("All 5 post-composite page checks passed.")
+        notes_parts.append("All post-composite page checks passed.")
+
+    coverage_note = (
+        f"Visual review (VLM) coverage: {vlm_audited_slots}/{total_rendered_slots} "
+        "rendered panel(s) VLM-audited."
+    )
+    if total_rendered_slots > 0 and vlm_audited_slots < total_rendered_slots:
+        coverage_note += " Remaining panels received basic local checks only."
+    notes_parts.append(coverage_note)
 
     return PageCriticReport(
         passed=passed,

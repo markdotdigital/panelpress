@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -458,6 +459,8 @@ def render_koma_panel_onto_canvas(
 def page_model_to_koma_spec(
     page: Page,
     project_dir: Path | None = None,
+    *,
+    cast_names: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Convert an M1 `Page` model into the normalized `page_spec` dict for `render_koma_page`."""
     tpl_id = resolve_template_id(page.template_id)
@@ -472,7 +475,7 @@ def page_model_to_koma_spec(
             pdata["image_path"] = str(safe_path) if (safe_path and safe_path.is_file()) else ""
         panels.append(pdata)
 
-    return {
+    out: dict[str, Any] = {
         "page_number": page.page_number,
         "koma_template": tpl_id,
         "template_id": tpl_id,
@@ -480,6 +483,9 @@ def page_model_to_koma_spec(
         "cover_meta": page.cover_meta.model_dump(mode="python") if page.cover_meta else None,
         "panels": panels,
     }
+    if cast_names is not None:
+        out["cast_names"] = dict(cast_names)
+    return out
 
 
 def _wrap_cover_text(
@@ -872,6 +878,29 @@ def render_front_cover_overlay(
             composited_rgb.close()
 
 
+def _compute_back_cover_layout(num_rows: int) -> tuple[int, int, int, int]:
+    """Compute `(syn_y0, syn_y1, dos_y0, dos_y1)` for the Back Cover synopsis & dossier cards."""
+    dos_y1 = 1674
+    header_h = 48
+    top_pad = 16
+    cell_h = 68
+    row_pitch = 82
+    bottom_pad = 16
+    dos_h = (
+        header_h
+        + top_pad
+        + num_rows * cell_h
+        + max(0, num_rows - 1) * (row_pitch - cell_h)
+        + bottom_pad
+        if num_rows > 0
+        else header_h + 24
+    )
+    dos_y0 = dos_y1 - dos_h
+    syn_y0 = 1042
+    syn_y1 = max(syn_y0 + 120, dos_y0 - 18)
+    return syn_y0, syn_y1, dos_y0, dos_y1
+
+
 def render_back_cover_overlay(
     canvas: Image.Image,
     page_spec: dict[str, Any],
@@ -920,9 +949,11 @@ def render_back_cover_overlay(
     draw.text((36, hdr_title_y), title_str, font=hdr_title_font, fill="#ffffff")
     draw.text((PAGE_W - 36 - bw, 25), badge_str, font=hdr_meta_font, fill="#D4D4D4" if is_bw else "#00cec9")
 
+    rows = list(meta["dossier_fields"] or [])[:6]
+    num_rows = math.ceil(len(rows) / 2) if rows else 0
     syn_x0 = 36
     syn_x1 = (PAGE_W - 36) if meta["hide_inset"] else 798
-    syn_y0, syn_y1 = 1042, 1334
+    syn_y0, syn_y1, dos_y0, dos_y1 = _compute_back_cover_layout(num_rows)
     card_outline = "#363636" if is_bw else "#2d364d"
     syn_fill = "#161616" if is_bw else "#121622"
     syn_div = "#303030" if is_bw else "#262f45"
@@ -954,13 +985,14 @@ def render_back_cover_overlay(
     draw.text((syn_x0 + 24, syn_y0 + 16), sub_hdr, font=eyebrow_font, fill=meta["accent_color"])
     draw.line([(syn_x0 + 24, syn_y0 + 40), (syn_x1 - 24, syn_y0 + 40)], fill=syn_div, width=2)
 
+    max_syn_lines = max(8, (syn_y1 - syn_y0 - 64) // 28)
     syn_lines = _wrap_cover_text(
         meta["synopsis"], body_font, (syn_x1 - syn_x0) - 48, uppercase=False
-    )[:8]
+    )[:max_syn_lines]
     for idx, sline in enumerate(syn_lines):
         draw.text((syn_x0 + 24, syn_y0 + 52 + idx * 28), sline, font=body_font, fill=syn_text)
 
-    dos_x0, dos_y0, dos_x1, dos_y1 = 36, 1352, PAGE_W - 36, 1674
+    dos_x0, dos_x1 = 36, PAGE_W - 36
     draw.rounded_rectangle(
         [dos_x0, dos_y0, dos_x1, dos_y1],
         radius=10,
@@ -978,11 +1010,10 @@ def render_back_cover_overlay(
     )
     draw.text((dos_x0 + 22, dos_y0 + 14), subj_text, font=subj_font, fill="#E0E0E0" if is_bw else "#00cec9")
 
-    rows = meta["dossier_fields"]
     col_w = (dos_x1 - dos_x0 - 56) // 2
     lbl_font = get_comic_font(13, bold=True, font_id=dialogue_font)
     val_font = get_comic_font(17, bold=True, font_id=dialogue_font)
-    for idx, (label, value) in enumerate(rows[:6]):
+    for idx, (label, value) in enumerate(rows):
         col = idx % 2
         row = idx // 2
         cx0 = dos_x0 + 22 + col * (col_w + 20)
@@ -1066,23 +1097,31 @@ def _normalize_interior_scene_label(
         return scene_label
 
     dup_match = re.match(
-        rf"^(?:\s*(?:--+|-|:|•|\|)\s*|\s+)SCENE\s+{hdr_num}\b(.*)$",
+        rf"^(?:\s*(?:--+|[—–-]|[:•|])\s*|\s+)SCENE\s+{hdr_num}\b(.*)$",
         rest,
     )
     if dup_match:
         tail = dup_match.group(1)
         if tail.startswith(":"):
             return f"SCENE {hdr_num}{tail}"
-        cleaned_tail = tail.lstrip(" -:•|").strip()
+        cleaned_tail = tail.lstrip(" —–-:•|").strip()
         if not cleaned_tail:
             return f"SCENE {hdr_num}"
-        if tail.lstrip().startswith("-"):
-            return f"SCENE {hdr_num} -- {cleaned_tail}"
+        if tail.lstrip().startswith(("-", "—", "–")):
+            return f"SCENE {hdr_num} — {cleaned_tail}"
         return f"SCENE {hdr_num}: {cleaned_tail}"
 
     if prefix_kind == "PAGE":
         return f"SCENE {hdr_num}{rest}"
     return scene_label
+
+
+def _normalize_cover_tagline(raw: str) -> str:
+    s = sanitize_comic_text(str(raw or "")).strip().lower()
+    s = re.sub(r"\s+", " ", s)
+    s = s.strip("\"'“”‘’`").strip()
+    s = s.rstrip(".,;:!?…—–- ")
+    return s.strip()
 
 
 def render_koma_page(
@@ -1099,6 +1138,7 @@ def render_koma_page(
     reading_direction: str = "ltr",
     page_chrome: PageChromeConfig | dict[str, Any] | None = None,
     harmonize_tones: bool = True,
+    cast_names: dict[str, str] | None = None,
 ) -> str:
     """
     Render a single 1280x1816 B5 portrait tankobon page (interior or Front/Back Cover).
@@ -1109,9 +1149,10 @@ def render_koma_page(
     """
     proj_dir = Path(project_root) if project_root is not None else None
     if isinstance(page_spec, Page):
-        spec_dict = page_model_to_koma_spec(page_spec, proj_dir)
+        spec_dict = page_model_to_koma_spec(page_spec, proj_dir, cast_names=cast_names)
     else:
         spec_dict = page_spec
+    eff_cast_names = cast_names if cast_names is not None else spec_dict.get("cast_names")
 
     chrome = _normalize_page_chrome(page_chrome, render_mode=render_mode)
     raw_tpl = spec_dict.get("template_id") or spec_dict.get("koma_template") or "escalation_hero_insets"
@@ -1277,6 +1318,11 @@ def render_koma_page(
         # Pass 2: Lettering
         page_placed_canvas_boxes: list[tuple[float, float, float, float]] = list(cover_occluders)
         panel_lettering_out: list[dict[str, Any]] = []
+        norm_cover_tagline = (
+            _normalize_cover_tagline(str(cover_meta.get("tagline") or ""))
+            if (is_cover and cover_role == "front")
+            else ""
+        )
         for idx, (slot, p_data) in enumerate(zip(slots, panels, strict=False)):
             if slot.get("is_inset", False) and hide_inset:
                 continue
@@ -1291,6 +1337,31 @@ def render_koma_page(
                 if cw != (0.0, 0.0, 1.0, 1.0)
                 else p_data
             )
+            if (
+                norm_cover_tagline
+                and (idx == 0 or slot.get("slot_id") == "s1")
+            ):
+                dedup_pdata = dict(normalize_panel_data(letter_pdata))
+                filtered_dlg: list[Any] = []
+                for entry in dedup_pdata.get("dialogue") or []:
+                    if isinstance(entry, dict):
+                        spk_low = str(entry.get("speaker") or "").strip().lower()
+                        if spk_low in ("caption", "narrator", "system"):
+                            norm_cap = _normalize_cover_tagline(str(entry.get("text") or ""))
+                            if norm_cap and (
+                                norm_cap == norm_cover_tagline
+                                or (
+                                    len(norm_cap) >= 12
+                                    and (
+                                        norm_cap in norm_cover_tagline
+                                        or norm_cover_tagline in norm_cap
+                                    )
+                                )
+                            ):
+                                continue
+                    filtered_dlg.append(entry)
+                dedup_pdata["dialogue"] = filtered_dlg
+                letter_pdata = dedup_pdata
             letter_res = render_panel_lettering(
                 canvas,
                 slot,
@@ -1303,6 +1374,7 @@ def render_koma_page(
                 reading_direction=reading_direction,
                 render_mode=render_mode,
                 accent_color=str(chrome["header_accent_color"]),
+                cast_names=eff_cast_names if isinstance(eff_cast_names, dict) else None,
             )
             if isinstance(p_data, dict) and letter_pdata is not p_data:
                 p_data.update(letter_res)

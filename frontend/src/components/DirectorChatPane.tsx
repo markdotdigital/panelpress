@@ -10,6 +10,7 @@ import {
   Cpu,
   Eraser,
   Eye,
+  EyeOff,
   Lock,
   Pencil,
   Play,
@@ -32,6 +33,7 @@ import type {
   ProjectState,
   ShowrunnerPlanProgress,
   ShowrunnerStreamState,
+  WritingPacingMode,
 } from "../types/api";
 import {
   formatActionTarget,
@@ -59,6 +61,9 @@ export interface DirectorChatPaneProps {
   planProgress?: Record<string, ShowrunnerPlanProgress>;
   onChangeAutonomy: (level: AutonomyLevel) => Promise<void>;
   onChangeWriterEngine: (engineId: string | null) => Promise<void>;
+  onChangeWritingPacing?: (pacing: WritingPacingMode) => Promise<void>;
+  attachActiveSlotImage?: boolean;
+  onToggleAttachActiveSlotImage?: (attach: boolean) => void;
   onSendChat: (prompt: string) => Promise<void>;
   onStopChat?: () => Promise<void> | void;
   onApprovePlan?: (
@@ -78,15 +83,24 @@ export interface DirectorChatPaneProps {
 }
 
 const AUTONOMY_HINTS: Record<AutonomyLevel, string> = {
-  1: "L1: Plan-then-apply everything (all mutations require 1-tap Apply).",
-  2: "L2: Auto-apply draft text/prompt edits; approve renders & layout.",
-  3: "L3: Auto-render empty/draft slots; approve rerolls, batches & locks.",
-  4: "L4: Auto-execute draft batches/rerolls; approve locks & Protected Nodes.",
-  5: "L5: Full draft autonomy + VLM QA; always approve locks & Protected Nodes.",
+  1: "L1: Preview everything — approve every edit and render before it runs.",
+  2: "L2: Auto-save text & prompt edits; approve image renders and layouts.",
+  3: "L3: Auto-render empty panels; approve redraws, batches, and locked panels.",
+  4: "L4: Auto-run draft edits & redraws; always approve locked panels and paid/protected engines.",
+  5: "L5: Full draft automation + visual quality checks; always approve locked panels and paid/protected engines.",
 };
+
+function formatElapsedMs(startedAt: number | null, nowMs: number): string {
+  if (!startedAt || nowMs <= startedAt) return "0:00";
+  const sec = Math.max(0, Math.floor((nowMs - startedAt) / 1000));
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${mins}:${String(rem).padStart(2, "0")}`;
+}
 
 interface ActionPlanCardProps {
   plan: ActionPlan;
+  projectAutonomyLevel?: AutonomyLevel;
   isPrimaryPreview: boolean;
   isBusy: boolean;
   externalNotice?: PlanNotice | null;
@@ -111,7 +125,7 @@ function ThinkingDots({ label }: { label?: string }) {
   return (
     <div
       data-testid="showrunner-thinking-dots"
-      aria-label={label || "Showrunner is thinking"}
+      aria-label={label || "Assistant is working"}
       className="flex items-center gap-2 pt-0.5 text-[11px] text-[#8C93A3]"
     >
       <span className="inline-flex items-center gap-1" aria-hidden="true">
@@ -135,6 +149,7 @@ function ThinkingDots({ label }: { label?: string }) {
 
 function ActionPlanCard({
   plan,
+  projectAutonomyLevel,
   isPrimaryPreview,
   isBusy,
   externalNotice,
@@ -147,6 +162,12 @@ function ActionPlanCard({
     plan.status === "applied" || plan.status === "rejected" || plan.status === "expired";
   const isNoOpPlan = plan.actions.length === 0;
   const canAct = plan.status === "proposed" || plan.status === "approved";
+  const isAutoApplied =
+    plan.status === "applied" &&
+    !isNoOpPlan &&
+    (!plan.requires_approval ||
+      plan.autonomy_level >= 4 ||
+      (projectAutonomyLevel ?? 0) >= 4);
 
   const [selectedActionIds, setSelectedActionIds] = useState<string[]>(() =>
     plan.actions.map((a) => a.action_id)
@@ -215,7 +236,7 @@ function ActionPlanCard({
           kind: "approval",
           message:
             res.error ||
-            "Protected node requires human approval — grant lease in the banner above, or wait for automatic retry.",
+            "This engine requires your approval — approve it in the banner above, or wait for automatic retry.",
         });
       }
     } catch (err) {
@@ -223,7 +244,7 @@ function ActionPlanCard({
         err && typeof err === "object" && "status" in err
           ? Number((err as { status: unknown }).status)
           : 0;
-      const msg = err instanceof Error ? err.message : "Failed to apply ActionPlan";
+      const msg = err instanceof Error ? err.message : "Failed to apply changes";
       setNotice({
         kind: status === 409 ? "conflict" : "error",
         message: msg,
@@ -239,7 +260,7 @@ function ActionPlanCard({
     } catch (err) {
       setNotice({
         kind: "error",
-        message: err instanceof Error ? err.message : "Failed to reject ActionPlan",
+        message: err instanceof Error ? err.message : "Failed to reject changes",
       });
     }
   };
@@ -280,13 +301,15 @@ function ActionPlanCard({
           {!expanded ? (
             <span className="text-[11px] text-[#E6E8EC] truncate">{displaySummary}</span>
           ) : (
-            <span className="text-xs font-semibold text-[#E6E8EC] truncate">ActionPlan</span>
+            <span className="text-xs font-semibold text-[#E6E8EC] truncate">
+              Proposed Changes
+            </span>
           )}
         </button>
         <div className="flex items-center gap-1 shrink-0 flex-wrap justify-end">
           {!expanded && plan.actions.length > 0 && (
             <span className="px-1.5 py-0.5 rounded bg-[#0B0C0F] border border-white/[0.08] text-[10px] font-mono text-[#8C93A3]">
-              {plan.actions.length} {plan.actions.length === 1 ? "action" : "actions"}
+              {plan.actions.length} {plan.actions.length === 1 ? "change" : "changes"}
             </span>
           )}
           {isNoOpPlan ? (
@@ -295,6 +318,17 @@ function ActionPlanCard({
               className="px-2 py-0.5 rounded-full border text-[10px] font-mono uppercase bg-white/[0.05] text-[#8C93A3] border-white/[0.12]"
             >
               NO CHANGES
+            </span>
+          ) : plan.status === "applied" ? (
+            <span
+              data-testid="action-plan-auto-applied-badge"
+              className={`px-2 py-0.5 rounded-full border text-[10px] font-mono uppercase font-semibold ${
+                isAutoApplied
+                  ? "bg-emerald-500/20 text-emerald-200 border-emerald-400/55"
+                  : statusBadgeClasses(plan.status)
+              }`}
+            >
+              {isAutoApplied ? "AUTO-APPLIED" : "APPLIED"}
             </span>
           ) : (
             <span
@@ -425,7 +459,7 @@ function ActionPlanCard({
             onChange={(e) => setOverrideLocked(e.target.checked)}
             className="w-4 h-4 accent-[#E5484D] cursor-pointer shrink-0"
           />
-          <span>Override locked/approved slots</span>
+          <span>Include locked/approved panels</span>
         </label>
       )}
 
@@ -454,7 +488,7 @@ function ActionPlanCard({
                 ? `Action ${planProgress.action_index}/${planProgress.total_actions}${
                     planProgress.summary ? ` · ${planProgress.summary}` : ""
                   }`
-                : "Applying ActionPlan..."}
+                : "Applying changes..."}
             </span>
           </div>
           {onCancelPlan && (
@@ -488,7 +522,7 @@ function ActionPlanCard({
             className="flex-1 min-h-[40px] px-3 rounded-lg bg-[#E5484D] hover:bg-[#d63b40] disabled:opacity-45 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
           >
             <Check className="w-3.5 h-3.5" />
-            <span>{isBusy ? "Applying..." : "Apply Plan"}</span>
+            <span>{isBusy ? "Applying..." : "Apply Changes"}</span>
           </button>
           <button
             type="button"
@@ -513,7 +547,7 @@ export function DirectorChatPane({
   activePageNumber,
   activeSlotId,
   embeddedInSlot = false,
-  activeSlotHasRender = false,
+  activeSlotHasRender,
   lastPlanPreview,
   showrunnerStream,
   busyPlanId = null,
@@ -521,6 +555,9 @@ export function DirectorChatPane({
   planProgress,
   onChangeAutonomy,
   onChangeWriterEngine,
+  onChangeWritingPacing,
+  attachActiveSlotImage,
+  onToggleAttachActiveSlotImage,
   onSendChat,
   onStopChat,
   onApprovePlan,
@@ -537,6 +574,14 @@ export function DirectorChatPane({
 }: DirectorChatPaneProps) {
   const [prompt, setPrompt] = useState("");
   const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
+  const [turnStartedAt, setTurnStartedAt] = useState<number | null>(null);
+  const [elapsedNowMs, setElapsedNowMs] = useState<number>(() => Date.now());
+  const [writingPacing, setWritingPacing] = useState<WritingPacingMode>(
+    project.writing_pacing ?? "co_write"
+  );
+  const [pacingBusy, setPacingBusy] = useState(false);
+  const [localAttachImage, setLocalAttachImage] = useState(true);
   const [pendingUserMessage, setPendingUserMessage] = useState<string | null>(null);
   const [controlsOpen, setControlsOpen] = useState<boolean>(() => !embeddedInSlot);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
@@ -556,6 +601,10 @@ export function DirectorChatPane({
   useEffect(() => {
     setNotesDraft(project.director_notes ?? "");
   }, [project.slug, project.director_notes]);
+
+  useEffect(() => {
+    setWritingPacing(project.writing_pacing ?? "co_write");
+  }, [project.slug, project.writing_pacing]);
 
   const threads = useMemo(() => {
     if (project.chat_threads && project.chat_threads.length > 0) {
@@ -642,6 +691,75 @@ export function DirectorChatPane({
 
   const isLiveWorking = sending || stream.active;
 
+  useEffect(() => {
+    if (!isLiveWorking) {
+      setTurnStartedAt(null);
+      return;
+    }
+    const now = Date.now();
+    setTurnStartedAt((prev) => prev ?? now);
+    setElapsedNowMs(now);
+    if (typeof globalThis.setInterval !== "function") return;
+    const id = globalThis.setInterval(() => {
+      setElapsedNowMs(Date.now());
+    }, 1000);
+    return () => {
+      if (typeof globalThis.clearInterval === "function") {
+        globalThis.clearInterval(id);
+      }
+    };
+  }, [isLiveWorking]);
+
+  const resolvedActiveSlot = useMemo(() => {
+    if (!activeSlotId) return null;
+    const page =
+      project.pages.find((p) => p.page_number === activePageNumber) ?? project.pages[0];
+    return page?.slots?.[activeSlotId] ?? null;
+  }, [project.pages, activePageNumber, activeSlotId]);
+
+  const resolvedActiveSlotHasRender =
+    activeSlotHasRender !== undefined
+      ? activeSlotHasRender
+      : Boolean(
+          resolvedActiveSlot &&
+            (resolvedActiveSlot.active_render_id ||
+              (resolvedActiveSlot.renders?.length ?? 0) > 0)
+        );
+
+  const isImageAttachEnabled = attachActiveSlotImage ?? localAttachImage;
+  const willAttachActiveSlotImage = Boolean(
+    activeSlotId && resolvedActiveSlotHasRender && isImageAttachEnabled
+  );
+
+  const handleToggleAttachImage = useCallback(() => {
+    const next = !isImageAttachEnabled;
+    if (onToggleAttachActiveSlotImage) {
+      onToggleAttachActiveSlotImage(next);
+    } else {
+      setLocalAttachImage(next);
+    }
+  }, [isImageAttachEnabled, onToggleAttachActiveSlotImage]);
+
+  const handleSelectPacing = useCallback(
+    async (next: WritingPacingMode) => {
+      if (next === writingPacing || pacingBusy) return;
+      const prev = writingPacing;
+      setWritingPacing(next);
+      if (!onChangeWritingPacing) return;
+      setPacingBusy(true);
+      setError(null);
+      try {
+        await onChangeWritingPacing(next);
+      } catch (err) {
+        setWritingPacing(prev);
+        setError(err instanceof Error ? err.message : "Failed to update writing pacing");
+      } finally {
+        setPacingBusy(false);
+      }
+    },
+    [writingPacing, pacingBusy, onChangeWritingPacing]
+  );
+
   const showLiveStreamCard =
     isLiveWorking ||
     stream.thoughts.length > 0 ||
@@ -708,7 +826,8 @@ export function DirectorChatPane({
   const sendPromptText = useCallback(
     async (rawText: string, clearComposer = false) => {
       const trimmed = rawText.trim();
-      if (!trimmed || sending) return;
+      if (!trimmed || sendingRef.current || sending) return;
+      sendingRef.current = true;
       if (clearComposer) {
         setPrompt("");
       }
@@ -725,6 +844,7 @@ export function DirectorChatPane({
         }
         setError(err instanceof Error ? err.message : "Failed to send message");
       } finally {
+        sendingRef.current = false;
         setSending(false);
         setPendingUserMessage(null);
       }
@@ -753,7 +873,7 @@ export function DirectorChatPane({
     if (!hasCast) {
       chips.push({
         id: "draft-cast",
-        label: "Draft Cast & Premise",
+        label: "Draft Cast & Story",
         prompt:
           "Draft a 2-character cast & story premise for this issue: ",
       });
@@ -762,22 +882,22 @@ export function DirectorChatPane({
       chips.push({
         id: "write-render-page",
         label: `Write & Render P${activePageNumber}`,
-        prompt: `Write dialogue, SFX, and image prompts for Page ${activePageNumber}, then render it.`,
+        prompt: `Write dialogue, SFX, and panel prompts for Page ${activePageNumber}, then render it.`,
       });
     }
     if (hasCast && anyMissingVoice) {
       chips.push({
         id: "design-voices",
-        label: "Design Cast Voices",
+        label: "Assign Character Voices",
         prompt:
-          "Assign expressive Qwen3 VoiceDesign descriptions for every cast member so Play Comic sounds distinct.",
+          "Assign expressive character voice descriptions for every cast member so Play Comic sounds distinct.",
       });
     }
     if (hasRenderedCurrent) {
       chips.push({
         id: "tighten-qa",
-        label: "Check QA & Lettering",
-        prompt: `Tighten dialogue and check QA on Page ${activePageNumber} (anatomy, likeness, tails, and balloons).`,
+        label: "Check Art & Balloons",
+        prompt: `Tighten dialogue and check visual quality on Page ${activePageNumber} (anatomy, likeness, tails, and balloons).`,
       });
     }
     if (chips.length === 0) {
@@ -805,11 +925,52 @@ export function DirectorChatPane({
 
   const handleStop = async () => {
     if (!onStopChat) return;
+    sendingRef.current = false;
     setSending(false);
     setPendingUserMessage(null);
     setError(null);
     await onStopChat();
   };
+
+  const pacingToggle = (
+    <div
+      data-testid="writing-pacing-toggle"
+      role="group"
+      aria-label="Writing pacing mode"
+      className="inline-flex items-center bg-[#0B0C0F] p-0.5 rounded-lg border border-white/[0.08] shrink-0"
+    >
+      <button
+        type="button"
+        data-testid="writing-pacing-co-write"
+        aria-pressed={writingPacing === "co_write"}
+        disabled={pacingBusy}
+        onClick={() => void handleSelectPacing("co_write")}
+        title="Co-Write (Page-by-Page): collaborate together and write one page at a time"
+        className={`min-h-[26px] px-2 rounded-md text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+          writingPacing === "co_write"
+            ? "bg-[#E5484D] text-white"
+            : "text-[#8C93A3] hover:text-[#E6E8EC]"
+        }`}
+      >
+        Co-Write
+      </button>
+      <button
+        type="button"
+        data-testid="writing-pacing-full-issue"
+        aria-pressed={writingPacing === "full_issue"}
+        disabled={pacingBusy}
+        onClick={() => void handleSelectPacing("full_issue")}
+        title="Full Issue: plan and script the whole issue across multi-page batches"
+        className={`min-h-[26px] px-2 rounded-md text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+          writingPacing === "full_issue"
+            ? "bg-[#E5484D] text-white"
+            : "text-[#8C93A3] hover:text-[#E6E8EC]"
+        }`}
+      >
+        Full Issue
+      </button>
+    </div>
+  );
 
   return (
     <div
@@ -823,85 +984,98 @@ export function DirectorChatPane({
         } border-b border-white/[0.08] space-y-2 shrink-0`}
       >
         {embeddedInSlot ? (
-          <div
-            data-testid="director-slot-focus-bar"
-            className="flex items-center justify-between gap-2 min-w-0"
-          >
-            <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-              {activeSlotHasRender ? (
-                <span
-                  data-testid="director-vision-badge"
-                  className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/45 text-[10px] font-medium text-emerald-300 inline-flex items-center gap-1 shrink-0"
-                >
-                  <Eye className="w-3 h-3" />
-                  <span>Vision Attached</span>
-                </span>
-              ) : (
-                <span className="px-2 py-0.5 rounded-full bg-[#181B22] border border-white/[0.08] text-[10px] text-[#8C93A3] shrink-0">
-                  Unrendered slot
-                </span>
-              )}
-              {stream.active && (
-                <span className="px-2 py-0.5 rounded-full bg-[#181B22] border border-[#E5484D]/40 text-[10px] font-medium text-[#E6E8EC] inline-flex items-center gap-1 shrink-0">
-                  <span className="w-1.5 h-1.5 rounded-full bg-[#E5484D] animate-pulse" />
-                  <span>Step {Math.max(1, stream.currentStep)}</span>
-                </span>
-              )}
-            </div>
-            <button
-              type="button"
-              data-testid="director-controls-toggle"
-              aria-expanded={controlsOpen}
-              onClick={() => setControlsOpen((v) => !v)}
-              className="min-h-[30px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-mono text-[#E6E8EC] inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
-              title="Toggle Autonomy, Writer Engine, Threads & Director Notes"
+          <div className="space-y-1.5">
+            <div
+              data-testid="director-slot-focus-bar"
+              className="flex items-center justify-between gap-2 min-w-0"
             >
-              <SlidersHorizontal className="w-3 h-3 text-[#E5484D]" />
-              <span>L{project.autonomy_level}</span>
-              {controlsOpen ? (
-                <ChevronDown className="w-3 h-3 text-[#8C93A3]" />
-              ) : (
-                <ChevronRight className="w-3 h-3 text-[#8C93A3]" />
-              )}
-            </button>
+              <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                {resolvedActiveSlotHasRender ? (
+                  <span
+                    data-testid="director-vision-badge"
+                    className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/45 text-[10px] font-medium text-emerald-300 inline-flex items-center gap-1 shrink-0"
+                  >
+                    <Eye className="w-3 h-3" />
+                    <span>Image Attached</span>
+                  </span>
+                ) : (
+                  <span className="px-2 py-0.5 rounded-full bg-[#181B22] border border-white/[0.08] text-[10px] text-[#8C93A3] shrink-0">
+                    Unrendered panel
+                  </span>
+                )}
+                {stream.active && (
+                  <span className="px-2 py-0.5 rounded-full bg-[#181B22] border border-[#E5484D]/40 text-[10px] font-medium text-[#E6E8EC] inline-flex items-center gap-1 shrink-0">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#E5484D] animate-pulse" />
+                    <span>Step {Math.max(1, stream.currentStep)}</span>
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {pacingToggle}
+                <button
+                  type="button"
+                  data-testid="director-controls-toggle"
+                  aria-expanded={controlsOpen}
+                  onClick={() => setControlsOpen((v) => !v)}
+                  className="min-h-[30px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-mono text-[#E6E8EC] inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                  title="Toggle Automation, AI Writer, Threads & Story Notes"
+                >
+                  <SlidersHorizontal className="w-3 h-3 text-[#E5484D]" />
+                  <span>L{project.autonomy_level}</span>
+                  {controlsOpen ? (
+                    <ChevronDown className="w-3 h-3 text-[#8C93A3]" />
+                  ) : (
+                    <ChevronRight className="w-3 h-3 text-[#8C93A3]" />
+                  )}
+                </button>
+              </div>
+            </div>
           </div>
         ) : (
-          <div className="flex items-center justify-between gap-2 min-w-0">
-            <div className="flex items-center gap-2 min-w-0">
-              <Sparkles className="w-4 h-4 text-[#E5484D] shrink-0" />
-              <h2 className="text-xs font-semibold uppercase tracking-wider text-[#E6E8EC] truncate">
-                Director Chat
-              </h2>
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2 min-w-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <Sparkles className="w-4 h-4 text-[#E5484D] shrink-0" />
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-[#E6E8EC] truncate">
+                  Director Chat
+                </h2>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {pacingToggle}
+                <button
+                  type="button"
+                  data-testid="director-controls-toggle"
+                  aria-expanded={controlsOpen}
+                  onClick={() => setControlsOpen((v) => !v)}
+                  className="min-h-[28px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-mono text-[#E6E8EC] inline-flex items-center gap-1 cursor-pointer"
+                  title="Toggle Automation, AI Writer, Threads & Story Notes"
+                >
+                  <SlidersHorizontal className="w-3 h-3 text-[#E5484D]" />
+                  <span>L{project.autonomy_level}</span>
+                  {controlsOpen ? (
+                    <ChevronDown className="w-3 h-3 text-[#8C93A3]" />
+                  ) : (
+                    <ChevronRight className="w-3 h-3 text-[#8C93A3]" />
+                  )}
+                </button>
+              </div>
             </div>
-            <div className="flex items-center gap-1.5 shrink-0">
-              <span className="px-2 py-0.5 rounded-full bg-[#181B22] border border-white/[0.08] text-[10px] font-medium text-[#8C93A3] inline-flex items-center gap-1.5">
+            <div className="flex items-center justify-between gap-2 text-[10px] text-[#8C93A3]">
+              <span className="px-2 py-0.5 rounded-full bg-[#181B22] border border-white/[0.08] font-medium inline-flex items-center gap-1.5 truncate">
                 {stream.active ? (
                   <>
-                    <span className="w-2 h-2 rounded-full bg-[#E5484D] animate-pulse" />
-                    <span className="text-[#E6E8EC]">
-                      Showrunner · Step {Math.max(1, stream.currentStep)}
+                    <span className="w-2 h-2 rounded-full bg-[#E5484D] animate-pulse shrink-0" />
+                    <span className="text-[#E6E8EC] truncate">
+                      Assistant · Step {Math.max(1, stream.currentStep)}
                     </span>
                   </>
                 ) : (
-                  <span>Showrunner · Plan-Then-Apply</span>
+                  <span className="truncate">
+                    Comic Assistant ·{" "}
+                    {writingPacing === "full_issue" ? "Full Issue" : "Co-Write (Page-by-Page)"}
+                  </span>
                 )}
               </span>
-              <button
-                type="button"
-                data-testid="director-controls-toggle"
-                aria-expanded={controlsOpen}
-                onClick={() => setControlsOpen((v) => !v)}
-                className="min-h-[28px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-mono text-[#E6E8EC] inline-flex items-center gap-1 cursor-pointer"
-                title="Toggle Autonomy, Writer Engine, Threads & Director Notes"
-              >
-                <SlidersHorizontal className="w-3 h-3 text-[#E5484D]" />
-                <span>L{project.autonomy_level}</span>
-                {controlsOpen ? (
-                  <ChevronDown className="w-3 h-3 text-[#8C93A3]" />
-                ) : (
-                  <ChevronRight className="w-3 h-3 text-[#8C93A3]" />
-                )}
-              </button>
             </div>
           </div>
         )}
@@ -912,7 +1086,7 @@ export function DirectorChatPane({
             <div className="p-2 rounded-xl bg-[#181B22] border border-white/[0.08] space-y-1">
               <div className="flex items-center justify-between text-xs">
                 <label htmlFor="autonomy-slider" className="font-medium text-[#E6E8EC]">
-                  Autonomy
+                  Automation Level
                 </label>
                 <span
                   data-testid="autonomy-level-badge"
@@ -950,7 +1124,7 @@ export function DirectorChatPane({
                 onChange={(e) => void onChangeWriterEngine(e.target.value || null)}
                 className="flex-1 min-w-0 min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D]"
               >
-                <option value="">Offline Preview Fallback (no writer engine)</option>
+                <option value="">Offline Preview (no AI writer selected)</option>
                 {writerEngines.map((eng) => (
                   <option key={eng.id} value={eng.id}>
                     {eng.name} ({eng.adapter})
@@ -1074,7 +1248,7 @@ export function DirectorChatPane({
                 className="p-2 rounded-lg bg-amber-500/10 border border-amber-400/40 text-[11px] text-amber-200 flex items-center justify-between gap-2 flex-wrap"
               >
                 <span>
-                  Expire {pendingPlansCount} pending ActionPlan(s) and clear thread?
+                  Dismiss {pendingPlansCount} pending change plan(s) and clear thread?
                 </span>
                 <div className="flex items-center gap-1.5">
                   <button
@@ -1113,7 +1287,7 @@ export function DirectorChatPane({
             >
               <span className="flex items-center gap-1.5 font-medium">
                 <BookOpen className="w-3.5 h-3.5 text-[#E5484D]" />
-                <span>Director Notes</span>
+                <span>Story Notes</span>
                 {(project.director_notes ?? "").trim().length > 0 && (
                   <span className="px-1.5 py-0.5 rounded bg-[#E5484D]/15 text-[#E5484D] text-[10px] font-mono">
                     Active
@@ -1192,10 +1366,12 @@ export function DirectorChatPane({
         >
           {activeMessages.length === 0 && !showPendingUserBubble && !showLiveStreamCard ? (
           <div className="p-4 rounded-xl bg-[#181B22]/70 border border-white/[0.08] text-xs text-[#8C93A3] space-y-1.5">
-            <p className="font-medium text-[#E6E8EC]">Showrunner Plan-Then-Apply</p>
+            <p className="font-medium text-[#E6E8EC]">
+              Comic Assistant · {writingPacing === "full_issue" ? "Full Issue" : "Co-Write (Page-by-Page)"}
+            </p>
             <p>
-              Ask the Showrunner to edit 4-chunk panel prompts, swap templates, trigger renders,
-              or run VLM QA on{" "}
+              Ask the assistant to brainstorm story beats, update panel prompts, switch layouts,
+              render art, or run visual quality checks on{" "}
               <span className="font-mono text-[#E6E8EC]">
                 P{activePageNumber}
                 {activeSlotId ? ` · ${activeSlotId.toUpperCase()}` : ""}
@@ -1221,9 +1397,26 @@ export function DirectorChatPane({
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2 text-[10px] text-[#8C93A3] min-w-0">
-                    <span className="uppercase font-semibold tracking-wider text-[#E6E8EC] shrink-0">
-                      {isUser ? "Director Note" : turn.mode || "Showrunner"}
-                    </span>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="uppercase font-semibold tracking-wider text-[#E6E8EC] shrink-0">
+                        {isUser ? "You" : turn.mode || "Assistant"}
+                      </span>
+                      {!isUser &&
+                        linkedPlan &&
+                        linkedPlan.status === "applied" &&
+                        linkedPlan.actions.length > 0 && (
+                          <span
+                            data-testid={`turn-auto-applied-${turn.turn_id}`}
+                            className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/45 text-[9px] font-mono uppercase text-emerald-200 shrink-0"
+                          >
+                            {!linkedPlan.requires_approval ||
+                            linkedPlan.autonomy_level >= 4 ||
+                            project.autonomy_level >= 4
+                              ? "AUTO-APPLIED"
+                              : "APPLIED"}
+                          </span>
+                        )}
+                    </div>
                     <div className="flex items-center gap-1.5 min-w-0">
                       {turn.model && (
                         <span className="font-mono truncate">{turn.model}</span>
@@ -1275,7 +1468,7 @@ export function DirectorChatPane({
                           <ChevronRight className="w-3.5 h-3.5 shrink-0" />
                         )}
                         <Wrench className="w-3 h-3 shrink-0" />
-                        <span>Tool Trace ({turn.tool_trace.length})</span>
+                        <span>Activity ({turn.tool_trace.length})</span>
                       </button>
                       {showTools && (
                         <div className="space-y-1 pt-1">
@@ -1332,7 +1525,7 @@ export function DirectorChatPane({
                         ) : (
                           <ChevronRight className="w-3.5 h-3.5" />
                         )}
-                        <span>Reasoning Trace</span>
+                        <span>Thinking Notes</span>
                       </button>
                       {showReasoning && (
                         <pre className="p-2 rounded-lg bg-[#181B22] text-[11px] text-[#8C93A3] whitespace-pre-wrap break-words font-mono overflow-x-auto max-w-full">
@@ -1347,6 +1540,7 @@ export function DirectorChatPane({
                   <ActionPlanCard
                     key={linkedPlan.plan_id}
                     plan={linkedPlan}
+                    projectAutonomyLevel={project.autonomy_level}
                     isPrimaryPreview={linkedPlan.plan_id === primaryPreviewPlanId}
                     isBusy={busyPlanId === linkedPlan.plan_id}
                     externalNotice={
@@ -1368,6 +1562,7 @@ export function DirectorChatPane({
           <ActionPlanCard
             key={plan.plan_id}
             plan={plan}
+            projectAutonomyLevel={project.autonomy_level}
             isPrimaryPreview={plan.plan_id === primaryPreviewPlanId}
             isBusy={busyPlanId === plan.plan_id}
             externalNotice={planNotices ? (planNotices[plan.plan_id] ?? null) : undefined}
@@ -1386,7 +1581,7 @@ export function DirectorChatPane({
           >
             <div className="flex items-center justify-between gap-2 text-[10px] text-[#8C93A3] min-w-0">
               <span className="uppercase font-semibold tracking-wider text-[#E6E8EC] shrink-0">
-                Director Note
+                You
               </span>
               <span className="font-mono text-[#8C93A3] shrink-0">Sending...</span>
             </div>
@@ -1410,9 +1605,17 @@ export function DirectorChatPane({
                   }`}
                 />
                 <span className="font-semibold text-[#E6E8EC] truncate">
-                  {isLiveWorking ? "Showrunner Live" : "Showrunner Trace"} · Step{" "}
+                  {isLiveWorking ? "Working Live" : "Assistant Activity"} · Step{" "}
                   {Math.max(1, stream.currentStep)}
                 </span>
+                {isLiveWorking && (
+                  <span
+                    data-testid="director-elapsed-timer"
+                    className="px-1.5 py-0.5 rounded bg-[#181B22] border border-white/[0.08] font-mono text-[10px] text-[#E6E8EC] shrink-0"
+                  >
+                    {formatElapsedMs(turnStartedAt, elapsedNowMs)}
+                  </span>
+                )}
                 {isLiveWorking && stream.stepLabel && (
                   <span
                     data-testid="showrunner-live-step-label"
@@ -1424,7 +1627,7 @@ export function DirectorChatPane({
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 <span className="font-mono text-[#8C93A3]">
-                  {stream.toolCalls.length} tools
+                  {stream.toolCalls.length} {stream.toolCalls.length === 1 ? "step" : "steps"}
                 </span>
                 {isLiveWorking && onStopChat && (
                   <button
@@ -1559,6 +1762,55 @@ export function DirectorChatPane({
         onSubmit={handleSubmit}
         className="px-2.5 pb-2.5 pt-1 bg-[#12141A] space-y-2 shrink-0 pb-[max(10px,env(safe-area-inset-bottom))]"
       >
+        {/* Visible Vision Context Pill */}
+        <div className="flex items-center justify-between gap-2 min-w-0">
+          <button
+            type="button"
+            data-testid="director-vision-context-pill"
+            aria-pressed={willAttachActiveSlotImage}
+            disabled={!activeSlotId || !resolvedActiveSlotHasRender}
+            onClick={handleToggleAttachImage}
+            title={
+              !activeSlotId
+                ? "Select a panel on the canvas first"
+                : !resolvedActiveSlotHasRender
+                  ? "Render this panel first so the assistant can inspect its image"
+                  : isImageAttachEnabled
+                    ? "Click to stop sending this panel image with your message"
+                    : "Click to attach this panel image with your message"
+            }
+            className={`max-w-full px-2.5 py-1 rounded-full border text-[11px] font-medium inline-flex items-center gap-1.5 transition-colors truncate ${
+              willAttachActiveSlotImage
+                ? "bg-emerald-500/12 border-emerald-400/45 text-emerald-200 hover:bg-emerald-500/20 cursor-pointer"
+                : activeSlotId && resolvedActiveSlotHasRender
+                  ? "bg-[#181B22] border-amber-400/40 text-amber-200 hover:bg-[#1F232C] cursor-pointer"
+                  : "bg-[#181B22] border-white/[0.08] text-[#8C93A3] cursor-default"
+            }`}
+          >
+            {willAttachActiveSlotImage ? (
+              <>
+                <Eye className="w-3 h-3 text-emerald-300 shrink-0" />
+                <span className="truncate">
+                  Seeing P{activePageNumber} · {activeSlotId!.toUpperCase()} image
+                </span>
+              </>
+            ) : (
+              <>
+                <EyeOff className="w-3 h-3 shrink-0" />
+                <span className="truncate">
+                  Text only (no panel image attached
+                  {!activeSlotId
+                    ? " — no panel selected"
+                    : !resolvedActiveSlotHasRender
+                      ? ` — P${activePageNumber} · ${activeSlotId.toUpperCase()} not rendered`
+                      : " — click to attach"}
+                  )
+                </span>
+              </>
+            )}
+          </button>
+        </div>
+
         {error && (
           <div className="p-2 rounded-lg bg-[#E5484D]/15 border border-[#E5484D]/50 text-[11px] text-[#E6E8EC] break-words">
             {error}
@@ -1574,8 +1826,8 @@ export function DirectorChatPane({
             onChange={(e) => setPrompt(e.target.value)}
             placeholder={
               sending
-                ? "Showrunner is working..."
-                : `Ask Showrunner (P${activePageNumber}${activeSlotId ? ` · ${activeSlotId}` : ""})...`
+                ? "Assistant is working..."
+                : `Ask Assistant (P${activePageNumber}${activeSlotId ? ` · ${activeSlotId.toUpperCase()}` : ""})...`
             }
             className="flex-1 min-w-0 min-h-[44px] px-3 rounded-xl bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#E5484D] disabled:opacity-55 disabled:cursor-not-allowed"
           />
@@ -1584,7 +1836,7 @@ export function DirectorChatPane({
               type="button"
               onClick={() => void handleStop()}
               data-testid="director-chat-stop"
-              aria-label="Stop Showrunner"
+              aria-label="Stop Assistant"
               className="min-h-[44px] px-3 rounded-xl bg-[#E5484D] hover:bg-[#d63b40] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
             >
               <Square className="w-3.5 h-3.5 fill-current" />
@@ -1595,7 +1847,7 @@ export function DirectorChatPane({
               type="submit"
               disabled={sending || !prompt.trim()}
               data-testid="director-chat-send"
-              aria-label="Send Director note"
+              aria-label="Send message"
               className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-[#E5484D] hover:bg-[#d63b40] disabled:opacity-45 text-white flex items-center justify-center cursor-pointer shrink-0"
             >
               <Send className="w-4 h-4" />

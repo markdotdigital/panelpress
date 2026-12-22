@@ -256,7 +256,7 @@ describe("Wave 2 Cinema Player & Voice Cast UI", () => {
       />
     );
     expect(slotHtml).toContain('data-testid="slot-autofix-btn"');
-    expect(slotHtml).toContain("Auto-Fix Defects");
+    expect(slotHtml).toContain("Repair &amp; Re-check (Keep Best)");
   });
 
   it("renders Wave 4 Starter Cards in ProjectModal and Live Step + Quick-Reply Chips in DirectorChatPane", () => {

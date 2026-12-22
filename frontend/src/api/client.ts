@@ -50,6 +50,7 @@ import type {
   StylePresetInfo,
   SynthesizeBeatResult,
   TelemetryRecentResponse,
+  WritingPacingMode,
 } from "../types/api";
 
 export class ApiError extends Error {
@@ -290,8 +291,11 @@ export interface CreateProjectInput {
   issue_badge?: string;
   synopsis?: string;
   autonomy_level?: AutonomyLevel;
+  writing_pacing?: WritingPacingMode;
   default_image_engine_id?: string | null;
   default_writer_engine_id?: string | null;
+  cast_sheet_engine_id?: string | null;
+  cast_sheet_model?: string | null;
   initial_template?: KomaTemplateId;
   page_count?: number;
   include_covers?: boolean;
@@ -328,8 +332,11 @@ export interface PatchProjectInput {
   issue_badge?: string;
   synopsis?: string;
   autonomy_level?: AutonomyLevel;
+  writing_pacing?: WritingPacingMode;
   default_image_engine_id?: string | null;
   default_writer_engine_id?: string | null;
+  cast_sheet_engine_id?: string | null;
+  cast_sheet_model?: string | null;
   director_notes?: string;
   render_mode?: RenderMode;
   reading_direction?: ReadingDirection;
@@ -916,6 +923,7 @@ export async function distillChatThread(
 export interface CastSheetResponse {
   ok: boolean;
   profile_id: string;
+  state_id?: string | null;
   engine_id?: string | null;
   model?: string | null;
   model_family?: string;
@@ -967,6 +975,7 @@ export interface CastSheetPreviewResponse {
 export interface CastSheetPayload {
   image_path?: string;
   generate?: boolean;
+  state_id?: string | null;
   engine_id?: string | null;
   model?: string | null;
   use_qwen_charsheet?: boolean;
@@ -1005,6 +1014,7 @@ export type { CastSheetQaReport } from "../types/api";
 export interface CastSheetQaResponse {
   ok: boolean;
   profile_id: string;
+  state_id?: string | null;
   sheet_path: string;
   qa_report: import("../types/api").CastSheetQaReport;
   cast_member?: CastMember;
@@ -1020,13 +1030,19 @@ export async function auditCastSheet(
     engine_id?: string | null;
     vlm_model?: string | null;
     sheet_layout?: string | null;
+    state_id?: string | null;
+    stateId?: string | null;
   } = {}
 ): Promise<CastSheetQaResponse> {
+  const { stateId, state_id, ...rest } = payload;
+  const resolvedStateId = state_id !== undefined ? state_id : stateId;
+  const bodyPayload =
+    resolvedStateId !== undefined ? { ...rest, state_id: resolvedStateId } : rest;
   const { data } = await requestJson<CastSheetQaResponse>(
     `/api/projects/${encodeURIComponent(slug)}/cast/${encodeURIComponent(profileId)}/sheet/qa`,
     {
       method: "POST",
-      body: JSON.stringify(payload),
+      body: JSON.stringify(bodyPayload),
     }
   );
   return data;
@@ -1078,12 +1094,17 @@ export async function pinOrGenerateCastSheet(
 export async function removeCastSheet(
   slug: string,
   profileId: string,
-  imagePath?: string
+  imagePath?: string,
+  stateId?: string | null
 ): Promise<CastSheetResponse> {
-  const qs =
-    imagePath !== undefined && imagePath.trim()
-      ? `?image_path=${encodeURIComponent(imagePath.trim())}`
-      : "";
+  const params = new URLSearchParams();
+  if (imagePath !== undefined && imagePath.trim()) {
+    params.set("image_path", imagePath.trim());
+  }
+  if (stateId !== undefined && stateId !== null && stateId.trim()) {
+    params.set("state_id", stateId.trim());
+  }
+  const qs = params.toString() ? `?${params.toString()}` : "";
   const { data } = await requestJson<CastSheetResponse>(
     `/api/projects/${encodeURIComponent(slug)}/cast/${encodeURIComponent(profileId)}/sheet${qs}`,
     {
@@ -1092,6 +1113,8 @@ export async function removeCastSheet(
   );
   return data;
 }
+
+export const deleteCastSheet = removeCastSheet;
 
 export async function fetchFonts(): Promise<FontsResponse> {
   const { data } = await requestJson<FontsResponse>("/api/fonts");

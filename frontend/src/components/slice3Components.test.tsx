@@ -248,14 +248,15 @@ describe("Slice 3 components SSR rendering", () => {
     expect(html).not.toContain("Slice 3 Preview — Manual Apply");
     expect(html).not.toContain("Non-Mutating Writer Workbench");
     expect(html).toContain('data-testid="showrunner-live-stream"');
-    expect(html).toContain("Showrunner · Step 2");
+    expect(html).toContain("Assistant · Step 2");
+    expect(html).toContain("Working Live · Step 2");
     expect(html).toContain('data-testid="turn-tool-trace-t1"');
-    expect(html).toContain("Tool Trace (1)");
+    expect(html).toContain("Activity (1)");
     expect(html).toContain('data-testid="plan-preview-card"');
     expect(html).toContain('data-testid="action-plan-plan_99"');
     expect(html).toContain("LOCKED");
     expect(html).toContain("PROTECTED");
-    expect(html).toContain("Override locked/approved slots");
+    expect(html).toContain("Include locked/approved panels");
     expect(html).toContain('type="checkbox"');
     expect(html).toContain('data-testid="plan-approve-plan_99"');
     expect(html).toContain('data-testid="plan-reject-plan_99"');
@@ -321,7 +322,7 @@ describe("Slice 3 components SSR rendering", () => {
     expect(html).toContain("FAIL");
     expect(html).toContain("Fallback CV mode active");
     expect(html).toContain("extra_finger_left_hand");
-    expect(html).toContain("Reroll Suggested");
+    expect(html).toContain("Redraw Suggested");
     expect(html).toContain("Hand anatomy degraded.");
   });
 
@@ -571,8 +572,8 @@ describe("Slice 3 components SSR rendering", () => {
     );
 
     expect(html).toContain('data-testid="showrunner-live-stream"');
-    expect(html).toContain("Showrunner Trace · Step 2");
-    expect(html).not.toContain("Showrunner Live");
+    expect(html).toContain("Assistant Activity · Step 2");
+    expect(html).not.toContain("Working Live");
     expect(html).not.toContain("animate-pulse");
   });
 
@@ -628,7 +629,8 @@ describe("Slice 3 components SSR rendering", () => {
         onRunSlotQa={async () => {}}
       />
     );
-    expect(sheetHtml).toContain("Tech Only (VLM not run)");
+    expect(sheetHtml).toContain("CV CHECK ONLY");
+    expect(sheetHtml).toContain("Local check only (AI visual check not run)");
 
     const toolbarHtml = renderToStaticMarkup(
       <CanvasToolbar

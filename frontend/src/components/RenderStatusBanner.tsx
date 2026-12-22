@@ -42,17 +42,17 @@ function formatElapsed(startedAt: number | undefined, nowMs: number): string {
 function formatBusyLabel(busyAction: string | null): string | null {
   switch (busyAction) {
     case "composite":
-      return "Compositing B5 page layout…";
+      return "Assembling finished page…";
     case "pdf":
-      return "Exporting 300 DPI Tankobon PDF…";
+      return "Exporting print-ready PDF…";
     case "continuity":
-      return "Building Continuity Progression Sheet…";
+      return "Building character reference sheet…";
     case "blueprint":
-      return "Generating Blueprint page layout…";
+      return "Generating layout preview…";
     case "render_page":
       return "Rendering page panels…";
     case "audit_page":
-      return "Running VLM QA audit across page…";
+      return "Checking all panels on page…";
     default:
       return null;
   }
@@ -208,7 +208,7 @@ export function RenderStatusBanner({
       ? "Queued"
       : primary.stage && primary.stage !== "rendering"
       ? primary.stage
-      : "Loading model / encoding prompt…"
+      : "Preparing model & prompt…"
     : formatBusyLabel(busyAction) ?? "Working…";
 
   const headline = batchState
@@ -218,7 +218,7 @@ export function RenderStatusBanner({
           batchState.completedSlots.length + batchState.failedSlots.length + 1
         )} of ${batchState.slotOrder.length})`
       : busyAction === "composite"
-      ? `Compositing Page ${batchState.pageNumber}…`
+      ? `Assembling Page ${batchState.pageNumber}…`
       : `Finishing Page ${batchState.pageNumber}…`
     : primary
     ? `Rendering ${

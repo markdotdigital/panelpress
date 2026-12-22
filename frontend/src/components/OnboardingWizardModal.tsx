@@ -199,7 +199,7 @@ export function OnboardingWizardModal({
                 Hardware Onboarding Wizard
               </h1>
               <p className="text-[11px] text-[#8C93A3] truncate">
-                Auto-detect local services & BYO-Cloud keys to configure PanelPress in 2 minutes.
+                Auto-detect local AI apps &amp; cloud API keys to set up PanelPress in 2 minutes.
               </p>
             </div>
           </div>
@@ -212,7 +212,7 @@ export function OnboardingWizardModal({
               className="min-h-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-xs text-[#E6E8EC] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
-              <span>Re-Probe</span>
+              <span>{loading ? "Scanning..." : "Re-Scan"}</span>
             </button>
             <button
               type="button"
@@ -236,7 +236,7 @@ export function OnboardingWizardModal({
 
           {loading && !probe ? (
             <div className="py-12 text-center text-xs text-[#8C93A3]">
-              Probing local ports & environment keys...
+              Scanning local services &amp; API keys...
             </div>
           ) : appliedResult ? (
             <div
@@ -391,7 +391,7 @@ export function OnboardingWizardModal({
                           {cand.requires_approval && (
                             <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-[9px] font-medium text-amber-200 flex items-center gap-1">
                               <ShieldCheck className="w-3 h-3" />
-                              Spend Lease
+                              Approval Guard
                             </span>
                           )}
                           <span
@@ -479,7 +479,7 @@ export function OnboardingWizardModal({
         {!appliedResult && (
           <div className="px-4 py-3 border-t border-white/[0.08] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 shrink-0 bg-[#0B0C0F]/80">
             <span className="text-[11px] text-[#8C93A3]">
-              Cloud adapters automatically attach Protected Node spend-lease guards.
+              Cloud providers require your explicit approval before spending credits.
             </span>
             <div className="flex items-center justify-end gap-2 shrink-0 w-full sm:w-auto flex-wrap">
               <button

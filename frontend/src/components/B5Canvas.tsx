@@ -2239,11 +2239,11 @@ export function B5Canvas({
                         onClick={(e) => e.stopPropagation()}
                         className="pointer-events-auto absolute bottom-1.5 right-1.5 z-20 flex items-center gap-1 p-1 rounded-xl bg-[#0B0C0F]/90 backdrop-blur-md border border-white/[0.16] shadow-xl"
                       >
-                        {onQuickRerollSlot && (
+                          {onQuickRerollSlot && (
                           <button
                             type="button"
                             data-testid={`slot-quick-reroll-${meta.slot_id}`}
-                            title="1-Click Reroll Panel"
+                            title="1-Click Redraw Panel"
                             onClick={() => onQuickRerollSlot(page.page_number, meta.slot_id)}
                             className="min-h-[40px] sm:min-h-0 h-7 px-2.5 sm:px-2 rounded-lg bg-[#E5484D] hover:bg-[#d63b40] text-white text-[10px] font-semibold flex items-center gap-1 cursor-pointer"
                           >
@@ -2268,7 +2268,7 @@ export function B5Canvas({
                             <button
                               type="button"
                               data-testid={`slot-quick-letter-${meta.slot_id}`}
-                              aria-label={`Letter slot ${meta.slot_id.toUpperCase()}`}
+                              aria-label={`Letter panel ${meta.slot_id.toUpperCase()}`}
                               title="Direct Lettering & Resize"
                               onClick={() => onSwitchCanvasMode("letter", meta.slot_id)}
                               className="min-h-[40px] min-w-[40px] sm:min-h-0 sm:min-w-0 sm:h-7 sm:w-7 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.1] text-[#E6E8EC] flex items-center justify-center cursor-pointer"
@@ -2278,7 +2278,7 @@ export function B5Canvas({
                             <button
                               type="button"
                               data-testid={`slot-quick-mask-${meta.slot_id}`}
-                              aria-label={`Inpaint mask slot ${meta.slot_id.toUpperCase()}`}
+                              aria-label={`Inpaint mask panel ${meta.slot_id.toUpperCase()}`}
                               title="Inpaint Mask Brush"
                               onClick={() => onSwitchCanvasMode("mask", meta.slot_id)}
                               className="min-h-[40px] min-w-[40px] sm:min-h-0 sm:min-w-0 sm:h-7 sm:w-7 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.1] text-[#E6E8EC] flex items-center justify-center cursor-pointer"
@@ -2792,7 +2792,7 @@ export function B5Canvas({
         {Object.values(page.slots).every((s) => !s.locked) && mode === "view" && (
           <div className="pointer-events-none absolute bottom-14 left-3 hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#12141A]/80 border border-white/[0.08] text-[10px] text-[#8C93A3]">
             <Lock className="w-3 h-3 text-[#E5484D]" />
-            <span>Tap slot to edit · 450ms hold to Lock</span>
+            <span>Tap panel to edit · Hold to Lock</span>
           </div>
         )}
       </div>

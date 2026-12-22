@@ -123,7 +123,7 @@ def test_showrunner_emits_live_step_signpost_sse_events(tmp_path: Path) -> None:
     labels = [str(ev.get("label")) for ev in step_events]
     assert phases == ["thinking", "tool_call", "thinking"]
     assert any("Thinking · Step 1" in lbl for lbl in labels)
-    assert any("Running inspect_studio_state" in lbl for lbl in labels)
+    assert any("Checking project state" in lbl for lbl in labels)
     assert all(ev.get("turn_id") == "turn_wave4_1" for ev in step_events)
 
 

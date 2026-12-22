@@ -331,11 +331,16 @@ export function McpConnectModal({
     >
       {/* Header */}
       <div className="px-4 py-3 border-b border-white/[0.08] flex items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-center gap-2.5 min-w-0">
           <Plug className="w-4 h-4 text-[#00CEC9] shrink-0" aria-hidden="true" />
-          <h1 id="mcp-connect-title" className="text-sm font-semibold text-[#E6E8EC] truncate">
-            Connect AI Agent (MCP)
-          </h1>
+          <div className="min-w-0">
+            <h1 id="mcp-connect-title" className="text-sm font-semibold text-[#E6E8EC] truncate">
+              Connect External AI (MCP)
+            </h1>
+            <p className="text-[11px] text-[#8C93A3] truncate">
+              Connect external coding or writing assistants to your comic project
+            </p>
+          </div>
         </div>
         <button
           type="button"

@@ -49,6 +49,7 @@ ShotScale = Literal[
 SlotApprovalState = Literal["draft", "approved"]
 ApprovalScope = Literal["none", "panel", "batch", "window"]
 AutonomyLevel = Literal[1, 2, 3, 4, 5]
+WritingPacingMode = Literal["co_write", "full_issue"]
 
 EngineRole = Literal["image", "writer", "both", "tts"]
 AdapterType = Literal[
@@ -417,6 +418,12 @@ class PanelRender(BaseModel):
     cfg_scale: float = Field(default=5.5, ge=0.0)
     is_inpaint: bool = False
     qa_report: VlmQaReport | None = None
+    resolved_cast_ids: list[str] = Field(default_factory=list)
+    reference_images_used: list[str] = Field(default_factory=list)
+    compiled_prompt: str = ""
+    compiled_negative_prompt: str = ""
+    used_reference_labels: list[str] = Field(default_factory=list)
+    cast_wardrobe_override_mode: dict[str, str] = Field(default_factory=dict)
     created_at: str = Field(default_factory=utc_now_iso)
 
     @field_validator("render_id")
@@ -446,6 +453,7 @@ class Slot(BaseModel):
     chunks: list[str] = Field(default_factory=lambda: ["", "", "", ""])
     negative_prompt: str = UNIVERSAL_NEGATIVE
     character_profile_ids: list[str] = Field(default_factory=list)
+    character_states: dict[str, str] = Field(default_factory=dict)
     reference_images: list[str] = Field(default_factory=list)
     lora_name: str | None = None
     lora_strength: float = Field(default=0.75, ge=0.0, le=2.0)
@@ -607,6 +615,48 @@ class CastSheetQaReport(BaseModel):
     created_at: str = Field(default_factory=utc_now_iso)
 
 
+class CastWardrobeState(BaseModel):
+    id: str = Field(..., min_length=1, max_length=64)
+    label: str = Field(..., min_length=1)
+    wardrobe: str = ""
+    accessories: str = ""
+    sheet_notes: str = ""
+    sheet_paths: list[str] = Field(default_factory=list)
+    latest_sheet_qa: CastSheetQaReport | None = None
+
+    @field_validator("id")
+    @classmethod
+    def _check_id(cls, v: str) -> str:
+        stripped = v.strip()
+        if not _ENGINE_ID_RE.fullmatch(stripped):
+            raise ValueError(f"Invalid wardrobe state id {v!r}")
+        return stripped
+
+    @field_validator("label")
+    @classmethod
+    def _check_label(cls, v: str) -> str:
+        stripped = v.strip()
+        if not stripped:
+            raise ValueError("Wardrobe state label cannot be blank")
+        return stripped
+
+
+def _validate_wardrobe_states_map(
+    v: dict[str, CastWardrobeState],
+) -> dict[str, CastWardrobeState]:
+    out: dict[str, CastWardrobeState] = {}
+    for raw_key, state in (v or {}).items():
+        key = str(raw_key or "").strip()
+        if not _ENGINE_ID_RE.fullmatch(key):
+            raise ValueError(f"Invalid wardrobe state id {raw_key!r}")
+        if key != state.id:
+            raise ValueError(
+                f"Wardrobe state key {key!r} must match state.id {state.id!r}"
+            )
+        out[key] = state
+    return out
+
+
 class CastMember(BaseModel):
     id: str
     name: str = Field(min_length=1)
@@ -624,9 +674,12 @@ class CastMember(BaseModel):
     sheet_layout: CastSheetLayout = "auto"
     sheet_pose: CastSheetPosePreset = "relaxed_standing"
     sheet_notes: str = ""
+    sheet_engine_id: str | None = None
+    sheet_model: str | None = None
     sheet_generation_count: int = Field(default=0, ge=0)
     sheet_paths: list[str] = Field(default_factory=list)
     variant_sheets: dict[str, list[str]] = Field(default_factory=dict)
+    wardrobe_states: dict[str, CastWardrobeState] = Field(default_factory=dict)
     latest_sheet_qa: CastSheetQaReport | None = None
 
     @field_validator("id")
@@ -635,6 +688,13 @@ class CastMember(BaseModel):
         if not _ENGINE_ID_RE.fullmatch(v):
             raise ValueError(f"Invalid cast id {v!r}")
         return v
+
+    @field_validator("wardrobe_states")
+    @classmethod
+    def _check_wardrobe_states(
+        cls, v: dict[str, CastWardrobeState]
+    ) -> dict[str, CastWardrobeState]:
+        return _validate_wardrobe_states_map(v)
 
 
 class CastMemberUpsertRequest(BaseModel):
@@ -653,6 +713,18 @@ class CastMemberUpsertRequest(BaseModel):
     sheet_layout: CastSheetLayout | None = None
     sheet_pose: CastSheetPosePreset | None = None
     sheet_notes: str | None = None
+    sheet_engine_id: str | None = None
+    sheet_model: str | None = None
+    wardrobe_states: dict[str, CastWardrobeState] | None = None
+
+    @field_validator("wardrobe_states")
+    @classmethod
+    def _check_wardrobe_states(
+        cls, v: dict[str, CastWardrobeState] | None
+    ) -> dict[str, CastWardrobeState] | None:
+        if v is None:
+            return None
+        return _validate_wardrobe_states_map(v)
 
 
 class LocationProfile(BaseModel):
@@ -911,8 +983,11 @@ class ProjectState(BaseModel):
     issue_badge: str = "ISSUE #01"
     synopsis: str = ""
     autonomy_level: AutonomyLevel = 2
+    writing_pacing: WritingPacingMode = "co_write"
     default_image_engine_id: str | None = "blueprint-local"
     default_writer_engine_id: str | None = None
+    cast_sheet_engine_id: str | None = None
+    cast_sheet_model: str | None = None
     cast: dict[str, CastMember] = Field(default_factory=dict)
     locations: dict[str, LocationProfile] = Field(default_factory=dict)
     chapter_outline: list[ChapterSceneBeat] = Field(default_factory=list)
@@ -1280,8 +1355,11 @@ class ProjectCreateRequest(BaseModel):
     issue_badge: str = "ISSUE #01"
     synopsis: str = ""
     autonomy_level: AutonomyLevel = 2
+    writing_pacing: WritingPacingMode = "co_write"
     default_image_engine_id: str | None = None
     default_writer_engine_id: str | None = None
+    cast_sheet_engine_id: str | None = None
+    cast_sheet_model: str | None = None
     initial_template: str = "escalation_hero_insets"
     page_count: int = Field(default=1, ge=1, le=64)
     include_covers: bool = False
@@ -1336,8 +1414,11 @@ class ProjectPatchRequest(BaseModel):
     issue_badge: str | None = None
     synopsis: str | None = None
     autonomy_level: AutonomyLevel | None = None
+    writing_pacing: WritingPacingMode | None = None
     default_image_engine_id: str | None = None
     default_writer_engine_id: str | None = None
+    cast_sheet_engine_id: str | None = None
+    cast_sheet_model: str | None = None
     cast: dict[str, CastMember] | None = None
     director_notes: str | None = None
     render_mode: RenderMode | None = None
@@ -1523,6 +1604,7 @@ class ShowrunnerTurnRequest(BaseModel):
     model: str | None = None
     thread_id: str | None = None
     autonomy_level: AutonomyLevel | None = None
+    writing_pacing: WritingPacingMode | None = None
     active_page_number: int | None = Field(default=None, ge=1)
     active_slot_id: str | None = None
     attach_active_slot_image: bool = True
@@ -1612,6 +1694,7 @@ class ChatDistillRequest(BaseModel):
 class CastSheetRequest(BaseModel):
     image_path: str | None = None
     generate: bool = False
+    state_id: str | None = None
     engine_id: str | None = None
     model: str | None = None
     use_qwen_charsheet: bool = False
@@ -1652,4 +1735,13 @@ class CastTurnaroundRequest(BaseModel):
     pose_preset: CastSheetPosePreset | None = None
     seed: int | None = None
     allow_insufficient_override: bool = False
+
+
+class CastSheetQaRequest(BaseModel):
+    sheet_path: str | None = None
+    use_vlm: bool = True
+    engine_id: str | None = None
+    vlm_model: str | None = None
+    sheet_layout: str | None = None
+    state_id: str | None = None
 

@@ -34,7 +34,14 @@ from panelpress.adapters.drawthings_client import (
     compile_drawthings_prompt,
     is_drawthings_wedge_error,
 )
-from panelpress.adapters.drawthings_grpc import is_video_model_spec
+from panelpress.adapters.drawthings_grpc import (
+    _KONTEXT_EXPLICIT_ATTIRE_OVERRIDE_TOKENS,
+    _KONTEXT_ORDINARY_WARDROBE_TOKENS,
+    _count_wardrobe_token,
+    _extract_character_prompt_clauses,
+    _has_wardrobe_token,
+    is_video_model_spec,
+)
 from panelpress.adapters.registry import EngineRegistry
 from panelpress.adapters.tiiny import (
     TIINY_QWEN_IMAGE_MODEL,
@@ -63,6 +70,7 @@ from panelpress.models import (
     CastSheetLayout,
     CastSheetPosePreset,
     CastSheetQaReport,
+    CastWardrobeState,
     EngineConfig,
     InpaintRequest,
     Page,
@@ -413,24 +421,171 @@ _SHARED_SCENE_TOKENS = (
 )
 
 _GAZE_PHRASE_RE = re.compile(
-    r"\b(?:looking\s+at|staring\s+at|glancing\s+at|watching|thinking\s+(?:of|about)|hearing|listening\s+to|eyes\s+on|facing)\s+[a-z0-9_-]+\b"
+    r"\b(?:looking\s+at|staring\s+at|glancing\s+at|gaz(?:e|ing)\s+at|glar(?:e|ing)\s+at|"
+    r"smirk(?:ing)?\s+at|smil(?:e|ing)\s+at|nod(?:ding)?\s+at|"
+    r"watching|thinking\s+(?:of|about)|hearing|listening\s+to|"
+    r"speaking\s+to|talking\s+to|eyes\s+on|facing|toward)\s+[a-z0-9_-]+\b"
+)
+
+_PROP_ONLY_CUES: tuple[str, ...] = (
+    "no face visible",
+    "close view of",
+    "no humans",
+)
+
+_CAST_NAME_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "into",
+        "onto",
+        "over",
+        "under",
+        "man",
+        "woman",
+        "boy",
+        "girl",
+        "person",
+        "people",
+        "figure",
+        "lady",
+        "lord",
+        "owner",
+        "stage",
+        "part",
+        "free",
+        "use",
+        "personal",
+        "maid",
+        "ceo",
+        "queen",
+        "king",
+        "boss",
+        "dark",
+        "black",
+        "white",
+        "red",
+        "blue",
+        "gold",
+        "silver",
+        "gray",
+        "grey",
+        "ledger",
+        "hero",
+        "villain",
+        "guard",
+        "agent",
+        "chief",
+        "captain",
+        "doctor",
+        "prof",
+        "professor",
+        "brother",
+        "sister",
+        "father",
+        "mother",
+        "young",
+        "old",
+        "tall",
+        "short",
+        "big",
+        "little",
+        "new",
+        "last",
+        "first",
+        "one",
+        "two",
+        "three",
+    }
 )
 
 
-def _cast_sheet_path(member: CastMember, pdir: Path) -> str | None:
-    """Return the first existing relative cast sheet path on disk for `member`, or None."""
-    for sp in member.sheet_paths or []:
-        if sp:
-            resolved = resolve_safe_repo_path(sp, pdir)
-            if resolved and resolved.is_file():
-                return sp
-    for vlist in (member.variant_sheets or {}).values():
-        for sp in vlist:
-            if sp:
-                resolved = resolve_safe_repo_path(sp, pdir)
-                if resolved and resolved.is_file():
+def _is_turnaround_sheet_path(
+    sheet_path: str,
+    qa_report: CastSheetQaReport | None = None,
+) -> bool:
+    stem_low = Path(sheet_path).stem.lower()
+    if "_turnaround_" in stem_low:
+        return True
+    if qa_report is not None and qa_report.effective_layout == "turnaround":
+        qa_path = (qa_report.sheet_path or "").strip().lstrip("/")
+        if not qa_path or qa_path == sheet_path.strip().lstrip("/"):
+            return True
+    return False
+
+
+def _pick_preferred_sheet_from_lists(
+    sheet_paths: list[str] | None,
+    pdir: Path,
+    *,
+    variant_sheets: dict[str, list[str]] | None = None,
+    qa_report: CastSheetQaReport | None = None,
+) -> str | None:
+    def _existing(sp: str | None) -> bool:
+        if not sp:
+            return False
+        resolved = resolve_safe_repo_path(sp, pdir)
+        return bool(resolved is not None and resolved.is_file())
+
+    primary_existing = [sp for sp in (sheet_paths or []) if _existing(sp)]
+    for sp in primary_existing:
+        if not _is_turnaround_sheet_path(sp, qa_report):
+            return sp
+
+    if variant_sheets:
+        turnaround_views = [
+            sp for sp in (variant_sheets.get("turnaround_views") or []) if _existing(sp)
+        ]
+        if turnaround_views and not _is_turnaround_sheet_path(turnaround_views[0], None):
+            return turnaround_views[0]
+        for vlist in variant_sheets.values():
+            for sp in vlist or []:
+                if _existing(sp) and not _is_turnaround_sheet_path(sp, None):
                     return sp
+
+    if primary_existing:
+        return primary_existing[0]
+
+    if variant_sheets:
+        for vlist in variant_sheets.values():
+            for sp in vlist or []:
+                if _existing(sp):
+                    return sp
+
     return None
+
+
+def _cast_sheet_path(
+    member: CastMember,
+    pdir: Path,
+    state_id: str | None = None,
+    *,
+    fallback_to_base: bool = True,
+) -> str | None:
+    """Return the preferred existing relative cast sheet path on disk for `member`, or None."""
+    clean_state_id = str(state_id or "").strip() or None
+    if clean_state_id and clean_state_id in (member.wardrobe_states or {}):
+        st_obj = member.wardrobe_states[clean_state_id]
+        st_pick = _pick_preferred_sheet_from_lists(
+            st_obj.sheet_paths,
+            pdir,
+            variant_sheets=None,
+            qa_report=st_obj.latest_sheet_qa,
+        )
+        if st_pick is not None:
+            return st_pick
+        if not fallback_to_base:
+            return None
+
+    return _pick_preferred_sheet_from_lists(
+        member.sheet_paths,
+        pdir,
+        variant_sheets=member.variant_sheets,
+        qa_report=member.latest_sheet_qa,
+    )
 
 
 def resolve_slot_cast_members(
@@ -442,8 +597,10 @@ def resolve_slot_cast_members(
     """
     Resolve ordered `CastMember`s depicted in `slot`:
     - Skips `panel_type == "environment"`.
-    - Matches pinned `character_profile_ids`, then prompt/dialogue mentions (filtering gaze phrases),
-      then single-cast fallback when no explicit reference images are attached.
+    - When `slot.character_profile_ids` is non-empty, resolves pinned members and returns immediately.
+    - When unpinned, skips prop-only cues, filters gaze phrases, stopwords, and shared name tokens,
+      requiring exact ID, full cleaned name, or unique `len >= 4` proper-noun token; falls back to
+      single-cast member only when no explicit reference images are attached.
     """
     if slot.panel_type == "environment":
         return []
@@ -460,32 +617,49 @@ def resolve_slot_cast_members(
             matched_ids.add(member.id)
             matched.append(member)
 
-    # 1. Pinned character_profile_ids
-    pinned_tokens = {pid.strip().lower() for pid in slot.character_profile_ids if pid}
-    for pid in slot.character_profile_ids:
-        target = pid.strip().lower()
-        for member in cast_items:
-            if member.id.lower() == target or member.name.lower() == target:
-                _add_member(member)
-                break
+    # 1. Pinned character_profile_ids (authoritative — never merge loose text scan)
+    pinned_ids = [str(pid or "").strip() for pid in (slot.character_profile_ids or []) if str(pid or "").strip()]
+    if pinned_ids:
+        for pid in pinned_ids:
+            target = pid.lower()
+            for member in cast_items:
+                if member.id.lower() == target or member.name.lower() == target:
+                    _add_member(member)
+                    break
+        return matched
 
-    # 2. Text & speaker mention scan with gaze-phrase filter
+    # 2. Text & speaker mention scan for unpinned slots
     dlg_speakers = [
         str(b.speaker or "")
         for b in slot.balloons
         if str(b.speaker or "").strip().lower() != "caption"
     ]
     scan_text = " ".join([*(c for c in slot.chunks if c), *dlg_speakers]).lower()
+    if any(cue in scan_text for cue in _PROP_ONLY_CUES):
+        return []
+
+    token_member_counts: dict[str, int] = {}
+    cleaned_names: dict[str, str] = {}
+    for member in cast_items:
+        pname = member.name.strip().lower()
+        pname_clean = re.sub(r"\([^)]*\)", " ", pname).strip()
+        cleaned_names[member.id] = pname_clean
+        seen_member_tokens = {
+            tok
+            for tok in re.split(r"[^a-z0-9]+", pname_clean)
+            if len(tok) >= 4
+        }
+        for tok in seen_member_tokens:
+            token_member_counts[tok] = token_member_counts.get(tok, 0) + 1
+    shared_tokens = {tok for tok, cnt in token_member_counts.items() if cnt >= 2}
+
     has_shared_interaction = any(tok in scan_text for tok in _SHARED_SCENE_TOKENS)
     gaze_stripped_scan = _GAZE_PHRASE_RE.sub(" ", scan_text)
     eff_scan_text = scan_text if has_shared_interaction else gaze_stripped_scan
 
     scan_matches: list[tuple[int, int, CastMember]] = []
     for idx, member in enumerate(cast_items):
-        if member.id in matched_ids or member.id.lower() in pinned_tokens:
-            continue
-        pname = member.name.strip().lower()
-        pname_clean = re.sub(r"\([^)]*\)", " ", pname).strip()
+        pname_clean = cleaned_names.get(member.id, "")
         match_pos: int | None = None
         m_id = re.search(rf"\b{re.escape(member.id.lower())}\b", eff_scan_text)
         if m_id:
@@ -496,7 +670,11 @@ def resolve_slot_cast_members(
                 match_pos = m_pn.start()
         if match_pos is None and pname_clean:
             for tok in re.split(r"[^a-z0-9]+", pname_clean):
-                if len(tok) >= 3:
+                if (
+                    len(tok) >= 4
+                    and tok not in _CAST_NAME_STOPWORDS
+                    and tok not in shared_tokens
+                ):
                     m_tok = re.search(rf"\b{re.escape(tok)}\b", eff_scan_text)
                     if m_tok:
                         match_pos = m_tok.start()
@@ -530,7 +708,13 @@ def find_missing_cast_sheets_for_slot(
         for member in resolve_slot_cast_members(
             slot, project, has_explicit_refs=has_explicit_refs
         )
-        if _cast_sheet_path(member, pdir) is None
+        if _cast_sheet_path(
+            member,
+            pdir,
+            state_id=(slot.character_states or {}).get(member.id),
+            fallback_to_base=False,
+        )
+        is None
     ]
 
 
@@ -748,6 +932,12 @@ def resolve_slot_reference_images(
                     res_sp = resolve_safe_repo_path(sp, pdir)
                     if res_sp is not None:
                         sheet_path_to_member[res_sp] = member
+        for st in (member.wardrobe_states or {}).values():
+            for sp in st.sheet_paths or []:
+                if sp:
+                    res_sp = resolve_safe_repo_path(sp, pdir)
+                    if res_sp is not None:
+                        sheet_path_to_member[res_sp] = member
 
     represented_member_ids: set[str] = set()
 
@@ -759,8 +949,13 @@ def resolve_slot_reference_images(
             if owner is None and resolved_explicit is not None:
                 stem_low = resolved_explicit.stem.lower()
                 for m_id, m_obj in project.cast.items():
-                    if stem_low.startswith(f"{m_id.lower()}_sheet_") or stem_low.startswith(
-                        f"{m_id.lower()}_turnaround_"
+                    if (
+                        stem_low.startswith(f"{m_id.lower()}_sheet_")
+                        or stem_low.startswith(f"{m_id.lower()}_turnaround_")
+                        or any(
+                            stem_low.startswith(f"{m_id.lower()}_{st_id.lower()}_")
+                            for st_id in (m_obj.wardrobe_states or {})
+                        )
                     ):
                         owner = m_obj
                         break
@@ -791,7 +986,8 @@ def resolve_slot_reference_images(
     ):
         if member.id in represented_member_ids:
             continue
-        sp = _cast_sheet_path(member, pdir)
+        state_id = (slot.character_states or {}).get(member.id)
+        sp = _cast_sheet_path(member, pdir, state_id=state_id)
         if sp:
             _add_ref(member.name, sp)
 
@@ -1129,7 +1325,15 @@ class RenderService:
                     if len(matched_members) > 1 and syntax != "booru_tags"
                     else (f"{member.name}: {hair}" if len(matched_members) > 1 else hair)
                 )
-            wardrobe = str(member.default_wardrobe or "").strip()
+            st_id = (slot.character_states or {}).get(member.id)
+            st_obj = (member.wardrobe_states or {}).get(st_id) if st_id else None
+            if st_obj is not None and (st_obj.wardrobe.strip() or st_obj.accessories.strip()):
+                eff_wardrobe_raw = st_obj.wardrobe
+                eff_acc_raw = st_obj.accessories
+            else:
+                eff_wardrobe_raw = member.default_wardrobe
+                eff_acc_raw = member.accessories
+            wardrobe = str(eff_wardrobe_raw or "").strip()
             if wardrobe and wardrobe.lower()[:24] not in pos_low:
                 wardrobe_parts.append(
                     f"{member.name} wearing {wardrobe}"
@@ -1137,7 +1341,7 @@ class RenderService:
                     else wardrobe
                 )
             if syntax == "booru_tags":
-                acc = str(member.accessories or "").strip()
+                acc = str(eff_acc_raw or "").strip()
                 if acc and acc.lower()[:24] not in pos_low:
                     acc_parts.append(acc)
             bans = ", ".join(str(b).strip() for b in (member.negative_hair_bans or []) if str(b).strip())
@@ -1234,12 +1438,25 @@ class RenderService:
 
         if engine.adapter == "draw_things_grpc":
             speakers = [b.speaker for b in slot.balloons if b.speaker]
+            effective_cast: dict[str, CastMember] = {}
+            for cid, m in project.cast.items():
+                st_id = (slot.character_states or {}).get(m.id)
+                st_obj = (m.wardrobe_states or {}).get(st_id) if st_id else None
+                if st_obj is not None and (st_obj.wardrobe.strip() or st_obj.accessories.strip()):
+                    effective_cast[cid] = m.model_copy(
+                        update={
+                            "default_wardrobe": st_obj.wardrobe,
+                            "accessories": st_obj.accessories,
+                        }
+                    )
+                else:
+                    effective_cast[cid] = m
             pos_out, neg_out = compile_drawthings_prompt(
                 positive=raw_pos,
                 negative=raw_neg,
                 panel_type="environment" if is_masked_inpaint else slot.panel_type,
                 model_name=str(model_name or ""),
-                cast=project.cast,
+                cast=effective_cast,
                 character_profile_ids=[] if is_masked_inpaint else slot.character_profile_ids,
                 dialogue_speakers=[] if is_masked_inpaint else speakers,
                 has_references=False if is_masked_inpaint else bool(ref_labels),
@@ -1289,6 +1506,12 @@ class RenderService:
         precomputed_qa_report: VlmQaReport | None = None,
         override_locked: bool = False,
         cancel_event: threading.Event | None = None,
+        resolved_cast_ids: list[str] | None = None,
+        reference_images_used: list[str] | None = None,
+        compiled_prompt: str | None = None,
+        compiled_negative_prompt: str | None = None,
+        used_reference_labels: list[str] | None = None,
+        cast_wardrobe_override_mode: dict[str, str] | None = None,
     ) -> tuple[Slot, PanelRender]:
         if cancel_event is not None and cancel_event.is_set():
             raise RenderCancelledError("Render cancelled before persistence")
@@ -1383,8 +1606,17 @@ class RenderService:
                     notes="Deterministic CV metrics unavailable for this image.",
                 )
 
-        rel_img = str(out_path.resolve().relative_to(pdir.resolve()))
-        rel_crop = str(crop_path.resolve().relative_to(pdir.resolve()))
+        rel_img = out_path.resolve().relative_to(pdir.resolve()).as_posix()
+        rel_crop = crop_path.resolve().relative_to(pdir.resolve()).as_posix()
+        eff_resolved_cast_ids = (
+            list(resolved_cast_ids)
+            if resolved_cast_ids is not None
+            else (
+                [m.id for m in resolve_slot_cast_members(slot, project)]
+                if slot is not None and project is not None
+                else []
+            )
+        )
         panel_render = PanelRender(
             render_id=render_id,
             image_path=rel_img,
@@ -1399,6 +1631,12 @@ class RenderService:
             cfg_scale=result.cfg_scale,
             is_inpaint=result.is_inpaint,
             qa_report=qa_rep,
+            resolved_cast_ids=eff_resolved_cast_ids,
+            reference_images_used=list(reference_images_used or ()),
+            compiled_prompt=str(compiled_prompt or ""),
+            compiled_negative_prompt=str(compiled_negative_prompt or ""),
+            used_reference_labels=list(used_reference_labels or ()),
+            cast_wardrobe_override_mode=dict(cast_wardrobe_override_mode or {}),
         )
 
         try:
@@ -1451,6 +1689,9 @@ class RenderService:
             cfg_scale=panel_render.cfg_scale,
             qa_score=qa_rep.score if qa_rep else None,
             qa_passed=qa_rep.passed if qa_rep else None,
+            resolved_cast_ids=panel_render.resolved_cast_ids,
+            reference_images_used=panel_render.reference_images_used,
+            used_reference_count=len(panel_render.reference_images_used),
         )
         if updated_page.composite_path:
             self._refresh_existing_page_composite(slug, page_number)
@@ -1485,6 +1726,7 @@ class RenderService:
                     reading_direction=proj.reading_direction,
                     page_chrome=proj.page_chrome,
                     harmonize_tones=proj.tone_harmonization,
+                    cast_names={cid: m.name for cid, m in proj.cast.items()},
                 )
                 rel_composite = f"pages/{page_out.name}"
                 page.composite_path = rel_composite
@@ -1548,6 +1790,7 @@ class RenderService:
         force_raw_knobs: bool = False,
         require_prompt: bool = False,
         cancel_event: threading.Event | None = None,
+        receipt_out: dict[str, Any] | None = None,
     ) -> AdapterRenderResult:
         if is_video_model_name(chosen_model):
             raise ValueError(
@@ -1599,7 +1842,9 @@ class RenderService:
         ref_paths, ref_labels = resolve_slot_reference_images(
             slot, project, pdir, model_name=chosen_model, max_refs=ref_cap
         )
-        resolved_cast_members = resolve_slot_cast_members(slot, project)
+        resolved_cast_members = resolve_slot_cast_members(
+            slot, project, has_explicit_refs=bool(ref_paths)
+        )
         # Align canonical_wardrobes 1:1 with ref_paths so multi-character panels can detect
         # per-character wardrobe swaps (cropping head_only ONLY for the swapping character).
         member_by_label = {m.name.strip().lower(): m for m in resolved_cast_members if m.name}
@@ -1614,37 +1859,75 @@ class RenderService:
                     rp = resolve_safe_repo_path(sp, pdir)
                     if rp is not None:
                         member_by_sheet[rp] = m
+            for st in (m.wardrobe_states or {}).values():
+                for sp in st.sheet_paths or []:
+                    rp = resolve_safe_repo_path(sp, pdir)
+                    if rp is not None:
+                        member_by_sheet[rp] = m
         canonical_wardrobes: list[str] = []
+        ref_owners: list[tuple[CastMember | None, str]] = []
         for rp, rlbl in zip(ref_paths, ref_labels, strict=False):
             owner = member_by_sheet.get(rp) or member_by_label.get(str(rlbl or "").strip().lower())
             if owner is not None:
-                canonical_wardrobes.append(
-                    " ".join(p for p in (owner.default_wardrobe, owner.accessories) if p and p.strip())
-                )
+                st_id = (slot.character_states or {}).get(owner.id)
+                st_obj = (owner.wardrobe_states or {}).get(st_id) if st_id else None
+                if st_obj is not None and (st_obj.wardrobe.strip() or st_obj.accessories.strip()):
+                    wardrobe_text = " ".join(
+                        p for p in (st_obj.wardrobe, st_obj.accessories) if p and p.strip()
+                    )
+                    base_mode = f"state:{st_obj.id}"
+                else:
+                    wardrobe_text = " ".join(
+                        p for p in (owner.default_wardrobe, owner.accessories) if p and p.strip()
+                    )
+                    base_mode = f"state:{st_obj.id}" if st_obj is not None else "canonical"
+                canonical_wardrobes.append(wardrobe_text)
+                ref_owners.append((owner, base_mode))
             else:
                 canonical_wardrobes.append("")
+                ref_owners.append((None, ""))
         effective_chunks = list(slot.chunks)
         while len(effective_chunks) < 4:
             effective_chunks.append("")
-        # Multi-character guardrail: if a slot lists 2+ cast members in character_profile_ids
-        # but the prompt chunks omitted one of them, append their concise Cast Bible identity
-        # so multi-reference Qwen/Kontext renders never silently drop Character 2/3.
-        if slot.panel_type != "environment" and len(resolved_cast_members) >= 2:
+        # Multi-character guardrail: ONLY when slot.character_profile_ids explicitly pins 2+
+        # cast members and prompt chunks omitted one of them, append their concise Cast Bible
+        # identity (using state wardrobe if bound) so multi-ref renders don't drop Character 2/3.
+        pinned_members: list[CastMember] = []
+        if slot.panel_type != "environment" and slot.character_profile_ids:
+            seen_pinned: set[str] = set()
+            cast_items = list(project.cast.values())
+            for raw_pid in slot.character_profile_ids:
+                target = str(raw_pid or "").strip().lower()
+                if not target:
+                    continue
+                for m in cast_items:
+                    if m.id.lower() == target or m.name.lower() == target:
+                        if m.id not in seen_pinned:
+                            seen_pinned.add(m.id)
+                            pinned_members.append(m)
+                        break
+        if slot.panel_type != "environment" and len(pinned_members) >= 2:
             chunks_blob = " ".join(c for c in effective_chunks if c).lower()
             missing_descs: list[str] = []
-            for m in resolved_cast_members:
+            for m in pinned_members:
                 name_low = m.name.strip().lower()
                 id_low = m.id.strip().lower().replace("_", " ").replace("-", " ")
                 first_tok = name_low.split()[0] if name_low else ""
                 mentioned = (
                     (name_low and name_low in chunks_blob)
                     or (id_low and id_low in chunks_blob)
-                    or (len(first_tok) >= 3 and first_tok in chunks_blob)
+                    or (len(first_tok) >= 4 and first_tok in chunks_blob)
                 )
                 if not mentioned:
+                    st_id = (slot.character_states or {}).get(m.id)
+                    st_obj = (m.wardrobe_states or {}).get(st_id) if st_id else None
+                    if st_obj is not None and (st_obj.wardrobe.strip() or st_obj.accessories.strip()):
+                        w_txt, a_txt = st_obj.wardrobe, st_obj.accessories
+                    else:
+                        w_txt, a_txt = m.default_wardrobe, m.accessories
                     brief = ", ".join(
                         p
-                        for p in (m.canonical_hair_lock, m.default_wardrobe, m.accessories)
+                        for p in (m.canonical_hair_lock, w_txt, a_txt)
                         if p and p.strip()
                     )
                     missing_descs.append(f"{m.name} ({brief})" if brief else m.name)
@@ -1716,6 +1999,95 @@ class RenderService:
             model_name=chosen_model,
             ref_labels=ref_labels,
         )
+
+        cast_wardrobe_override_mode: dict[str, str] = {}
+        if ref_owners:
+            pos_low_chk = (pos_prompt or " ".join(c for c in effective_chunks if c)).lower()
+            per_ref_w = [str(w or "").lower() for w in canonical_wardrobes]
+            c_blob = " ".join(w for w in per_ref_w if w).strip()
+            has_exp_ovr = any(
+                _has_wardrobe_token(pos_low_chk, tok)
+                for tok in _KONTEXT_EXPLICIT_ATTIRE_OVERRIDE_TOKENS
+            )
+            p_garments = {
+                tok: cnt
+                for tok in _KONTEXT_ORDINARY_WARDROBE_TOKENS
+                if (cnt := _count_wardrobe_token(pos_low_chk, tok)) > 0
+            }
+            p_g_keys = list(p_garments.keys())
+            novel_g = [
+                tok for tok in p_g_keys if c_blob and not _has_wardrobe_token(c_blob, tok)
+            ]
+            c_wearers: dict[str, int] = {}
+            if len(per_ref_w) == len(ref_paths):
+                for tok in p_g_keys:
+                    c_wearers[tok] = sum(
+                        1 for w in per_ref_w if w and _has_wardrobe_token(w, tok)
+                    )
+            surplus_g = [
+                tok for tok, cnt in p_garments.items() if cnt > c_wearers.get(tok, 0)
+            ]
+            c_clauses = (
+                _extract_character_prompt_clauses(pos_low_chk, ref_labels)
+                if len(ref_labels) == len(ref_paths)
+                else {}
+            )
+            for idx_ref, (owner, base_mode) in enumerate(ref_owners):
+                if owner is None:
+                    continue
+                if has_exp_ovr:
+                    head_only_flag = True
+                elif len(ref_paths) == 1:
+                    head_only_flag = bool(novel_g)
+                elif len(per_ref_w) == len(ref_paths) and per_ref_w[idx_ref]:
+                    w_i = per_ref_w[idx_ref]
+                    ch_g = [
+                        tok
+                        for tok in _KONTEXT_ORDINARY_WARDROBE_TOKENS
+                        if _has_wardrobe_token(w_i, tok)
+                    ]
+                    cl_i = c_clauses.get(idx_ref, "")
+                    cl_g = (
+                        [
+                            tok
+                            for tok in _KONTEXT_ORDINARY_WARDROBE_TOKENS
+                            if _has_wardrobe_token(cl_i, tok)
+                        ]
+                        if cl_i
+                        else []
+                    )
+                    if cl_g and any(tok not in ch_g for tok in cl_g):
+                        head_only_flag = True
+                    elif not surplus_g:
+                        head_only_flag = False
+                    elif any(tok in ch_g for tok in surplus_g):
+                        head_only_flag = False
+                    elif not ch_g or not any(tok in p_g_keys for tok in ch_g):
+                        head_only_flag = True
+                    elif novel_g and not all(tok in p_g_keys for tok in ch_g):
+                        head_only_flag = True
+                    else:
+                        head_only_flag = False
+                else:
+                    head_only_flag = bool(novel_g)
+                cast_wardrobe_override_mode[owner.id] = (
+                    "custom_outfit_head_only" if head_only_flag else base_mode
+                )
+
+        if receipt_out is not None:
+            pdir_res = pdir.resolve()
+            rel_refs: list[str] = []
+            for rp in ref_paths:
+                try:
+                    rel_refs.append(rp.resolve().relative_to(pdir_res).as_posix())
+                except ValueError:
+                    rel_refs.append(rp.name)
+            receipt_out["resolved_cast_ids"] = [m.id for m in resolved_cast_members]
+            receipt_out["reference_images_used"] = rel_refs
+            receipt_out["compiled_prompt"] = pos_prompt
+            receipt_out["compiled_negative_prompt"] = neg_prompt
+            receipt_out["used_reference_labels"] = list(ref_labels)
+            receipt_out["cast_wardrobe_override_mode"] = cast_wardrobe_override_mode
 
         eff_loras: list[dict[str, Any]] = []
         seen_lora_files: set[str] = set()
@@ -2071,6 +2443,31 @@ class RenderService:
                 dedicated = self._find_dedicated_charsheet_engine()
                 fallback_eid = None if dedicated is not None else engine.id
                 for member in missing_members:
+                    raw_state_id = (slot.character_states or {}).get(member.id)
+                    valid_state_id = (
+                        raw_state_id
+                        if (raw_state_id and raw_state_id in (member.wardrobe_states or {}))
+                        else None
+                    )
+                    if valid_state_id and _cast_sheet_path(member, pdir, state_id=None) is None:
+                        base_cs_res = self.render_cast_sheet(
+                            clean_slug,
+                            member.id,
+                            engine_id=fallback_eid,
+                            model=None,
+                            job_id=job_id,
+                            cancel_event=cancel_event,
+                        )
+                        generated_cast_sheets.append(
+                            {
+                                "profile_id": member.id,
+                                "profile_name": member.name,
+                                "state_id": None,
+                                "sheet_path": base_cs_res.get("sheet_path"),
+                                "engine_id": base_cs_res.get("engine_id"),
+                                "model": base_cs_res.get("model"),
+                            }
+                        )
                     self.sse_bus.publish(
                         clean_slug,
                         "cast_sheet.auto_generating",
@@ -2082,11 +2479,13 @@ class RenderService:
                             "page_number": page.page_number,
                             "profile_id": member.id,
                             "profile_name": member.name,
+                            "state_id": valid_state_id,
                         },
                     )
                     cs_res = self.render_cast_sheet(
                         clean_slug,
                         member.id,
+                        state_id=valid_state_id,
                         engine_id=fallback_eid,
                         model=None,
                         job_id=job_id,
@@ -2096,6 +2495,7 @@ class RenderService:
                         {
                             "profile_id": member.id,
                             "profile_name": member.name,
+                            "state_id": valid_state_id,
                             "sheet_path": cs_res.get("sheet_path"),
                             "engine_id": cs_res.get("engine_id"),
                             "model": cs_res.get("model"),
@@ -2115,6 +2515,7 @@ class RenderService:
             explicit_model=explicit_model,
         )
 
+        receipt_meta: dict[str, Any] = {}
         result = self._execute_candidate_render(
             slug=clean_slug,
             page=page,
@@ -2141,6 +2542,7 @@ class RenderService:
             force_raw_knobs=req.force_raw_knobs,
             require_prompt=req.require_prompt,
             cancel_event=cancel_event,
+            receipt_out=receipt_meta,
         )
 
         updated_slot, panel_render = self._finalize_and_persist(
@@ -2161,6 +2563,12 @@ class RenderService:
             priority=req.priority,
             override_locked=req.override_locked,
             cancel_event=cancel_event,
+            resolved_cast_ids=receipt_meta.get("resolved_cast_ids"),
+            reference_images_used=receipt_meta.get("reference_images_used"),
+            compiled_prompt=receipt_meta.get("compiled_prompt"),
+            compiled_negative_prompt=receipt_meta.get("compiled_negative_prompt"),
+            used_reference_labels=receipt_meta.get("used_reference_labels"),
+            cast_wardrobe_override_mode=receipt_meta.get("cast_wardrobe_override_mode"),
         )
         return {
             "ok": True,
@@ -2411,6 +2819,12 @@ class RenderService:
             if pending_mask_im is not None:
                 pending_mask_im.close()
 
+        is_masked_prompted = bool(is_masked and req.prompt and req.prompt.strip())
+        inpaint_cast_ids = (
+            []
+            if is_masked_prompted
+            else [m.id for m in resolve_slot_cast_members(slot, project)]
+        )
         updated_slot, panel_render = self._finalize_and_persist(
             slug=clean_slug,
             pdir=pdir,
@@ -2423,8 +2837,13 @@ class RenderService:
             crop_center=slot.crop_center,
             result=result,
             engine=engine,
+            slot=slot,
+            project=project,
             override_locked=req.override_locked,
             cancel_event=cancel_event,
+            resolved_cast_ids=inpaint_cast_ids,
+            compiled_prompt=pos_prompt,
+            compiled_negative_prompt=neg_prompt,
         )
         return {
             "ok": True,
@@ -2464,6 +2883,7 @@ class RenderService:
         slug: str,
         profile_id: str,
         *,
+        state_id: str | None = None,
         engine_id: str | None = None,
         model: str | None = None,
         use_qwen_charsheet: bool = False,
@@ -2500,24 +2920,68 @@ class RenderService:
         else:
             member = base_member
 
+        clean_state_id = str(state_id or "").strip() or None
+        state_obj: CastWardrobeState | None = None
+        if clean_state_id is not None:
+            state_obj = (member.wardrobe_states or {}).get(clean_state_id)
+            if state_obj is None:
+                raise KeyError(
+                    f"Wardrobe state {clean_state_id!r} not found for cast profile {profile_id!r}"
+                )
+            has_state_clothing = bool(
+                state_obj.wardrobe.strip() or state_obj.accessories.strip()
+            )
+            eff_state_wardrobe = (
+                state_obj.wardrobe.strip()
+                if state_obj.wardrobe.strip()
+                else ("" if state_obj.accessories.strip() else member.default_wardrobe)
+            )
+            eff_state_accessories = (
+                state_obj.accessories.strip()
+                if has_state_clothing
+                else member.accessories
+            )
+            eff_state_notes = ", ".join(
+                p
+                for p in (member.sheet_notes, state_obj.sheet_notes)
+                if p and p.strip()
+            )
+            member = member.model_copy(
+                update={
+                    "default_wardrobe": eff_state_wardrobe,
+                    "accessories": eff_state_accessories,
+                    "sheet_notes": eff_state_notes,
+                }
+            )
+
         pdir = self.project_store.project_dir(clean_slug)
         ref_paths: list[Path] = []
         ref_labels: list[str] = []
         rel_ref_path: str | None = None
-        if reference_image_path and reference_image_path.strip():
-            resolved_ref = resolve_safe_repo_path(reference_image_path.strip(), pdir)
+        effective_ref_input = (reference_image_path or "").strip()
+        if not effective_ref_input and clean_state_id is not None:
+            base_portrait = _cast_sheet_path(base_member, pdir, state_id=None)
+            if base_portrait:
+                effective_ref_input = base_portrait
+
+        if effective_ref_input:
+            resolved_ref = resolve_safe_repo_path(effective_ref_input, pdir)
             if resolved_ref is None:
                 raise PermissionError("reference_image_path escapes project root")
             if not resolved_ref.is_file():
                 raise FileNotFoundError(
-                    f"Reference image not found: {reference_image_path}"
+                    f"Reference image not found: {effective_ref_input}"
                 )
-            rel_ref_path = str(resolved_ref.resolve().relative_to(pdir.resolve()))
+            rel_ref_path = resolved_ref.resolve().relative_to(pdir.resolve()).as_posix()
             ref_paths = [resolved_ref]
             ref_labels = [member.name]
 
         cast_slot_id = "s1"
-        panel_id = f"cast_{profile_id}"
+        panel_id = (
+            f"cast_{profile_id}_{clean_state_id}"
+            if clean_state_id is not None
+            else f"cast_{profile_id}"
+        )
         lead_desc = (
             f"{member.name}, {member.canonical_hair_lock}"
             if member.canonical_hair_lock
@@ -2537,8 +3001,21 @@ class RenderService:
             character_profile_ids=[member.id],
         )
 
+        preset_obj = resolve_style_preset(getattr(project, "style_preset", None))
+        preset_dna = str((preset_obj or {}).get("visual_dna") or "").strip()
+        fallback_director = (
+            " ".join(project.director_notes.strip().split())[:240]
+            if (project.director_notes or "").strip()
+            else ""
+        )
         effective_art_style = (
-            art_style if art_style is not None else member.art_style
+            art_style.strip()
+            if (art_style is not None and art_style.strip())
+            else (
+                (member.art_style or "").strip()
+                or preset_dna
+                or fallback_director
+            )
         ).strip()
         effective_notes = (
             sheet_notes if sheet_notes is not None else member.sheet_notes
@@ -2560,9 +3037,20 @@ class RenderService:
             else None
         )
 
-        explicit_model = str(model or "").strip() or None
-        if use_qwen_charsheet and explicit_model is None:
-            engine, adapter = self._resolve_engine(engine_id, cast_slot_stub, project)
+        explicit_engine_id = str(engine_id or "").strip() or None
+        inherited_engine_id = (
+            explicit_engine_id
+            or (str(member.sheet_engine_id or "").strip() or None)
+            or (str(getattr(project, "cast_sheet_engine_id", None) or "").strip() or None)
+        )
+        explicit_model_arg = str(model or "").strip() or None
+        locked_model = (
+            explicit_model_arg
+            or (str(member.sheet_model or "").strip() or None)
+            or (str(getattr(project, "cast_sheet_model", None) or "").strip() or None)
+        )
+        if use_qwen_charsheet and explicit_model_arg is None:
+            engine, adapter = self._resolve_engine(inherited_engine_id, cast_slot_stub, project)
             probe_for_qwen = self.engine_registry.cached_probe(engine)
             qwen_probe_models = list(probe_for_qwen.models or []) if probe_for_qwen else []
             matched_qwen = next(
@@ -2585,7 +3073,7 @@ class RenderService:
                 None,
             )
             chosen_model = str(matched_qwen).strip() if matched_qwen else QWEN_21_CHARSHEET_MODEL
-        elif engine_id is None and explicit_model is None:
+        elif inherited_engine_id is None and locked_model is None:
             dedicated = None if project_slot_model else self._find_dedicated_charsheet_engine()
             if dedicated is not None and not ref_paths:
                 engine, adapter, chosen_model = dedicated
@@ -2593,8 +3081,8 @@ class RenderService:
                 engine, adapter = self._resolve_engine(None, cast_slot_stub, project)
                 chosen_model = project_slot_model or engine.default_model
         else:
-            engine, adapter = self._resolve_engine(engine_id, cast_slot_stub, project)
-            chosen_model = explicit_model or project_slot_model or engine.default_model
+            engine, adapter = self._resolve_engine(inherited_engine_id, cast_slot_stub, project)
+            chosen_model = locked_model or project_slot_model or engine.default_model
 
         if engine.adapter == "tiiny_ai" and (
             not chosen_model or not self._is_tiiny_image_model_name(chosen_model)
@@ -2626,7 +3114,7 @@ class RenderService:
             chosen_model = probe_models[0]
 
         if (
-            model is None
+            locked_model is None
             and engine.adapter in {"draw_things_grpc", "comfyui"}
             and probe_models
             and chosen_model
@@ -2798,7 +3286,7 @@ class RenderService:
         )
 
         next_seed_idx = max(
-            len(member.sheet_paths or []),
+            len((state_obj.sheet_paths if state_obj is not None else member.sheet_paths) or []),
             int(member.sheet_generation_count or 0),
         )
         cast_ids = list(project.cast.keys())
@@ -2825,6 +3313,7 @@ class RenderService:
 
         return {
             "clean_slug": clean_slug,
+            "state_id": clean_state_id,
             "project": project,
             "member": member,
             "pdir": pdir,
@@ -2879,6 +3368,7 @@ class RenderService:
         slug: str,
         profile_id: str,
         *,
+        state_id: str | None = None,
         engine_id: str | None = None,
         model: str | None = None,
         use_qwen_charsheet: bool = False,
@@ -2899,6 +3389,7 @@ class RenderService:
         spec = self.build_cast_sheet_spec(
             slug,
             profile_id,
+            state_id=state_id,
             engine_id=engine_id,
             model=model,
             use_qwen_charsheet=use_qwen_charsheet,
@@ -2918,6 +3409,7 @@ class RenderService:
         return {
             "ok": True,
             "profile_id": profile_id,
+            "state_id": spec["state_id"],
             "engine_id": spec["engine_id"],
             "engine_name": spec["engine_name"],
             "model": spec["model"],
@@ -2947,6 +3439,7 @@ class RenderService:
         slug: str,
         profile_id: str,
         *,
+        state_id: str | None = None,
         engine_id: str | None = None,
         model: str | None = None,
         use_qwen_charsheet: bool = False,
@@ -2973,6 +3466,7 @@ class RenderService:
         spec = self.build_cast_sheet_spec(
             slug,
             profile_id,
+            state_id=state_id,
             engine_id=engine_id,
             model=model,
             use_qwen_charsheet=use_qwen_charsheet,
@@ -2989,6 +3483,7 @@ class RenderService:
             reference_image_path=reference_image_path,
         )
         clean_slug: str = spec["clean_slug"]
+        clean_state_id: str | None = spec["state_id"]
         member: CastMember = spec["member"]
         pdir: Path = spec["pdir"]
         engine: EngineConfig = spec["engine"]
@@ -3030,12 +3525,33 @@ class RenderService:
             cand_pose: CastSheetPosePreset = cand_spec["pose_preset"]
             cand_pose_cn: str | None = cand_spec["pose_controlnet_file"]
             cand_use_pose_cn: bool = bool(cand_spec["use_pose_controlnet"] and cand_pose_cn)
-            cand_out = pdir / "cast" / f"{profile_id}_sheet_{cand_render_id}.png"
+            cast_dir = pdir / "cast"
+            cand_filename = (
+                f"{profile_id}_{clean_state_id}_{cand_render_id}.png"
+                if clean_state_id is not None
+                else f"{profile_id}_sheet_{cand_render_id}.png"
+            )
+            if (
+                "/" in cand_filename
+                or "\\" in cand_filename
+                or ".." in cand_filename
+                or "\x00" in cand_filename
+            ):
+                raise PermissionError("Cast sheet output path escapes project cast directory")
+            cand_out = resolve_safe_repo_path(cast_dir / cand_filename, cast_dir)
+            if cand_out is None or cand_out.parent != cast_dir.resolve():
+                raise PermissionError("Cast sheet output path escapes project cast directory")
             cand_out.parent.mkdir(parents=True, exist_ok=True)
             cand_pose_guide: Path | None = None
             if cand_use_pose_cn and cand_pose_cn:
+                pose_path = resolve_safe_repo_path(
+                    cast_dir / f"{profile_id}_pose_{cand_render_id}.png",
+                    cast_dir,
+                )
+                if pose_path is None or pose_path.parent != cast_dir.resolve():
+                    raise PermissionError("Cast sheet pose path escapes project cast directory")
                 cand_pose_guide = render_openpose_sheet_guide(
-                    pdir / "cast" / f"{profile_id}_pose_{cand_render_id}.png",
+                    pose_path,
                     width=cand_w,
                     height=cand_h,
                     layout="turnaround" if cand_layout == "turnaround" else "portrait",
@@ -3241,6 +3757,7 @@ class RenderService:
                         heal_spec = self.build_cast_sheet_spec(
                             slug,
                             profile_id,
+                            state_id=clean_state_id,
                             engine_id=engine.id,
                             model=heal_model,
                             use_qwen_charsheet=use_qwen_charsheet,
@@ -3324,7 +3841,7 @@ class RenderService:
 
             if cancel_event is not None and cancel_event.is_set():
                 raise RenderCancelledError("Render cancelled before persistence")
-            rel_path = str(result.image_path.resolve().relative_to(pdir.resolve()))
+            rel_path = result.image_path.resolve().relative_to(pdir.resolve()).as_posix()
             with self.project_store.get_lock(clean_slug):
                 if cancel_event is not None and cancel_event.is_set():
                     raise RenderCancelledError("Render cancelled before persistence")
@@ -3332,22 +3849,51 @@ class RenderService:
                 fresh_member = fresh.cast.get(profile_id)
                 if fresh_member is None:
                     raise KeyError(f"Cast profile {profile_id!r} not found")
-                prior_count = max(
-                    len(fresh_member.sheet_paths or []),
-                    int(fresh_member.sheet_generation_count or 0),
-                )
-                fresh_member.sheet_paths = [
-                    rel_path,
-                    *[sp for sp in (fresh_member.sheet_paths or []) if sp != rel_path],
-                ]
+                if clean_state_id is not None:
+                    fresh_state = (fresh_member.wardrobe_states or {}).get(clean_state_id)
+                    if fresh_state is None:
+                        raise KeyError(
+                            f"Wardrobe state {clean_state_id!r} not found for cast profile {profile_id!r}"
+                        )
+                    prior_count = max(
+                        len(fresh_member.sheet_paths or []),
+                        len(fresh_state.sheet_paths or []),
+                        int(fresh_member.sheet_generation_count or 0),
+                    )
+                    fresh_state.sheet_paths = [
+                        rel_path,
+                        *[sp for sp in (fresh_state.sheet_paths or []) if sp != rel_path],
+                    ]
+                    if qa_report_model is not None:
+                        fresh_state.latest_sheet_qa = qa_report_model
+                    elif (
+                        fresh_state.latest_sheet_qa is not None
+                        and (fresh_state.latest_sheet_qa.sheet_path or "").lstrip("/") != rel_path.lstrip("/")
+                    ):
+                        fresh_state.latest_sheet_qa = None
+                    if not fresh_member.sheet_engine_id:
+                        fresh_member.sheet_engine_id = engine.id
+                    if not fresh_member.sheet_model and active_spec["model"]:
+                        fresh_member.sheet_model = active_spec["model"]
+                else:
+                    prior_count = max(
+                        len(fresh_member.sheet_paths or []),
+                        int(fresh_member.sheet_generation_count or 0),
+                    )
+                    fresh_member.sheet_paths = [
+                        rel_path,
+                        *[sp for sp in (fresh_member.sheet_paths or []) if sp != rel_path],
+                    ]
+                    fresh_member.sheet_engine_id = engine.id
+                    fresh_member.sheet_model = active_spec["model"]
+                    if qa_report_model is not None:
+                        fresh_member.latest_sheet_qa = qa_report_model
+                    elif (
+                        fresh_member.latest_sheet_qa is not None
+                        and (fresh_member.latest_sheet_qa.sheet_path or "").lstrip("/") != rel_path.lstrip("/")
+                    ):
+                        fresh_member.latest_sheet_qa = None
                 fresh_member.sheet_generation_count = prior_count + 1
-                if qa_report_model is not None:
-                    fresh_member.latest_sheet_qa = qa_report_model
-                elif (
-                    fresh_member.latest_sheet_qa is not None
-                    and (fresh_member.latest_sheet_qa.sheet_path or "").lstrip("/") != rel_path.lstrip("/")
-                ):
-                    fresh_member.latest_sheet_qa = None
                 saved = self.project_store.save_project(fresh)
                 saved_member = saved.cast[profile_id]
         finally:
@@ -3372,6 +3918,7 @@ class RenderService:
             enabled=bool(saved.telemetry_enabled),
             slug=clean_slug,
             profile_id=profile_id,
+            state_id=clean_state_id,
             engine_id=engine.id,
             model=chosen_model,
             width=sheet_width,
@@ -3387,6 +3934,7 @@ class RenderService:
             {
                 "project_slug": clean_slug,
                 "profile_id": profile_id,
+                "state_id": clean_state_id,
                 "profile_name": saved_member.name,
                 "engine_id": engine.id,
                 "model": chosen_model,
@@ -3400,6 +3948,7 @@ class RenderService:
         return {
             "ok": True,
             "profile_id": profile_id,
+            "state_id": clean_state_id,
             "engine_id": engine.id,
             "model": chosen_model,
             "model_family": active_spec["model_family"],

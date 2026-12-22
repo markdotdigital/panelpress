@@ -30,8 +30,6 @@ def sanitize_comic_text(text: str) -> str:
         str(text or "")
         .replace("♥", "!")
         .replace("♡", "!")
-        .replace("—", " -- ")
-        .replace("–", "-")
         .replace("“", '"')
         .replace("”", '"')
         .replace("’", "'")
@@ -671,6 +669,7 @@ def normalize_panel_data(panel_or_slot: Slot | dict[str, Any] | None) -> dict[st
             "panel_id": panel_or_slot.panel_id,
             "panel_type": panel_or_slot.panel_type,
             "shot_scale": panel_or_slot.shot_scale,
+            "character_profile_ids": list(panel_or_slot.character_profile_ids),
             "positive_chunks": list(panel_or_slot.chunks),
             "chunks": list(panel_or_slot.chunks),
             "crop_center": list(panel_or_slot.crop_center),
@@ -1438,8 +1437,8 @@ def resolve_balloon_placement(
         max_face_ov = 0.0
         for fp in faces_px:
             # Extend head guard upward so balloons never sit on top of hats, hair crowns, ears, or tiaras
-            fh_fp = max(16.0, fp[3] - fp[1])
-            fw_fp = max(16.0, fp[2] - fp[0])
+            fh_fp = max(20.0, fp[3] - fp[1])
+            fw_fp = max(20.0, fp[2] - fp[0])
             crown_pad = min(0.16 * ph, 0.38 * fh_fp) if not is_caption else 0.0
             guarded_fp = (fp[0], max(0.0, fp[1] - crown_pad), fp[2], fp[3])
             f_inter = _rect_intersection_area(box, guarded_fp)
@@ -1450,10 +1449,10 @@ def resolve_balloon_placement(
 
             if not is_caption and not is_closeup:
                 torso_box = (
-                    max(0.0, fp[0] - 0.30 * fw_fp),
+                    max(0.0, fp[0] - 0.35 * fw_fp),
                     fp[3],
-                    min(float(pw), fp[2] + 0.30 * fw_fp),
-                    min(float(ph), fp[3] + 1.65 * fh_fp),
+                    min(float(pw), fp[2] + 0.35 * fw_fp),
+                    min(float(ph), fp[3] + 1.1 * fh_fp),
                 )
                 t_inter = _rect_intersection_area(box, torso_box)
                 if t_inter > 0.0:
@@ -1498,6 +1497,20 @@ def resolve_balloon_placement(
                 # Strongly discourage parking a speech balloon far below the speaker's head/torso
                 if box[1] > anchor_guard[3] + 0.25 * ph:
                     cost += 45.0
+            if not is_closeup and target_face_px is not None and len(faces_px) >= 2:
+                box_cx = (box[0] + box[2]) * 0.5
+                target_cx = (target_face_px[0] + target_face_px[2]) * 0.5
+                target_cy = (target_face_px[1] + target_face_px[3]) * 0.5
+                other_cxs = [
+                    (fp[0] + fp[2]) * 0.5
+                    for fp in faces_px
+                    if math.hypot((fp[0] + fp[2]) * 0.5 - target_cx, (fp[1] + fp[3]) * 0.5 - target_cy) > 0.08 * pw
+                ]
+                if other_cxs:
+                    dist_to_target = abs(box_cx - target_cx)
+                    min_other_dist = min(abs(box_cx - ocx) for ocx in other_cxs)
+                    if dist_to_target > min_other_dist + 40.0:
+                        cost += 95.0
 
         # Preserve chronological comic reading order across multiple speech balloons in the same panel
         if not is_caption:
@@ -1602,6 +1615,7 @@ def render_panel_lettering(
     reading_direction: str = "ltr",
     render_mode: str = "color",
     accent_color: str = "#E5484D",
+    cast_names: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """
     Render dialogue balloons, narrative captions, and SFX for a panel after panels
@@ -1658,7 +1672,13 @@ def render_panel_lettering(
             for idx_f, fb in enumerate(raw_all_faces):
                 tr = raw_all_tails[idx_f] if idx_f < len(raw_all_tails) else _derive_eye_and_tail_from_face(fb)[1]
                 paired_faces_tails.append((fb, tr))
-            paired_faces_tails.sort(key=lambda item: float(item[1][0]))
+            paired_faces_tails.sort(
+                key=lambda item: (
+                    (float(item[0][0]) + float(item[0][2])) * 0.5
+                    if item[0] is not None
+                    else float(item[1][0])
+                )
+            )
         else:
             for tr in raw_all_tails:
                 paired_faces_tails.append((None, tr))
@@ -1711,6 +1731,138 @@ def render_panel_lettering(
 
         def _norm_spk_key(raw_s: str) -> str:
             return " ".join(re.findall(r"[a-z0-9]+", raw_s.strip().lower()))
+
+        eff_cast_names: dict[str, str] = {}
+        if isinstance(cast_names, dict):
+            for ck, cv in cast_names.items():
+                if str(ck or "").strip() and str(cv or "").strip():
+                    eff_cast_names[str(ck).strip()] = str(cv).strip()
+        if isinstance(pdata.get("cast_names"), dict):
+            for ck, cv in pdata["cast_names"].items():
+                if str(ck or "").strip() and str(cv or "").strip():
+                    eff_cast_names.setdefault(str(ck).strip(), str(cv).strip())
+
+        bound_cast_ids: list[str] = [
+            str(cid).strip()
+            for cid in (pdata.get("character_profile_ids") or [])
+            if str(cid or "").strip()
+        ]
+        prompt_source_parts = [
+            *(str(c or "") for c in (pdata.get("chunks") or [])),
+            *(str(c or "") for c in (pdata.get("positive_chunks") or [])),
+            str(pdata.get("prompt") or ""),
+            str(pdata.get("action_prompt") or ""),
+        ]
+        prompt_clauses = [
+            cl.strip().lower()
+            for part in prompt_source_parts
+            if part.strip()
+            for cl in re.split(r"[,;.\n]+", part)
+            if cl.strip()
+        ]
+
+        def _cast_candidate_labels(cid: str) -> list[str]:
+            labels = [cid]
+            if cid in eff_cast_names:
+                labels.append(eff_cast_names[cid])
+            else:
+                low_cid = cid.lower()
+                for ek, ev in eff_cast_names.items():
+                    if ek.lower() == low_cid:
+                        labels.append(ev)
+                        break
+            return labels
+
+        def _distinct_tokens_for_label(raw_lbl: str) -> set[str]:
+            toks = {
+                tok
+                for tok in re.findall(r"[a-z0-9]+", raw_lbl.strip().lower())
+                if len(tok) >= 3 and tok not in _TITLE_STOPWORDS
+            }
+            if not toks:
+                toks = {
+                    tok
+                    for tok in re.findall(r"[a-z0-9]+", raw_lbl.strip().lower())
+                    if len(tok) >= 2 and tok not in _TITLE_STOPWORDS
+                }
+            return toks
+
+        all_cast_tokens_by_idx: list[set[str]] = [
+            set().union(*(_distinct_tokens_for_label(lbl) for lbl in _cast_candidate_labels(cid)))
+            for cid in bound_cast_ids
+        ]
+
+        def _match_speaker_to_cast(spk_name: str) -> tuple[int | None, set[str]]:
+            low = spk_name.strip().lower()
+            spk_tokens = _distinct_tokens_for_label(low)
+            if not bound_cast_ids or not low:
+                return None, spk_tokens
+            norm_spk = _norm_spk_key(low)
+            best_idx: int | None = None
+            best_score = 0
+            for idx_c, cid in enumerate(bound_cast_ids):
+                for lbl in _cast_candidate_labels(cid):
+                    norm_lbl = _norm_spk_key(lbl)
+                    lbl_tokens = _distinct_tokens_for_label(lbl)
+                    score = 0
+                    if norm_spk and norm_spk == norm_lbl:
+                        score = 100
+                    else:
+                        overlap = spk_tokens & lbl_tokens
+                        if overlap:
+                            score = 50 + 20 * len(overlap) - 2 * len(spk_tokens ^ lbl_tokens)
+                        elif (
+                            len(norm_spk) >= 3
+                            and len(norm_lbl) >= 3
+                            and norm_spk not in _TITLE_STOPWORDS
+                            and norm_lbl not in _TITLE_STOPWORDS
+                            and (norm_spk in norm_lbl or norm_lbl in norm_spk)
+                        ):
+                            score = 25
+                    if score > best_score:
+                        best_score = score
+                        best_idx = idx_c
+            if best_idx is not None:
+                spk_tokens = spk_tokens | all_cast_tokens_by_idx[best_idx]
+            return best_idx, spk_tokens
+
+        def _infer_prompt_positional_cue(
+            spk_tokens: set[str],
+            matched_cast_idx: int | None,
+        ) -> str | None:
+            if not spk_tokens or not prompt_clauses:
+                return None
+            for clause in prompt_clauses:
+                has_speaker = any(re.search(rf"\b{re.escape(tok)}\b", clause) for tok in spk_tokens)
+                if not has_speaker:
+                    continue
+                for tok in spk_tokens:
+                    m_after = re.search(
+                        rf"\b{re.escape(tok)}\b(?:\s+\w+){{0,4}}\s+(?:on\s+the\s+|at\s+the\s+|in\s+the\s+|to\s+the\s+)?(left|right|foreground|seated)\b",
+                        clause,
+                    )
+                    if m_after:
+                        return m_after.group(1)
+                    m_before = re.search(
+                        rf"\b(left|right|foreground|seated)\b(?:\s+\w+){{0,4}}\s+{re.escape(tok)}\b",
+                        clause,
+                    )
+                    if m_before:
+                        return m_before.group(1)
+                other_cast_in_clause = any(
+                    idx_other != matched_cast_idx
+                    and any(
+                        re.search(rf"\b{re.escape(otok)}\b", clause)
+                        for otok in otoks
+                        if otok not in spk_tokens
+                    )
+                    for idx_other, otoks in enumerate(all_cast_tokens_by_idx)
+                )
+                if not other_cast_in_clause:
+                    m_clause = re.search(r"\b(left|right|foreground|seated)\b", clause)
+                    if m_clause:
+                        return m_clause.group(1)
+            return None
 
         def _match_explicit_speaker_face(spk_name: str) -> list[float] | None:
             if not explicit_speaker_faces:
@@ -1817,7 +1969,41 @@ def render_panel_lettering(
                 avail = [i for i in range(len(paired_faces_tails)) if i not in used_face_indices]
                 if not avail:
                     avail = list(range(len(paired_faces_tails)))
-                if norm_p.endswith("_left") or norm_p == "left":
+                matched_cast_idx, spk_tokens = _match_speaker_to_cast(spk_name)
+                pos_cue = _infer_prompt_positional_cue(spk_tokens, matched_cast_idx)
+                if pos_cue == "left":
+                    f_idx = avail[0]
+                elif pos_cue == "right":
+                    f_idx = avail[-1]
+                elif pos_cue == "foreground":
+                    f_idx = max(
+                        avail,
+                        key=lambda i: (
+                            (float(paired_faces_tails[i][0][2]) - float(paired_faces_tails[i][0][0]))
+                            * (float(paired_faces_tails[i][0][3]) - float(paired_faces_tails[i][0][1]))
+                            if paired_faces_tails[i][0] is not None
+                            else 0.0
+                        ),
+                    )
+                elif pos_cue == "seated":
+                    f_idx = max(
+                        avail,
+                        key=lambda i: (
+                            (float(paired_faces_tails[i][0][1]) + float(paired_faces_tails[i][0][3])) * 0.5
+                            if paired_faces_tails[i][0] is not None
+                            else float(paired_faces_tails[i][1][1])
+                        ),
+                    )
+                elif matched_cast_idx is not None:
+                    if matched_cast_idx in avail:
+                        f_idx = matched_cast_idx
+                    elif matched_cast_idx == 0:
+                        f_idx = avail[0]
+                    elif matched_cast_idx >= len(bound_cast_ids) - 1:
+                        f_idx = avail[-1]
+                    else:
+                        f_idx = avail[min(matched_cast_idx, len(avail) - 1)]
+                elif norm_p.endswith("_left") or norm_p == "left":
                     f_idx = avail[0]
                 elif norm_p.endswith("_right") or norm_p == "right":
                     f_idx = avail[-1]
