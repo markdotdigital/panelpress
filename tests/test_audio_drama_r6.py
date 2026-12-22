@@ -281,10 +281,12 @@ def test_procedural_sfx_and_ambient_bed_generators() -> None:
         assert 0.02 < float(np.sqrt(np.mean(pcm**2))) <= 0.16
         assert float(np.max(np.abs(pcm))) <= 0.70
 
-    moods = ["rain", "neon_city", "forest_wind", "noir_interior", "action_drone"]
+    moods = ["rain", "neon_city", "forest_wind", "water_canal", "ember_fire", "noir_interior", "action_drone"]
     amb_samples = {m: synthesize_ambient_bed_wav(m, duration_sec=2.0) for m in moods}
     assert synthesize_ambient_bed_wav("rain", duration_sec=2.0) == amb_samples["rain"]
-    assert len(set(amb_samples.values())) == 5
+    assert len(set(amb_samples.values())) == 7
+    assert synthesize_ambient_bed_wav("misty lantern river canal", duration_sec=2.0) == amb_samples["water_canal"]
+    assert synthesize_ambient_bed_wav("crackling ember shrine", duration_sec=2.0) == amb_samples["ember_fire"]
     for _mood, wav_bytes in amb_samples.items():
         assert wav_bytes[:4] == b"RIFF"
         pcm, sr, _ = _decode_pcm16(wav_bytes)

@@ -2921,6 +2921,7 @@ class RenderService:
 
         clean_state_id = str(state_id or "").strip() or None
         state_obj: CastWardrobeState | None = None
+        is_wardrobe_override = False
         if clean_state_id is not None:
             state_obj = (member.wardrobe_states or {}).get(clean_state_id)
             if state_obj is None:
@@ -2930,6 +2931,7 @@ class RenderService:
             has_state_clothing = bool(
                 state_obj.wardrobe.strip() or state_obj.accessories.strip()
             )
+            is_wardrobe_override = has_state_clothing
             eff_state_wardrobe = (
                 state_obj.wardrobe.strip()
                 if state_obj.wardrobe.strip()
@@ -3250,6 +3252,7 @@ class RenderService:
             pose_preset=effective_pose,
             view_angle=view_angle,
             has_reference=bool(ref_paths),
+            is_wardrobe_override=is_wardrobe_override,
         )
         if custom_negative is not None and custom_negative.strip():
             crafted_neg = custom_negative.strip()
@@ -3608,18 +3611,7 @@ class RenderService:
                         cancel_event=eff_cancel,
                     )
                     try:
-                        with self._track_active_render(
-                            engine_id=cand_engine.id,
-                            job_id=eff_job_id,
-                            slug=clean_slug,
-                            page_number=1,
-                            slot=cand_spec["cast_slot"],
-                            model=cand_model,
-                            kind="cast_sheet",
-                            profile_id=profile_id,
-                            profile_name=member.name,
-                        ):
-                            res = cand_adapter.render_panel(cand_engine, adapter_req)
+                        res = cand_adapter.render_panel(cand_engine, adapter_req)
                         self.engine_registry.clear_wedged(cand_engine.id)
                         return res
                     except Exception as exc:
@@ -3714,129 +3706,140 @@ class RenderService:
         proj_obj: ProjectState = spec["project"]
 
         try:
-            init_render_id = f"ren_{uuid4().hex[:10]}"
-            result = _render_candidate(spec, init_render_id)
-            if cancel_event is not None and cancel_event.is_set():
-                raise RenderCancelledError("Render cancelled before persistence")
+            with self._track_active_render(
+                engine_id=engine.id,
+                job_id=eff_job_id,
+                slug=clean_slug,
+                page_number=1,
+                slot=spec["cast_slot"],
+                model=spec["model"],
+                kind="cast_sheet",
+                profile_id=profile_id,
+                profile_name=member.name,
+            ):
+                init_render_id = f"ren_{uuid4().hex[:10]}"
+                result = _render_candidate(spec, init_render_id)
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RenderCancelledError("Render cancelled before persistence")
 
-            if auto_qa and engine.adapter != "blueprint":
-                from panelpress.qa_service import audit_cast_sheet_image
+                if auto_qa and engine.adapter != "blueprint":
+                    from panelpress.qa_service import audit_cast_sheet_image
 
-                try:
-                    init_qa = audit_cast_sheet_image(
-                        sheet_path=result.image_path,
-                        member=member,
-                        config_manager=self.config_manager,
-                        engine_registry=self.engine_registry,
-                        use_vlm=use_vlm_qa,
-                        expected_layout=spec["sheet_layout"],
-                        render_mode=proj_obj.render_mode,
-                        project=proj_obj,
-                    )
-                except Exception:
-                    init_qa = None
+                    try:
+                        init_qa = audit_cast_sheet_image(
+                            sheet_path=result.image_path,
+                            member=member,
+                            config_manager=self.config_manager,
+                            engine_registry=self.engine_registry,
+                            use_vlm=use_vlm_qa,
+                            expected_layout=spec["sheet_layout"],
+                            render_mode=proj_obj.render_mode,
+                            project=proj_obj,
+                        )
+                    except Exception:
+                        init_qa = None
 
-                best_qa = init_qa
-                if best_qa is not None and auto_heal and eff_max_heal > 0:
-                    for attempt_idx in range(1, eff_max_heal + 1):
-                        need_heal, prefer_portrait = _should_auto_heal(best_qa)
-                        if not need_heal or (cancel_event is not None and cancel_event.is_set()):
-                            break
-                        heal_seed = int(spec["seed"]) + 137 * attempt_idx
-                        heal_layout: CastSheetLayout = (
-                            "portrait" if prefer_portrait else spec["sheet_layout"]
-                        )
-                        heal_model = model
-                        if (
-                            prefer_portrait
-                            and engine.adapter == "tiiny_ai"
-                            and spec["model_family"] == "zimage_charsheet"
-                        ):
-                            heal_model = TIINY_ZIMAGE_MODEL
-                        heal_spec = self.build_cast_sheet_spec(
-                            slug,
-                            profile_id,
-                            state_id=clean_state_id,
-                            engine_id=engine.id,
-                            model=heal_model,
-                            use_qwen_charsheet=use_qwen_charsheet,
-                            seed=heal_seed,
-                            sheet_layout=heal_layout,
-                            pose_preset=pose_preset,
-                            use_pose_controlnet=use_pose_controlnet,
-                            art_style=art_style,
-                            sheet_notes=sheet_notes,
-                            custom_prompt=None if prefer_portrait else custom_prompt,
-                            custom_negative=custom_negative,
-                            width=None if prefer_portrait else width,
-                            height=None if prefer_portrait else height,
-                            reference_image_path=reference_image_path,
-                        )
-                        heal_render_id = f"ren_{uuid4().hex[:10]}"
-                        reason_tag = (
-                            ", ".join(str(d) for d in (best_qa.get("defects") or [])[:2])
-                            or f"score={best_qa.get('score')}/100"
-                        )
-                        try:
-                            heal_result = _render_candidate(heal_spec, heal_render_id)
-                            heal_qa = audit_cast_sheet_image(
-                                sheet_path=heal_result.image_path,
-                                member=member,
-                                config_manager=self.config_manager,
-                                engine_registry=self.engine_registry,
-                                use_vlm=use_vlm_qa,
-                                expected_layout=heal_spec["sheet_layout"],
-                                render_mode=proj_obj.render_mode,
-                                project=proj_obj,
+                    best_qa = init_qa
+                    if best_qa is not None and auto_heal and eff_max_heal > 0:
+                        for attempt_idx in range(1, eff_max_heal + 1):
+                            need_heal, prefer_portrait = _should_auto_heal(best_qa)
+                            if not need_heal or (cancel_event is not None and cancel_event.is_set()):
+                                break
+                            heal_seed = int(spec["seed"]) + 137 * attempt_idx
+                            heal_layout: CastSheetLayout = (
+                                "portrait" if prefer_portrait else spec["sheet_layout"]
                             )
-                            if _qa_rank(heal_qa) >= _qa_rank(best_qa):
-                                old_path = result.image_path
-                                result = heal_result
-                                active_spec = heal_spec
-                                best_qa = heal_qa
-                                auto_healed = True
-                                action_verb = (
-                                    "fallback_portrait" if prefer_portrait else "reroll_seed"
+                            heal_model = model
+                            if (
+                                prefer_portrait
+                                and engine.adapter == "tiiny_ai"
+                                and spec["model_family"] == "zimage_charsheet"
+                            ):
+                                heal_model = TIINY_ZIMAGE_MODEL
+                            heal_spec = self.build_cast_sheet_spec(
+                                slug,
+                                profile_id,
+                                state_id=clean_state_id,
+                                engine_id=engine.id,
+                                model=heal_model,
+                                use_qwen_charsheet=use_qwen_charsheet,
+                                seed=heal_seed,
+                                sheet_layout=heal_layout,
+                                pose_preset=pose_preset,
+                                use_pose_controlnet=use_pose_controlnet,
+                                art_style=art_style,
+                                sheet_notes=sheet_notes,
+                                custom_prompt=None if prefer_portrait else custom_prompt,
+                                custom_negative=custom_negative,
+                                width=None if prefer_portrait else width,
+                                height=None if prefer_portrait else height,
+                                reference_image_path=reference_image_path,
+                            )
+                            heal_render_id = f"ren_{uuid4().hex[:10]}"
+                            reason_tag = (
+                                ", ".join(str(d) for d in (best_qa.get("defects") or [])[:2])
+                                or f"score={best_qa.get('score')}/100"
+                            )
+                            try:
+                                heal_result = _render_candidate(heal_spec, heal_render_id)
+                                heal_qa = audit_cast_sheet_image(
+                                    sheet_path=heal_result.image_path,
+                                    member=member,
+                                    config_manager=self.config_manager,
+                                    engine_registry=self.engine_registry,
+                                    use_vlm=use_vlm_qa,
+                                    expected_layout=heal_spec["sheet_layout"],
+                                    render_mode=proj_obj.render_mode,
+                                    project=proj_obj,
                                 )
-                                heal_action = (
-                                    f"{action_verb} ({heal_spec['model'] or engine.id} "
-                                    f"{heal_spec['width']}x{heal_spec['height']}; "
-                                    f"attempt {attempt_idx}/{eff_max_heal}; replaced failed sheet: {reason_tag})"
-                                )
-                                try:
-                                    if old_path.resolve() != result.image_path.resolve():
-                                        old_path.unlink(missing_ok=True)
-                                except OSError:
-                                    pass
-                                if bool(best_qa.get("passed")):
-                                    break
-                            else:
-                                if not auto_healed:
-                                    heal_action = (
-                                        f"attempted_{'portrait' if prefer_portrait else 'reroll'}_kept_initial"
+                                if _qa_rank(heal_qa) >= _qa_rank(best_qa):
+                                    old_path = result.image_path
+                                    result = heal_result
+                                    active_spec = heal_spec
+                                    best_qa = heal_qa
+                                    auto_healed = True
+                                    action_verb = (
+                                        "fallback_portrait" if prefer_portrait else "reroll_seed"
                                     )
-                                try:
-                                    if heal_result.image_path.resolve() != result.image_path.resolve():
-                                        heal_result.image_path.unlink(missing_ok=True)
-                                except OSError:
-                                    pass
-                        except RenderCancelledError:
-                            raise
-                        except Exception as heal_exc:
-                            if not auto_healed:
-                                heal_action = f"auto_heal_skipped ({str(heal_exc)[:120]})"
-                            break
+                                    heal_action = (
+                                        f"{action_verb} ({heal_spec['model'] or engine.id} "
+                                        f"{heal_spec['width']}x{heal_spec['height']}; "
+                                        f"attempt {attempt_idx}/{eff_max_heal}; replaced failed sheet: {reason_tag})"
+                                    )
+                                    try:
+                                        if old_path.resolve() != result.image_path.resolve():
+                                            old_path.unlink(missing_ok=True)
+                                    except OSError:
+                                        pass
+                                    if bool(best_qa.get("passed")):
+                                        break
+                                else:
+                                    if not auto_healed:
+                                        heal_action = (
+                                            f"attempted_{'portrait' if prefer_portrait else 'reroll'}_kept_initial"
+                                        )
+                                    try:
+                                        if heal_result.image_path.resolve() != result.image_path.resolve():
+                                            heal_result.image_path.unlink(missing_ok=True)
+                                    except OSError:
+                                        pass
+                            except RenderCancelledError:
+                                raise
+                            except Exception as heal_exc:
+                                if not auto_healed:
+                                    heal_action = f"auto_heal_skipped ({str(heal_exc)[:120]})"
+                                break
 
-                if best_qa is not None:
-                    rel_for_qa = str(result.image_path.resolve().relative_to(pdir.resolve()))
-                    qa_report_model = CastSheetQaReport.model_validate(
-                        {
-                            **best_qa,
-                            "sheet_path": rel_for_qa,
-                            "auto_healed": auto_healed,
-                            "heal_action": heal_action,
-                        }
-                    )
+                    if best_qa is not None:
+                        rel_for_qa = str(result.image_path.resolve().relative_to(pdir.resolve()))
+                        qa_report_model = CastSheetQaReport.model_validate(
+                            {
+                                **best_qa,
+                                "sheet_path": rel_for_qa,
+                                "auto_healed": auto_healed,
+                                "heal_action": heal_action,
+                            }
+                        )
 
             if cancel_event is not None and cancel_event.is_set():
                 raise RenderCancelledError("Render cancelled before persistence")

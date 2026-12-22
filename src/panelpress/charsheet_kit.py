@@ -828,6 +828,7 @@ def craft_charsheet_prompts(
     pose_preset: str = "a_pose",
     view_angle: str = "sheet",
     has_reference: bool = False,
+    is_wardrobe_override: bool = False,
 ) -> tuple[str, str]:
     """
     Craft model-family-native positive and negative prompts for character sheets
@@ -983,37 +984,75 @@ def craft_charsheet_prompts(
     )
 
     if has_reference and angle == "side":
-        pos = (
-            f"Character turnaround view of {clean_name} based on Reference Image 1, clean solid pure white studio background. "
-            f"Render a single centered full-body 90-degree side profile view facing left, head-to-toe with {feet_phrase} clearly visible, "
-            f"in a {pose_prose}. Maintain 100% identical face, hair, outfit, accessories, colors, proportions, height, and art style "
-            f"from Reference Image 1. Details: {details}.{palette_clause} {style_clause} "
-            f"Flat even studio lighting, no cropped limbs, no extra views, no text, no watermarks."
-        ).strip()
+        if is_wardrobe_override:
+            pos = (
+                f"Character costume-variant turnaround view of {clean_name} based on Reference Image 1, clean solid pure white studio background. "
+                f"Render a single centered full-body 90-degree side profile view facing left, head-to-toe with {feet_phrase} clearly visible, "
+                f"in a {pose_prose}. Preserve identical face, hairstyle, build, proportions, height, and art style from Reference Image 1, "
+                f"while COMPLETELY REPLACING the clothing, outfit, and accessories from Reference Image 1 with: {details}.{palette_clause} {style_clause} "
+                f"Do NOT copy the old outfit from Reference Image 1. Flat even studio lighting, no cropped limbs, no extra views, no text, no watermarks."
+            ).strip()
+        else:
+            pos = (
+                f"Character turnaround view of {clean_name} based on Reference Image 1, clean solid pure white studio background. "
+                f"Render a single centered full-body 90-degree side profile view facing left, head-to-toe with {feet_phrase} clearly visible, "
+                f"in a {pose_prose}. Maintain 100% identical face, hair, outfit, accessories, colors, proportions, height, and art style "
+                f"from Reference Image 1. Details: {details}.{palette_clause} {style_clause} "
+                f"Flat even studio lighting, no cropped limbs, no extra views, no text, no watermarks."
+            ).strip()
     elif has_reference and angle == "back":
-        pos = (
-            f"Character turnaround view of {clean_name} based on Reference Image 1, clean solid pure white studio background. "
-            f"Render a single centered full-body 180-degree rear back view facing straight away from the camera, head-to-toe with {feet_phrase} clearly visible, "
-            f"in a {pose_prose}. Maintain 100% identical hair length and back silhouette, outfit back, accessories, colors, proportions, height, and art style "
-            f"from Reference Image 1. Details: {details}.{palette_clause} {style_clause} "
-            f"Flat even studio lighting, no cropped limbs, no extra views, no text, no watermarks."
-        ).strip()
+        if is_wardrobe_override:
+            pos = (
+                f"Character costume-variant turnaround view of {clean_name} based on Reference Image 1, clean solid pure white studio background. "
+                f"Render a single centered full-body 180-degree rear back view facing straight away from the camera, head-to-toe with {feet_phrase} clearly visible, "
+                f"in a {pose_prose}. Preserve identical hair length and back silhouette, build, proportions, height, and art style from Reference Image 1, "
+                f"while COMPLETELY REPLACING the clothing, outfit, and accessories from Reference Image 1 with: {details}.{palette_clause} {style_clause} "
+                f"Do NOT copy the old outfit from Reference Image 1. Flat even studio lighting, no cropped limbs, no extra views, no text, no watermarks."
+            ).strip()
+        else:
+            pos = (
+                f"Character turnaround view of {clean_name} based on Reference Image 1, clean solid pure white studio background. "
+                f"Render a single centered full-body 180-degree rear back view facing straight away from the camera, head-to-toe with {feet_phrase} clearly visible, "
+                f"in a {pose_prose}. Maintain 100% identical hair length and back silhouette, outfit back, accessories, colors, proportions, height, and art style "
+                f"from Reference Image 1. Details: {details}.{palette_clause} {style_clause} "
+                f"Flat even studio lighting, no cropped limbs, no extra views, no text, no watermarks."
+            ).strip()
     elif has_reference and layout == "turnaround":
-        pos = (
-            f"Character turnaround reference sheet of the exact same character {clean_name} from Reference Image 1, "
-            f"clean solid pure white studio background. {style_clause} "
-            f"Display strictly 3 full-body views arranged horizontally in a single clean row at identical height: "
-            f"1) front view, 2) 90-degree side profile view, 3) back view, all in a {pose_prose}. "
-            f"Keep 100% identical face, hairstyle, outfit, accessories, colors, and proportions across all 3 views. "
-            f"Details: {details}.{palette_clause} NO floating heads, NO expression grid, NO color swatches, no text, no watermarks."
-        ).strip()
+        if is_wardrobe_override:
+            pos = (
+                f"Character costume-variant turnaround reference sheet of the exact same character {clean_name} from Reference Image 1, "
+                f"clean solid pure white studio background. {style_clause} "
+                f"Display strictly 3 full-body views arranged horizontally in a single clean row at identical height: "
+                f"1) front view, 2) 90-degree side profile view, 3) back view, all in a {pose_prose}. "
+                f"Preserve identical face, hairstyle, build, proportions, and art style from Reference Image 1, "
+                f"while COMPLETELY REPLACING the clothing, outfit, and accessories from Reference Image 1 with: {details}.{palette_clause} "
+                f"Do NOT copy the old outfit from Reference Image 1. NO floating heads, NO expression grid, NO color swatches, no text, no watermarks."
+            ).strip()
+        else:
+            pos = (
+                f"Character turnaround reference sheet of the exact same character {clean_name} from Reference Image 1, "
+                f"clean solid pure white studio background. {style_clause} "
+                f"Display strictly 3 full-body views arranged horizontally in a single clean row at identical height: "
+                f"1) front view, 2) 90-degree side profile view, 3) back view, all in a {pose_prose}. "
+                f"Keep 100% identical face, hairstyle, outfit, accessories, colors, and proportions across all 3 views. "
+                f"Details: {details}.{palette_clause} NO floating heads, NO expression grid, NO color swatches, no text, no watermarks."
+            ).strip()
     elif has_reference:
-        pos = (
-            f"Full-body character reference portrait of the exact same character {clean_name} from Reference Image 1, "
-            f"clean solid pure white studio background. {style_clause} "
-            f"Single centered head-to-toe front view in a {pose_prose}, preserving identical face, hair, outfit, and style "
-            f"from Reference Image 1. Details: {details}.{palette_clause} Flat even studio lighting, no text, no watermarks."
-        ).strip()
+        if is_wardrobe_override:
+            pos = (
+                f"Full-body character costume-variant portrait of the exact same character {clean_name} from Reference Image 1, "
+                f"clean solid pure white studio background. {style_clause} "
+                f"Single centered head-to-toe front view in a {pose_prose}, preserving identical face, hairstyle, build, proportions, and art style "
+                f"from Reference Image 1, while COMPLETELY REPLACING the clothing, outfit, and accessories from Reference Image 1 with: "
+                f"{details}.{palette_clause} Do NOT copy the old outfit from Reference Image 1. Flat even studio lighting, no text, no watermarks."
+            ).strip()
+        else:
+            pos = (
+                f"Full-body character reference portrait of the exact same character {clean_name} from Reference Image 1, "
+                f"clean solid pure white studio background. {style_clause} "
+                f"Single centered head-to-toe front view in a {pose_prose}, preserving identical face, hair, outfit, and style "
+                f"from Reference Image 1. Details: {details}.{palette_clause} Flat even studio lighting, no text, no watermarks."
+            ).strip()
     elif layout == "turnaround":
         pos = (
             f"Professional character turnaround model sheet of {clean_name}, clean solid pure white studio background. "

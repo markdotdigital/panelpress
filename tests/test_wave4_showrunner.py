@@ -853,3 +853,35 @@ def test_wave4_composite_and_pdf_export_forward_cast_names_and_clean_summary(
     )
     assert seen_cast_names[-1] == {"captain_nova": "Captain Nova"}
     assert pdf_res["summary"] == "Exported Print-Ready PDF"
+
+
+def test_wardrobe_state_prompt_replaces_reference_outfit_instead_of_copying() -> None:
+    from panelpress.charsheet_kit import craft_charsheet_prompts
+
+    for layout, angle in (("portrait", "sheet"), ("turnaround", "sheet"), ("portrait", "side"), ("portrait", "back")):
+        pos_override, _ = craft_charsheet_prompts(
+            name="Kaito Ren",
+            canonical_hair_lock="dark tousled hair, amber eyes",
+            default_wardrobe="hooded deep-crimson ritual ferryman cloak with silver rune trim",
+            accessories="silver toll-bell pendant",
+            family="flux_kontext",
+            sheet_layout=layout,
+            view_angle=angle,
+            has_reference=True,
+            is_wardrobe_override=True,
+        )
+        assert "COMPLETELY REPLACING" in pos_override
+        assert "Do NOT copy the old outfit from Reference Image 1" in pos_override
+        assert "preserving identical face, hair, outfit" not in pos_override
+        assert "deep-crimson ritual ferryman cloak" in pos_override
+
+    pos_same, _ = craft_charsheet_prompts(
+        name="Kaito Ren",
+        canonical_hair_lock="dark tousled hair, amber eyes",
+        default_wardrobe="charcoal courier coat",
+        family="flux_kontext",
+        sheet_layout="portrait",
+        has_reference=True,
+        is_wardrobe_override=False,
+    )
+    assert "preserving identical face, hair, outfit, and style" in pos_same

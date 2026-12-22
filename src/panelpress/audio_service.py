@@ -158,6 +158,8 @@ _AMBIENT_MOOD_RULES: list[tuple[str, tuple[str, ...]]] = [
     ("neon_city", ("neon", "cyber", "city", "street", "traffic", "arcade", "alley", "downtown", "metro", "synth")),
     ("forest_wind", ("forest", "wind", "breeze", "woods", "meadow", "mountain", "jungle", "park", "leaves", "sky")),
     ("action_drone", ("action", "chase", "battle", "combat", "fight", "danger", "warehouse", "boss", "urgent", "alarm", "tension")),
+    ("water_canal", ("river", "canal", "harbor", "ocean", "sea", "lake", "boat", "skiff", "water", "mist", "fog", "brook", "stream")),
+    ("ember_fire", ("ember", "fire", "flame", "shrine", "hearth", "crackling", "forge", "torch", "brazier", "campfire", "ash")),
     ("noir_interior", ("noir", "cafe", "coffee", "office", "room", "bar", "hall", "interior", "night", "shadow", "quiet", "library", "studio")),
 ]
 
@@ -488,7 +490,7 @@ def synthesize_sfx_stinger_wav(sfx_text: str, sample_rate: int = 24000) -> bytes
 
 def _categorize_ambient_mood(mood: str) -> str:
     low = str(mood or "").strip().lower()
-    if low in {"rain", "neon_city", "forest_wind", "noir_interior", "action_drone"}:
+    if low in {"rain", "neon_city", "forest_wind", "water_canal", "ember_fire", "noir_interior", "action_drone"}:
         return low
     for category, tokens in _AMBIENT_MOOD_RULES:
         if any(tok in low for tok in tokens):
@@ -553,6 +555,24 @@ def synthesize_ambient_bed_wav(
         pulse = 0.60 + 0.40 * np.sin(2.0 * np.pi * (round(2.0 * dur) / dur) * t)
         drone = (0.55 * np.sin(2.0 * np.pi * f_sub * t) + 0.30 * np.sin(2.0 * np.pi * f_harm * t)) * pulse
         sig = drone + grit * 0.45
+    elif category == "water_canal":
+        weights = np.where((freqs >= 110.0) & (freqs <= 1400.0), 1.0 / np.sqrt(np.maximum(freqs, 110.0)), 0.025)
+        weights[0] = 0.0
+        water_flow = np.fft.irfft(white_spec * weights, n=n)
+        swell = 0.65 + 0.35 * np.sin(2.0 * np.pi * (1.0 / dur) * t)
+        f_sub = round(68.0 * dur) / dur
+        ripple = 0.14 * np.sin(2.0 * np.pi * f_sub * t)
+        sig = water_flow * swell + ripple
+    elif category == "ember_fire":
+        low_weights = np.where((freqs >= 70.0) & (freqs <= 650.0), 1.0 / np.maximum(freqs, 70.0), 0.015)
+        low_weights[0] = 0.0
+        hearth = np.fft.irfft(white_spec * low_weights, n=n)
+        spark_weights = np.where((freqs >= 1600.0) & (freqs <= 4800.0), 1.0 / np.sqrt(np.maximum(freqs, 800.0)), 0.0)
+        spark_weights[0] = 0.0
+        crackle_src = np.fft.irfft(np.fft.rfft(rng.normal(0.0, 1.0, size=n)) * spark_weights, n=n)
+        burst_env = np.power(0.5 + 0.5 * np.sin(2.0 * np.pi * (round(3.0 * dur) / dur) * t), 8.0)
+        f_warm = round(92.0 * dur) / dur
+        sig = hearth * 1.15 + crackle_src * burst_env * 0.55 + 0.12 * np.sin(2.0 * np.pi * f_warm * t)
     else:  # noir_interior
         weights = np.where((freqs >= 70.0) & (freqs <= 900.0), 1.0 / np.maximum(freqs, 70.0), 0.015)
         weights[0] = 0.0
