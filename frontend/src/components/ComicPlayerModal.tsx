@@ -256,6 +256,19 @@ export interface BeatDisplayInfo {
   lineText: string;
 }
 
+export function humanizeAmbientMood(raw: string): string {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return "";
+  if (/^[a-z0-9]+(?:_[a-z0-9]+)+$/.test(trimmed)) {
+    return trimmed
+      .split("_")
+      .filter(Boolean)
+      .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+      .join(" ");
+  }
+  return trimmed;
+}
+
 export function formatBeatDisplay(beat: PlaybackBeat): BeatDisplayInfo {
   const isSfx = beat.kind === "sfx" || (beat.speaker === "" && Boolean(beat.sfx_text));
   const sfxDisplay = (beat.sfx_text || beat.text || "SFX").trim();
@@ -265,7 +278,7 @@ export function formatBeatDisplay(beat: PlaybackBeat): BeatDisplayInfo {
     !isSfx && beat.kind !== "silent_panel" && beat.style && beat.style !== "speech"
       ? beat.style
       : null;
-  const ambientMood = (beat.ambient_mood || "").trim();
+  const ambientMood = humanizeAmbientMood(beat.ambient_mood || "");
   const locationId = (beat.location_id || "").trim();
   const ambientLabel = ambientMood
     ? locationId
@@ -937,13 +950,17 @@ export function ComicPlayerModal({
   ]);
 
   const regenerateActiveClip = useCallback(async () => {
-    if (!activeBeat || activeBeat.kind === "silent_panel" || activeBeat.kind === "sfx") return;
+    if (!activeBeat || activeBeat.kind === "silent_panel") return;
     if (regenBusyBeatId) return;
     stopBeatAudio();
     setIsPlaying(false);
     setClipError(null);
     setRegenBusyBeatId(activeBeat.beat_id);
-    setStatusMessage(`Regenerating voice clip for ${activeBeat.speaker || "Narrator"}...`);
+    setStatusMessage(
+      activeBeat.kind === "sfx"
+        ? `Regenerating SFX clip · ${activeBeat.sfx_text || activeBeat.text}...`
+        : `Regenerating voice clip for ${activeBeat.speaker || "Narrator"}...`
+    );
     try {
       const res = await synthesizePlaybackBeats(project.slug, {
         beat_id: activeBeat.beat_id,
@@ -1518,7 +1535,6 @@ export function ComicPlayerModal({
               disabled={
                 !activeBeat ||
                 activeBeat.kind === "silent_panel" ||
-                activeBeat.kind === "sfx" ||
                 Boolean(regenBusyBeatId)
               }
               onClick={() => void regenerateActiveClip()}
@@ -1638,7 +1654,9 @@ export function ComicPlayerModal({
             setHudInteracting(false);
           }
         }}
-        className="absolute bottom-0 inset-x-0 z-20 pb-[max(0.75rem,env(safe-area-inset-bottom))] px-3 sm:px-5 pt-8 bg-gradient-to-t from-black/75 via-black/25 to-transparent pointer-events-none flex flex-col items-center gap-2.5"
+        className={`absolute bottom-0 inset-x-0 z-20 pb-[max(0.75rem,env(safe-area-inset-bottom))] px-3 sm:px-5 pt-8 bg-gradient-to-t from-black/75 via-black/25 to-transparent pointer-events-none flex flex-col items-center gap-2.5 transition-[padding] duration-200 ${
+          settingsOpen ? "sm:pr-80" : ""
+        }`}
       >
         {clipError && (
           <div
@@ -1650,7 +1668,7 @@ export function ComicPlayerModal({
               type="button"
               onClick={() => {
                 setClipError(null);
-                if (activeBeat && activeBeat.kind !== "silent_panel" && activeBeat.kind !== "sfx") {
+                if (activeBeat && activeBeat.kind !== "silent_panel") {
                   void regenerateActiveClip();
                 }
               }}

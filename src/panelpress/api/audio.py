@@ -173,6 +173,7 @@ def synthesize_playback_beats(
                 project_dir=pdir,
                 sfx_text=str(beat.get("sfx_text") or beat.get("text") or ""),
                 cache_key=str(beat.get("cache_key") or "") or None,
+                force=body.force,
             )
             results.append(
                 {

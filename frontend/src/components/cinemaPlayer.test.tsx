@@ -6,6 +6,7 @@ import {
   ComicPlayerModal,
   computeCinemaCameraTransform,
   formatBeatDisplay,
+  humanizeAmbientMood,
   shouldAutoHideWatchHud,
   startBeatAudioElement,
   syncAmbientAudio,
@@ -553,6 +554,15 @@ describe("Wave 2 Cinema Player & Voice Cast UI", () => {
     expect(shoutDisplay.styleCue).toBe("shout");
     const thoughtDisplay = formatBeatDisplay({ ...whisperBeat, style: "thought" });
     expect(thoughtDisplay.styleCue).toBe("thought");
+
+    expect(humanizeAmbientMood("noir_interior")).toBe("Noir Interior");
+    expect(humanizeAmbientMood("rainy neon dock")).toBe("rainy neon dock");
+    const slugDisplay = formatBeatDisplay({
+      ...whisperBeat,
+      location_id: null,
+      ambient_mood: "noir_interior",
+    });
+    expect(slugDisplay.ambientLabel).toBe("Noir Interior");
   });
 
   it("syncs ambient bed audio volume, mute, pause, close, and location source swaps without glitching", async () => {

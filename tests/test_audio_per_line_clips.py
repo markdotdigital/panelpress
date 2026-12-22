@@ -7,13 +7,14 @@ import struct
 import wave
 from pathlib import Path
 
+import numpy as np
 from fastapi.testclient import TestClient
 
 from panelpress.adapters.registry import EngineRegistry
 from panelpress.app import create_app
 from panelpress.audio_service import synthesize_text_cached
 from panelpress.config import ConfigManager
-from panelpress.models import Balloon, EngineConfig, Page, ProjectState, Slot
+from panelpress.models import Balloon, EngineConfig, Page, ProjectState, SfxItem, Slot
 
 
 def _make_wav_bytes(amplitude: int = 900, duration_sec: float = 0.25, sample_rate: int = 24000) -> bytes:
@@ -186,3 +187,59 @@ def test_playback_synthesize_api_forwards_force_flag(tmp_path: Path, monkeypatch
         assert r3.status_code == 200
         assert r3.json()["cached"] is False
         assert fake_adapter.calls == 2
+
+
+def test_playback_synthesize_sfx_force_overwrites_stale_loud_wav(tmp_path: Path) -> None:
+    app = create_app(
+        projects_dir=tmp_path / "projects",
+        config_path=tmp_path / "studio.yaml",
+    )
+    proj = ProjectState(
+        slug="sfx-force-demo",
+        title="SFX Force Demo",
+        pages=[
+            Page(
+                page_number=1,
+                template_id="turning_point_4panel",
+                slots={
+                    "s1": Slot(
+                        slot_id="s1",
+                        panel_id="p1_s1",
+                        sfx=[SfxItem(text="TICK TOCK")],
+                    ),
+                    "s2": Slot(slot_id="s2", panel_id="p1_s2"),
+                    "s3": Slot(slot_id="s3", panel_id="p1_s3"),
+                    "s4": Slot(slot_id="s4", panel_id="p1_s4"),
+                },
+            )
+        ],
+    )
+    app.state.project_store.save_project(proj)
+
+    with TestClient(app) as client:
+        script_res = client.get("/api/projects/sfx-force-demo/playback/script")
+        assert script_res.status_code == 200
+        sfx_beat = next(b for b in script_res.json()["beats"] if b["kind"] == "sfx")
+        sfx_path = tmp_path / "projects" / "sfx-force-demo" / "audio" / f"{sfx_beat['cache_key']}.wav"
+        sfx_path.parent.mkdir(parents=True, exist_ok=True)
+        # Seed a stale overly loud pre-mastered WAV
+        sfx_path.write_bytes(_make_wav_bytes(amplitude=28000, duration_sec=0.5))
+
+        cached_res = client.post(
+            "/api/projects/sfx-force-demo/playback/synthesize",
+            json={"beat_id": sfx_beat["beat_id"], "include_sfx": True, "force": False},
+        )
+        assert cached_res.status_code == 200
+        assert cached_res.json()["cached"] is True
+
+        force_res = client.post(
+            "/api/projects/sfx-force-demo/playback/synthesize",
+            json={"beat_id": sfx_beat["beat_id"], "include_sfx": True, "force": True},
+        )
+        assert force_res.status_code == 200
+        assert force_res.json()["cached"] is False
+
+        with wave.open(io.BytesIO(sfx_path.read_bytes()), "rb") as wf:
+            pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2").astype(np.float64) / 32768.0
+        assert float(np.max(np.abs(pcm))) <= 0.70
+        assert float(np.sqrt(np.mean(pcm * pcm))) <= 0.16

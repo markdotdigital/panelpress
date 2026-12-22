@@ -599,6 +599,7 @@ def ensure_sfx_stinger_wav(
     sfx_text: str,
     *,
     cache_key: str | None = None,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Ensure a deterministic procedural SFX stinger WAV exists in project_dir/audio/ and return metadata."""
     clean = normalize_sfx_text(sfx_text) or "THUD"
@@ -606,7 +607,7 @@ def ensure_sfx_stinger_wav(
     audio_dir = project_dir / "audio"
     target_path = audio_dir / f"{key}.wav"
     existed = target_path.is_file() and target_path.stat().st_size >= 44
-    if not existed:
+    if force or not existed:
         wav_bytes = synthesize_sfx_stinger_wav(clean)
         _atomic_write_bytes(target_path, wav_bytes)
     dur = wav_duration_sec(target_path) or 0.55
@@ -615,7 +616,7 @@ def ensure_sfx_stinger_wav(
         "cache_key": key,
         "audio_url": f"/api/projects/{project_slug}/files/audio/{key}.wav",
         "duration_sec": dur,
-        "cached": existed,
+        "cached": (existed and not force),
         "engine_id": None,
         "model": "procedural_sfx",
         "fallback_mode": None,
