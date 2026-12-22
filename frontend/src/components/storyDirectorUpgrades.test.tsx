@@ -219,4 +219,74 @@ describe("Story Director Upgrades UI", () => {
     expect(html).toContain('data-testid="cast-speech-style-elena"');
     expect(html).toContain("never sent to image generators");
   });
+
+  it("dedupes superseded zero-action swipe plans so only one NO CHANGES card renders", () => {
+    const base = makeProject();
+    const origThread = base.chat_threads![0];
+    const swipedAssistant = {
+      ...origThread.messages[1],
+      plan_id: "plan_ro_take2",
+      swipes: [
+        { ...origThread.messages[1].swipes![0], plan_id: "plan_ro_take1" },
+        { ...origThread.messages[1].swipes![1], plan_id: "plan_ro_take2" },
+      ],
+      active_swipe_index: 1,
+    };
+    const project = makeProject({
+      chat_threads: [
+        {
+          ...origThread,
+          messages: [origThread.messages[0], swipedAssistant],
+        },
+      ],
+      action_plans: [
+        {
+          plan_id: "plan_ro_take1",
+          summary: "No mutations staged (tiiny_ai)",
+          autonomy_level: 2,
+          actions: [],
+          requires_approval: false,
+          approval_reasons: [],
+          status: "applied",
+          created_at: "2026-12-21T00:00:01Z",
+        },
+        {
+          plan_id: "plan_ro_take2",
+          summary: "No mutations staged (tiiny_ai)",
+          autonomy_level: 2,
+          actions: [],
+          requires_approval: false,
+          approval_reasons: [],
+          status: "applied",
+          created_at: "2026-12-21T00:00:02Z",
+        },
+        {
+          plan_id: "plan_ro_orphan",
+          summary: "No mutations staged (tiiny_ai)",
+          autonomy_level: 2,
+          actions: [],
+          requires_approval: false,
+          approval_reasons: [],
+          status: "applied",
+          created_at: "2026-12-21T00:00:03Z",
+        },
+      ],
+    });
+    const html = renderToStaticMarkup(
+      <DirectorChatPane
+        project={project}
+        engines={[]}
+        activePageNumber={1}
+        activeSlotId="s1"
+        lastPlanPreview={null}
+        onChangeAutonomy={vi.fn(async () => {})}
+        onChangeWriterEngine={vi.fn(async () => {})}
+        onSendChat={vi.fn(async () => {})}
+        onSwipeTurn={vi.fn(async () => {})}
+        onSelectTurnSwipe={vi.fn(async () => {})}
+      />
+    );
+    const occurrences = html.split("Read-only reply").length - 1;
+    expect(occurrences).toBe(1);
+  });
 });

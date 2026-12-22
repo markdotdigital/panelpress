@@ -678,7 +678,18 @@ export function DirectorChatPane({
   const [pacingBusy, setPacingBusy] = useState(false);
   const [localAttachImage, setLocalAttachImage] = useState(true);
   const [pendingUserMessage, setPendingUserMessage] = useState<string | null>(null);
-  const [controlsOpen, setControlsOpen] = useState<boolean>(() => !embeddedInSlot);
+  const [controlsOpen, setControlsOpen] = useState<boolean>(() => {
+    if (embeddedInSlot) return false;
+    if (
+      typeof window !== "undefined" &&
+      typeof window.innerWidth === "number" &&
+      window.innerWidth < 1024 &&
+      (project.chat_history?.length ?? 0) > 0
+    ) {
+      return false;
+    }
+    return true;
+  });
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const [expandedReasoning, setExpandedReasoning] = useState<Record<string, boolean>>({});
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
@@ -809,13 +820,21 @@ export function DirectorChatPane({
         if (turn.plan_id) {
           set.add(turn.plan_id);
         }
+        for (const sw of turn.swipes ?? []) {
+          if (sw.plan_id) {
+            set.add(sw.plan_id);
+          }
+        }
       }
     }
     return set;
   }, [threads]);
 
   const unlinkedPlans = useMemo(
-    () => mergedPlans.filter((p) => !allThreadLinkedPlanIds.has(p.plan_id)),
+    () =>
+      mergedPlans.filter(
+        (p) => !allThreadLinkedPlanIds.has(p.plan_id) && p.actions.length > 0
+      ),
     [mergedPlans, allThreadLinkedPlanIds]
   );
 
