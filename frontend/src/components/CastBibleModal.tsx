@@ -910,7 +910,11 @@ export function CastBibleModal({
               </div>
             )}
           </div>
-          <div className="p-2.5 rounded-xl bg-[#181B22] border border-white/[0.08] flex flex-wrap items-center gap-2">
+          <details className="rounded-xl bg-[#181B22] border border-white/[0.08]">
+            <summary className="px-2.5 py-2 text-[11px] font-medium text-[#8C93A3] hover:text-[#E6E8EC] cursor-pointer select-none">
+              One-off sheet override (optional — uses locked engine &amp; model above by default)
+            </summary>
+            <div className="p-2.5 pt-1 border-t border-white/[0.06] flex flex-wrap items-center gap-2">
             {imageEngines.length > 0 && (
               <>
                 <label
@@ -1010,7 +1014,8 @@ export function CastBibleModal({
                 </>
               )}
             </div>
-          </div>
+            </div>
+          </details>
 
           {error && (
             <div className="p-2.5 rounded-lg bg-[#E5484D]/15 border border-[#E5484D]/50 text-xs text-[#E6E8EC]">
@@ -1423,18 +1428,31 @@ export function CastBibleModal({
                                   data-testid={`cast-sheet-trait-checklist-${member.id}`}
                                   className="flex flex-wrap gap-1 pt-0.5"
                                 >
-                                  {entries.map(([key, ok]) => (
-                                    <span
-                                      key={key}
-                                      className={`px-1.5 py-0.5 rounded border text-[9px] font-mono ${
-                                        ok
-                                          ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-200"
-                                          : "bg-[#E5484D]/20 border-[#E5484D]/50 text-[#F3999C]"
-                                      }`}
-                                    >
-                                      {key}: {ok ? "OK" : "FAIL"}
-                                    </span>
-                                  ))}
+                                  {entries.map(([key, ok]) => {
+                                    const friendlyMap: Record<string, string> = {
+                                      hair_color_streak_ok: "Hair",
+                                      costume_palette_ok: "Outfit Colors",
+                                      artifact_blotches_free_ok: "Clean Art",
+                                    };
+                                    const friendlyLabel =
+                                      friendlyMap[key] ??
+                                      key
+                                        .replace(/_ok$/i, "")
+                                        .replace(/_/g, " ")
+                                        .replace(/\b\w/g, (ch) => ch.toUpperCase());
+                                    return (
+                                      <span
+                                        key={key}
+                                        className={`px-1.5 py-0.5 rounded border text-[9px] font-mono ${
+                                          ok
+                                            ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-200"
+                                            : "bg-[#E5484D]/20 border-[#E5484D]/50 text-[#F3999C]"
+                                        }`}
+                                      >
+                                        {friendlyLabel}: {ok ? "OK" : "FAIL"}
+                                      </span>
+                                    );
+                                  })}
                                 </div>
                               );
                             })()}

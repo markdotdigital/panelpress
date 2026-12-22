@@ -1591,8 +1591,7 @@ class RenderService:
                         "defects": defects,
                         "reroll_recommended": not cv_passed,
                         "notes": (
-                            "Deterministic local CV check only "
-                            "(VLM visual audit not run; pass run_qa=true for multimodal VLM check)."
+                            "Basic local check only — run Visual Check for AI quality review."
                         ),
                     }
                 )

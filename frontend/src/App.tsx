@@ -3011,7 +3011,7 @@ export function App() {
       {toasts.length > 0 && (
         <div
           aria-live="polite"
-          className="fixed top-14 right-3 z-50 flex flex-col gap-1.5 max-w-[calc(100vw-24px)] sm:max-w-md pointer-events-none"
+          className="fixed bottom-16 right-3 z-50 flex flex-col gap-1.5 max-w-[calc(100vw-24px)] sm:max-w-md pointer-events-none"
         >
           {toasts.map((t) => (
             <button

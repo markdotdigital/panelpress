@@ -98,6 +98,81 @@ function formatElapsedMs(startedAt: number | null, nowMs: number): string {
   return `${mins}:${String(rem).padStart(2, "0")}`;
 }
 
+function renderInlineMarkdown(text: string, keyPrefix: string): React.ReactNode[] {
+  const tokens: React.ReactNode[] = [];
+  const pattern = /(\*\*[^*\n]+\*\*|`[^`\n]+`|\*[^*\n]+\*)/g;
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  let partIdx = 0;
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > lastIdx) {
+      tokens.push(text.slice(lastIdx, match.index));
+    }
+    const raw = match[0];
+    if (raw.startsWith("**") && raw.endsWith("**")) {
+      tokens.push(
+        <strong key={`${keyPrefix}-b-${partIdx++}`} className="font-semibold text-white">
+          {raw.slice(2, -2)}
+        </strong>
+      );
+    } else if (raw.startsWith("`") && raw.endsWith("`")) {
+      tokens.push(
+        <code
+          key={`${keyPrefix}-c-${partIdx++}`}
+          className="px-1 py-0.5 rounded bg-white/[0.08] font-mono text-[11px] text-[#E6E8EC]"
+        >
+          {raw.slice(1, -1)}
+        </code>
+      );
+    } else if (raw.startsWith("*") && raw.endsWith("*")) {
+      tokens.push(
+        <em key={`${keyPrefix}-i-${partIdx++}`} className="italic text-[#F1F5F9]">
+          {raw.slice(1, -1)}
+        </em>
+      );
+    }
+    lastIdx = pattern.lastIndex;
+  }
+  if (lastIdx < text.length) {
+    tokens.push(text.slice(lastIdx));
+  }
+  return tokens;
+}
+
+function renderChatMarkdown(text: string): React.ReactNode {
+  const blocks = String(text || "").split(/\n{2,}/);
+  return (
+    <div className="space-y-1.5 break-words leading-relaxed text-[#E6E8EC]">
+      {blocks.map((block, bIdx) => {
+        const lines = block.split("\n");
+        const isBulletList =
+          lines.length > 0 && lines.every((ln) => /^\s*[-*•]\s+/.test(ln));
+        if (isBulletList) {
+          return (
+            <ul key={`blk-${bIdx}`} className="list-disc pl-4 space-y-0.5">
+              {lines.map((ln, lIdx) => (
+                <li key={`li-${bIdx}-${lIdx}`}>
+                  {renderInlineMarkdown(ln.replace(/^\s*[-*•]\s+/, ""), `li-${bIdx}-${lIdx}`)}
+                </li>
+              ))}
+            </ul>
+          );
+        }
+        return (
+          <p key={`p-${bIdx}`} className="whitespace-pre-wrap">
+            {lines.map((ln, lIdx) => (
+              <span key={`ln-${bIdx}-${lIdx}`}>
+                {lIdx > 0 ? "\n" : null}
+                {renderInlineMarkdown(ln, `ln-${bIdx}-${lIdx}`)}
+              </span>
+            ))}
+          </p>
+        );
+      })}
+    </div>
+  );
+}
+
 interface ActionPlanCardProps {
   plan: ActionPlan;
   projectAutonomyLevel?: AutonomyLevel;
@@ -1445,9 +1520,13 @@ export function DirectorChatPane({
                     </div>
                   )}
 
-                  <p className="whitespace-pre-wrap break-words leading-relaxed text-[#E6E8EC]">
-                    {turn.content}
-                  </p>
+                  {isUser ? (
+                    <p className="whitespace-pre-wrap break-words leading-relaxed text-[#E6E8EC]">
+                      {turn.content}
+                    </p>
+                  ) : (
+                    renderChatMarkdown(turn.content)
+                  )}
 
                   {turn.tool_trace && turn.tool_trace.length > 0 && (
                     <div className="pt-1 border-t border-white/[0.06]">

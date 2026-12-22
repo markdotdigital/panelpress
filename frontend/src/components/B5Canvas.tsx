@@ -143,6 +143,7 @@ export function B5Canvas({
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const [stageSize, setStageSize] = useState<{ w: number; h: number }>({ w: 360, h: 511 });
   const [hoveredSlotId, setHoveredSlotId] = useState<string | null>(null);
+  const [toolbarDismissed, setToolbarDismissed] = useState(false);
 
   // View zoom/pan state
   const [zoom, setZoom] = useState(1);
@@ -973,6 +974,24 @@ export function B5Canvas({
   }, [pushMaskUndoSnapshot]);
 
   useEffect(() => {
+    setToolbarDismissed(false);
+  }, [activeSlotId, page.page_number]);
+
+  useEffect(() => {
+    if (mode !== "view") return;
+    const onViewKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT")) {
+        return;
+      }
+      setToolbarDismissed(true);
+    };
+    window.addEventListener("keydown", onViewKeyDown);
+    return () => window.removeEventListener("keydown", onViewKeyDown);
+  }, [mode]);
+
+  useEffect(() => {
     if (mode !== "mask") return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -1751,6 +1770,11 @@ export function B5Canvas({
       <div
         ref={viewportRef}
         data-testid="b5-viewport"
+        onClick={(e) => {
+          if (mode === "view" && e.target === e.currentTarget) {
+            setToolbarDismissed(true);
+          }
+        }}
         className="flex-1 min-h-0 w-full flex items-center justify-center relative overflow-hidden bg-[#0B0C0F] select-none pt-2 pb-16 px-2"
       >
         {/* Zoom controls (top-right subtle darkroom controls) */}
@@ -2232,6 +2256,7 @@ export function B5Canvas({
                   )}
                   {/* Wave 4: Floating Quick-Action Pill on selected slot */}
                   {meta.slot_id === resolvedSlotId &&
+                    !toolbarDismissed &&
                     (onQuickRerollSlot || onOpenQuickDrawer || onSwitchCanvasMode) && (
                       <div
                         data-testid={`slot-quick-actions-${meta.slot_id}`}
@@ -2790,7 +2815,7 @@ export function B5Canvas({
 
         {/* Floating Lock legend hint on empty projects */}
         {Object.values(page.slots).every((s) => !s.locked) && mode === "view" && (
-          <div className="pointer-events-none absolute bottom-14 left-3 hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#12141A]/80 border border-white/[0.08] text-[10px] text-[#8C93A3]">
+          <div className="pointer-events-none absolute bottom-3 left-3 hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#12141A]/80 border border-white/[0.08] text-[10px] text-[#8C93A3]">
             <Lock className="w-3 h-3 text-[#E5484D]" />
             <span>Tap panel to edit · Hold to Lock</span>
           </div>

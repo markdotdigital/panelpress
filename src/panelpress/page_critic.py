@@ -755,6 +755,9 @@ def audit_composited_page(
         for slot_obj in spg.slots.values():
             if slot_obj.panel_type == "environment" or not slot_obj.character_profile_ids:
                 continue
+            active_ren = _get_active_render(slot_obj)
+            if active_ren is None or active_ren.model == "blueprint-grid-v1":
+                continue
             img_path = _resolve_active_render_path(slot_obj, project_dir)
             if img_path is None:
                 continue
@@ -804,14 +807,24 @@ def audit_composited_page(
             if diverged:
                 cross_panel_consistency_ok = False
                 slot_refs = [f"p{pnum}_{sl.slot_id}" for pnum, sl, _ in scene_items]
+                display_refs = ", ".join(
+                    f"P{pnum} {sl.slot_id.upper()}" for pnum, sl, _ in scene_items
+                )
+                cast_member = (project.cast or {}).get(cid) if project is not None else None
+                display_name = cast_member.name if cast_member is not None and cast_member.name else cid
+                scene_suffix = (
+                    f" in {bucket.replace('_', ' ')}"
+                    if bucket and bucket != "__default_scene__"
+                    else ""
+                )
                 issues.append(
                     PageCriticIssue(
                         code="cross_panel_consistency_drift",
                         severity="warning",
                         slot_id=scene_items[0][1].slot_id,
                         message=(
-                            f"Character {cid!r} shows extreme tone/palette divergence across "
-                            f"spread panels {slot_refs} in {bucket}."
+                            f"{display_name} looks noticeably brighter, darker, or differently colored across "
+                            f"panels {display_refs}{scene_suffix}."
                         ),
                         details={
                             "character_id": cid,

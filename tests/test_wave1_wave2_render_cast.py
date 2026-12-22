@@ -667,3 +667,47 @@ def test_refresh_existing_page_composite_forwards_cast_names(
         "elena": "Elena Vance",
         "marcus": "Marcus Vance",
     }
+
+
+def test_drawthings_compile_prompts_no_stopword_hair_lock_leak() -> None:
+    """compile_drawthings_prompt must not inject 'The ...' cast hair lock into prop or pinned slots."""
+    from panelpress.adapters.drawthings_client import compile_drawthings_prompt
+
+    cast = {
+        "elena_vance": CastMember(
+            id="elena_vance",
+            name="Elena Vance",
+            canonical_hair_lock="dark chestnut wavy bob",
+            default_wardrobe="charcoal trench coat",
+        ),
+        "the_clockmaker": CastMember(
+            id="the_clockmaker",
+            name="The Clockmaker",
+            canonical_hair_lock="silver swept-back hair",
+            default_wardrobe="obsidian tailored overcoat",
+        ),
+    }
+
+    # Unpinned prop-only slot whose prompt starts with "The" must NOT pull in The Clockmaker
+    pos_prop, _ = compile_drawthings_prompt(
+        positive="The antique brass chronometer watch on dark velvet, close view of the stolen watch, no face visible",
+        negative="",
+        panel_type="character",
+        model_name="flux_3_klein_q8p.ckpt",
+        cast=cast,
+        character_profile_ids=[],
+        has_references=False,
+    )
+    assert "silver swept-back hair" not in pos_prop.lower()
+
+    # Explicitly pinned slot must NOT merge The Clockmaker even when "the" appears in prompt
+    pos_pinned, _ = compile_drawthings_prompt(
+        positive="Elena Vance standing in the alley watching the rain",
+        negative="",
+        panel_type="character",
+        model_name="flux_3_klein_q8p.ckpt",
+        cast=cast,
+        character_profile_ids=["elena_vance"],
+        has_references=True,
+    )
+    assert "silver swept-back hair" not in pos_pinned.lower()

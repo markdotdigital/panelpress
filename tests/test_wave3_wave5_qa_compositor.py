@@ -599,3 +599,73 @@ def test_wave5_dynamic_back_cover_dossier_layout_zero_overlap(tmp_path: Path) ->
             if count == 2:
                 gap_band = arr[syn_y1_one_row + 4 : dos_y0_one_row - 4, 60:780]
                 assert int(np.mean(gap_band)) > 230
+
+
+def test_page_critic_skips_blueprint_wireframes_and_uses_plain_english(tmp_path: Path) -> None:
+    """Blueprint placeholders must not trigger cross-panel palette drift or raw internal IDs."""
+    from panelpress.models import CastMember, Page, PanelRender, ProjectState, Slot
+    from panelpress.page_critic import audit_composited_page
+
+    pdir = tmp_path / "proj"
+    (pdir / "panels").mkdir(parents=True)
+    (pdir / "pages").mkdir(parents=True)
+    bright_img = pdir / "panels" / "p1_s1.png"
+    dark_bp_img = pdir / "panels" / "p1_s2.png"
+    page_img = pdir / "pages" / "page_001.png"
+    Image.new("RGB", (512, 512), (240, 220, 200)).save(bright_img)
+    Image.new("RGB", (512, 512), (10, 15, 25)).save(dark_bp_img)
+    Image.new("RGB", (1280, 1816), (255, 255, 255)).save(page_img)
+
+    proj = ProjectState(
+        slug="plain-critic",
+        title="Plain Critic",
+        cast={"elena_vance": CastMember(id="elena_vance", name="Elena Vance")},
+        pages=[
+            Page(
+                page_number=1,
+                template_id="front_cover_hero",
+                composite_path="pages/page_001.png",
+                slots={
+                    "s1": Slot(
+                        slot_id="s1",
+                        panel_id="p1_s1",
+                        character_profile_ids=["elena_vance"],
+                        active_render_id="ren_real",
+                        renders=[
+                            PanelRender(
+                                render_id="ren_real",
+                                image_path="panels/p1_s1.png",
+                                width=512,
+                                height=512,
+                                seed=1,
+                                engine_id="mac-drawthings",
+                                model="flux_3_klein_q8p.ckpt",
+                            )
+                        ],
+                    ),
+                    "s2": Slot(
+                        slot_id="s2",
+                        panel_id="p1_s2",
+                        character_profile_ids=["elena_vance"],
+                        active_render_id="ren_bp",
+                        renders=[
+                            PanelRender(
+                                render_id="ren_bp",
+                                image_path="panels/p1_s2.png",
+                                width=512,
+                                height=512,
+                                seed=2,
+                                engine_id="blueprint-local",
+                                model="blueprint-grid-v1",
+                            )
+                        ],
+                    ),
+                },
+            )
+        ],
+    )
+    report = audit_composited_page(
+        proj.pages[0], page_img, {}, project=proj, project_dir=pdir, use_vlm=False
+    )
+    drift_issues = [i for i in report.issues if i.code == "cross_panel_consistency_drift"]
+    assert drift_issues == []

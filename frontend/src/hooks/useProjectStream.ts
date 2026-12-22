@@ -400,6 +400,18 @@ export function useProjectStream(
           typeof data.panel_id === "string" && data.panel_id.trim()
             ? data.panel_id.trim()
             : null;
+        const eventEngineId =
+          typeof data.engine_id === "string" && data.engine_id.trim()
+            ? data.engine_id.trim()
+            : null;
+        const eventEngineName =
+          typeof data.engine_name === "string" && data.engine_name.trim()
+            ? data.engine_name.trim()
+            : null;
+        const eventModel =
+          typeof data.model === "string" && data.model.trim()
+            ? data.model.trim()
+            : null;
         setRenderProgress((prev) => ({
           ...prev,
           [key]: {
@@ -413,9 +425,9 @@ export function useProjectStream(
             preview_b64_jpeg: prev[key]?.preview_b64_jpeg,
             status: "rendering",
             started_at: prev[key]?.started_at ?? Date.now(),
-            engine_id: prev[key]?.engine_id ?? null,
-            engine_name: prev[key]?.engine_name ?? null,
-            model: prev[key]?.model ?? null,
+            engine_id: eventEngineId ?? prev[key]?.engine_id ?? null,
+            engine_name: eventEngineName ?? prev[key]?.engine_name ?? null,
+            model: eventModel ?? prev[key]?.model ?? null,
           },
         }));
       });

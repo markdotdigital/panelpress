@@ -1158,9 +1158,9 @@ describe("M4B-3 Genre Chrome, Cast Traits, Qwen 2.1, Chapter Clone & Page Critic
     expect(ssrHtml).toContain('data-testid="cast-palette-locks-hero"');
     expect(ssrHtml).toContain("crimson hair streak, navy trenchcoat");
     expect(ssrHtml).toContain('data-testid="cast-sheet-trait-checklist-hero"');
-    expect(ssrHtml).toContain("hair_color_streak_ok: OK");
-    expect(ssrHtml).toContain("costume_palette_ok: FAIL");
-    expect(ssrHtml).toContain("artifact_blotches_free_ok: OK");
+    expect(ssrHtml).toContain("Hair: OK");
+    expect(ssrHtml).toContain("Outfit Colors: FAIL");
+    expect(ssrHtml).toContain("Clean Art: OK");
     expect(ssrHtml).toContain('data-testid="cast-use-qwen-charsheet-toggle"');
     expect(ssrHtml).toContain("qwen_image_2.1_q8p.ckpt");
     expect(ssrHtml).toContain('data-testid="cast-location-ambient-canal_dock"');

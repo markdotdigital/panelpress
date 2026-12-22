@@ -1769,9 +1769,11 @@ export function SlotSheet({
                 })()}
 
                 {/* Cast sheet management rows */}
-                {(onPinCastSheet || onGenerateCastSheet) && (
-                  <div className="space-y-1.5">
-                    {Object.values(project.cast).map((member) => {
+                {(onPinCastSheet || onGenerateCastSheet) && (() => {
+                  const allCastList = Object.values(project.cast);
+                  const rowsMarkup = (
+                    <div className="space-y-1.5">
+                      {allCastList.map((member) => {
                       const sheets = member.sheet_paths ?? [];
                       const isGenBusy = refBusyKey === `gen:${member.id}`;
                       const isPinBusy = refBusyKey === `pin:${member.id}`;
@@ -1849,8 +1851,26 @@ export function SlotSheet({
                         </div>
                       );
                     })}
-                  </div>
-                )}
+                    </div>
+                  );
+                  if (draft.character_profile_ids.length === 0) {
+                    return (
+                      <details
+                        data-testid="slot-manage-cast-toggle"
+                        className="rounded-lg bg-[#12141A] border border-white/[0.06] overflow-hidden"
+                      >
+                        <summary className="min-h-[32px] px-2 flex items-center justify-between text-[10px] font-medium text-[#8C93A3] hover:text-[#E6E8EC] cursor-pointer select-none">
+                          <span>Manage Character Sheets ({allCastList.length})</span>
+                          <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                        </summary>
+                        <div className="p-1.5 pt-0 border-t border-white/[0.06]">
+                          {rowsMarkup}
+                        </div>
+                      </details>
+                    );
+                  }
+                  return rowsMarkup;
+                })()}
               </div>
             ) : (
               <p className="text-[11px] text-[#8C93A3]">

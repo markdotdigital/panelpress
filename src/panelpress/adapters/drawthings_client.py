@@ -1404,24 +1404,74 @@ def compile_drawthings_prompt(
     target_pids = [str(pid).strip().lower() for pid in (character_profile_ids or []) if pid]
 
     matched_presets: list[dict[str, Any]] = []
-    for target_pid in target_pids:
-        for pr in presets:
-            if (
-                str(pr.get("id") or "").strip().lower() == target_pid
-                or str(pr.get("name") or "").strip().lower() == target_pid
-            ):
-                if pr not in matched_presets:
+    if target_pids:
+        for target_pid in target_pids:
+            for pr in presets:
+                if (
+                    str(pr.get("id") or "").strip().lower() == target_pid
+                    or str(pr.get("name") or "").strip().lower() == target_pid
+                ):
+                    if pr not in matched_presets:
+                        matched_presets.append(pr)
+                    break
+    else:
+        prop_only_cues = (
+            "no face visible",
+            "close view of",
+            "no humans",
+            "prop close-up",
+        )
+        if not any(cue in haystack for cue in prop_only_cues):
+            stopwords = {
+                "the", "and", "for", "with", "from", "into", "onto", "over", "under",
+                "man", "woman", "boy", "girl", "person", "people", "figure", "lady",
+                "lord", "owner", "stage", "part", "free", "use", "personal", "maid",
+                "ceo", "queen", "king", "boss", "dark", "black", "white", "red",
+                "blue", "gold", "silver", "gray", "grey", "ledger", "hero", "villain",
+                "guard", "agent", "chief", "captain", "doctor", "prof", "professor",
+                "brother", "sister", "father", "mother", "young", "old", "tall",
+                "short", "big", "little", "new", "last", "first", "one", "two", "three",
+            }
+            shared_scene_tokens = (
+                "together", "both", "standing in front of", "reaching out",
+                "touching", "kissing", "hugging", "holding", "embracing",
+                "beside", "next to", "1girl, 1boy", "2girls", "2boys", "couple",
+            )
+            eff_haystack = (
+                haystack
+                if any(tok in haystack for tok in shared_scene_tokens)
+                else re.sub(
+                    r"\b(?:looking\s+at|staring\s+at|glancing\s+at|gaz(?:e|ing)\s+at|"
+                    r"glar(?:e|ing)\s+at|smirk(?:ing)?\s+at|smil(?:e|ing)\s+at|"
+                    r"nod(?:ding)?\s+at|watching|thinking\s+(?:of|about)|hearing|"
+                    r"listening\s+to|speaking\s+to|talking\s+to|eyes\s+on|facing|toward)\s+[a-z0-9_-]+\b",
+                    " ",
+                    haystack,
+                )
+            )
+            token_counts: dict[str, int] = {}
+            cleaned_names: list[str] = []
+            for pr in presets:
+                pname_clean = re.sub(r"\([^)]*\)", " ", str(pr.get("name") or "").strip().lower()).strip()
+                cleaned_names.append(pname_clean)
+                for tok in {t for t in re.split(r"[^a-z0-9]+", pname_clean) if len(t) >= 4}:
+                    token_counts[tok] = token_counts.get(tok, 0) + 1
+            shared_tokens = {tok for tok, cnt in token_counts.items() if cnt >= 2}
+            for pr, pname_clean in zip(presets, cleaned_names, strict=False):
+                pid_low = str(pr.get("id") or "").strip().lower()
+                id_hit = bool(pid_low and re.search(rf"\b{re.escape(pid_low)}\b", eff_haystack))
+                name_hit = bool(pname_clean and re.search(rf"\b{re.escape(pname_clean)}\b", eff_haystack))
+                tok_hit = any(
+                    len(tok) >= 4
+                    and tok not in stopwords
+                    and tok not in shared_tokens
+                    and re.search(rf"\b{re.escape(tok)}\b", eff_haystack)
+                    for tok in re.split(r"[^a-z0-9]+", pname_clean)
+                )
+                if id_hit or name_hit or tok_hit:
                     matched_presets.append(pr)
-                break
-    for pr in presets:
-        if pr in matched_presets:
-            continue
-        pname = str(pr.get("name") or "").strip().lower()
-        first_tok = pname.split()[0] if pname else ""
-        if (pname and pname in haystack) or (len(first_tok) >= 3 and first_tok in haystack):
-            matched_presets.append(pr)
-    if not matched_presets and len(presets) == 1:
-        matched_presets.append(presets[0])
+            if not matched_presets and not has_references and len(presets) == 1:
+                matched_presets.append(presets[0])
 
     from panelpress.model_registry import resolve_model_capability
 
@@ -2669,6 +2719,9 @@ class DrawThingsGrpcAdapter(ImageEngineAdapter):
                     "total_steps": int(total),
                     "pct": max(0, min(100, pct)),
                     "stage": stage,
+                    "model": chosen_model,
+                    "engine_id": engine.id,
+                    "engine_name": engine.name,
                 },
             )
 
@@ -2942,6 +2995,9 @@ class DrawThingsGrpcAdapter(ImageEngineAdapter):
                     "total_steps": int(total),
                     "pct": max(0, min(100, pct)),
                     "stage": stage,
+                    "model": chosen_model,
+                    "engine_id": engine.id,
+                    "engine_name": engine.name,
                 },
             )
 

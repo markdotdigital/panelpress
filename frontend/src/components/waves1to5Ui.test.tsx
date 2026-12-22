@@ -1487,4 +1487,60 @@ describe("Waves 1-4 UI coverage", () => {
     });
     expect(harness.container.querySelector('[data-testid="director-elapsed-timer"]')).toBeNull();
   });
+
+  it("renders assistant markdown bold, italic, code, and bullets instead of raw asterisks", async () => {
+    const mdProject: ProjectState = {
+      ...makeProject(),
+      chat_threads: [
+        {
+          thread_id: "thr_main",
+          title: "Main",
+          created_at: "2026-12-21T00:00:00Z",
+          updated_at: "2026-12-21T00:00:01Z",
+          messages: [
+            {
+              turn_id: "t_ast_md",
+              role: "assistant",
+              content:
+                "**Pacing tip:** Keep beats *tight*.\n\n- Check `P1 S1` framing\n- Avoid rushed reveals",
+              mode: "tiiny_ai",
+              model: null,
+              engine_id: null,
+              elapsed_sec: null,
+              reasoning: null,
+              tool_trace: [],
+              plan_id: null,
+              created_at: "2026-12-21T00:00:01Z",
+            },
+          ],
+        },
+      ],
+      active_thread_id: "thr_main",
+    };
+
+    const harness = await setupDom();
+    await act(async () => {
+      harness.root.render(
+        <DirectorChatPane
+          project={mdProject}
+          engines={[]}
+          activePageNumber={1}
+          activeSlotId="s1"
+          lastPlanPreview={null}
+          onChangeAutonomy={async () => {}}
+          onChangeWriterEngine={async () => {}}
+          onSendChat={async () => {}}
+        />
+      );
+    });
+    const strong = harness.container.querySelector("strong");
+    const em = harness.container.querySelector("em");
+    const code = harness.container.querySelector("code");
+    const ul = harness.container.querySelector("ul");
+    expect(strong?.textContent).toBe("Pacing tip:");
+    expect(em?.textContent).toBe("tight");
+    expect(code?.textContent).toBe("P1 S1");
+    expect(ul).not.toBeNull();
+    expect(harness.container.textContent).not.toContain("**Pacing tip:**");
+  });
 });

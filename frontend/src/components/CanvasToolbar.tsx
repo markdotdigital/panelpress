@@ -104,13 +104,16 @@ export function CanvasToolbar({
   const showModelControl =
     Boolean(activeImageEngineId) && activeImageEngineId !== "blueprint-local";
   return (
-    <div className="w-full px-2 py-1 border-b border-white/[0.06] bg-[#0B0C0F]/95 flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0">
+    <div
+      data-testid="canvas-toolbar"
+      className="w-full px-2 py-1.5 border-b border-white/[0.06] bg-[#0B0C0F]/95 flex flex-wrap items-center gap-1.5 shrink-0"
+    >
       <button
         type="button"
         data-testid="toolbar-composite-btn"
         disabled={Boolean(busyAction)}
         onClick={onComposite}
-        className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+        className="min-h-[36px] min-w-[36px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
       >
         <Layers className="w-3.5 h-3.5 text-[#8C93A3]" />
         <span>{busyAction === "composite" ? "Assembling..." : "Assemble Page"}</span>
