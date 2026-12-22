@@ -305,6 +305,10 @@ def upsert_character_profile(
     sheet_notes = _pick_str("sheet_notes")
     art_style = _pick_str("art_style")
     voice_description = _pick_str("voice_description")
+    archetype = _pick_str("archetype")
+    personality = _pick_str("personality")
+    speech_style = _pick_str("speech_style")
+    relationships = _pick_str("relationships")
     chunk1_identity = str(raw.get("chunk1_identity") or "").strip()
 
     if "palette_locks" in raw and raw["palette_locks"] is not None:
@@ -384,6 +388,10 @@ def upsert_character_profile(
         default_wardrobe=wardrobe,
         accessories=accessories,
         voice_description=voice_description,
+        archetype=archetype,
+        personality=personality,
+        speech_style=speech_style,
+        relationships=relationships,
         lora_name=lora_name,
         lora_strength=lora_strength,
         art_style=art_style,

@@ -1719,6 +1719,90 @@ export function CastBibleModal({
                         className="w-full min-h-[34px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
                       />
                     </div>
+                    <details
+                      data-testid={`cast-persona-section-${member.id}`}
+                      className="sm:col-span-2 rounded-lg bg-[#12141A] border border-white/[0.08] overflow-hidden"
+                    >
+                      <summary className="px-2.5 py-2 text-[11px] font-medium text-[#E6E8EC] cursor-pointer select-none flex items-center justify-between gap-2">
+                        <span>Story Persona (Director Chat)</span>
+                        <span className="text-[10px] font-normal text-[#8C93A3]">
+                          {(member.archetype || member.personality || member.speech_style || member.relationships)
+                            ? "Configured"
+                            : "Optional"}
+                        </span>
+                      </summary>
+                      <div className="px-2.5 pb-2.5 pt-1.5 border-t border-white/[0.06] space-y-2">
+                        <p className="text-[10px] text-[#8C93A3]">
+                          Used by Director Chat when writing dialogue &amp; beats — never sent to image generators.
+                        </p>
+                        <div>
+                          <label className="block text-[10px] text-[#8C93A3] mb-0.5">
+                            Archetype
+                          </label>
+                          <input
+                            type="text"
+                            data-testid={`cast-archetype-${member.id}`}
+                            maxLength={200}
+                            placeholder="e.g. Sharp-tongued watchmaker turned reluctant detective"
+                            value={member.archetype ?? ""}
+                            onChange={(e) =>
+                              updateMemberField(member.id, { archetype: e.target.value })
+                            }
+                            className="w-full min-h-[32px] px-2 rounded bg-[#0B0C0F] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                          />
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <div>
+                            <label className="block text-[10px] text-[#8C93A3] mb-0.5">
+                              Personality &amp; Goals
+                            </label>
+                            <textarea
+                              rows={2}
+                              maxLength={600}
+                              data-testid={`cast-personality-${member.id}`}
+                              placeholder="Motivations, flaws, secrets..."
+                              value={member.personality ?? ""}
+                              onChange={(e) =>
+                                updateMemberField(member.id, { personality: e.target.value })
+                              }
+                              className="w-full p-2 rounded bg-[#0B0C0F] border border-white/[0.08] text-xs text-[#E6E8EC] resize-y"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-[#8C93A3] mb-0.5">
+                              Dialogue / Speech Style
+                            </label>
+                            <textarea
+                              rows={2}
+                              maxLength={400}
+                              data-testid={`cast-speech-style-${member.id}`}
+                              placeholder="Cadence, verbal tics, formality..."
+                              value={member.speech_style ?? ""}
+                              onChange={(e) =>
+                                updateMemberField(member.id, { speech_style: e.target.value })
+                              }
+                              className="w-full p-2 rounded bg-[#0B0C0F] border border-white/[0.08] text-xs text-[#E6E8EC] resize-y"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className="block text-[10px] text-[#8C93A3] mb-0.5">
+                            Dynamics / Relationships
+                          </label>
+                          <textarea
+                            rows={2}
+                            maxLength={600}
+                            data-testid={`cast-relationships-${member.id}`}
+                            placeholder="How they clash with, trust, or protect other cast members..."
+                            value={member.relationships ?? ""}
+                            onChange={(e) =>
+                              updateMemberField(member.id, { relationships: e.target.value })
+                            }
+                            className="w-full p-2 rounded bg-[#0B0C0F] border border-white/[0.08] text-xs text-[#E6E8EC] resize-y"
+                          />
+                        </div>
+                      </div>
+                    </details>
                     <div>
                       <label className="block text-[10px] text-[#8C93A3] mb-0.5">
                         Character LoRA

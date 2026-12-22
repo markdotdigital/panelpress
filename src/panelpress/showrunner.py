@@ -52,6 +52,7 @@ from panelpress.models import (
     UNIVERSAL_NEGATIVE,
     ActionKind,
     ActionPlan,
+    AuthorsNoteConfig,
     AutonomyLevel,
     Balloon,
     Caption,
@@ -59,6 +60,7 @@ from panelpress.models import (
     CastWardrobeState,
     ChapterSceneBeat,
     ChatTurn,
+    ChatTurnSwipe,
     ContinuityState,
     CoverMeta,
     EngineModelDownloadRequest,
@@ -78,6 +80,7 @@ from panelpress.models import (
     Slot,
     SlotQaRequest,
     ToolTraceEntry,
+    WorldbookEntry,
     WritingPacingMode,
     utc_now_iso,
 )
@@ -87,6 +90,7 @@ from panelpress.project_store import (
     ChatThreadNotFoundError,
     ProjectStore,
     SlotNotFoundError,
+    SwipeNotAllowedError,
     _build_default_page,
     _slot_has_art_or_lock,
     resolve_safe_repo_path,
@@ -352,6 +356,22 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                         "type": "string",
                         "description": "Free-form natural-language voice description for Qwen3-VoiceDesign (e.g. 'Raspy middle-aged noir detective, gravelly baritone, measured cynical drawl').",
                     },
+                    "archetype": {
+                        "type": "string",
+                        "description": "Narrative role/archetype used ONLY by Director Chat writing (never sent to image generators).",
+                    },
+                    "personality": {
+                        "type": "string",
+                        "description": "Goals, flaws, secrets, and behavioral traits used ONLY by Director Chat writing.",
+                    },
+                    "speech_style": {
+                        "type": "string",
+                        "description": "Dialogue cadence, verbal tics, and formality used ONLY by Director Chat writing.",
+                    },
+                    "relationships": {
+                        "type": "string",
+                        "description": "Dynamics with other cast members used ONLY by Director Chat writing.",
+                    },
                     "art_style": {
                         "type": "string",
                         "description": "Consistent visual art style for this character's sheets and panels (e.g. 'vibrant modern graphic novel illustration, clean ink linework, warm cel shading').",
@@ -551,6 +571,41 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                     },
                     "last_updated_page": {"type": "integer", "minimum": 1},
                 },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_worldbook",
+            "description": (
+                "Create, update, toggle, or delete keyword-triggered or always-on Worldbook lore/rule entries "
+                "for consistent storytelling."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["upsert", "delete", "toggle"],
+                        "default": "upsert",
+                    },
+                    "entry_id": {"type": "string"},
+                    "title": {"type": "string"},
+                    "category": {
+                        "type": "string",
+                        "enum": ["world_rule", "faction", "location", "relationship", "prop", "tone"],
+                    },
+                    "keywords": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                    "always_on": {"type": "boolean"},
+                    "enabled": {"type": "boolean"},
+                    "priority": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "content": {"type": "string"},
+                },
+                "required": ["action"],
             },
         },
     },
@@ -2507,6 +2562,9 @@ def _apply_state_mutation_in_place(
                 data["accessories"] = str(args["chunk3_accessories"])
             if args.get("voice_description") is not None:
                 data["voice_description"] = str(args["voice_description"]).strip()
+            for persona_key in ("archetype", "personality", "speech_style", "relationships"):
+                if args.get(persona_key) is not None:
+                    data[persona_key] = str(args[persona_key]).strip()
             if args.get("art_style") is not None:
                 data["art_style"] = str(args["art_style"]).strip()
             if args.get("sheet_layout") is not None:
@@ -2870,6 +2928,92 @@ def _apply_state_mutation_in_place(
             "summary": f"Updated continuity ledger ({', '.join(changed_keys) or 'no-op'})",
             "diff_preview": {"changed": changed_keys, "last_updated_page": project.continuity.last_updated_page},
         }
+
+    if tool_name == "manage_worldbook":
+        action = str(args.get("action") or "upsert").strip().lower()
+        entry_id = str(args.get("entry_id") or args.get("id") or "").strip()
+        raw_title = str(args.get("title") or "").strip()
+        entries = list(project.worldbook or [])
+
+        idx: int | None = None
+        if entry_id:
+            idx = next((i for i, e in enumerate(entries) if e.id == entry_id), None)
+        elif raw_title:
+            idx = next(
+                (i for i, e in enumerate(entries) if e.title.strip().lower() == raw_title.lower()),
+                None,
+            )
+
+        if action == "delete":
+            if idx is None:
+                raise ValueError(f"Worldbook entry {entry_id or raw_title!r} not found")
+            removed = entries.pop(idx)
+            project.worldbook = entries
+            return {
+                "ok": True,
+                "summary": f"Deleted worldbook entry '{removed.title}'",
+                "diff_preview": {"deleted_entry_id": removed.id, "title": removed.title},
+            }
+
+        if action == "toggle":
+            if idx is None:
+                raise ValueError(f"Worldbook entry {entry_id or raw_title!r} not found")
+            target_e = entries[idx].model_copy(deep=True)
+            if args.get("enabled") is not None:
+                target_e.enabled = bool(args["enabled"])
+            else:
+                target_e.enabled = not target_e.enabled
+            if args.get("always_on") is not None:
+                target_e.always_on = bool(args["always_on"])
+            entries[idx] = target_e
+            project.worldbook = entries
+            return {
+                "ok": True,
+                "summary": f"{'Enabled' if target_e.enabled else 'Disabled'} worldbook entry '{target_e.title}'",
+                "diff_preview": {"entry_id": target_e.id, "enabled": target_e.enabled, "always_on": target_e.always_on},
+            }
+
+        if action == "upsert":
+            base = entries[idx].model_dump(mode="python") if idx is not None else {}
+            if entry_id:
+                base["id"] = entry_id
+            elif "id" not in base:
+                base["id"] = f"wb_{uuid4().hex[:8]}"
+            if raw_title:
+                base["title"] = raw_title
+            if args.get("category") is not None:
+                base["category"] = str(args["category"]).strip().lower()
+            if "keywords" in args and args["keywords"] is not None:
+                base["keywords"] = args["keywords"]
+            if args.get("always_on") is not None:
+                base["always_on"] = bool(args["always_on"])
+            if args.get("enabled") is not None:
+                base["enabled"] = bool(args["enabled"])
+            if args.get("priority") is not None:
+                base["priority"] = _coerce_strict_int(args["priority"], field_name="priority")
+            if args.get("content") is not None:
+                base["content"] = str(args["content"])
+            entry_obj = WorldbookEntry.model_validate(base)
+            if idx is not None:
+                entries[idx] = entry_obj
+                verb = "Updated"
+            else:
+                entries.append(entry_obj)
+                verb = "Added"
+            project.worldbook = entries[:60]
+            return {
+                "ok": True,
+                "summary": f"{verb} worldbook entry '{entry_obj.title}'",
+                "diff_preview": {
+                    "entry_id": entry_obj.id,
+                    "title": entry_obj.title,
+                    "category": entry_obj.category,
+                    "always_on": entry_obj.always_on,
+                    "keywords": list(entry_obj.keywords),
+                },
+            }
+
+        raise ValueError(f"Unsupported manage_worldbook action: {action!r}")
 
     if tool_name == "plan_issue_pages":
         raw_pages = args.get("pages")
@@ -4524,6 +4668,8 @@ def _classify_staged_mutation(
         return "edit_metadata", None, None, False
     if canon_name == "update_continuity_ledger":
         return "edit_metadata", None, None, False
+    if canon_name == "manage_worldbook":
+        return "edit_metadata", None, None, False
     if canon_name == "plan_issue_pages":
         return "edit_layout", None, None, locked
     if canon_name == "manage_page":
@@ -4871,6 +5017,7 @@ def _execute_single_action(
         "plan_chapter_outline",
         "manage_location_bible",
         "update_continuity_ledger",
+        "manage_worldbook",
         "plan_issue_pages",
         "manage_page",
         "write_page_panels",
@@ -5484,6 +5631,7 @@ def _prevalidate_actions_before_apply(
             "plan_chapter_outline",
             "manage_location_bible",
             "update_continuity_ledger",
+            "manage_worldbook",
             "plan_issue_pages",
             "manage_page",
             "write_page_panels",
@@ -5814,6 +5962,7 @@ def _rollback_scoped_changes(
                     "plan_chapter_outline",
                     "manage_location_bible",
                     "update_continuity_ledger",
+                    "manage_worldbook",
                     "plan_issue_pages",
                     "manage_page",
                     "write_page_panels",
@@ -6061,6 +6210,10 @@ def _rollback_scoped_changes(
 
             if tool == "update_continuity_ledger":
                 restored.continuity = copy.deepcopy(pre_apply_backup.continuity)
+                continue
+
+            if tool == "manage_worldbook":
+                restored.worldbook = copy.deepcopy(pre_apply_backup.worldbook)
                 continue
 
             if tool == "manage_page":
@@ -7565,12 +7718,220 @@ def reject_plan(
 # ---------------------------------------------------------------------------
 
 
+def build_worldbook_scan_text(
+    project: ProjectState,
+    *,
+    prompt: str = "",
+    active_page: int | None = None,
+    thread_messages: list[ChatTurn] | None = None,
+) -> str:
+    """Collect the trigger corpus for Worldbook keyword matching."""
+    parts: list[str] = []
+    if prompt and prompt.strip():
+        parts.append(prompt.strip())
+    for turn in (thread_messages or [])[-4:]:
+        txt = str(turn.content or "").strip()
+        if txt:
+            parts.append(txt)
+    if project.pages:
+        pnum = (
+            active_page
+            if active_page is not None and 1 <= active_page <= len(project.pages)
+            else 1
+        )
+        page = project.pages[pnum - 1]
+        if page.scene_header and page.scene_header.strip():
+            parts.append(page.scene_header.strip())
+        for slot in page.slots.values():
+            for chunk in slot.chunks:
+                if chunk and chunk.strip():
+                    parts.append(chunk.strip())
+            for bal in slot.balloons:
+                if bal.speaker and bal.speaker.strip():
+                    parts.append(bal.speaker.strip())
+                if bal.text and bal.text.strip():
+                    parts.append(bal.text.strip())
+            for cap in slot.captions:
+                if cap.text and cap.text.strip():
+                    parts.append(cap.text.strip())
+    return "\n".join(parts)
+
+
+def select_triggered_worldbook_entries(
+    project: ProjectState,
+    scan_text: str,
+) -> tuple[list[WorldbookEntry], int]:
+    """Match enabled always-on and keyword-triggered Worldbook entries within worldbook_max_chars."""
+    entries = list(getattr(project, "worldbook", None) or [])
+    if not entries:
+        return [], 0
+    max_chars = int(getattr(project, "worldbook_max_chars", 3000) or 3000)
+    scan_low = (scan_text or "").lower()
+    matched: list[tuple[int, WorldbookEntry]] = []
+    for idx, entry in enumerate(entries):
+        if not entry.enabled:
+            continue
+        is_hit = bool(entry.always_on)
+        if not is_hit and scan_low and entry.keywords:
+            for kw in entry.keywords:
+                clean_kw = str(kw or "").strip()
+                if not clean_kw:
+                    continue
+                if any(ch.isspace() for ch in clean_kw):
+                    if clean_kw.lower() in scan_low:
+                        is_hit = True
+                        break
+                else:
+                    if re.search(rf"(?i)(?<!\w){re.escape(clean_kw)}(?!\w)", scan_text):
+                        is_hit = True
+                        break
+        if is_hit:
+            matched.append((idx, entry))
+
+    matched.sort(key=lambda pair: (not pair[1].always_on, -int(pair[1].priority), pair[0]))
+    selected: list[WorldbookEntry] = []
+    used_chars = 0
+    for _, entry in matched:
+        rendered_len = len(entry.title) + len(entry.content) + len(entry.category) + 12
+        if selected and used_chars + rendered_len > max_chars:
+            continue
+        if not selected and rendered_len > max_chars:
+            # Always let the highest-priority matched entry fit within budget on its own
+            selected.append(entry)
+            used_chars += rendered_len
+            break
+        selected.append(entry)
+        used_chars += rendered_len
+    return selected, used_chars
+
+
+def _build_authors_note_directive(
+    project: ProjectState,
+    *,
+    writing_pacing: WritingPacingMode,
+) -> str:
+    cfg = getattr(project, "authors_note", None) or AuthorsNoteConfig()
+    lines: list[str] = []
+    if cfg.enabled and (cfg.content or "").strip():
+        lines.append(cfg.content.strip())
+    if cfg.enabled and cfg.plain_text_only:
+        lines.append(
+            "Formatting Rule: Output plain text only — do NOT use Markdown asterisks, bold (**), italics (*), or emphasis markup."
+        )
+    if writing_pacing == "co_write" and getattr(project, "suggest_story_options", True):
+        lines.append(
+            "Co-Write Continuation Rule: When replying conversationally (or after finishing a single-page script), "
+            "end your reply with 2-3 distinct, concrete options to continue the story wrapped in "
+            "<options>...</options> tags (one concise option per line, numbered 1-3)."
+        )
+    if not lines:
+        return ""
+    return "[Author's Note — Follow Strictly]\n" + "\n".join(lines) + "\n[/Author's Note]"
+
+
+def inject_authors_note_at_depth(
+    messages: list[dict[str, Any]],
+    note_block: str,
+    *,
+    depth: int = 1,
+) -> list[dict[str, Any]]:
+    """Inject Author's Note near the end of chat history without mid-conversation system roles."""
+    clean_note = (note_block or "").strip()
+    if not clean_note or not messages:
+        return messages
+    out = [dict(m) for m in messages]
+    non_system_indices = [i for i, m in enumerate(out) if m.get("role") != "system"]
+    if not non_system_indices:
+        out.append({"role": "user", "content": clean_note})
+        return out
+
+    clamped_depth = max(0, min(6, int(depth)))
+    target_pos = max(0, len(non_system_indices) - 1 - clamped_depth)
+    target_idx = non_system_indices[target_pos]
+
+    # Strict Jinja chat templates (Qwen/Llama) require alternating user/assistant roles and no mid-thread system role.
+    if out[target_idx].get("role") != "user":
+        prev_users = [i for i in non_system_indices[:target_pos] if out[i].get("role") == "user"]
+        if prev_users:
+            target_idx = prev_users[-1]
+        else:
+            last_users = [i for i in non_system_indices if out[i].get("role") == "user"]
+            if last_users:
+                target_idx = last_users[-1]
+            else:
+                out.append({"role": "user", "content": clean_note})
+                return out
+
+    existing_txt = str(out[target_idx].get("content") or "").strip()
+    out[target_idx]["content"] = (
+        f"{clean_note}\n\n{existing_txt}" if (clamped_depth > 0 and existing_txt) else (
+            f"{existing_txt}\n\n{clean_note}" if existing_txt else clean_note
+        )
+    )
+    return out
+
+
+_OPTIONS_TAG_RE = re.compile(r"<options>\s*([\s\S]*?)\s*</options>", re.IGNORECASE)
+_TRAILING_OPTIONS_HEADER_RE = re.compile(
+    r"(?:^|\n)[ \t]*(?:#{1,4}[ \t]*)?(?:\*\*)?(?:options|next options|next beats|story options|directions|continue with)(?:\*\*)?[ \t]*:?[ \t]*\n((?:[ \t]*(?:\d+[.)]|[-*•])[ \t]+.+\n?){2,4})\s*$",
+    re.IGNORECASE,
+)
+
+
+def extract_story_options(
+    content: str,
+    *,
+    allow_fallback: bool = False,
+) -> tuple[str, list[str]]:
+    """Extract 2-3 clickable continuation options and strip explicit <options> tags from displayed text."""
+    text = str(content or "")
+    if not text.strip():
+        return text, []
+
+    def _clean_lines(block: str) -> list[str]:
+        opts: list[str] = []
+        seen: set[str] = set()
+        for raw_line in block.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            line = re.sub(r"^(?:\d+[.)]|[-*•])\s+", "", line).strip()
+            line = line.strip("\"' ")
+            if not line:
+                continue
+            key = line.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            opts.append(line[:220])
+            if len(opts) >= 3:
+                break
+        return opts
+
+    tag_match = _OPTIONS_TAG_RE.search(text)
+    if tag_match is not None:
+        parsed = _clean_lines(tag_match.group(1))
+        stripped = _OPTIONS_TAG_RE.sub("", text).strip()
+        return stripped, parsed
+
+    if allow_fallback:
+        fb_match = _TRAILING_OPTIONS_HEADER_RE.search(text)
+        if fb_match is not None:
+            parsed = _clean_lines(fb_match.group(1))
+            if 2 <= len(parsed) <= 3:
+                return text[: fb_match.start()].strip(), parsed
+
+    return text.strip(), []
+
+
 def _build_story_context_block(
     project: ProjectState,
     *,
     active_page: int | None = None,
+    recent_text: str = "",
+    triggered_worldbook: list[WorldbookEntry] | None = None,
 ) -> str:
-    """Format compact synopsis, cast/location bibles, continuity ledger, and windowed page summary."""
+    """Format compact synopsis, cast/location bibles, worldbook lore, continuity ledger, and windowed page summary."""
     synopsis = (project.synopsis or "").strip()
     if synopsis:
         lines: list[str] = [f"Synopsis: {synopsis}"]
@@ -7582,6 +7943,17 @@ def _build_story_context_block(
 
     if project.cast:
         lines.append("Cast Bible:")
+        active_page_obj = (
+            project.pages[active_page - 1]
+            if (active_page is not None and 1 <= active_page <= len(project.pages))
+            else (project.pages[0] if project.pages else None)
+        )
+        active_cast_ids: set[str] = set()
+        if active_page_obj is not None:
+            for sl in active_page_obj.slots.values():
+                active_cast_ids.update(sl.character_profile_ids or [])
+        recent_low = (recent_text or "").lower()
+        include_all_personas = len(project.cast) <= 4
         for cid, m in project.cast.items():
             lora_part = f"; lora={m.lora_name}" if m.lora_name else ""
             sheet_count = len(m.sheet_paths or []) + sum(
@@ -7603,8 +7975,32 @@ def _build_story_context_block(
                 f"- {cid} ({m.name}): hair={m.canonical_hair_lock or '-'}; "
                 f"wardrobe={m.default_wardrobe or '-'}; acc={m.accessories or '-'}{lora_part}{sheet_part}{states_part}"
             )
+            in_focus = (
+                include_all_personas
+                or cid in active_cast_ids
+                or (cid.lower() in recent_low if recent_low else False)
+                or ((m.name or "").strip().lower() in recent_low if recent_low and (m.name or "").strip() else False)
+            )
+            if in_focus:
+                persona_bits: list[str] = []
+                if (getattr(m, "archetype", "") or "").strip():
+                    persona_bits.append(f"archetype={m.archetype.strip()}")
+                if (getattr(m, "personality", "") or "").strip():
+                    persona_bits.append(f"personality={m.personality.strip()}")
+                if (getattr(m, "speech_style", "") or "").strip():
+                    persona_bits.append(f"speech={m.speech_style.strip()}")
+                if (getattr(m, "relationships", "") or "").strip():
+                    persona_bits.append(f"dynamics={m.relationships.strip()}")
+                if persona_bits:
+                    lines.append("  Story Persona (chat/writing only): " + "; ".join(persona_bits))
     else:
         lines.append("Cast Bible: none")
+
+    if triggered_worldbook:
+        lines.append("Worldbook (Triggered Lore & Rules):")
+        for wb in triggered_worldbook:
+            tag = "ALWAYS ON" if wb.always_on else wb.category.upper()
+            lines.append(f"- [{tag}] {wb.title}: {wb.content}")
 
     if project.locations:
         lines.append("Location Bible:")
@@ -7941,13 +8337,20 @@ def _build_system_prompt(
     *,
     writing_pacing: WritingPacingMode | None = None,
     vision_reason: str | None = None,
+    recent_text: str = "",
+    triggered_worldbook: list[WorldbookEntry] | None = None,
 ) -> str:
     notes = (project.director_notes or "").strip()
     notes_block = f"\nDirector Notes (persistent creative rules):\n{notes}\n" if notes else ""
     eff_pacing: WritingPacingMode = (
         writing_pacing or getattr(project, "writing_pacing", None) or "co_write"
     )
-    story_block = _build_story_context_block(project, active_page=active_page)
+    story_block = _build_story_context_block(
+        project,
+        active_page=active_page,
+        recent_text=recent_text,
+        triggered_worldbook=triggered_worldbook,
+    )
     active_slot_block = _format_active_slot_detail(
         project,
         active_page,
@@ -8132,6 +8535,7 @@ _FRIENDLY_TOOL_LABELS: dict[str, str] = {
     "plan_chapter_outline": "Outlining chapter scenes",
     "manage_location_bible": "Updating locations",
     "update_continuity_ledger": "Updating story continuity",
+    "manage_worldbook": "Updating worldbook",
     "manage_page": "Updating page layout",
     "write_page_panels": "Writing page panels",
     "update_panel_slot": "Updating panel",
@@ -8274,6 +8678,9 @@ def _run_showrunner_turn_inner(
     engine_registry: EngineRegistry,
     render_service: RenderService,
     turn_cancel_ev: threading.Event,
+    swipe_target_turn_id: str | None = None,
+    history_messages_override: list[ChatTurn] | None = None,
+    expire_plan_id_on_swipe: str | None = None,
 ) -> dict[str, Any]:
     clean_slug = validate_slug(slug)
     persisted_project = project_store.get_project(clean_slug)
@@ -8341,6 +8748,19 @@ def _run_showrunner_turn_inner(
     turn_cancelled = False
     used_staged_loop_fallback = False
     used_step_limit_fallback = False
+    prior_thread_messages = (
+        list(history_messages_override)
+        if history_messages_override is not None
+        else list(target_thread.messages)
+    )
+    wb_scan_text = build_worldbook_scan_text(
+        working_project,
+        prompt=user_text,
+        active_page=req.active_page_number,
+        thread_messages=prior_thread_messages,
+    )
+    triggered_worldbook, _ = select_triggered_worldbook_entries(working_project, wb_scan_text)
+    triggered_worldbook_ids = [wb.id for wb in triggered_worldbook]
 
     if selected_engine is not None and writer_adapter is not None:
         installed_loras = _get_installed_lora_names(
@@ -8405,6 +8825,8 @@ def _run_showrunner_turn_inner(
                 genre_model_hints=genre_model_hints,
                 writing_pacing=eff_pacing,
                 vision_reason=vision_reason,
+                recent_text=wb_scan_text,
+                triggered_worldbook=triggered_worldbook,
             ),
         }
         base_history: list[dict[str, Any]] = [system_msg]
@@ -8425,7 +8847,7 @@ def _run_showrunner_turn_inner(
                     base_history.append({"role": "user", "content": prompt_text})
         else:
             plans_by_id = {p.plan_id: p for p in persisted_project.action_plans}
-            for prior_turn in target_thread.messages[-12:]:
+            for prior_turn in prior_thread_messages[-12:]:
                 if prior_turn.role not in {"user", "assistant"}:
                     continue
                 clean_txt, _ = strip_llm_thinking(str(prior_turn.content or ""))
@@ -8461,6 +8883,19 @@ def _run_showrunner_turn_inner(
                 and str(last_m.get("content") or "").strip() == user_text
             ):
                 base_history.append({"role": "user", "content": user_text})
+
+        authors_note_block = _build_authors_note_directive(
+            working_project, writing_pacing=eff_pacing
+        )
+        if authors_note_block:
+            an_depth = (
+                working_project.authors_note.depth
+                if getattr(working_project, "authors_note", None) is not None
+                else 1
+            )
+            base_history = inject_authors_note_at_depth(
+                base_history, authors_note_block, depth=an_depth
+            )
 
         step_turn_groups: list[list[dict[str, Any]]] = []
         completed_step_summaries: list[list[str]] = []
@@ -8945,6 +9380,7 @@ def _run_showrunner_turn_inner(
                             "plan_chapter_outline",
                             "manage_location_bible",
                             "update_continuity_ledger",
+                            "manage_worldbook",
                         }
                         skip_mutation = False
                         cand_rq_key = _candidate_render_qa_key(
@@ -9435,26 +9871,62 @@ def _run_showrunner_turn_inner(
                 f"Review & click Apply Plan (or grant Protected Node approval) to execute.\n\n{final_content}"
             ).strip()
 
-        assistant_turn = ChatTurn(
-            role="assistant",
-            content=final_content,
-            model=model_name,
-            engine_id=selected_engine.id if selected_engine else None,
-            mode=mode,
-            elapsed_sec=elapsed_sec,
-            reasoning=combined_reasoning,
-            tool_trace=tool_trace[-20:],
-            plan_id=plan.plan_id,
-            unverified_mutation_warning=unverified_mutation_warning,
-        )
+        story_options: list[str] = []
+        if not turn_cancelled:
+            allow_fb = (
+                eff_pacing == "co_write"
+                and bool(getattr(working_project, "suggest_story_options", True))
+                and not plan.actions
+            )
+            final_content, story_options = extract_story_options(
+                final_content, allow_fallback=allow_fb
+            )
 
-        saved_project = project_store.append_chat_turns(
-            clean_slug,
-            [user_turn, assistant_turn],
-            thread_id=target_thread_id,
-            autonomy_level=req.autonomy_level,
-            action_plan=plan,
-        )
+        if swipe_target_turn_id is not None:
+            new_swipe = ChatTurnSwipe(
+                content=final_content,
+                reasoning=combined_reasoning,
+                model=model_name,
+                engine_id=selected_engine.id if selected_engine else None,
+                mode=mode,
+                elapsed_sec=elapsed_sec,
+                plan_id=plan.plan_id,
+                tool_trace=tool_trace[-20:],
+                story_options=story_options,
+                triggered_worldbook_ids=triggered_worldbook_ids,
+                unverified_mutation_warning=unverified_mutation_warning,
+            )
+            assistant_turn, saved_project = project_store.append_chat_turn_swipe(
+                clean_slug,
+                thread_id=target_thread_id,
+                turn_id=swipe_target_turn_id,
+                swipe=new_swipe,
+                new_plan=plan,
+                expire_plan_id=expire_plan_id_on_swipe,
+            )
+        else:
+            assistant_turn = ChatTurn(
+                role="assistant",
+                content=final_content,
+                model=model_name,
+                engine_id=selected_engine.id if selected_engine else None,
+                mode=mode,
+                elapsed_sec=elapsed_sec,
+                reasoning=combined_reasoning,
+                tool_trace=tool_trace[-20:],
+                plan_id=plan.plan_id,
+                unverified_mutation_warning=unverified_mutation_warning,
+                story_options=story_options,
+                triggered_worldbook_ids=triggered_worldbook_ids,
+            )
+
+            saved_project = project_store.append_chat_turns(
+                clean_slug,
+                [user_turn, assistant_turn],
+                thread_id=target_thread_id,
+                autonomy_level=req.autonomy_level,
+                action_plan=plan,
+            )
 
     plan_payload = sanitize_for_json(plan.model_dump(mode="json"))
     sse_bus.publish(
@@ -9512,9 +9984,112 @@ def _run_showrunner_turn_inner(
             "content": final_content,
             "reasoning": combined_reasoning,
             "unverified_mutation_warning": unverified_mutation_warning,
+            "story_options": story_options,
+            "triggered_worldbook_ids": triggered_worldbook_ids,
             "tool_trace": [t.model_dump(mode="json") for t in tool_trace],
             "applied_results": applied_results,
             "lint_report": final_lint_report,
             "project": saved_project.model_dump(mode="json"),
+        }
+    )
+
+
+def swipe_showrunner_turn(
+    *,
+    slug: str,
+    thread_id: str,
+    turn_id: str,
+    config_manager: ConfigManager,
+    project_store: ProjectStore,
+    sse_bus: SSEBus,
+    engine_registry: EngineRegistry,
+    render_service: RenderService,
+    engine_id: str | None = None,
+    model: str | None = None,
+    active_page_number: int | None = None,
+    active_slot_id: str | None = None,
+    attach_active_slot_image: bool = True,
+    temperature: float | None = None,
+) -> dict[str, Any]:
+    """Generate a new swipe variant for the latest eligible assistant turn."""
+    clean_slug = validate_slug(slug)
+    project = project_store.get_project(clean_slug)
+    target_thread = next(
+        (t for t in project.chat_threads if t.thread_id == thread_id),
+        None,
+    )
+    if target_thread is None:
+        raise ChatThreadNotFoundError(f"Chat thread {thread_id!r} not found")
+    msgs = target_thread.messages
+    turn_idx = next((i for i, m in enumerate(msgs) if m.turn_id == turn_id), None)
+    if turn_idx is None:
+        raise KeyError(f"Chat turn {turn_id!r} not found in thread {thread_id!r}")
+    target_turn = msgs[turn_idx]
+    if target_turn.role != "assistant":
+        raise SwipeNotAllowedError("Only assistant replies can be swiped/rerolled.")
+    last_ast_idx = next(
+        (i for i in range(len(msgs) - 1, -1, -1) if msgs[i].role == "assistant"),
+        -1,
+    )
+    if turn_idx != last_ast_idx:
+        raise SwipeNotAllowedError("Only the latest assistant reply can be swiped.")
+    if turn_idx == 0 or msgs[turn_idx - 1].role != "user":
+        raise SwipeNotAllowedError("Cannot swipe an assistant reply without a preceding user message.")
+
+    expire_plan_id: str | None = None
+    if target_turn.plan_id:
+        linked_plan = next(
+            (p for p in project.action_plans if p.plan_id == target_turn.plan_id),
+            None,
+        )
+        if linked_plan is not None and linked_plan.actions:
+            if linked_plan.status == "applied":
+                raise SwipeNotAllowedError(
+                    "Cannot swipe a turn that already applied edits to the comic — use Rewind instead."
+                )
+            if linked_plan.status == "proposed":
+                expire_plan_id = linked_plan.plan_id
+
+    user_prompt = msgs[turn_idx - 1].content
+    prior_history = list(msgs[: turn_idx - 1])
+    existing_count = max(1, len(target_turn.swipes))
+    eff_temp = (
+        float(temperature)
+        if temperature is not None
+        else min(0.95, 0.4 + 0.15 * existing_count)
+    )
+
+    req = ShowrunnerTurnRequest(
+        prompt=user_prompt,
+        engine_id=engine_id,
+        model=model,
+        thread_id=thread_id,
+        active_page_number=active_page_number,
+        active_slot_id=active_slot_id,
+        attach_active_slot_image=attach_active_slot_image,
+        temperature=eff_temp,
+        turn_id=f"swipe_{uuid4().hex[:8]}",
+    )
+    turn_cancel_ev = threading.Event()
+    res = _run_showrunner_turn_inner(
+        slug=clean_slug,
+        req=req,
+        config_manager=config_manager,
+        project_store=project_store,
+        sse_bus=sse_bus,
+        engine_registry=engine_registry,
+        render_service=render_service,
+        turn_cancel_ev=turn_cancel_ev,
+        swipe_target_turn_id=turn_id,
+        history_messages_override=prior_history,
+        expire_plan_id_on_swipe=expire_plan_id,
+    )
+    return sanitize_for_json(
+        {
+            "ok": True,
+            "thread_id": thread_id,
+            "turn": res["turn"],
+            "plan": res["plan"],
+            "project": res["project"],
         }
     )

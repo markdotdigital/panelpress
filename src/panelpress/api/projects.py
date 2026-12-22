@@ -34,6 +34,7 @@ from panelpress.api.responses import (
     ChatThreadDeleteResponse,
     ChatThreadResponse,
     ChatThreadsListResponse,
+    ChatTurnSwipeResponse,
     CloneChapterResponse,
     DirectorChatResponse,
     PageDeleteResponse,
@@ -48,6 +49,7 @@ from panelpress.api.responses import (
     ShowrunnerTurnResponse,
     SlotLockResponse,
     StylePresetsResponse,
+    WorldbookPreviewResponse,
 )
 from panelpress.jobs import get_job_manager
 from panelpress.models import (
@@ -59,6 +61,8 @@ from panelpress.models import (
     CastTurnaroundRequest,
     ChatClearRequest,
     ChatDistillRequest,
+    ChatSwipeCreateRequest,
+    ChatSwipeSelectRequest,
     ChatThreadCreateRequest,
     ChatThreadPatchRequest,
     ChatTurn,
@@ -70,10 +74,13 @@ from panelpress.models import (
     ProjectPatchRequest,
     ShowrunnerTurnRequest,
     SlotLockRequest,
+    WorldbookPreviewRequest,
 )
 from panelpress.onboarding import create_or_load_sample_project
 from panelpress.project_store import (
+    ChatThreadNotFoundError,
     ProjectNotFoundError,
+    SwipeNotAllowedError,
     resolve_safe_repo_path,
     validate_slug,
 )
@@ -84,11 +91,14 @@ from panelpress.render_service import (
 from panelpress.script_lint import lint_project_script
 from panelpress.showrunner import (
     approve_plan,
+    build_worldbook_scan_text,
     cancel_active_plan,
     cancel_active_turn,
     has_active_turn_or_plan,
     reject_plan,
     run_showrunner_turn,
+    select_triggered_worldbook_entries,
+    swipe_showrunner_turn,
 )
 from panelpress.style_presets import list_style_presets
 
@@ -964,6 +974,127 @@ def clear_chat_endpoint(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return {**summary, "project": project.model_dump(mode="json")}
+
+
+@router.post(
+    "/api/projects/{slug}/worldbook/preview",
+    response_model=WorldbookPreviewResponse,
+    response_model_by_alias=False,
+)
+def preview_worldbook_triggers_endpoint(
+    request: Request,
+    slug: str,
+    body: WorldbookPreviewRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    store = request.app.state.project_store
+    req = body or WorldbookPreviewRequest()
+    try:
+        project = store.get_project(slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    thread_messages: list[ChatTurn] = []
+    if req.thread_id:
+        match_t = next((t for t in project.chat_threads if t.thread_id == req.thread_id), None)
+        if match_t is not None:
+            thread_messages = list(match_t.messages)
+    elif project.chat_threads:
+        match_t = next(
+            (t for t in project.chat_threads if t.thread_id == project.active_thread_id),
+            project.chat_threads[0],
+        )
+        thread_messages = list(match_t.messages)
+
+    scan_text = build_worldbook_scan_text(
+        project,
+        prompt=req.prompt,
+        active_page=req.page_number,
+        thread_messages=thread_messages,
+    )
+    matched, used_chars = select_triggered_worldbook_entries(project, scan_text)
+    return {
+        "ok": True,
+        "matched_entries": [e.model_dump(mode="json") for e in matched],
+        "matched_ids": [e.id for e in matched],
+        "used_chars": used_chars,
+        "max_chars": project.worldbook_max_chars,
+    }
+
+
+@router.post(
+    "/api/projects/{slug}/chat/threads/{thread_id}/turns/{turn_id}/swipe",
+    response_model=ChatTurnSwipeResponse,
+    response_model_by_alias=False,
+)
+def create_chat_turn_swipe_endpoint(
+    request: Request,
+    slug: str,
+    thread_id: str,
+    turn_id: str,
+    body: ChatSwipeCreateRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    req = body or ChatSwipeCreateRequest()
+    try:
+        return swipe_showrunner_turn(
+            slug=slug,
+            thread_id=thread_id,
+            turn_id=turn_id,
+            config_manager=request.app.state.config_manager,
+            project_store=request.app.state.project_store,
+            sse_bus=request.app.state.sse_bus,
+            engine_registry=request.app.state.engine_registry,
+            render_service=_get_render_service(request),
+            engine_id=req.engine_id,
+            model=req.model,
+            active_page_number=req.active_page_number,
+            active_slot_id=req.active_slot_id,
+            attach_active_slot_image=req.attach_active_slot_image,
+            temperature=req.temperature,
+        )
+    except SwipeNotAllowedError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except (ChatThreadNotFoundError, KeyError) as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+
+
+@router.patch(
+    "/api/projects/{slug}/chat/threads/{thread_id}/turns/{turn_id}/swipe",
+    response_model=ChatTurnSwipeResponse,
+    response_model_by_alias=False,
+)
+def select_chat_turn_swipe_endpoint(
+    request: Request,
+    slug: str,
+    thread_id: str,
+    turn_id: str,
+    body: ChatSwipeSelectRequest,
+) -> dict[str, Any]:
+    store = request.app.state.project_store
+    try:
+        turn, project = store.select_chat_turn_swipe(
+            slug,
+            thread_id=thread_id,
+            turn_id=turn_id,
+            swipe_index=body.swipe_index,
+        )
+    except (ChatThreadNotFoundError, KeyError) as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+    linked_plan = (
+        next((p for p in project.action_plans if p.plan_id == turn.plan_id), None)
+        if turn.plan_id
+        else None
+    )
+    return {
+        "ok": True,
+        "thread_id": thread_id,
+        "turn": turn.model_dump(mode="json"),
+        "plan": linked_plan.model_dump(mode="json") if linked_plan is not None else None,
+        "project": project.model_dump(mode="json"),
+    }
 
 
 @router.post(

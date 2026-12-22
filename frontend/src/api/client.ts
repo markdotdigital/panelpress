@@ -338,6 +338,10 @@ export interface PatchProjectInput {
   cast_sheet_engine_id?: string | null;
   cast_sheet_model?: string | null;
   director_notes?: string;
+  worldbook?: import("../types/api").WorldbookEntry[];
+  worldbook_max_chars?: number;
+  authors_note?: import("../types/api").AuthorsNoteConfig;
+  suggest_story_options?: boolean;
   render_mode?: RenderMode;
   reading_direction?: ReadingDirection;
   narrator_voice_description?: string;
@@ -917,6 +921,75 @@ export async function distillChatThread(
     method: "POST",
     body: JSON.stringify(payload ?? {}),
   });
+  return data;
+}
+
+export interface WorldbookPreviewResponse {
+  ok: boolean;
+  matched_entries: import("../types/api").WorldbookEntry[];
+  matched_ids: string[];
+  used_chars: number;
+  max_chars: number;
+}
+
+export async function previewWorldbookTriggers(
+  slug: string,
+  payload?: { prompt?: string; page_number?: number | null; thread_id?: string | null }
+): Promise<WorldbookPreviewResponse> {
+  const { data } = await requestJson<WorldbookPreviewResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/worldbook/preview`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    }
+  );
+  return data;
+}
+
+export interface ChatTurnSwipeResponse {
+  ok: boolean;
+  thread_id: string;
+  turn: import("../types/api").ChatTurn;
+  plan: import("../types/api").ActionPlan | null;
+  project: ProjectState;
+}
+
+export async function swipeChatTurn(
+  slug: string,
+  threadId: string,
+  turnId: string,
+  payload?: {
+    engine_id?: string | null;
+    model?: string | null;
+    active_page_number?: number | null;
+    active_slot_id?: string | null;
+    attach_active_slot_image?: boolean;
+    temperature?: number;
+  }
+): Promise<ChatTurnSwipeResponse> {
+  const { data } = await requestJson<ChatTurnSwipeResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/chat/threads/${encodeURIComponent(threadId)}/turns/${encodeURIComponent(turnId)}/swipe`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    }
+  );
+  return data;
+}
+
+export async function selectChatTurnSwipe(
+  slug: string,
+  threadId: string,
+  turnId: string,
+  swipeIndex: number
+): Promise<ChatTurnSwipeResponse> {
+  const { data } = await requestJson<ChatTurnSwipeResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/chat/threads/${encodeURIComponent(threadId)}/turns/${encodeURIComponent(turnId)}/swipe`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ swipe_index: swipeIndex }),
+    }
+  );
   return data;
 }
 

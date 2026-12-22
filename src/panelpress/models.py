@@ -668,6 +668,10 @@ class CastMember(BaseModel):
     voice_description: str = ""
     voice_ref_audio_path: str | None = None
     voice_ref_text: str = ""
+    archetype: str = ""
+    personality: str = ""
+    speech_style: str = ""
+    relationships: str = ""
     lora_name: str | None = None
     lora_strength: float = Field(default=0.75, ge=0.0, le=2.0)
     art_style: str = ""
@@ -696,6 +700,21 @@ class CastMember(BaseModel):
     ) -> dict[str, CastWardrobeState]:
         return _validate_wardrobe_states_map(v)
 
+    @field_validator("archetype", mode="before")
+    @classmethod
+    def _cap_archetype(cls, v: Any) -> str:
+        return "" if v is None else str(v).strip()[:200]
+
+    @field_validator("personality", "relationships", mode="before")
+    @classmethod
+    def _cap_persona_long(cls, v: Any) -> str:
+        return "" if v is None else str(v).strip()[:600]
+
+    @field_validator("speech_style", mode="before")
+    @classmethod
+    def _cap_speech_style(cls, v: Any) -> str:
+        return "" if v is None else str(v).strip()[:400]
+
 
 class CastMemberUpsertRequest(BaseModel):
     name: str | None = None
@@ -707,6 +726,10 @@ class CastMemberUpsertRequest(BaseModel):
     voice_description: str | None = None
     voice_ref_audio_path: str | None = None
     voice_ref_text: str | None = None
+    archetype: str | None = None
+    personality: str | None = None
+    speech_style: str | None = None
+    relationships: str | None = None
     lora_name: str | None = None
     lora_strength: float | None = Field(default=None, ge=0.0, le=2.0)
     art_style: str | None = None
@@ -912,6 +935,149 @@ class ToolTraceEntry(BaseModel):
         return str(v or "")[:240]
 
 
+WorldbookCategory = Literal[
+    "world_rule", "faction", "location", "relationship", "prop", "tone"
+]
+
+
+def _normalize_worldbook_keywords(v: Any) -> list[str]:
+    if v is None:
+        return []
+    raw_items: list[Any]
+    if isinstance(v, str):
+        raw_items = [part for part in v.split(",")]
+    elif isinstance(v, (list, tuple, set)):
+        raw_items = list(v)
+    else:
+        raise ValueError("keywords must be a list of strings or comma-separated string")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        kw = str(item or "").strip()
+        if not kw:
+            continue
+        low = kw.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        out.append(kw[:80])
+        if len(out) >= 30:
+            break
+    return out
+
+
+class WorldbookEntry(BaseModel):
+    id: str = Field(default_factory=lambda: f"wb_{uuid4().hex[:8]}", min_length=1, max_length=64)
+    title: str = Field(min_length=1, max_length=120)
+    category: WorldbookCategory = "world_rule"
+    keywords: list[str] = Field(default_factory=list)
+    always_on: bool = False
+    enabled: bool = True
+    priority: int = Field(default=50, ge=0, le=100)
+    content: str = Field(default="", max_length=1500)
+
+    @field_validator("id", mode="before")
+    @classmethod
+    def _check_wb_id(cls, v: Any) -> str:
+        s = str(v or f"wb_{uuid4().hex[:8]}").strip()
+        if not _ENGINE_ID_RE.fullmatch(s):
+            raise ValueError(f"Invalid worldbook entry id {v!r}")
+        return s
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def _clean_wb_title(cls, v: Any) -> str:
+        s = str(v or "").strip()
+        if not s:
+            raise ValueError("Worldbook entry title cannot be blank")
+        return s[:120]
+
+    @field_validator("keywords", mode="before")
+    @classmethod
+    def _clean_wb_keywords(cls, v: Any) -> list[str]:
+        return _normalize_worldbook_keywords(v)
+
+    @field_validator("content", mode="before")
+    @classmethod
+    def _clean_wb_content(cls, v: Any) -> str:
+        return "" if v is None else str(v).strip()[:1500]
+
+
+class AuthorsNoteConfig(BaseModel):
+    content: str = Field(default="", max_length=2000)
+    enabled: bool = True
+    depth: int = Field(default=1, ge=0, le=6)
+    plain_text_only: bool = False
+
+    @field_validator("content", mode="before")
+    @classmethod
+    def _clean_an_content(cls, v: Any) -> str:
+        return "" if v is None else str(v).strip()[:2000]
+
+
+def _clean_story_options(v: Any) -> list[str]:
+    if not v:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in v:
+        txt = str(item or "").strip()
+        if not txt:
+            continue
+        key = txt.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(txt[:220])
+        if len(out) >= 4:
+            break
+    return out
+
+
+def _dedupe_ids(v: Any) -> list[str]:
+    if not v:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in v:
+        s = str(item or "").strip()
+        if not s or s in seen:
+            continue
+        seen.add(s)
+        out.append(s)
+    return out
+
+
+class ChatTurnSwipe(BaseModel):
+    content: str
+    reasoning: str | None = None
+    model: str | None = None
+    engine_id: str | None = None
+    mode: str | None = None
+    elapsed_sec: float | None = None
+    plan_id: str | None = None
+    tool_trace: list[ToolTraceEntry] = Field(default_factory=list)
+    story_options: list[str] = Field(default_factory=list)
+    triggered_worldbook_ids: list[str] = Field(default_factory=list)
+    unverified_mutation_warning: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+
+    @field_validator("tool_trace")
+    @classmethod
+    def _cap_swipe_tool_trace(cls, v: list[ToolTraceEntry]) -> list[ToolTraceEntry]:
+        return v[-20:]
+
+    @field_validator("story_options", mode="before")
+    @classmethod
+    def _clean_swipe_options(cls, v: Any) -> list[str]:
+        return _clean_story_options(v)
+
+    @field_validator("triggered_worldbook_ids", mode="before")
+    @classmethod
+    def _clean_swipe_wb_ids(cls, v: Any) -> list[str]:
+        return _dedupe_ids(v)
+
+
 class ChatTurn(BaseModel):
     turn_id: str = Field(default_factory=lambda: f"turn_{uuid4().hex[:10]}")
     role: Literal["user", "assistant", "system"]
@@ -924,12 +1090,31 @@ class ChatTurn(BaseModel):
     tool_trace: list[ToolTraceEntry] = Field(default_factory=list)
     plan_id: str | None = None
     unverified_mutation_warning: str | None = None
+    story_options: list[str] = Field(default_factory=list)
+    triggered_worldbook_ids: list[str] = Field(default_factory=list)
+    swipes: list[ChatTurnSwipe] = Field(default_factory=list)
+    active_swipe_index: int = Field(default=0, ge=0)
     created_at: str = Field(default_factory=utc_now_iso)
 
     @field_validator("tool_trace")
     @classmethod
     def _cap_tool_trace(cls, v: list[ToolTraceEntry]) -> list[ToolTraceEntry]:
         return v[-20:]
+
+    @field_validator("story_options", mode="before")
+    @classmethod
+    def _clean_turn_options(cls, v: Any) -> list[str]:
+        return _clean_story_options(v)
+
+    @field_validator("triggered_worldbook_ids", mode="before")
+    @classmethod
+    def _clean_turn_wb_ids(cls, v: Any) -> list[str]:
+        return _dedupe_ids(v)
+
+    @field_validator("swipes")
+    @classmethod
+    def _cap_swipes(cls, v: list[ChatTurnSwipe]) -> list[ChatTurnSwipe]:
+        return v[-5:]
 
 
 class ChatThread(BaseModel):
@@ -994,6 +1179,10 @@ class ProjectState(BaseModel):
     continuity: ContinuityState = Field(default_factory=ContinuityState)
     pages: list[Page] = Field(min_length=1)
     director_notes: str = ""
+    worldbook: list[WorldbookEntry] = Field(default_factory=list)
+    worldbook_max_chars: int = Field(default=3000, ge=500, le=12000)
+    authors_note: AuthorsNoteConfig = Field(default_factory=AuthorsNoteConfig)
+    suggest_story_options: bool = True
     render_mode: RenderMode = "color"
     reading_direction: ReadingDirection = "ltr"
     narrator_voice_description: str = ""
@@ -1032,6 +1221,18 @@ class ProjectState(BaseModel):
         if v is None:
             return ""
         return str(v).strip()[:4000]
+
+    @field_validator("worldbook")
+    @classmethod
+    def _cap_and_dedupe_worldbook(cls, v: list[WorldbookEntry]) -> list[WorldbookEntry]:
+        out: list[WorldbookEntry] = []
+        seen: set[str] = set()
+        for entry in v or []:
+            if entry.id in seen:
+                raise ValueError(f"Duplicate worldbook entry id: {entry.id!r}")
+            seen.add(entry.id)
+            out.append(entry)
+        return out[:60]
 
     @field_validator("dialogue_font", mode="before")
     @classmethod
@@ -1421,6 +1622,10 @@ class ProjectPatchRequest(BaseModel):
     cast_sheet_model: str | None = None
     cast: dict[str, CastMember] | None = None
     director_notes: str | None = None
+    worldbook: list[WorldbookEntry] | None = None
+    worldbook_max_chars: int | None = Field(default=None, ge=500, le=12000)
+    authors_note: AuthorsNoteConfig | dict[str, Any] | None = None
+    suggest_story_options: bool | None = None
     render_mode: RenderMode | None = None
     reading_direction: ReadingDirection | None = None
     narrator_voice_description: str | None = None
@@ -1439,6 +1644,13 @@ class ProjectPatchRequest(BaseModel):
         if v is None:
             return None
         return PageChromeConfig.model_validate(v)
+
+    @field_validator("authors_note", mode="before")
+    @classmethod
+    def _validate_patch_authors_note(cls, v: Any) -> AuthorsNoteConfig | None:
+        if v is None:
+            return None
+        return AuthorsNoteConfig.model_validate(v)
 
     @field_validator("dialogue_font")
     @classmethod
@@ -1689,6 +1901,25 @@ class ChatDistillRequest(BaseModel):
     engine_id: str | None = None
     model: str | None = None
     append: bool = True
+
+
+class WorldbookPreviewRequest(BaseModel):
+    prompt: str = ""
+    page_number: int | None = Field(default=None, ge=1)
+    thread_id: str | None = None
+
+
+class ChatSwipeCreateRequest(BaseModel):
+    engine_id: str | None = None
+    model: str | None = None
+    active_page_number: int | None = Field(default=None, ge=1)
+    active_slot_id: str | None = None
+    attach_active_slot_image: bool = True
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+
+
+class ChatSwipeSelectRequest(BaseModel):
+    swipe_index: int = Field(ge=0)
 
 
 class CastSheetRequest(BaseModel):

@@ -23,6 +23,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import httpx
 from PIL import Image, UnidentifiedImageError
@@ -451,6 +452,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
             "sheet_notes": {"type": "string", "description": "Extra character design guidance."},
             "voice_description": {"type": "string", "description": "Voice casting description for Audio Drama."},
+            "archetype": {"type": "string", "description": "Narrative archetype (Director Chat only, never sent to image generators)."},
+            "personality": {"type": "string", "description": "Personality, goals, flaws (Director Chat only)."},
+            "speech_style": {"type": "string", "description": "Dialogue cadence and quirks (Director Chat only)."},
+            "relationships": {"type": "string", "description": "Dynamics with other cast members (Director Chat only)."},
             "sheet_engine_id": {"type": "string", "description": "Optional locked image engine ID for this character's sheets."},
             "sheet_model": {"type": "string", "description": "Optional locked model ID for this character's sheets."},
             "wardrobe_states": {
@@ -459,6 +464,46 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
         },
         required=["slug", "profile_id", "name"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "upsert_worldbook_entry",
+        "Create or update a keyword-triggered or always-on Worldbook lore/rule entry on a project.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "entry_id": {"type": "string", "description": "Optional existing entry ID to update."},
+            "title": {"type": "string", "description": "Short entry title."},
+            "category": {
+                "type": "string",
+                "enum": ["world_rule", "faction", "location", "relationship", "prop", "tone"],
+            },
+            "keywords": {"type": "array", "items": {"type": "string"}, "description": "Trigger keywords."},
+            "always_on": {"type": "boolean", "description": "Inject on every turn regardless of keywords."},
+            "enabled": {"type": "boolean", "description": "Enable/disable entry without deleting."},
+            "priority": {"type": "integer", "description": "Priority 0-100 under character budget."},
+            "content": {"type": "string", "description": "Lore or rule content (up to 1500 chars)."},
+        },
+        required=["slug", "title", "content"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "update_authors_note",
+        "Update the project's depth-injected Author's Note and Co-Write story options setting.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "content": {"type": "string", "description": "Author's Note directives."},
+            "enabled": {"type": "boolean", "description": "Enable/disable Author's Note injection."},
+            "depth": {"type": "integer", "description": "History depth (0-6) from end of thread."},
+            "plain_text_only": {"type": "boolean", "description": "Ask writer to avoid Markdown asterisks/emphasis."},
+            "suggest_story_options": {"type": "boolean", "description": "Enable 2-3 clickable next-beat options in Co-Write mode."},
+        },
+        required=["slug"],
         read_only=False,
         destructive=False,
         idempotent=True,
@@ -1588,6 +1633,10 @@ class PanelPressMCPServer:
                 "voice_description",
                 "voice_ref_audio_path",
                 "voice_ref_text",
+                "archetype",
+                "personality",
+                "speech_style",
+                "relationships",
                 "lora_name",
                 "lora_strength",
                 "art_style",
@@ -1611,6 +1660,72 @@ class PanelPressMCPServer:
                     {"ok": True, "profile_id": profile_id, "member": data["cast_member"]}
                 )
             return _text_result(data, is_error=is_err)
+
+        if name == "upsert_worldbook_entry":
+            title = str(args.get("title") or "").strip()
+            content = str(args.get("content") or "").strip()
+            if not title:
+                raise ValueError("title is required")
+            _, pdata, p_err = await self._request_json(client, "GET", f"/api/projects/{slug}")
+            if p_err:
+                return _text_result(pdata, is_error=True)
+            proj_obj = pdata.get("project", pdata) if isinstance(pdata, dict) else {}
+            entries = list(proj_obj.get("worldbook") or [])
+            entry_id = str(args.get("entry_id") or "").strip()
+            idx = next(
+                (
+                    i
+                    for i, e in enumerate(entries)
+                    if (entry_id and e.get("id") == entry_id)
+                    or (not entry_id and str(e.get("title") or "").strip().lower() == title.lower())
+                ),
+                None,
+            )
+            base = dict(entries[idx]) if idx is not None else {}
+            if entry_id:
+                base["id"] = entry_id
+            elif "id" not in base:
+                base["id"] = f"wb_{uuid4().hex[:8]}"
+            base["title"] = title
+            base["content"] = content
+            for field in ("category", "keywords", "always_on", "enabled", "priority"):
+                if field in args and args[field] is not None:
+                    base[field] = args[field]
+            if idx is not None:
+                entries[idx] = base
+            else:
+                entries.append(base)
+            _, wdata, w_err = await self._request_json(
+                client, "PATCH", f"/api/projects/{slug}", json_body={"worldbook": entries}
+            )
+            if not w_err and isinstance(wdata, dict):
+                return _text_result({"ok": True, "entry": base, "worldbook_count": len(entries)})
+            return _text_result(wdata, is_error=w_err)
+
+        if name == "update_authors_note":
+            _, pdata, p_err = await self._request_json(client, "GET", f"/api/projects/{slug}")
+            if p_err:
+                return _text_result(pdata, is_error=True)
+            proj_obj = pdata.get("project", pdata) if isinstance(pdata, dict) else {}
+            cur_note = dict(proj_obj.get("authors_note") or {})
+            for field in ("content", "enabled", "depth", "plain_text_only"):
+                if field in args and args[field] is not None:
+                    cur_note[field] = args[field]
+            patch_body: dict[str, Any] = {"authors_note": cur_note}
+            if "suggest_story_options" in args and args["suggest_story_options"] is not None:
+                patch_body["suggest_story_options"] = bool(args["suggest_story_options"])
+            _, udata, u_err = await self._request_json(
+                client, "PATCH", f"/api/projects/{slug}", json_body=patch_body
+            )
+            if not u_err and isinstance(udata, dict):
+                return _text_result(
+                    {
+                        "ok": True,
+                        "authors_note": udata.get("project", {}).get("authors_note", cur_note),
+                        "suggest_story_options": udata.get("project", {}).get("suggest_story_options"),
+                    }
+                )
+            return _text_result(udata, is_error=u_err)
 
         if name == "render_cast_sheet":
             profile_id = str(args.get("profile_id") or "").strip()

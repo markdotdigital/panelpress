@@ -18,11 +18,13 @@ from panelpress.models import (
     _ENGINE_ID_RE,
     ActionPlan,
     ActionPlanStatus,
+    AuthorsNoteConfig,
     AutonomyLevel,
     CastMember,
     CastMemberUpsertRequest,
     ChatThread,
     ChatTurn,
+    ChatTurnSwipe,
     CloneNextChapterRequest,
     ContinuityState,
     CoverMeta,
@@ -62,6 +64,10 @@ class ProjectExistsError(FileExistsError):
 
 class ActionPlanNotFoundError(KeyError):
     """Raised when an action plan_id does not exist on the project."""
+
+
+class SwipeNotAllowedError(ValueError):
+    """Raised when swiping/rerolling a chat turn is rejected (e.g. not latest or plan already applied)."""
 
 
 class ActionPlanStateError(RuntimeError):
@@ -506,6 +512,10 @@ class ProjectStore:
             "autonomy_level",
             "writing_pacing",
             "cast",
+            "worldbook",
+            "worldbook_max_chars",
+            "authors_note",
+            "suggest_story_options",
             "render_mode",
             "reading_direction",
             "narrator_voice_description",
@@ -564,6 +574,9 @@ class ProjectStore:
                 "cast_sheet_model",
                 "cast",
                 "director_notes",
+                "worldbook",
+                "worldbook_max_chars",
+                "suggest_story_options",
                 "render_mode",
                 "reading_direction",
                 "narrator_voice_description",
@@ -575,6 +588,11 @@ class ProjectStore:
             ):
                 if field in patch_data:
                     data[field] = patch_data[field]
+
+            if "authors_note" in patch_data:
+                data["authors_note"] = AuthorsNoteConfig.model_validate(
+                    patch_data["authors_note"]
+                ).model_dump()
 
             if preset is not None or "page_chrome" in patch_data:
                 if preset is not None and isinstance(preset.get("page_chrome"), dict):
@@ -624,6 +642,10 @@ class ProjectStore:
                 "accessories",
                 "voice_description",
                 "voice_ref_text",
+                "archetype",
+                "personality",
+                "speech_style",
+                "relationships",
                 "lora_strength",
                 "art_style",
                 "sheet_layout",
@@ -964,6 +986,10 @@ class ProjectStore:
                         continuity=cloned_continuity,
                         pages=fresh_pages,
                         director_notes=source.director_notes,
+                        worldbook=[e.model_copy(deep=True) for e in source.worldbook],
+                        worldbook_max_chars=source.worldbook_max_chars,
+                        authors_note=source.authors_note.model_copy(deep=True),
+                        suggest_story_options=source.suggest_story_options,
                         render_mode=source.render_mode,
                         reading_direction=source.reading_direction,
                         narrator_voice_description=source.narrator_voice_description,
@@ -1747,3 +1773,124 @@ class ProjectStore:
             if action_plan is not None:
                 project.action_plans = (list(project.action_plans) + [action_plan])[-40:]
             return self._save_unlocked(project)
+
+    @staticmethod
+    def _apply_swipe_to_turn(turn: ChatTurn, swipe: ChatTurnSwipe) -> None:
+        turn.content = swipe.content
+        turn.reasoning = swipe.reasoning
+        turn.model = swipe.model
+        turn.engine_id = swipe.engine_id
+        turn.mode = swipe.mode
+        turn.elapsed_sec = swipe.elapsed_sec
+        turn.plan_id = swipe.plan_id
+        turn.tool_trace = list(swipe.tool_trace)[-20:]
+        turn.story_options = list(swipe.story_options)
+        turn.triggered_worldbook_ids = list(swipe.triggered_worldbook_ids)
+        turn.unverified_mutation_warning = swipe.unverified_mutation_warning
+
+    @staticmethod
+    def _snapshot_turn_as_swipe(turn: ChatTurn) -> ChatTurnSwipe:
+        return ChatTurnSwipe(
+            content=turn.content,
+            reasoning=turn.reasoning,
+            model=turn.model,
+            engine_id=turn.engine_id,
+            mode=turn.mode,
+            elapsed_sec=turn.elapsed_sec,
+            plan_id=turn.plan_id,
+            tool_trace=list(turn.tool_trace)[-20:],
+            story_options=list(turn.story_options),
+            triggered_worldbook_ids=list(turn.triggered_worldbook_ids),
+            unverified_mutation_warning=turn.unverified_mutation_warning,
+            created_at=turn.created_at,
+        )
+
+    def select_chat_turn_swipe(
+        self,
+        slug: str,
+        *,
+        thread_id: str,
+        turn_id: str,
+        swipe_index: int,
+    ) -> tuple[ChatTurn, ProjectState]:
+        clean_slug = validate_slug(slug)
+        with self.get_lock(clean_slug):
+            project = self._load_unlocked(clean_slug)
+            target_thread = next(
+                (t for t in project.chat_threads if t.thread_id == thread_id),
+                None,
+            )
+            if target_thread is None:
+                raise ChatThreadNotFoundError(f"Chat thread {thread_id!r} not found")
+            target_turn = next(
+                (m for m in target_thread.messages if m.turn_id == turn_id),
+                None,
+            )
+            if target_turn is None:
+                raise KeyError(f"Chat turn {turn_id!r} not found in thread {thread_id!r}")
+            if not target_turn.swipes:
+                if swipe_index != 0:
+                    raise ValueError(f"Swipe index {swipe_index} out of range (only 1 variant)")
+                return target_turn, project
+            if swipe_index < 0 or swipe_index >= len(target_turn.swipes):
+                raise ValueError(
+                    f"Swipe index {swipe_index} out of range (0..{len(target_turn.swipes) - 1})"
+                )
+            chosen = target_turn.swipes[swipe_index]
+            target_turn.active_swipe_index = swipe_index
+            self._apply_swipe_to_turn(target_turn, chosen)
+            target_thread.updated_at = utc_now_iso()
+            if target_thread.thread_id == project.active_thread_id:
+                project.chat_history = list(target_thread.messages)[-60:]
+            saved = self._save_unlocked(project)
+            saved_thread = next(t for t in saved.chat_threads if t.thread_id == thread_id)
+            saved_turn = next(m for m in saved_thread.messages if m.turn_id == turn_id)
+            return saved_turn, saved
+
+    def append_chat_turn_swipe(
+        self,
+        slug: str,
+        *,
+        thread_id: str,
+        turn_id: str,
+        swipe: ChatTurnSwipe,
+        new_plan: ActionPlan | None = None,
+        expire_plan_id: str | None = None,
+    ) -> tuple[ChatTurn, ProjectState]:
+        clean_slug = validate_slug(slug)
+        with self.get_lock(clean_slug):
+            project = self._load_unlocked(clean_slug)
+            target_thread = next(
+                (t for t in project.chat_threads if t.thread_id == thread_id),
+                None,
+            )
+            if target_thread is None:
+                raise ChatThreadNotFoundError(f"Chat thread {thread_id!r} not found")
+            target_turn = next(
+                (m for m in target_thread.messages if m.turn_id == turn_id),
+                None,
+            )
+            if target_turn is None:
+                raise KeyError(f"Chat turn {turn_id!r} not found in thread {thread_id!r}")
+            if not target_turn.swipes:
+                target_turn.swipes = [self._snapshot_turn_as_swipe(target_turn)]
+            updated_swipes = list(target_turn.swipes) + [swipe]
+            if len(updated_swipes) > 5:
+                # Preserve original take at index 0 and drop oldest alternate take
+                updated_swipes = [updated_swipes[0], *updated_swipes[-4:]]
+            target_turn.swipes = updated_swipes
+            target_turn.active_swipe_index = len(updated_swipes) - 1
+            self._apply_swipe_to_turn(target_turn, swipe)
+            if expire_plan_id:
+                for p in project.action_plans:
+                    if p.plan_id == expire_plan_id and p.status == "proposed":
+                        p.status = "expired"
+            if new_plan is not None:
+                project.action_plans = (list(project.action_plans) + [new_plan])[-40:]
+            target_thread.updated_at = utc_now_iso()
+            if target_thread.thread_id == project.active_thread_id:
+                project.chat_history = list(target_thread.messages)[-60:]
+            saved = self._save_unlocked(project)
+            saved_thread = next(t for t in saved.chat_threads if t.thread_id == thread_id)
+            saved_turn = next(m for m in saved_thread.messages if m.turn_id == turn_id)
+            return saved_turn, saved

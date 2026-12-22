@@ -429,6 +429,8 @@ class ShowrunnerTurnResponse(BaseModel):
     content: str
     reasoning: str | None = None
     unverified_mutation_warning: str | None = None
+    story_options: list[str] = Field(default_factory=list)
+    triggered_worldbook_ids: list[str] = Field(default_factory=list)
     tool_trace: list[FlexibleModel] = Field(default_factory=list)
     applied_results: list[FlexibleModel] = Field(default_factory=list)
     lint_report: FlexibleModel | None = None
@@ -502,6 +504,24 @@ class ChatDistillResponse(BaseModel):
     mode: str
     distilled: str
     director_notes: str
+    project: ProjectState
+
+
+class WorldbookPreviewResponse(BaseModel):
+    ok: bool = True
+    matched_entries: list[FlexibleModel] = Field(default_factory=list)
+    matched_ids: list[str] = Field(default_factory=list)
+    used_chars: int = 0
+    max_chars: int = 3000
+
+
+class ChatTurnSwipeResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    thread_id: str
+    turn: ChatTurn
+    plan: ActionPlan | None = None
     project: ProjectState
 
 

@@ -6,15 +6,19 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Cpu,
   Eraser,
   Eye,
   EyeOff,
+  FileText,
+  Globe,
   Lock,
   Pencil,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   Send,
   ShieldAlert,
@@ -28,6 +32,7 @@ import {
 import type {
   ActionPlan,
   ActionPlanApproveRequest,
+  AuthorsNoteConfig,
   AutonomyLevel,
   EngineEntry,
   ProjectState,
@@ -79,6 +84,11 @@ export interface DirectorChatPaneProps {
   onClearChat?: (expirePendingPlans: boolean, turnId?: string) => Promise<void>;
   onDistillThread?: (threadId: string) => Promise<void>;
   onSaveDirectorNotes?: (notes: string) => Promise<void>;
+  onOpenWorldbook?: () => void;
+  onSaveAuthorsNote?: (authorsNote: AuthorsNoteConfig) => Promise<void>;
+  onToggleSuggestStoryOptions?: (enabled: boolean) => Promise<void>;
+  onSwipeTurn?: (threadId: string, turnId: string) => Promise<void>;
+  onSelectTurnSwipe?: (threadId: string, turnId: string, swipeIndex: number) => Promise<void>;
   onPlayComic?: () => void;
 }
 
@@ -193,6 +203,11 @@ interface ActionPlanCardProps {
   onClearChat?: (expirePendingPlans: boolean, turnId?: string) => Promise<void>;
   onDistillThread?: (threadId: string) => Promise<void>;
   onSaveDirectorNotes?: (notes: string) => Promise<void>;
+  onOpenWorldbook?: () => void;
+  onSaveAuthorsNote?: (authorsNote: AuthorsNoteConfig) => Promise<void>;
+  onToggleSuggestStoryOptions?: (enabled: boolean) => Promise<void>;
+  onSwipeTurn?: (threadId: string, turnId: string) => Promise<void>;
+  onSelectTurnSwipe?: (threadId: string, turnId: string, swipeIndex: number) => Promise<void>;
   onPlayComic?: () => void;
 }
 
@@ -645,6 +660,11 @@ export function DirectorChatPane({
   onClearChat,
   onDistillThread,
   onSaveDirectorNotes,
+  onOpenWorldbook,
+  onSaveAuthorsNote,
+  onToggleSuggestStoryOptions,
+  onSwipeTurn,
+  onSelectTurnSwipe,
   onPlayComic,
 }: DirectorChatPaneProps) {
   const [prompt, setPrompt] = useState("");
@@ -669,6 +689,15 @@ export function DirectorChatPane({
   const [notesOpen, setNotesOpen] = useState(false);
   const [notesDraft, setNotesDraft] = useState(project.director_notes ?? "");
   const [notesBusy, setNotesBusy] = useState(false);
+  const [authorsNoteOpen, setAuthorsNoteOpen] = useState(false);
+  const [authorsNoteDraft, setAuthorsNoteDraft] = useState<AuthorsNoteConfig>(() => ({
+    content: project.authors_note?.content ?? "",
+    enabled: project.authors_note?.enabled ?? true,
+    depth: project.authors_note?.depth ?? 1,
+    plain_text_only: project.authors_note?.plain_text_only ?? false,
+  }));
+  const [authorsNoteBusy, setAuthorsNoteBusy] = useState(false);
+  const [swipeBusyTurnId, setSwipeBusyTurnId] = useState<string | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const shouldAutoScrollRef = useRef(true);
@@ -676,6 +705,21 @@ export function DirectorChatPane({
   useEffect(() => {
     setNotesDraft(project.director_notes ?? "");
   }, [project.slug, project.director_notes]);
+
+  useEffect(() => {
+    setAuthorsNoteDraft({
+      content: project.authors_note?.content ?? "",
+      enabled: project.authors_note?.enabled ?? true,
+      depth: project.authors_note?.depth ?? 1,
+      plain_text_only: project.authors_note?.plain_text_only ?? false,
+    });
+  }, [
+    project.slug,
+    project.authors_note?.content,
+    project.authors_note?.enabled,
+    project.authors_note?.depth,
+    project.authors_note?.plain_text_only,
+  ]);
 
   useEffect(() => {
     setWritingPacing(project.writing_pacing ?? "co_write");
@@ -708,6 +752,27 @@ export function DirectorChatPane({
     [threads, activeThreadId]
   );
   const activeMessages = activeThread?.messages ?? project.chat_history;
+  const worldbookTitleById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const e of project.worldbook ?? []) {
+      map.set(e.id, e.title);
+    }
+    return map;
+  }, [project.worldbook]);
+  const lastAssistantTurnId = useMemo(() => {
+    for (let i = activeMessages.length - 1; i >= 0; i--) {
+      if (activeMessages[i].role === "assistant") {
+        return activeMessages[i].turn_id;
+      }
+    }
+    return null;
+  }, [activeMessages]);
+  const latestStoryOptions = useMemo(() => {
+    if (activeMessages.length === 0) return [];
+    const last = activeMessages[activeMessages.length - 1];
+    if (last.role !== "assistant") return [];
+    return last.story_options ?? [];
+  }, [activeMessages]);
   const pendingPlansCount = useMemo(() => {
     const turnPlanIds = new Set(
       activeMessages.map((m) => m.plan_id).filter((id): id is string => Boolean(id))
@@ -1427,6 +1492,149 @@ export function DirectorChatPane({
             )}
           </div>
         )}
+
+        {/* Worldbook Launcher + Depth-Injected Author's Note + Co-Write Options Toggle */}
+        {(onOpenWorldbook || onSaveAuthorsNote || onToggleSuggestStoryOptions) && (
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {onOpenWorldbook && (
+                <button
+                  type="button"
+                  data-testid="director-open-worldbook-btn"
+                  onClick={onOpenWorldbook}
+                  className="flex-1 min-w-[120px] min-h-[34px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-xs font-medium text-[#E6E8EC] flex items-center justify-between gap-2 cursor-pointer"
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Globe className="w-3.5 h-3.5 text-[#00CEC9]" />
+                    <span>Worldbook ({(project.worldbook ?? []).length})</span>
+                  </span>
+                </button>
+              )}
+              {onToggleSuggestStoryOptions && writingPacing === "co_write" && (
+                <label className="min-h-[34px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px] text-[#E6E8EC] inline-flex items-center gap-1.5 cursor-pointer shrink-0">
+                  <input
+                    type="checkbox"
+                    data-testid="suggest-story-options-toggle"
+                    checked={project.suggest_story_options ?? true}
+                    onChange={(e) => void onToggleSuggestStoryOptions(e.target.checked)}
+                    className="accent-[#E5484D] cursor-pointer"
+                  />
+                  <span>2–3 Options</span>
+                </label>
+              )}
+            </div>
+
+            {onSaveAuthorsNote && (
+              <div className="rounded-xl bg-[#181B22] border border-white/[0.08] overflow-hidden">
+                <button
+                  type="button"
+                  data-testid="authors-note-toggle"
+                  onClick={() => setAuthorsNoteOpen((v) => !v)}
+                  className="w-full min-h-[36px] px-2.5 flex items-center justify-between text-xs text-[#E6E8EC] cursor-pointer"
+                >
+                  <span className="flex items-center gap-1.5 font-medium">
+                    <FileText className="w-3.5 h-3.5 text-[#00CEC9]" />
+                    <span>Author&apos;s Note</span>
+                    {authorsNoteDraft.enabled &&
+                      (authorsNoteDraft.content.trim().length > 0 ||
+                        authorsNoteDraft.plain_text_only) && (
+                        <span className="px-1.5 py-0.5 rounded bg-[#00CEC9]/15 text-[#00CEC9] text-[10px] font-mono">
+                          D{authorsNoteDraft.depth}
+                        </span>
+                      )}
+                  </span>
+                  {authorsNoteOpen ? (
+                    <ChevronDown className="w-3.5 h-3.5 text-[#8C93A3]" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5 text-[#8C93A3]" />
+                  )}
+                </button>
+                {authorsNoteOpen && (
+                  <div className="p-2.5 pt-2 space-y-2 border-t border-white/[0.06]">
+                    <textarea
+                      data-testid="authors-note-input"
+                      rows={2}
+                      maxLength={2000}
+                      value={authorsNoteDraft.content}
+                      onChange={(e) =>
+                        setAuthorsNoteDraft((prev) => ({ ...prev, content: e.target.value }))
+                      }
+                      placeholder="Short rules injected near the latest message (tone, pacing, style rules)..."
+                      className="w-full p-2 rounded-lg bg-[#0B0C0F] border border-white/[0.08] text-xs text-[#E6E8EC] resize-y"
+                    />
+                    <div className="flex items-center justify-between gap-2 flex-wrap text-[11px] text-[#E6E8EC]">
+                      <div className="flex items-center gap-3 flex-wrap">
+                        <label className="inline-flex items-center gap-1 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            data-testid="authors-note-enabled"
+                            checked={authorsNoteDraft.enabled}
+                            onChange={(e) =>
+                              setAuthorsNoteDraft((prev) => ({ ...prev, enabled: e.target.checked }))
+                            }
+                            className="accent-[#00CEC9] cursor-pointer"
+                          />
+                          <span>On</span>
+                        </label>
+                        <label className="inline-flex items-center gap-1 text-[#8C93A3]">
+                          <span>Depth</span>
+                          <select
+                            data-testid="authors-note-depth"
+                            value={authorsNoteDraft.depth}
+                            onChange={(e) =>
+                              setAuthorsNoteDraft((prev) => ({
+                                ...prev,
+                                depth: Number(e.target.value),
+                              }))
+                            }
+                            className="min-h-[28px] px-1.5 rounded bg-[#0B0C0F] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                          >
+                            {[0, 1, 2, 3, 4].map((d) => (
+                              <option key={d} value={d}>
+                                {d}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <label className="inline-flex items-center gap-1 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            data-testid="authors-note-plain-text"
+                            checked={authorsNoteDraft.plain_text_only}
+                            onChange={(e) =>
+                              setAuthorsNoteDraft((prev) => ({
+                                ...prev,
+                                plain_text_only: e.target.checked,
+                              }))
+                            }
+                            className="accent-[#E5484D] cursor-pointer"
+                          />
+                          <span>Plain text only</span>
+                        </label>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={authorsNoteBusy}
+                        data-testid="authors-note-save"
+                        onClick={async () => {
+                          setAuthorsNoteBusy(true);
+                          try {
+                            await onSaveAuthorsNote(authorsNoteDraft);
+                          } finally {
+                            setAuthorsNoteBusy(false);
+                          }
+                        }}
+                        className="min-h-[32px] px-3 rounded-lg bg-[#E5484D] hover:bg-[#d63b40] text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        {authorsNoteBusy ? "Saving..." : "Save Author's Note"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
           </div>
         )}
       </div>
@@ -1613,6 +1821,144 @@ export function DirectorChatPane({
                       )}
                     </div>
                   )}
+
+                  {!isUser &&
+                    ((turn.triggered_worldbook_ids?.length ?? 0) > 0 ||
+                      (turn.turn_id === lastAssistantTurnId &&
+                        (onSwipeTurn || (turn.swipes?.length ?? 0) > 1))) && (() => {
+                      const loreIds = turn.triggered_worldbook_ids ?? [];
+                      const loreTitleList = loreIds
+                        .map((id) => worldbookTitleById.get(id) ?? id)
+                        .join(", ");
+                      const swipes = turn.swipes ?? [];
+                      const swipeCount = swipes.length;
+                      const activeSwipeIdx = Math.max(
+                        0,
+                        Math.min(Math.max(0, swipeCount - 1), turn.active_swipe_index ?? 0)
+                      );
+                      const isAppliedPlan =
+                        linkedPlan !== null &&
+                        linkedPlan.status === "applied" &&
+                        linkedPlan.actions.length > 0;
+                      const swipeDisabled =
+                        isAppliedPlan || sending || swipeBusyTurnId === turn.turn_id;
+
+                      return (
+                        <div className="pt-1.5 border-t border-white/[0.06] flex items-center justify-between gap-2 flex-wrap text-[10px]">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            {loreIds.length > 0 && (
+                              <span
+                                data-testid={`turn-lore-pill-${turn.turn_id}`}
+                                title={`Triggered Worldbook entries: ${loreTitleList}`}
+                                className="px-2 py-0.5 rounded-full bg-[#00CEC9]/12 border border-[#00CEC9]/35 text-[#00CEC9] font-mono inline-flex items-center gap-1 shrink-0"
+                              >
+                                <Globe className="w-2.5 h-2.5" />
+                                <span>Lore: {loreIds.length}</span>
+                              </span>
+                            )}
+                          </div>
+                          {turn.turn_id === lastAssistantTurnId && (
+                            <div className="flex items-center gap-1 shrink-0">
+                              {swipeCount > 1 && onSelectTurnSwipe && (
+                                <div className="inline-flex items-center rounded-md bg-[#181B22] border border-white/[0.08]">
+                                  <button
+                                    type="button"
+                                    data-testid="turn-swipe-prev"
+                                    aria-label="Previous take"
+                                    disabled={activeSwipeIdx <= 0 || sending || Boolean(swipeBusyTurnId)}
+                                    onClick={async () => {
+                                      setSwipeBusyTurnId(turn.turn_id);
+                                      try {
+                                        await onSelectTurnSwipe(
+                                          activeThreadId,
+                                          turn.turn_id,
+                                          activeSwipeIdx - 1
+                                        );
+                                      } finally {
+                                        setSwipeBusyTurnId(null);
+                                      }
+                                    }}
+                                    className="px-1.5 py-0.5 text-[#E6E8EC] hover:text-[#00CEC9] disabled:opacity-35 cursor-pointer"
+                                  >
+                                    <ChevronLeft className="w-3 h-3" />
+                                  </button>
+                                  <span
+                                    data-testid="turn-swipe-counter"
+                                    className="px-1 font-mono text-[#8C93A3]"
+                                  >
+                                    {activeSwipeIdx + 1}/{swipeCount}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    data-testid="turn-swipe-next"
+                                    aria-label="Next take"
+                                    disabled={
+                                      activeSwipeIdx >= swipeCount - 1 ||
+                                      sending ||
+                                      Boolean(swipeBusyTurnId)
+                                    }
+                                    onClick={async () => {
+                                      setSwipeBusyTurnId(turn.turn_id);
+                                      try {
+                                        await onSelectTurnSwipe(
+                                          activeThreadId,
+                                          turn.turn_id,
+                                          activeSwipeIdx + 1
+                                        );
+                                      } finally {
+                                        setSwipeBusyTurnId(null);
+                                      }
+                                    }}
+                                    className="px-1.5 py-0.5 text-[#E6E8EC] hover:text-[#00CEC9] disabled:opacity-35 cursor-pointer"
+                                  >
+                                    <ChevronRight className="w-3 h-3" />
+                                  </button>
+                                </div>
+                              )}
+                              {onSwipeTurn && (
+                                <button
+                                  type="button"
+                                  data-testid="turn-swipe-reroll"
+                                  disabled={swipeDisabled}
+                                  title={
+                                    isAppliedPlan
+                                      ? "Already applied edits to the comic — use Rewind instead"
+                                      : "Generate an alternative take of this reply"
+                                  }
+                                  onClick={async () => {
+                                    setSwipeBusyTurnId(turn.turn_id);
+                                    setError(null);
+                                    try {
+                                      await onSwipeTurn(activeThreadId, turn.turn_id);
+                                    } catch (err) {
+                                      setError(
+                                        err instanceof Error
+                                          ? err.message
+                                          : "Failed to generate another take"
+                                      );
+                                    } finally {
+                                      setSwipeBusyTurnId(null);
+                                    }
+                                  }}
+                                  className="px-2 py-0.5 rounded-md bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC] inline-flex items-center gap-1 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                                >
+                                  <RefreshCw
+                                    className={`w-2.5 h-2.5 ${
+                                      swipeBusyTurnId === turn.turn_id ? "animate-spin" : ""
+                                    }`}
+                                  />
+                                  <span>
+                                    {swipeBusyTurnId === turn.turn_id
+                                      ? "Trying..."
+                                      : "Try another take"}
+                                  </span>
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                 </div>
 
                 {linkedPlan && (
@@ -1801,6 +2147,52 @@ export function DirectorChatPane({
           </button>
         )}
       </div>
+
+      {/* Co-Write Story Continuation Options (1-click send + pencil to edit) */}
+      {latestStoryOptions.length > 0 && (
+        <div
+          data-testid="director-story-options"
+          className="px-2.5 pt-2 pb-1 border-t border-white/[0.08] bg-[#12141A] space-y-1 shrink-0"
+        >
+          <div className="text-[10px] font-semibold uppercase tracking-wider text-[#00CEC9]">
+            Continue the Story
+          </div>
+          <div className="flex flex-col gap-1">
+            {latestStoryOptions.map((opt, idx) => (
+              <div
+                key={`story-opt-${idx}`}
+                className="flex items-stretch gap-1 min-w-0"
+              >
+                <button
+                  type="button"
+                  data-testid={`director-story-option-${idx}`}
+                  disabled={sending}
+                  onClick={() => void sendPromptText(opt, false)}
+                  className="flex-1 min-w-0 text-left px-2.5 py-1.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-[#00CEC9]/30 hover:border-[#00CEC9]/65 text-[11px] text-[#E6E8EC] leading-snug cursor-pointer disabled:opacity-45 transition-colors"
+                >
+                  <span className="font-mono text-[#00CEC9] mr-1.5">{idx + 1}.</span>
+                  <span>{opt}</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid={`director-story-option-edit-${idx}`}
+                  aria-label="Edit option before sending"
+                  title="Edit in composer before sending"
+                  disabled={sending}
+                  onClick={() => {
+                    setPrompt(opt);
+                    setError(null);
+                    inputRef.current?.focus();
+                  }}
+                  className="min-w-[30px] px-1.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC] flex items-center justify-center cursor-pointer disabled:opacity-45 shrink-0"
+                >
+                  <Pencil className="w-3 h-3" />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Quick-Reply Chips + Composer */}
       <div

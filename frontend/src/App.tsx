@@ -57,6 +57,7 @@ import { EnginesDrawer } from "./components/EnginesDrawer";
 import { DirectorChatPane, type DirectorChatPaneProps, type PlanNotice } from "./components/DirectorChatPane";
 import { CoverMetaModal } from "./components/CoverMetaModal";
 import { CastBibleModal } from "./components/CastBibleModal";
+import { WorldbookModal } from "./components/WorldbookModal";
 import { ChapterStudioModal } from "./components/ChapterStudioModal";
 import { OnboardingWizardModal } from "./components/OnboardingWizardModal";
 import { PanelQuickDrawer } from "./components/PanelQuickDrawer";
@@ -109,6 +110,7 @@ export function App() {
   const [activityDrawerOpen, setActivityDrawerOpen] = useState(false);
   const [coverModalOpen, setCoverModalOpen] = useState(false);
   const [castModalOpen, setCastModalOpen] = useState(false);
+  const [worldbookModalOpen, setWorldbookModalOpen] = useState(false);
   const [chapterModalOpen, setChapterModalOpen] = useState(false);
   const [playerModalOpen, setPlayerModalOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
@@ -2250,6 +2252,45 @@ export function App() {
             setProject(nextProj);
             pushToast("success", "Saved Story Notes");
           },
+          onOpenWorldbook: () => setWorldbookModalOpen(true),
+          onSaveAuthorsNote: async (authorsNote) => {
+            const nextProj = await api.patchProject(project.slug, {
+              authors_note: authorsNote,
+            });
+            setProject(nextProj);
+            pushToast("success", "Saved Author's Note");
+          },
+          onToggleSuggestStoryOptions: async (enabled) => {
+            const nextProj = await api.patchProject(project.slug, {
+              suggest_story_options: enabled,
+            });
+            setProject(nextProj);
+            pushToast(
+              "info",
+              enabled ? "Co-Write story options enabled" : "Co-Write story options hidden"
+            );
+          },
+          onSwipeTurn: async (threadId, turnId) => {
+            const res = await api.swipeChatTurn(project.slug, threadId, turnId, {
+              active_page_number: activePage?.page_number ?? 1,
+              active_slot_id: activeSlot?.slot_id ?? null,
+              attach_active_slot_image: attachActiveSlotImageRef.current,
+            });
+            setProject(res.project);
+            if (res.plan) setLastPlanPreview(res.plan);
+            const count = res.turn.swipes?.length ?? 1;
+            pushToast("info", `Generated take ${(res.turn.active_swipe_index ?? 0) + 1}/${count}`);
+          },
+          onSelectTurnSwipe: async (threadId, turnId, swipeIndex) => {
+            const res = await api.selectChatTurnSwipe(
+              project.slug,
+              threadId,
+              turnId,
+              swipeIndex
+            );
+            setProject(res.project);
+            if (res.plan) setLastPlanPreview(res.plan);
+          },
         }
       : undefined;
 
@@ -2972,6 +3013,23 @@ export function App() {
       />
 
       <McpConnectModal open={mcpModalOpen} onClose={() => setMcpModalOpen(false)} />
+
+      {project && (
+        <WorldbookModal
+          open={worldbookModalOpen}
+          onClose={() => setWorldbookModalOpen(false)}
+          project={project}
+          activePageNumber={activePage?.page_number ?? 1}
+          onSaveWorldbook={async (entries, maxChars) => {
+            const nextProj = await api.patchProject(project.slug, {
+              worldbook: entries,
+              worldbook_max_chars: maxChars,
+            });
+            setProject(nextProj);
+            pushToast("success", `Saved Worldbook (${entries.length})`);
+          }}
+        />
+      )}
 
       {project && activePage && (
         <PanelQuickDrawer

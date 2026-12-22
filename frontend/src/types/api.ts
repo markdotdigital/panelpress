@@ -311,6 +311,10 @@ export interface CastMember {
   voice_description?: string;
   voice_ref_audio_path?: string | null;
   voice_ref_text?: string;
+  archetype?: string;
+  personality?: string;
+  speech_style?: string;
+  relationships?: string;
   lora_name: string | null;
   lora_strength: number;
   art_style?: string;
@@ -358,6 +362,47 @@ export interface ToolTraceEntry {
   summary: string;
 }
 
+export type WorldbookCategory =
+  | "world_rule"
+  | "faction"
+  | "location"
+  | "relationship"
+  | "prop"
+  | "tone";
+
+export interface WorldbookEntry {
+  id: string;
+  title: string;
+  category: WorldbookCategory;
+  keywords: string[];
+  always_on: boolean;
+  enabled: boolean;
+  priority: number;
+  content: string;
+}
+
+export interface AuthorsNoteConfig {
+  content: string;
+  enabled: boolean;
+  depth: number;
+  plain_text_only: boolean;
+}
+
+export interface ChatTurnSwipe {
+  content: string;
+  reasoning: string | null;
+  model: string | null;
+  engine_id: string | null;
+  mode: string | null;
+  elapsed_sec: number | null;
+  plan_id: string | null;
+  tool_trace: ToolTraceEntry[];
+  story_options?: string[];
+  triggered_worldbook_ids?: string[];
+  unverified_mutation_warning?: string | null;
+  created_at: string;
+}
+
 export interface ChatTurn {
   turn_id: string;
   role: "user" | "assistant" | "system";
@@ -370,6 +415,10 @@ export interface ChatTurn {
   tool_trace: ToolTraceEntry[];
   plan_id: string | null;
   unverified_mutation_warning?: string | null;
+  story_options?: string[];
+  triggered_worldbook_ids?: string[];
+  swipes?: ChatTurnSwipe[];
+  active_swipe_index?: number;
   created_at: string;
 }
 
@@ -631,6 +680,10 @@ export interface ProjectState {
   continuity?: ContinuityState;
   pages: Page[];
   director_notes?: string;
+  worldbook?: WorldbookEntry[];
+  worldbook_max_chars?: number;
+  authors_note?: AuthorsNoteConfig;
+  suggest_story_options?: boolean;
   render_mode?: RenderMode;
   reading_direction?: ReadingDirection;
   narrator_voice_description?: string;
