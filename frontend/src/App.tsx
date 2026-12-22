@@ -99,6 +99,7 @@ export function App() {
     slotId: string;
     slotOpen: boolean;
     slotTab: SlotSheetTab;
+    watch: boolean;
   } | null>(null);
   const projectRef = useRef<ProjectState | null>(null);
   const projectsRef = useRef<ProjectSummary[]>([]);
@@ -294,6 +295,7 @@ export function App() {
                 pageNumber: null,
                 slotId: null,
                 slotTab: "inspect" as SlotSheetTab,
+                watch: false,
               };
         const savedSlug =
           typeof window !== "undefined" && window.localStorage
@@ -319,6 +321,9 @@ export function App() {
                 }
               : undefined
           );
+          if (urlSlugValid && initialUrl.watch && active) {
+            setPlayerModalOpen(true);
+          }
         }
       } catch (err) {
         if (active) {
@@ -424,6 +429,7 @@ export function App() {
         pageNumber: activePage.page_number,
         slotId: resolvedSlotId,
         slotOpen: slotSheetOpen,
+        watch: playerModalOpen,
       });
     }
     if (typeof window === "undefined" || !window.location || !window.history) {
@@ -434,6 +440,7 @@ export function App() {
       pageNumber: activePage.page_number,
       slotId: slotSheetOpen ? resolvedSlotId : null,
       slotTab: slotSheetTab,
+      watch: playerModalOpen,
     });
     const currentUrl = `${window.location.pathname || "/"}${window.location.search || ""}`;
     const routeSnapshot = {
@@ -442,6 +449,7 @@ export function App() {
       slotId: resolvedSlotId,
       slotOpen: slotSheetOpen,
       slotTab: slotSheetTab,
+      watch: playerModalOpen,
     };
 
     if (isApplyingPopstateRef.current) {
@@ -468,6 +476,7 @@ export function App() {
       prev.slug === project.slug &&
       prev.pageNumber === activePage.page_number &&
       prev.slotOpen === slotSheetOpen &&
+      prev.watch === playerModalOpen &&
       (!slotSheetOpen || prev.slotId === resolvedSlotId);
     const shouldReplace = prev === null || onlyTabChanged;
 
@@ -488,6 +497,7 @@ export function App() {
     activeSlotId,
     slotSheetOpen,
     slotSheetTab,
+    playerModalOpen,
   ]);
 
   // Handle browser Back / Forward navigation
@@ -510,6 +520,7 @@ export function App() {
         setApprovalAlert(null);
         setFailedBatch(null);
         resetShowrunnerStream();
+        setPlayerModalOpen(parsed.watch);
         void loadProjectBySlug(parsed.slug, {
           preferredPage: parsed.pageNumber ?? 1,
           preferredSlotId: parsed.slotId,
@@ -544,9 +555,11 @@ export function App() {
         prev.slug === curProj.slug &&
         prev.pageNumber === targetPageNum &&
         prev.slotOpen === nextOpen &&
+        prev.watch === parsed.watch &&
         (!nextOpen || (prev.slotId === nextSlotId && prev.slotTab === nextTab));
 
       setActivePageNumber(targetPageNum);
+      setPlayerModalOpen(parsed.watch);
       if (nextOpen && parsed.slotId) {
         setActiveSlotId(parsed.slotId);
         setSlotSheetOpen(true);

@@ -1318,6 +1318,7 @@ def synthesize_text_cached(
     voice: str | None = None,
     ref_audio: str | Path | None = None,
     ref_text: str = "",
+    force: bool = False,
 ) -> dict[str, Any]:
     """Synthesize text via Tiiny VoiceDesign, standalone Qwen3-TTS, or Kokoro-82M with WAV caching."""
     clean_text = sanitize_comic_text(text).strip()
@@ -1370,7 +1371,7 @@ def synthesize_text_cached(
     audio_dir.mkdir(parents=True, exist_ok=True)
     target_path = audio_dir / f"{key}.wav"
 
-    if target_path.is_file() and target_path.stat().st_size >= 44:
+    if not force and target_path.is_file() and target_path.stat().st_size >= 44:
         return {
             "ok": True,
             "cache_key": key,
@@ -1456,7 +1457,7 @@ def synthesize_text_cached(
                     fb_model, fb_cache_model = _qwen3_cache_model_id(fb_base, ref_audio)
                     fb_key = audio_cache_key(fb_cache_model, clean_instruct, clean_text, style=norm_style)
                     fb_path = audio_dir / f"{fb_key}.wav"
-                    if fb_path.is_file() and fb_path.stat().st_size >= 44:
+                    if not force and fb_path.is_file() and fb_path.stat().st_size >= 44:
                         return {
                             "ok": True,
                             "cache_key": fb_key,
@@ -1505,7 +1506,7 @@ def synthesize_text_cached(
                     style=norm_style,
                 )
                 fb_path = audio_dir / f"{fb_key}.wav"
-                if fb_path.is_file() and fb_path.stat().st_size >= 44:
+                if not force and fb_path.is_file() and fb_path.stat().st_size >= 44:
                     return {
                         "ok": True,
                         "cache_key": fb_key,

@@ -177,6 +177,11 @@ describe("Story Director Upgrades UI", () => {
     expect(html).toContain('data-testid="director-story-options"');
     expect(html).toContain("Inspect the ledger");
     expect(html).toContain('data-testid="director-story-option-edit-0"');
+    // Static quick-reply chips stay hidden while Continue the Story options are showing
+    expect(html).not.toContain('data-testid="director-chip-write-render-page"');
+    // Touch targets bumped for mobile swipe ergonomics
+    expect(html).toContain("min-h-[32px] min-w-[32px]");
+    expect(html).toContain("min-h-[32px] px-2.5");
   });
 
   it("renders WorldbookModal with entries, budget counter, import/export, and test triggers", () => {

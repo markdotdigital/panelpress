@@ -5,6 +5,7 @@ export interface StudioUrlState {
   pageNumber: number | null;
   slotId: string | null;
   slotTab: SlotSheetTab;
+  watch: boolean;
 }
 
 const PROJECT_PATH_RE = /^\/projects\/([^/]+)(?:\/p\/(\d+)(?:\/s\/([^/]+))?)?\/?$/i;
@@ -21,6 +22,7 @@ export function parseStudioUrl(pathname: string, search: string): StudioUrlState
       pageNumber: null,
       slotId: null,
       slotTab: "inspect",
+      watch: false,
     };
   }
 
@@ -61,12 +63,15 @@ export function parseStudioUrl(pathname: string, search: string): StudioUrlState
   const slotId = pathSlot ?? querySlot;
   const rawTab = (params.get("tab") ?? "").trim().toLowerCase();
   const slotTab: SlotSheetTab = rawTab === "director" ? "director" : "inspect";
+  const rawWatch = (params.get("watch") ?? "").trim().toLowerCase();
+  const watch = rawWatch === "1" || rawWatch === "true";
 
   return {
     slug,
     pageNumber,
     slotId,
     slotTab,
+    watch,
   };
 }
 
@@ -75,10 +80,14 @@ export function buildStudioUrl(state: {
   pageNumber: number;
   slotId?: string | null;
   slotTab?: SlotSheetTab;
+  watch?: boolean;
 }): string {
   const safePage = Number.isFinite(state.pageNumber)
     ? Math.max(1, Math.floor(state.pageNumber))
     : 1;
+  if (state.watch) {
+    return `/projects/${encodeURIComponent(state.slug)}/p/${safePage}?watch=1`;
+  }
   const cleanSlot = state.slotId ? state.slotId.trim() : "";
   let basePath = `/projects/${encodeURIComponent(state.slug)}/p/${safePage}`;
   if (cleanSlot) {
@@ -101,6 +110,7 @@ export function buildStudioTitle(state: {
   pageNumber?: number | null;
   slotId?: string | null;
   slotOpen?: boolean;
+  watch?: boolean;
 }): string {
   const title = (state.projectTitle ?? "").trim();
   if (!title) {
@@ -110,6 +120,9 @@ export function buildStudioTitle(state: {
     typeof state.pageNumber === "number" && Number.isFinite(state.pageNumber) && state.pageNumber >= 1
       ? Math.floor(state.pageNumber)
       : null;
+  if (state.watch) {
+    return pageNum ? `P${pageNum} · Watch · ${title} — PanelPress` : `Watch · ${title} — PanelPress`;
+  }
   const slotId = (state.slotId ?? "").trim();
   if (pageNum && state.slotOpen && slotId) {
     return `P${pageNum} ${slotId.toUpperCase()} · ${title} — PanelPress`;

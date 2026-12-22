@@ -1897,7 +1897,7 @@ export function DirectorChatPane({
                                         setSwipeBusyTurnId(null);
                                       }
                                     }}
-                                    className="px-1.5 py-0.5 text-[#E6E8EC] hover:text-[#00CEC9] disabled:opacity-35 cursor-pointer"
+                                    className="min-h-[32px] min-w-[32px] inline-flex items-center justify-center text-[#E6E8EC] hover:text-[#00CEC9] disabled:opacity-35 cursor-pointer"
                                   >
                                     <ChevronLeft className="w-3 h-3" />
                                   </button>
@@ -1928,7 +1928,7 @@ export function DirectorChatPane({
                                         setSwipeBusyTurnId(null);
                                       }
                                     }}
-                                    className="px-1.5 py-0.5 text-[#E6E8EC] hover:text-[#00CEC9] disabled:opacity-35 cursor-pointer"
+                                    className="min-h-[32px] min-w-[32px] inline-flex items-center justify-center text-[#E6E8EC] hover:text-[#00CEC9] disabled:opacity-35 cursor-pointer"
                                   >
                                     <ChevronRight className="w-3 h-3" />
                                   </button>
@@ -1959,7 +1959,7 @@ export function DirectorChatPane({
                                       setSwipeBusyTurnId(null);
                                     }
                                   }}
-                                  className="px-2 py-0.5 rounded-md bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC] inline-flex items-center gap-1 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                                  className="min-h-[32px] px-2.5 rounded-md bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC] inline-flex items-center gap-1 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                                 >
                                   <RefreshCw
                                     className={`w-2.5 h-2.5 ${
@@ -2214,38 +2214,41 @@ export function DirectorChatPane({
       )}
 
       {/* Quick-Reply Chips + Composer */}
-      <div
-        data-testid="director-quick-replies"
-        className="px-2.5 pt-2 pb-1 border-t border-white/[0.08] bg-[#12141A] flex flex-wrap items-center gap-1.5 shrink-0"
-      >
-        {quickReplies.map((chip) => (
-          <button
-            key={chip.id}
-            type="button"
-            disabled={sending}
-            data-testid={`director-chip-${chip.id}`}
-            onClick={() => {
-              setPrompt(chip.prompt);
-              setError(null);
-              inputRef.current?.focus();
-            }}
-            className="min-h-[30px] px-2.5 rounded-full bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.1] hover:border-[#E5484D]/60 text-[11px] font-medium text-[#E6E8EC] whitespace-nowrap disabled:opacity-45 cursor-pointer shrink-0 transition-colors"
-          >
-            {chip.label}
-          </button>
-        ))}
-        {onPlayComic && hasPlayableContent && (
-          <button
-            type="button"
-            data-testid="director-chip-play-comic"
-            onClick={onPlayComic}
-            className="min-h-[30px] px-2.5 rounded-full bg-[#E5484D]/15 hover:bg-[#E5484D]/25 border border-[#E5484D]/50 text-[11px] font-semibold text-[#ff9ea2] whitespace-nowrap inline-flex items-center gap-1 cursor-pointer shrink-0 transition-colors"
-          >
-            <Play className="w-3 h-3 fill-current" />
-            <span>Play Comic</span>
-          </button>
-        )}
-      </div>
+      {(latestStoryOptions.length === 0 || (onPlayComic && hasPlayableContent)) && (
+        <div
+          data-testid="director-quick-replies"
+          className="px-2.5 pt-2 pb-1 border-t border-white/[0.08] bg-[#12141A] flex flex-wrap items-center gap-1.5 shrink-0"
+        >
+          {latestStoryOptions.length === 0 &&
+            quickReplies.map((chip) => (
+              <button
+                key={chip.id}
+                type="button"
+                disabled={sending}
+                data-testid={`director-chip-${chip.id}`}
+                onClick={() => {
+                  setPrompt(chip.prompt);
+                  setError(null);
+                  inputRef.current?.focus();
+                }}
+                className="min-h-[30px] px-2.5 rounded-full bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.1] hover:border-[#E5484D]/60 text-[11px] font-medium text-[#E6E8EC] whitespace-nowrap disabled:opacity-45 cursor-pointer shrink-0 transition-colors"
+              >
+                {chip.label}
+              </button>
+            ))}
+          {onPlayComic && hasPlayableContent && (
+            <button
+              type="button"
+              data-testid="director-chip-play-comic"
+              onClick={onPlayComic}
+              className="min-h-[30px] px-2.5 rounded-full bg-[#E5484D]/15 hover:bg-[#E5484D]/25 border border-[#E5484D]/50 text-[11px] font-semibold text-[#ff9ea2] whitespace-nowrap inline-flex items-center gap-1 cursor-pointer shrink-0 transition-colors"
+            >
+              <Play className="w-3 h-3 fill-current" />
+              <span>Play Comic</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Composer */}
       <form

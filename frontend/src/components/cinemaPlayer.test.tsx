@@ -215,6 +215,34 @@ describe("Wave 2 Cinema Player & Voice Cast UI", () => {
     expect(html).not.toContain('data-testid="player-panel-guide"');
     expect(html).not.toContain("(Silent dramatic beat)");
     expect(html).not.toContain('data-testid="player-active-line"');
+    expect(html).toContain('data-testid="player-clips-status"');
+    expect(html).toContain('data-testid="player-generate-missing-clips"');
+    expect(html).toContain('data-testid="player-regenerate-clip"');
+    expect(html).toMatch(/data-testid="player-browser-fallback-toggle"[^>]*aria-pressed="false"/);
+    expect(html).toContain('data-testid="player-copy-watch-link"');
+
+    const uncachedBeat: PlaybackBeat = {
+      ...silentBeat,
+      beat_id: "b_uncached",
+      kind: "balloon",
+      speaker: "Elena",
+      text: "Check the gear ratio.",
+      audio_url: null,
+      cached: false,
+    };
+    const missingHtml = renderToStaticMarkup(
+      <ComicPlayerModal
+        open={true}
+        onClose={vi.fn()}
+        project={makeProject()}
+        cacheBust={1}
+        pdfUrl="/api/projects/demo-noir/files/exports/demo-noir.pdf"
+        initialBeats={[uncachedBeat]}
+      />
+    );
+    expect(missingHtml).toContain('data-testid="player-missing-clips-banner"');
+    expect(missingHtml).toContain("0/1 voice clips ready");
+    expect(missingHtml).toContain("Generate 1 missing clip");
   });
 
   it("renders TopBar Play Comic button and CastBibleModal Voice Design + Auto-Cast + Audition controls", () => {

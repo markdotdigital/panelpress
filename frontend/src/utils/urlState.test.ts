@@ -8,6 +8,7 @@ describe("urlState helpers", () => {
       pageNumber: null,
       slotId: null,
       slotTab: "inspect",
+      watch: false,
     });
 
     expect(parseStudioUrl("/projects/goldilocks-live-v5/p/4", "")).toEqual({
@@ -15,6 +16,7 @@ describe("urlState helpers", () => {
       pageNumber: 4,
       slotId: null,
       slotTab: "inspect",
+      watch: false,
     });
 
     expect(
@@ -24,6 +26,7 @@ describe("urlState helpers", () => {
       pageNumber: 4,
       slotId: "s3",
       slotTab: "director",
+      watch: false,
     });
 
     expect(
@@ -33,6 +36,7 @@ describe("urlState helpers", () => {
       pageNumber: 4,
       slotId: "s4",
       slotTab: "inspect",
+      watch: false,
     });
 
     expect(
@@ -42,6 +46,7 @@ describe("urlState helpers", () => {
       pageNumber: 4,
       slotId: "s2",
       slotTab: "director",
+      watch: false,
     });
 
     expect(parseStudioUrl("/projects/my%20comic", "?slot=bad/slot&tab=weird")).toEqual({
@@ -49,6 +54,7 @@ describe("urlState helpers", () => {
       pageNumber: null,
       slotId: null,
       slotTab: "inspect",
+      watch: false,
     });
 
     expect(parseStudioUrl("/projects/demo/p/0", "?slot=s1")).toEqual({
@@ -56,6 +62,23 @@ describe("urlState helpers", () => {
       pageNumber: null,
       slotId: "s1",
       slotTab: "inspect",
+      watch: false,
+    });
+
+    expect(parseStudioUrl("/projects/demo/p/2", "?watch=1")).toEqual({
+      slug: "demo",
+      pageNumber: 2,
+      slotId: null,
+      slotTab: "inspect",
+      watch: true,
+    });
+
+    expect(parseStudioUrl("/projects/demo/p/3", "?watch=true")).toEqual({
+      slug: "demo",
+      pageNumber: 3,
+      slotId: null,
+      slotTab: "inspect",
+      watch: true,
     });
   });
 
@@ -87,6 +110,15 @@ describe("urlState helpers", () => {
         slotTab: "inspect",
       })
     ).toBe("/projects/goldilocks-live-v5/p/4/s/cover_hero");
+    expect(
+      buildStudioUrl({
+        slug: "goldilocks-live-v5",
+        pageNumber: 2,
+        slotId: "s1",
+        slotTab: "director",
+        watch: true,
+      })
+    ).toBe("/projects/goldilocks-live-v5/p/2?watch=1");
   });
 
   it("formats studio document titles", () => {
@@ -110,5 +142,18 @@ describe("urlState helpers", () => {
         slotOpen: false,
       })
     ).toBe("P4 · Goldilocks — PanelPress");
+    expect(
+      buildStudioTitle({
+        projectTitle: "Goldilocks",
+        pageNumber: 2,
+        watch: true,
+      })
+    ).toBe("P2 · Watch · Goldilocks — PanelPress");
+    expect(
+      buildStudioTitle({
+        projectTitle: "Goldilocks",
+        watch: true,
+      })
+    ).toBe("Watch · Goldilocks — PanelPress");
   });
 });

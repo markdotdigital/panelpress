@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   BookOpen,
+  Check,
   ChevronLeft,
   ChevronRight,
   FileDown,
+  Link2,
   Maximize,
   Maximize2,
   Mic,
@@ -11,6 +13,7 @@ import {
   Minimize2,
   Pause,
   Play,
+  RefreshCw,
   SkipBack,
   SkipForward,
   SlidersHorizontal,
@@ -35,6 +38,7 @@ import {
   projectFileUrl,
   synthesizePlaybackBeats,
 } from "../api/client";
+import { buildStudioUrl } from "../utils/urlState";
 
 export const NARRATOR_VOICE_PRESETS: Array<{ label: string; instruct: string }> = [
   {
@@ -296,6 +300,8 @@ export function ComicPlayerModal({
   const hudTimerRef = useRef<number | null>(null);
   const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
   const prefetchedRef = useRef<Set<string>>(new Set());
+  const openRef = useRef(open);
+  openRef.current = open;
   const settingsPanelId = useId();
 
   const [viewMode, setViewMode] = useState<CinemaViewMode>("cinema");
@@ -306,6 +312,7 @@ export function ComicPlayerModal({
   const [hudVisible, setHudVisible] = useState(true);
   const [hudInteracting, setHudInteracting] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [allowBrowserSpeechFallback, setAllowBrowserSpeechFallback] = useState(false);
   const [voiceMode, setVoiceMode] = useState<PlaybackVoiceMode>("cast");
   const [singleInstruct, setSingleInstruct] = useState(
     () => project.narrator_voice_description || NARRATOR_VOICE_PRESETS[0].instruct
@@ -324,10 +331,15 @@ export function ComicPlayerModal({
     }
     return init;
   });
+  const [clipBusts, setClipBusts] = useState<Record<string, number>>({});
   const [fallbackModes, setFallbackModes] = useState<Record<string, string | null>>({});
   const [activeIndex, setActiveIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [synthBusyId, setSynthBusyId] = useState<string | null>(null);
+  const [batchSynthProgress, setBatchSynthProgress] = useState<{ done: number; total: number } | null>(null);
+  const [regenBusyBeatId, setRegenBusyBeatId] = useState<string | null>(null);
+  const [clipError, setClipError] = useState<string | null>(null);
+  const [copiedWatchLink, setCopiedWatchLink] = useState(false);
   const [statusMessage, setStatusMessage] = useState("Ready to play comic.");
   const [autoCastBusy, setAutoCastBusy] = useState(false);
   const [progressPct, setProgressPct] = useState(0);
@@ -613,12 +625,13 @@ export function ComicPlayerModal({
       const isSfxBeat = activeBeat.kind === "sfx";
       let url: string | null = audioUrls[activeBeat.beat_id] ?? activeBeat.audio_url ?? null;
       let fbMode: string | null = fallbackModes[activeBeat.beat_id] ?? null;
-      if (!url && fbMode !== "browser_speech") {
+      setClipError(null);
+      if (!url && (allowBrowserSpeechFallback ? fbMode !== "browser_speech" : true)) {
         setSynthBusyId(activeBeat.beat_id);
         setStatusMessage(
           isSfxBeat
             ? `Synthesizing SFX · ${activeBeat.sfx_text || activeBeat.text}...`
-            : `Voicing ${activeBeat.speaker || "Narrator"} via Qwen3-VoiceDesign...`
+            : `Generating clip for ${activeBeat.speaker || "Narrator"}...`
         );
         try {
           const res = await synthesizePlaybackBeats(project.slug, {
@@ -637,7 +650,7 @@ export function ComicPlayerModal({
         } catch (err) {
           fbMode = "browser_speech";
           setStatusMessage(
-            err instanceof Error ? `${err.message} (using browser voice)` : "Using browser voice"
+            err instanceof Error ? err.message : "Studio voice clip failed to generate."
           );
         } finally {
           if (!cancelled) setSynthBusyId(null);
@@ -658,10 +671,10 @@ export function ComicPlayerModal({
         setStatusMessage(
           isSfxBeat
             ? `SFX · ${activeBeat.sfx_text || activeBeat.text}`
-            : `${activeBeat.speaker || "Narrator"}${styleSuffix} — Qwen3-VoiceDesign`
+            : `${activeBeat.speaker || "Narrator"}${styleSuffix} — Studio voice clip`
         );
         const started = await startBeatAudioElement(audioRef.current, url, {
-          cacheBust,
+          cacheBust: cacheBust + (clipBusts[activeBeat.beat_id] ?? 0),
           speed,
           muted,
           onEnded: () => {
@@ -694,6 +707,7 @@ export function ComicPlayerModal({
       }
 
       if (
+        allowBrowserSpeechFallback &&
         typeof window !== "undefined" &&
         "speechSynthesis" in window &&
         typeof SpeechSynthesisUtterance !== "undefined"
@@ -707,10 +721,12 @@ export function ComicPlayerModal({
         };
         setStatusMessage(`${activeBeat.speaker || "Narrator"} — Browser Speech fallback`);
         window.speechSynthesis.speak(utt);
-      } else if (autoAdvance && typeof window !== "undefined") {
-        silentTimerRef.current = window.setTimeout(() => {
-          if (!cancelled) advanceBeat(1);
-        }, Math.round((activeBeat.duration_sec * 1000) / speed));
+      } else {
+        setClipError(
+          "Studio voice clip unavailable — click Retry clip or Generate missing clips."
+        );
+        setIsPlaying(false);
+        wakeHud();
       }
     };
 
@@ -819,6 +835,146 @@ export function ComicPlayerModal({
     () => (activeBeat ? formatBeatDisplay(activeBeat) : null),
     [activeBeat]
   );
+
+  const spokenBeats = useMemo(
+    () =>
+      beats.filter(
+        (b) => b.kind !== "silent_panel" && (b.kind === "sfx" || Boolean((b.text || "").trim()))
+      ),
+    [beats]
+  );
+  const missingClips = useMemo(
+    () => spokenBeats.filter((b) => !audioUrls[b.beat_id] && !b.audio_url),
+    [spokenBeats, audioUrls]
+  );
+  const readyClipCount = spokenBeats.length - missingClips.length;
+
+  const generateMissingClips = useCallback(async () => {
+    if (missingClips.length === 0 || batchSynthProgress) return;
+    setClipError(null);
+    const total = missingClips.length;
+    let done = 0;
+    let failed = 0;
+    setBatchSynthProgress({ done: 0, total });
+    setStatusMessage(`Generating ${total} missing voice clip${total === 1 ? "" : "s"}...`);
+    try {
+      for (let i = 0; i < missingClips.length; i += 2) {
+        if (!openRef.current) break;
+        const chunk = missingClips.slice(i, i + 2);
+        try {
+          const res = await synthesizePlaybackBeats(project.slug, {
+            beat_ids: chunk.map((b) => b.beat_id),
+            voice_mode: voiceMode,
+            single_voice_instruct: voiceMode === "single" ? singleInstruct : "",
+            include_sfx: includeSfx,
+          });
+          const items: SynthesizeBeatResult[] = res.results ?? [res];
+          setAudioUrls((prev) => {
+            const next = { ...prev };
+            for (const item of items) {
+              if (item.audio_url) next[item.beat_id] = item.audio_url;
+            }
+            return next;
+          });
+          setFallbackModes((prev) => {
+            const next = { ...prev };
+            for (const item of items) {
+              next[item.beat_id] = item.fallback_mode ?? null;
+            }
+            return next;
+          });
+          for (const item of items) {
+            if (!item.audio_url) failed += 1;
+          }
+        } catch {
+          failed += chunk.length;
+        }
+        done += chunk.length;
+        if (openRef.current) {
+          setBatchSynthProgress({ done: Math.min(done, total), total });
+        }
+      }
+      if (openRef.current) {
+        if (failed > 0) {
+          setStatusMessage(
+            `Generated ${Math.max(0, total - failed)}/${total} clips (${failed} unavailable).`
+          );
+        } else {
+          setStatusMessage(`All ${spokenBeats.length} voice clips ready.`);
+        }
+      }
+    } finally {
+      if (openRef.current) {
+        setBatchSynthProgress(null);
+      }
+    }
+  }, [
+    missingClips,
+    batchSynthProgress,
+    project.slug,
+    voiceMode,
+    singleInstruct,
+    includeSfx,
+    spokenBeats.length,
+  ]);
+
+  const regenerateActiveClip = useCallback(async () => {
+    if (!activeBeat || activeBeat.kind === "silent_panel" || activeBeat.kind === "sfx") return;
+    if (regenBusyBeatId) return;
+    stopBeatAudio();
+    setIsPlaying(false);
+    setClipError(null);
+    setRegenBusyBeatId(activeBeat.beat_id);
+    setStatusMessage(`Regenerating voice clip for ${activeBeat.speaker || "Narrator"}...`);
+    try {
+      const res = await synthesizePlaybackBeats(project.slug, {
+        beat_id: activeBeat.beat_id,
+        force: true,
+        voice_mode: voiceMode,
+        single_voice_instruct: voiceMode === "single" ? singleInstruct : "",
+        include_sfx: includeSfx,
+      });
+      const item: SynthesizeBeatResult = res.results?.[0] ?? res;
+      if (item.audio_url) {
+        setAudioUrls((prev) => ({ ...prev, [activeBeat.beat_id]: item.audio_url! }));
+        setClipBusts((prev) => ({
+          ...prev,
+          [activeBeat.beat_id]: (prev[activeBeat.beat_id] ?? 0) + 1,
+        }));
+        setFallbackModes((prev) => ({ ...prev, [activeBeat.beat_id]: item.fallback_mode ?? null }));
+        setStatusMessage(`Regenerated voice clip for ${activeBeat.speaker || "Narrator"}.`);
+      } else {
+        setClipError(item.warning || "Could not regenerate studio voice clip.");
+        setStatusMessage(item.warning || "Could not regenerate studio voice clip.");
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to regenerate clip.";
+      setClipError(msg);
+      setStatusMessage(msg);
+    } finally {
+      setRegenBusyBeatId(null);
+    }
+  }, [activeBeat, regenBusyBeatId, stopBeatAudio, project.slug, voiceMode, singleInstruct, includeSfx]);
+
+  const copyWatchLink = useCallback(async () => {
+    if (typeof window === "undefined") return;
+    const rel = buildStudioUrl({
+      slug: project.slug,
+      pageNumber: activePageNum,
+      watch: true,
+    });
+    const fullUrl = `${window.location.origin}${rel}`;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(fullUrl);
+      }
+      setCopiedWatchLink(true);
+      setStatusMessage("Copied direct Watch Mode link.");
+      window.setTimeout(() => setCopiedWatchLink(false), 2000);
+    } catch {
+      setStatusMessage(fullUrl);
+    }
+  }, [project.slug, activePageNum]);
 
   if (!open) return null;
 
@@ -1309,6 +1465,63 @@ export function ComicPlayerModal({
             <Sparkles className="w-3 h-3 text-[#00CEC9]" />
             <span>{autoCastBusy ? "Casting..." : "Auto-Cast Voices"}</span>
           </button>
+
+          {/* Per-Line Clip Library */}
+          <div className="p-2 rounded-lg bg-[#0E1015] border border-white/[0.06] space-y-1.5 text-[11px]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[#8C93A3]">Saved line clips</span>
+              <span
+                data-testid="player-clips-status"
+                className={`font-mono ${
+                  spokenBeats.length > 0 && missingClips.length === 0
+                    ? "text-emerald-400"
+                    : "text-[#E6E8EC]"
+                }`}
+              >
+                {readyClipCount}/{spokenBeats.length} line clips ready
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="player-generate-missing-clips"
+              disabled={missingClips.length === 0 || Boolean(batchSynthProgress)}
+              onClick={() => void generateMissingClips()}
+              className="w-full min-h-[34px] px-2.5 rounded-lg bg-[#00CEC9]/15 hover:bg-[#00CEC9]/25 border border-[#00CEC9]/45 text-[#00CEC9] font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              {batchSynthProgress
+                ? `Generating ${batchSynthProgress.done}/${batchSynthProgress.total}...`
+                : missingClips.length > 0
+                  ? `Generate missing clips (${missingClips.length})`
+                  : "All line clips ready"}
+            </button>
+            <button
+              type="button"
+              data-testid="player-regenerate-clip"
+              disabled={
+                !activeBeat ||
+                activeBeat.kind === "silent_panel" ||
+                activeBeat.kind === "sfx" ||
+                Boolean(regenBusyBeatId)
+              }
+              onClick={() => void regenerateActiveClip()}
+              className="w-full min-h-[34px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[#E6E8EC] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <RefreshCw className={`w-3 h-3 ${regenBusyBeatId ? "animate-spin" : ""}`} />
+              <span>{regenBusyBeatId ? "Regenerating clip..." : "Regenerate current line clip"}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="player-browser-fallback-toggle"
+              aria-pressed={allowBrowserSpeechFallback}
+              onClick={() => setAllowBrowserSpeechFallback((v) => !v)}
+              className="w-full min-h-[32px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-[#8C93A3] aria-pressed:border-amber-400/50 aria-pressed:text-amber-200 cursor-pointer flex items-center justify-between"
+            >
+              <span>Browser Voice Fallback</span>
+              <span className="font-mono text-[10px]">
+                {allowBrowserSpeechFallback ? "ON" : "OFF"}
+              </span>
+            </button>
+          </div>
         </div>
 
         {/* Playback */}
@@ -1355,8 +1568,21 @@ export function ComicPlayerModal({
           </label>
         </div>
 
-        {/* Export & Status */}
+        {/* Export & Share */}
         <div className="space-y-2 pt-2 border-t border-white/[0.08]">
+          <button
+            type="button"
+            data-testid="player-copy-watch-link"
+            onClick={() => void copyWatchLink()}
+            className="w-full min-h-[36px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] text-[#E6E8EC] flex items-center justify-center gap-1.5 cursor-pointer"
+          >
+            {copiedWatchLink ? (
+              <Check className="w-3 h-3 text-emerald-400" />
+            ) : (
+              <Link2 className="w-3 h-3 text-[#00CEC9]" />
+            )}
+            <span>{copiedWatchLink ? "Watch link copied!" : "Copy Watch Link"}</span>
+          </button>
           {project.pdf_path && (
             <a
               href={pdfUrl}
@@ -1387,6 +1613,49 @@ export function ComicPlayerModal({
         }}
         className="absolute bottom-0 inset-x-0 z-20 pb-[max(0.75rem,env(safe-area-inset-bottom))] px-3 sm:px-5 pt-8 bg-gradient-to-t from-black/75 via-black/25 to-transparent pointer-events-none flex flex-col items-center gap-2.5"
       >
+        {clipError && (
+          <div
+            data-testid="player-clip-error"
+            className="pointer-events-auto max-w-xl rounded-xl bg-amber-950/90 backdrop-blur-md border border-amber-400/45 px-3 py-2 text-xs text-amber-100 flex items-center gap-2.5 shadow-xl"
+          >
+            <span className="min-w-0 flex-1">{clipError}</span>
+            <button
+              type="button"
+              onClick={() => {
+                setClipError(null);
+                if (activeBeat && activeBeat.kind !== "silent_panel" && activeBeat.kind !== "sfx") {
+                  void regenerateActiveClip();
+                }
+              }}
+              className="shrink-0 min-h-[30px] px-2.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-300/40 text-amber-100 font-medium cursor-pointer"
+            >
+              Retry clip
+            </button>
+          </div>
+        )}
+
+        {!loadingScript && missingClips.length > 0 && !isPlaying && (
+          <div
+            data-testid="player-missing-clips-banner"
+            className="pointer-events-auto max-w-xl rounded-full bg-[#0E1015]/90 backdrop-blur-md border border-[#00CEC9]/35 px-3 py-1.5 text-[11px] text-[#E6E8EC] flex items-center gap-2.5 shadow-xl"
+          >
+            <span className="text-[#8C93A3]">
+              {readyClipCount}/{spokenBeats.length} voice clips ready
+            </span>
+            <button
+              type="button"
+              data-testid="player-generate-missing-clips-banner"
+              disabled={Boolean(batchSynthProgress)}
+              onClick={() => void generateMissingClips()}
+              className="min-h-[30px] px-2.5 rounded-full bg-[#00CEC9]/20 hover:bg-[#00CEC9]/30 border border-[#00CEC9]/50 text-[#00CEC9] font-semibold cursor-pointer disabled:opacity-50"
+            >
+              {batchSynthProgress
+                ? `Generating ${batchSynthProgress.done}/${batchSynthProgress.total}...`
+                : `Generate ${missingClips.length} missing clip${missingClips.length === 1 ? "" : "s"}`}
+            </button>
+          </div>
+        )}
+
         {shouldShowCaption && beatDisplay && (
           <div
             className={`pointer-events-auto max-w-2xl rounded-xl bg-black/75 backdrop-blur-md border border-white/[0.1] px-3.5 py-2 shadow-xl transition-transform duration-200 ${

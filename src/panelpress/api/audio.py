@@ -49,6 +49,7 @@ class SynthesizeRequest(BaseModel):
     include_sfx: bool = True
     start_page: int = Field(default=1, ge=1)
     engine_id: str | None = None
+    force: bool = False
 
 
 class VoicePreviewRequest(BaseModel):
@@ -217,6 +218,7 @@ def synthesize_playback_beats(
             speaker=str(beat.get("speaker") or ""),
             ref_audio=ref_audio_path,
             ref_text=ref_text,
+            force=body.force,
         )
         results.append(
             {
