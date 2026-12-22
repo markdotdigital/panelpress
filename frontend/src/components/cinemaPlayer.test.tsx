@@ -6,6 +6,7 @@ import {
   ComicPlayerModal,
   computeCinemaCameraTransform,
   formatBeatDisplay,
+  shouldAutoHideWatchHud,
   startBeatAudioElement,
   syncAmbientAudio,
   type AmbientAudioTarget,
@@ -126,6 +127,94 @@ describe("Wave 2 Cinema Player & Voice Cast UI", () => {
     expect(html).toContain('data-testid="player-play-pause"');
     expect(html).toContain('data-testid="player-autoadvance-toggle"');
     expect(html).toContain('role="toolbar"');
+  });
+
+  it("defaults to Watch Mode with floating HUD, collapsed settings drawer, and clean silent panels", () => {
+    expect(
+      shouldAutoHideWatchHud({
+        open: true,
+        isPlaying: true,
+        settingsOpen: false,
+        hudInteracting: false,
+      })
+    ).toBe(true);
+    expect(
+      shouldAutoHideWatchHud({
+        open: true,
+        isPlaying: false,
+        settingsOpen: false,
+        hudInteracting: false,
+      })
+    ).toBe(false);
+    expect(
+      shouldAutoHideWatchHud({
+        open: true,
+        isPlaying: true,
+        settingsOpen: true,
+        hudInteracting: false,
+      })
+    ).toBe(false);
+    expect(
+      shouldAutoHideWatchHud({
+        open: true,
+        isPlaying: true,
+        settingsOpen: false,
+        hudInteracting: true,
+      })
+    ).toBe(false);
+    expect(
+      shouldAutoHideWatchHud({
+        open: false,
+        isPlaying: true,
+        settingsOpen: false,
+        hudInteracting: false,
+      })
+    ).toBe(false);
+
+    const silentBeat: PlaybackBeat = {
+      beat_id: "b_silent",
+      kind: "silent_panel",
+      page_number: 2,
+      template_id: "establishing_5panel",
+      is_cover: false,
+      cover_role: null,
+      slot_id: "s1",
+      panel_id: "p2_s1",
+      speaker: "",
+      cast_id: null,
+      style: "speech",
+      text: "",
+      voice_instruct: "",
+      cache_key: "silent_1",
+      cached: true,
+      audio_url: null,
+      duration_sec: 2.0,
+      panel_bbox: [0.02, 0.04, 0.48, 0.48],
+      item_coords: null,
+      page_image_url: "/api/projects/demo-noir/files/pages/page_2.png",
+      panel_image_url: "/api/projects/demo-noir/files/renders/p2_s1.png",
+    };
+
+    const html = renderToStaticMarkup(
+      <ComicPlayerModal
+        open={true}
+        onClose={vi.fn()}
+        project={makeProject()}
+        cacheBust={1}
+        pdfUrl="/api/projects/demo-noir/files/exports/demo-noir.pdf"
+        initialBeats={[silentBeat]}
+      />
+    );
+    expect(html).toContain('data-testid="player-watch-hud"');
+    expect(html).toContain('data-testid="player-settings-toggle"');
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).toContain('data-testid="player-fullscreen-toggle"');
+    expect(html).toContain('data-testid="player-captions-toggle"');
+    expect(html).toContain('data-testid="player-mute-toggle"');
+    expect(html).toMatch(/data-testid="player-settings-panel"[^>]*hidden=""/);
+    expect(html).not.toContain('data-testid="player-panel-guide"');
+    expect(html).not.toContain("(Silent dramatic beat)");
+    expect(html).not.toContain('data-testid="player-active-line"');
   });
 
   it("renders TopBar Play Comic button and CastBibleModal Voice Design + Auto-Cast + Audition controls", () => {

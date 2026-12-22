@@ -1,17 +1,21 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   BookOpen,
   ChevronLeft,
   ChevronRight,
   FileDown,
+  Maximize,
   Maximize2,
   Mic,
+  Minimize,
   Minimize2,
   Pause,
   Play,
   SkipBack,
   SkipForward,
+  SlidersHorizontal,
   Sparkles,
+  Subtitles,
   Users,
   Volume2,
   VolumeX,
@@ -112,6 +116,16 @@ interface ComicPlayerModalProps {
 }
 
 export const AMBIENT_BED_VOLUME = 0.22;
+export const WATCH_HUD_IDLE_MS = 2500;
+
+export function shouldAutoHideWatchHud(opts: {
+  open: boolean;
+  isPlaying: boolean;
+  settingsOpen: boolean;
+  hudInteracting: boolean;
+}): boolean {
+  return opts.open && opts.isPlaying && !opts.settingsOpen && !opts.hudInteracting;
+}
 
 export interface AmbientAudioTarget {
   src: string;
@@ -279,10 +293,19 @@ export function ComicPlayerModal({
   const ambientAudioRef = useRef<HTMLAudioElement | null>(null);
   const ambientSrcRef = useRef<string>("");
   const silentTimerRef = useRef<number | null>(null);
+  const hudTimerRef = useRef<number | null>(null);
+  const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
   const prefetchedRef = useRef<Set<string>>(new Set());
+  const settingsPanelId = useId();
 
   const [viewMode, setViewMode] = useState<CinemaViewMode>("cinema");
   const [zoomFocus, setZoomFocus] = useState(true);
+  const [showGuides, setShowGuides] = useState(false);
+  const [showCaptions, setShowCaptions] = useState(true);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [hudVisible, setHudVisible] = useState(true);
+  const [hudInteracting, setHudInteracting] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [voiceMode, setVoiceMode] = useState<PlaybackVoiceMode>("cast");
   const [singleInstruct, setSingleInstruct] = useState(
     () => project.narrator_voice_description || NARRATOR_VOICE_PRESETS[0].instruct
@@ -331,6 +354,82 @@ export function ComicPlayerModal({
     }
     ambientSrcRef.current = "";
   }, [stopBeatAudio]);
+
+  const clearHudTimer = useCallback(() => {
+    if (hudTimerRef.current !== null && typeof window !== "undefined") {
+      window.clearTimeout(hudTimerRef.current);
+      hudTimerRef.current = null;
+    }
+  }, []);
+
+  const wakeHud = useCallback(() => {
+    clearHudTimer();
+    setHudVisible(true);
+    if (
+      typeof window !== "undefined" &&
+      shouldAutoHideWatchHud({ open, isPlaying, settingsOpen, hudInteracting })
+    ) {
+      hudTimerRef.current = window.setTimeout(() => {
+        setHudVisible(false);
+        hudTimerRef.current = null;
+      }, WATCH_HUD_IDLE_MS);
+    }
+  }, [clearHudTimer, open, isPlaying, settingsOpen, hudInteracting]);
+
+  const toggleFullscreen = useCallback(() => {
+    if (typeof document === "undefined") return;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen?.().catch(() => {});
+      return;
+    }
+    const dlg = dialogRef.current;
+    if (dlg && typeof dlg.requestFullscreen === "function") {
+      void dlg.requestFullscreen().catch(() => {});
+    }
+  }, []);
+
+  const handleClose = useCallback(() => {
+    stopAllAudio();
+    clearHudTimer();
+    setIsPlaying(false);
+    setSettingsOpen(false);
+    setHudVisible(true);
+    if (
+      typeof document !== "undefined" &&
+      document.fullscreenElement &&
+      document.fullscreenElement === dialogRef.current
+    ) {
+      void document.exitFullscreen?.().catch(() => {});
+    }
+    onClose();
+  }, [stopAllAudio, clearHudTimer, onClose]);
+
+  useEffect(() => {
+    if (!open || typeof document === "undefined") return;
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    onFsChange();
+    document.addEventListener("fullscreenchange", onFsChange);
+    return () => document.removeEventListener("fullscreenchange", onFsChange);
+  }, [open]);
+
+  useEffect(() => {
+    if (!shouldAutoHideWatchHud({ open, isPlaying, settingsOpen, hudInteracting })) {
+      clearHudTimer();
+      setHudVisible(true);
+      return;
+    }
+    if (typeof window === "undefined") return;
+    clearHudTimer();
+    hudTimerRef.current = window.setTimeout(() => {
+      setHudVisible(false);
+      hudTimerRef.current = null;
+    }, WATCH_HUD_IDLE_MS);
+    return () => {
+      clearHudTimer();
+    };
+  }, [open, isPlaying, settingsOpen, hudInteracting, clearHudTimer]);
 
   useEffect(() => {
     const dlg = dialogRef.current;
@@ -388,12 +487,23 @@ export function ComicPlayerModal({
   useEffect(() => {
     if (!open) {
       stopAllAudio();
+      clearHudTimer();
       setIsPlaying(false);
+      setSettingsOpen(false);
+      setHudVisible(true);
+      if (
+        typeof document !== "undefined" &&
+        document.fullscreenElement &&
+        document.fullscreenElement === dialogRef.current
+      ) {
+        void document.exitFullscreen?.().catch(() => {});
+      }
       return;
     }
     void loadScript(false);
     return () => {
       stopAllAudio();
+      clearHudTimer();
     };
   }, [open, project.slug, voiceMode, includeSfx]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -644,31 +754,56 @@ export function ComicPlayerModal({
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT")
+      ) {
+        return;
+      }
+      const lower = e.key.toLowerCase();
       if (e.key === " ") {
         e.preventDefault();
         setIsPlaying((p) => (p ? false : beats.length > 0));
+        wakeHud();
       } else if (e.key === "ArrowRight" && e.shiftKey) {
         e.preventDefault();
         jumpPage(1);
+        wakeHud();
       } else if (e.key === "ArrowLeft" && e.shiftKey) {
         e.preventDefault();
         jumpPage(-1);
+        wakeHud();
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
         advanceBeat(1);
+        wakeHud();
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
         advanceBeat(-1);
-      } else if (e.key.toLowerCase() === "m") {
+        wakeHud();
+      } else if (lower === "m") {
         setMuted((m) => !m);
-      } else if (e.key.toLowerCase() === "v") {
+        wakeHud();
+      } else if (lower === "v") {
         setViewMode((vm) => (vm === "cinema" ? "spread" : "cinema"));
+        wakeHud();
+      } else if (lower === "f") {
+        e.preventDefault();
+        toggleFullscreen();
+        wakeHud();
+      } else if (lower === "c") {
+        setShowCaptions((c) => !c);
+        wakeHud();
+      } else if (lower === "s") {
+        setSettingsOpen((s) => !s);
+        wakeHud();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, beats.length, advanceBeat, jumpPage]);
+  }, [open, beats.length, advanceBeat, jumpPage, toggleFullscreen, wakeHud]);
 
   const spreadPairs = useMemo(() => buildSpreadPairs(project.pages), [project.pages]);
   const activePageNum = activeBeat?.page_number ?? initialPageNumber;
@@ -707,6 +842,14 @@ export function ComicPlayerModal({
       ]
     : null;
 
+  const isChromeVisible = hudVisible || settingsOpen || !isPlaying;
+  const shouldShowCaption = Boolean(
+    showCaptions &&
+      activeBeat &&
+      beatDisplay &&
+      (beatDisplay.isSfx || Boolean((activeBeat.text || "").trim()))
+  );
+
   return (
     <dialog
       ref={dialogRef}
@@ -714,11 +857,16 @@ export function ComicPlayerModal({
       aria-labelledby="comic-player-title"
       onCancel={(e) => {
         e.preventDefault();
-        stopAllAudio();
-        setIsPlaying(false);
-        onClose();
+        if (settingsOpen) {
+          setSettingsOpen(false);
+          wakeHud();
+          return;
+        }
+        handleClose();
       }}
-      className="fixed inset-0 m-0 w-screen h-[100dvh] max-w-none max-h-none bg-[#07080B]/98 text-[#E6E8EC] p-0 border-0 overflow-hidden overscroll-contain open:flex flex-col z-50 backdrop:bg-black/85"
+      className={`fixed inset-0 m-0 w-screen h-[100dvh] max-w-none max-h-none bg-black text-[#E6E8EC] p-0 border-0 overflow-hidden overscroll-contain open:flex flex-col z-50 relative backdrop:bg-black/95 backdrop:overflow-hidden backdrop:overscroll-contain ${
+        !isChromeVisible ? "cursor-none" : ""
+      }`}
     >
       {/* Hidden native audio elements (primary voice/SFX + per-location ambient bed) */}
       <audio ref={audioRef} data-testid="primary-beat-audio" className="hidden" />
@@ -729,247 +877,129 @@ export function ComicPlayerModal({
         className="hidden"
       />
 
-      {/* Theater Top Bar */}
-      <header className="px-3 sm:px-4 py-2.5 bg-[#12141A] border-b border-white/[0.08] flex items-center justify-between gap-2 flex-wrap shrink-0 max-w-full overflow-x-hidden">
-        <div className="flex items-center gap-2.5 min-w-0 max-w-full flex-1">
-          <span className="w-2.5 h-2.5 rounded-full bg-[#E5484D] shadow-[0_0_10px_rgba(229,72,77,0.8)] shrink-0" />
-          <div className="min-w-0 flex-1">
-            <h1 id="comic-player-title" className="text-sm font-semibold truncate">
-              {project.title} — Cinema Reader
-            </h1>
-            <p role="status" className="text-[11px] text-[#8C93A3] truncate">
-              {loadingScript ? "Compiling beats..." : statusMessage}
-            </p>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-1.5 flex-wrap max-w-full">
-          {/* View mode toggle: Cinema Focus vs Flipbook Spread */}
-          <div
-            role="group"
-            aria-label="Reader View Mode"
-            className="flex items-center bg-[#0B0C0F] p-0.5 rounded-lg border border-white/[0.08]"
-          >
-            <button
-              type="button"
-              data-testid="player-mode-cinema"
-              aria-pressed={viewMode === "cinema"}
-              onClick={() => setViewMode("cinema")}
-              className="min-h-[40px] sm:min-h-[34px] px-2.5 rounded-md text-[11px] font-medium flex items-center gap-1 cursor-pointer aria-pressed:bg-[#181B22] aria-pressed:text-[#E6E8EC] text-[#8C93A3]"
-            >
-              <Maximize2 className="w-3 h-3" />
-              <span>Cinema</span>
-            </button>
-            <button
-              type="button"
-              data-testid="player-mode-spread"
-              aria-pressed={viewMode === "spread"}
-              onClick={() => setViewMode("spread")}
-              className="min-h-[40px] sm:min-h-[34px] px-2.5 rounded-md text-[11px] font-medium flex items-center gap-1 cursor-pointer aria-pressed:bg-[#181B22] aria-pressed:text-[#E6E8EC] text-[#8C93A3]"
-            >
-              <BookOpen className="w-3 h-3" />
-              <span>Flipbook Spread</span>
-            </button>
-          </div>
-
-          {viewMode === "cinema" && (
-            <button
-              type="button"
-              data-testid="player-zoom-toggle"
-              aria-pressed={zoomFocus}
-              onClick={() => setZoomFocus((z) => !z)}
-              className="min-h-[40px] sm:min-h-[34px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px] text-[#E6E8EC] aria-pressed:border-[#00CEC9]/60 cursor-pointer flex items-center gap-1"
-            >
-              {zoomFocus ? <Minimize2 className="w-3 h-3 text-[#00CEC9]" /> : <Maximize2 className="w-3 h-3" />}
-              <span>{zoomFocus ? "Panel Focus" : "Full Page"}</span>
-            </button>
-          )}
-
-          {/* Cast Voices vs Single Narrator */}
-          <div
-            role="group"
-            aria-label="Voice Mode"
-            className="flex items-center bg-[#0B0C0F] p-0.5 rounded-lg border border-white/[0.08]"
-          >
-            <button
-              type="button"
-              data-testid="player-voice-cast"
-              aria-pressed={voiceMode === "cast"}
-              onClick={() => {
-                stopAllAudio();
-                setVoiceMode("cast");
-              }}
-              className="min-h-[40px] sm:min-h-[34px] px-2.5 rounded-md text-[11px] font-medium flex items-center gap-1 cursor-pointer aria-pressed:bg-[#E5484D]/25 aria-pressed:text-[#E6E8EC] text-[#8C93A3]"
-            >
-              <Users className="w-3 h-3" />
-              <span>Cast Voices</span>
-            </button>
-            <button
-              type="button"
-              data-testid="player-voice-single"
-              aria-pressed={voiceMode === "single"}
-              onClick={() => {
-                stopAllAudio();
-                setVoiceMode("single");
-              }}
-              className="min-h-[34px] px-2.5 rounded-md text-[11px] font-medium flex items-center gap-1 cursor-pointer aria-pressed:bg-[#E5484D]/25 aria-pressed:text-[#E6E8EC] text-[#8C93A3]"
-            >
-              <Mic className="w-3 h-3" />
-              <span>Single Narrator</span>
-            </button>
-          </div>
-
-          <button
-            type="button"
-            data-testid="player-autocast-btn"
-            disabled={autoCastBusy}
-            title="Use Qwen4 to design distinct Qwen3-VoiceDesign character voices"
-            onClick={async () => {
-              setAutoCastBusy(true);
-              setStatusMessage("Auto-casting character voices with Qwen4...");
-              try {
-                const res = await autoCastVoices(project.slug, false);
-                onProjectUpdated?.(res.project);
-                await loadScript(true);
-                setStatusMessage("Cast voice profiles updated!");
-              } catch (err) {
-                setStatusMessage(err instanceof Error ? err.message : "Auto-cast failed");
-              } finally {
-                setAutoCastBusy(false);
+      {/* Full-bleed Theater Stage */}
+      <div
+        className={`flex-1 min-h-0 w-full h-full flex items-center justify-center overflow-hidden relative ${
+          viewMode === "cinema" ? "p-0" : "px-2 py-4"
+        }`}
+        onPointerMove={(e) => {
+          if (e.pointerType === "mouse") {
+            wakeHud();
+          }
+        }}
+        onPointerDown={(e) => {
+          const target = e.target as HTMLElement | null;
+          if (target?.closest('[data-watch-chrome="true"]')) return;
+          if (e.pointerType === "touch") {
+            touchStartRef.current = { x: e.clientX, y: e.clientY, time: Date.now() };
+          }
+        }}
+        onPointerUp={(e) => {
+          const target = e.target as HTMLElement | null;
+          if (target?.closest('[data-watch-chrome="true"]')) {
+            touchStartRef.current = null;
+            return;
+          }
+          if (e.pointerType === "touch") {
+            const start = touchStartRef.current;
+            touchStartRef.current = null;
+            if (start) {
+              const dx = e.clientX - start.x;
+              const dy = e.clientY - start.y;
+              if (Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+                advanceBeat(dx < 0 ? 1 : -1);
+                wakeHud();
+                return;
               }
-            }}
-            className="min-h-[34px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.1] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1 cursor-pointer disabled:opacity-50"
-          >
-            <Sparkles className="w-3 h-3 text-[#00CEC9]" />
-            <span>{autoCastBusy ? "Casting..." : "Auto-Cast"}</span>
-          </button>
-
-          {project.pdf_path && (
-            <a
-              href={pdfUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="min-h-[34px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] text-[#E6E8EC] flex items-center gap-1"
-            >
-              <FileDown className="w-3 h-3 text-[#E5484D]" />
-              <span>PDF</span>
-            </a>
-          )}
-
-          <button
-            type="button"
-            data-testid="player-close-btn"
-            aria-label="Close Cinema Reader"
-            onClick={() => {
-              stopAllAudio();
-              setIsPlaying(false);
-              onClose();
-            }}
-            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC] cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      </header>
-
-      {/* Single-Narrator Preset Bar */}
-      {voiceMode === "single" && (
-        <div className="px-4 py-1.5 bg-[#0E1015] border-b border-white/[0.06] flex items-center gap-2 flex-wrap shrink-0 text-[11px]">
-          <span className="text-[#8C93A3] font-medium">Narrator Style:</span>
-          {NARRATOR_VOICE_PRESETS.map((p) => (
-            <button
-              key={p.label}
-              type="button"
-              onClick={() => {
-                setSingleInstruct(p.instruct);
-              }}
-              className={`px-2 py-0.5 rounded border cursor-pointer ${
-                singleInstruct === p.instruct
-                  ? "bg-[#E5484D]/20 border-[#E5484D]/60 text-[#E6E8EC]"
-                  : "bg-[#181B22] border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC]"
-              }`}
-            >
-              {p.label}
-            </button>
-          ))}
-          <input
-            type="text"
-            aria-label="Single Narrator Voice Instruction"
-            value={singleInstruct}
-            onChange={(e) => setSingleInstruct(e.target.value)}
-            className="flex-1 min-w-[200px] px-2 py-1 rounded bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
-          />
-          <button
-            type="button"
-            onClick={() => void loadScript(true)}
-            className="px-2.5 py-1 rounded bg-[#00CEC9]/15 border border-[#00CEC9]/50 text-[#00CEC9] font-medium cursor-pointer"
-          >
-            Apply Voice
-          </button>
-        </div>
-      )}
-
-      {/* Main Theater Viewport */}
-      <div className="flex-1 min-h-0 flex items-center justify-center p-2 sm:p-4 overflow-hidden relative">
+            }
+            if (settingsOpen) {
+              setSettingsOpen(false);
+              wakeHud();
+              return;
+            }
+            if (hudVisible && isPlaying) {
+              clearHudTimer();
+              setHudVisible(false);
+            } else {
+              wakeHud();
+            }
+            return;
+          }
+          if (settingsOpen) {
+            setSettingsOpen(false);
+            wakeHud();
+            return;
+          }
+          if (isPlaying) {
+            stopBeatAudio();
+            ambientAudioRef.current?.pause();
+            setIsPlaying(false);
+          } else if (beats.length > 0) {
+            setIsPlaying(true);
+          }
+          wakeHud();
+        }}
+      >
         {viewMode === "cinema" ? (
           <div
             className="w-full h-full flex items-center justify-center min-h-0 min-w-0"
             style={{ containerType: "size" }}
           >
             <div
-              className="relative rounded-xl overflow-hidden border border-white/[0.12] bg-[#12141A] shadow-2xl"
+              className="relative overflow-hidden bg-black"
               style={{
                 width: "min(100cqw, calc(100cqh * 1280 / 1816))",
                 height: "min(100cqh, calc(100cqw * 1816 / 1280))",
               }}
             >
-            {activeStageImg ? (
-              <div
-                data-testid="player-cinema-stage"
-                className="w-full h-full relative transition-transform duration-700 ease-out will-change-transform"
-                style={{
-                  transform: computeCinemaCameraTransform(activeBbox, zoomFocus),
-                  transformOrigin: "center center",
-                }}
-              >
-                <img
-                  src={activeStageImg}
-                  alt={`Page ${activePageNum} ${activeBeat?.slot_id ?? ""}`}
-                  className="w-full h-full object-contain block select-none"
-                />
-                {zoomFocus && activeBeat?.page_image_url && (
-                  <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute border-2 border-[#00CEC9]/75 rounded-md shadow-[0_0_24px_rgba(0,206,201,0.35)] transition-all duration-500"
-                    style={{
-                      left: `${activeBbox[0] * 100}%`,
-                      top: `${activeBbox[1] * 100}%`,
-                      width: `${(activeBbox[2] - activeBbox[0]) * 100}%`,
-                      height: `${(activeBbox[3] - activeBbox[1]) * 100}%`,
-                    }}
+              {activeStageImg ? (
+                <div
+                  data-testid="player-cinema-stage"
+                  className="w-full h-full relative transition-transform duration-700 ease-out will-change-transform"
+                  style={{
+                    transform: computeCinemaCameraTransform(activeBbox, zoomFocus),
+                    transformOrigin: "center center",
+                  }}
+                >
+                  <img
+                    src={activeStageImg}
+                    alt={`Page ${activePageNum} ${activeBeat?.slot_id ?? ""}`}
+                    className="w-full h-full object-contain block select-none"
                   />
-                )}
-                {pageItemCoords && (
-                  <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute border-2 border-[#E5484D] rounded-lg animate-pulse"
-                    style={{
-                      left: `${pageItemCoords[0] * 100}%`,
-                      top: `${pageItemCoords[1] * 100}%`,
-                      width: `${(pageItemCoords[2] - pageItemCoords[0]) * 100}%`,
-                      height: `${(pageItemCoords[3] - pageItemCoords[1]) * 100}%`,
-                    }}
-                  />
-                )}
-              </div>
-            ) : (
-              <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center text-sm text-[#8C93A3]">
-                <p>No rendered image on Page {activePageNum} yet.</p>
-                {activeBeat?.text && (
-                  <p className="mt-2 max-w-md text-[#E6E8EC] italic">"{activeBeat.text}"</p>
-                )}
-              </div>
-            )}
+                  {showGuides && zoomFocus && activeBeat?.page_image_url && (
+                    <div
+                      data-testid="player-panel-guide"
+                      aria-hidden="true"
+                      className="pointer-events-none absolute border-2 border-[#00CEC9]/75 rounded-md shadow-[0_0_24px_rgba(0,206,201,0.35)] transition-all duration-500"
+                      style={{
+                        left: `${activeBbox[0] * 100}%`,
+                        top: `${activeBbox[1] * 100}%`,
+                        width: `${(activeBbox[2] - activeBbox[0]) * 100}%`,
+                        height: `${(activeBbox[3] - activeBbox[1]) * 100}%`,
+                      }}
+                    />
+                  )}
+                  {showGuides && pageItemCoords && (
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute border-2 border-[#E5484D] rounded-lg animate-pulse"
+                      style={{
+                        left: `${pageItemCoords[0] * 100}%`,
+                        top: `${pageItemCoords[1] * 100}%`,
+                        width: `${(pageItemCoords[2] - pageItemCoords[0]) * 100}%`,
+                        height: `${(pageItemCoords[3] - pageItemCoords[1]) * 100}%`,
+                      }}
+                    />
+                  )}
+                </div>
+              ) : (
+                <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center text-sm text-[#8C93A3]">
+                  <p>No rendered image on Page {activePageNum} yet.</p>
+                  {activeBeat?.text && (
+                    <p className="mt-2 max-w-md text-[#E6E8EC] italic">"{activeBeat.text}"</p>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         ) : (
@@ -993,10 +1023,10 @@ export function ComicPlayerModal({
                       setActiveIndex(idx);
                     }
                   }}
-                  className={`h-full max-h-[82vh] aspect-[1280/1816] rounded-xl overflow-hidden border transition-all cursor-pointer bg-[#12141A] ${
+                  className={`h-full max-h-[92vh] aspect-[1280/1816] rounded-lg overflow-hidden border transition-all cursor-pointer bg-[#12141A] ${
                     isCurrentPg
-                      ? "border-[#E5484D] shadow-[0_0_28px_rgba(229,72,77,0.3)]"
-                      : "border-white/[0.1] opacity-80 hover:opacity-100"
+                      ? "border-[#E5484D]/80 shadow-[0_0_28px_rgba(229,72,77,0.28)]"
+                      : "border-white/[0.08] opacity-80 hover:opacity-100"
                   }`}
                 >
                   {pUrl ? (
@@ -1017,163 +1047,282 @@ export function ComicPlayerModal({
         )}
       </div>
 
-      {/* Bottom Subtitle + Transport Toolbar */}
-      <footer className="px-3 sm:px-5 py-2.5 bg-[#12141A] border-t border-white/[0.08] space-y-2 shrink-0">
-        {/* Active line card */}
-        <div className="flex items-center justify-between gap-3 flex-wrap">
-          <div className="min-w-0 flex-1">
-            {activeBeat && beatDisplay ? (
-              <div className="flex items-baseline gap-2 flex-wrap">
-                {beatDisplay.sfxBadgeText ? (
-                  <span
-                    data-testid="player-sfx-badge"
-                    className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-[11px] font-bold uppercase tracking-wide text-amber-200 shrink-0"
-                  >
-                    {beatDisplay.sfxBadgeText}
-                  </span>
-                ) : (
-                  <span className="px-2 py-0.5 rounded bg-[#E5484D]/20 border border-[#E5484D]/50 text-[11px] font-bold uppercase tracking-wide text-[#E6E8EC] shrink-0">
-                    {beatDisplay.speakerLabel}
-                  </span>
-                )}
-                {beatDisplay.styleCue && (
-                  <span
-                    data-testid="player-style-cue"
-                    className="px-2 py-0.5 rounded-full bg-violet-500/20 border border-violet-400/40 text-[10px] font-semibold uppercase tracking-wider text-violet-200 shrink-0"
-                  >
-                    {beatDisplay.styleCue}
-                  </span>
-                )}
-                <span className="text-[11px] text-[#8C93A3] shrink-0">
-                  P{activeBeat.page_number} · {activeBeat.slot_id}
-                </span>
-                {beatDisplay.ambientLabel && (
-                  <span
-                    data-testid="player-ambient-badge"
-                    className="px-2 py-0.5 rounded-full bg-[#00CEC9]/10 border border-[#00CEC9]/30 text-[10px] text-[#00CEC9] shrink-0"
-                  >
-                    {beatDisplay.ambientLabel}
-                  </span>
-                )}
-                <p
-                  data-testid="player-active-line"
-                  className="text-sm sm:text-base font-medium text-[#E6E8EC] break-words"
-                >
-                  {beatDisplay.lineText}
-                </p>
-              </div>
-            ) : (
-              <p className="text-xs text-[#8C93A3]">No beats loaded.</p>
-            )}
-          </div>
+      {/* Floating Minimal Top Overlay */}
+      <header
+        data-watch-chrome="true"
+        onPointerEnter={() => setHudInteracting(true)}
+        onPointerLeave={() => setHudInteracting(false)}
+        onFocusCapture={() => setHudInteracting(true)}
+        onBlurCapture={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setHudInteracting(false);
+          }
+        }}
+        className={`absolute top-0 inset-x-0 z-20 pt-[max(0.75rem,env(safe-area-inset-top))] px-3 sm:px-5 pb-8 bg-gradient-to-b from-black/80 via-black/35 to-transparent flex items-start justify-between gap-3 transition-opacity duration-200 ${
+          isChromeVisible ? "opacity-100" : "opacity-0 pointer-events-none"
+        }`}
+      >
+        <div className="flex items-center gap-2 min-w-0 flex-1 pt-1">
+          <h1
+            id="comic-player-title"
+            className="text-sm font-semibold text-white truncate drop-shadow"
+          >
+            {project.title}
+          </h1>
+          <span className="text-[11px] font-mono text-white/70 shrink-0 drop-shadow">
+            P{activePageNum}
+          </span>
+          {beatDisplay?.ambientLabel && (
+            <span
+              data-testid="player-ambient-badge"
+              className="hidden sm:inline-flex px-2 py-0.5 rounded-full bg-black/55 backdrop-blur-sm border border-[#00CEC9]/35 text-[10px] text-[#00CEC9] shrink-0"
+            >
+              {beatDisplay.ambientLabel}
+            </span>
+          )}
           {synthBusyId && (
-            <span className="text-[11px] text-[#00CEC9] animate-pulse shrink-0">
+            <span className="text-[11px] text-[#00CEC9] animate-pulse shrink-0 drop-shadow">
               Synthesizing voice...
             </span>
           )}
         </div>
 
-        {/* Scrubber */}
-        {beats.length > 0 && (
-          <div className="flex items-center gap-2">
-            <span className="text-[10px] font-mono text-[#8C93A3] w-14 shrink-0">
-              {activeIndex + 1} / {beats.length}
-            </span>
-            <input
-              type="range"
-              aria-label="Comic playback beat scrubber"
-              min={0}
-              max={Math.max(0, beats.length - 1)}
-              value={activeIndex}
-              onChange={(e) => {
-                stopBeatAudio();
-                setProgressPct(0);
-                setActiveIndex(Number(e.target.value));
-              }}
-              className="flex-1 accent-[#E5484D] cursor-pointer"
-            />
-            <div className="w-16 h-1.5 rounded-full bg-[#0B0C0F] overflow-hidden shrink-0">
-              <div
-                className="h-full bg-[#00CEC9] transition-all duration-150"
-                style={{ width: `${progressPct}%` }}
-              />
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            data-testid="player-settings-toggle"
+            aria-expanded={settingsOpen}
+            aria-controls={settingsPanelId}
+            aria-label="Player settings"
+            title="Player settings (S)"
+            onClick={() => {
+              setSettingsOpen((o) => !o);
+              wakeHud();
+            }}
+            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full bg-black/60 hover:bg-black/80 backdrop-blur-md border border-white/[0.14] text-white/90 hover:text-white aria-expanded:border-[#00CEC9]/70 aria-expanded:text-[#00CEC9] cursor-pointer transition-colors"
+          >
+            <SlidersHorizontal className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            data-testid="player-fullscreen-toggle"
+            aria-pressed={isFullscreen}
+            aria-label={isFullscreen ? "Exit fullscreen" : "Enter fullscreen"}
+            title={isFullscreen ? "Exit fullscreen (F)" : "Fullscreen (F)"}
+            onClick={() => {
+              toggleFullscreen();
+              wakeHud();
+            }}
+            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full bg-black/60 hover:bg-black/80 backdrop-blur-md border border-white/[0.14] text-white/90 hover:text-white aria-pressed:border-[#00CEC9]/70 aria-pressed:text-[#00CEC9] cursor-pointer transition-colors"
+          >
+            {isFullscreen ? <Minimize className="w-4 h-4" /> : <Maximize className="w-4 h-4" />}
+          </button>
+
+          <button
+            type="button"
+            data-testid="player-close-btn"
+            aria-label="Close Watch Mode"
+            title="Close (Esc)"
+            onClick={handleClose}
+            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full bg-black/60 hover:bg-black/80 backdrop-blur-md border border-white/[0.14] text-white/90 hover:text-white cursor-pointer transition-colors"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      </header>
+
+      {/* On-Demand Floating Settings Drawer */}
+      <section
+        id={settingsPanelId}
+        data-testid="player-settings-panel"
+        data-watch-chrome="true"
+        aria-label="Player settings"
+        hidden={!settingsOpen}
+        onPointerEnter={() => setHudInteracting(true)}
+        onPointerLeave={() => setHudInteracting(false)}
+        onFocusCapture={() => setHudInteracting(true)}
+        onBlurCapture={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setHudInteracting(false);
+          }
+        }}
+        className="absolute top-[max(3.75rem,calc(env(safe-area-inset-top)+3rem))] right-3 sm:right-5 z-30 w-[min(22rem,calc(100vw-1.5rem))] max-h-[calc(100dvh-6.5rem)] overflow-y-auto rounded-2xl bg-[#12141A]/95 backdrop-blur-xl border border-white/[0.12] shadow-2xl p-3.5 space-y-3"
+      >
+        {/* View */}
+        <div className="space-y-1.5">
+          <p className="text-[10px] font-semibold uppercase tracking-wider text-[#8C93A3]">
+            View
+          </p>
+          <div
+            role="group"
+            aria-label="Reader View Mode"
+            className="grid grid-cols-2 bg-[#0B0C0F] p-0.5 rounded-lg border border-white/[0.08] gap-0.5"
+          >
+            <button
+              type="button"
+              data-testid="player-mode-cinema"
+              aria-pressed={viewMode === "cinema"}
+              onClick={() => setViewMode("cinema")}
+              className="min-h-[36px] px-2.5 rounded-md text-[11px] font-medium flex items-center justify-center gap-1 cursor-pointer aria-pressed:bg-[#181B22] aria-pressed:text-[#E6E8EC] text-[#8C93A3]"
+            >
+              <Maximize2 className="w-3 h-3" />
+              <span>Cinema</span>
+            </button>
+            <button
+              type="button"
+              data-testid="player-mode-spread"
+              aria-pressed={viewMode === "spread"}
+              onClick={() => setViewMode("spread")}
+              className="min-h-[36px] px-2.5 rounded-md text-[11px] font-medium flex items-center justify-center gap-1 cursor-pointer aria-pressed:bg-[#181B22] aria-pressed:text-[#E6E8EC] text-[#8C93A3]"
+            >
+              <BookOpen className="w-3 h-3" />
+              <span>Flipbook Spread</span>
+            </button>
+          </div>
+          {viewMode === "cinema" && (
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                data-testid="player-zoom-toggle"
+                aria-pressed={zoomFocus}
+                onClick={() => setZoomFocus((z) => !z)}
+                className="min-h-[36px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px] text-[#E6E8EC] aria-pressed:border-[#00CEC9]/60 cursor-pointer flex items-center justify-center gap-1"
+              >
+                {zoomFocus ? (
+                  <Minimize2 className="w-3 h-3 text-[#00CEC9]" />
+                ) : (
+                  <Maximize2 className="w-3 h-3" />
+                )}
+                <span>{zoomFocus ? "Panel Focus" : "Full Page"}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="player-guides-toggle"
+                aria-pressed={showGuides}
+                onClick={() => setShowGuides((g) => !g)}
+                className="min-h-[36px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px] text-[#8C93A3] aria-pressed:border-[#00CEC9]/60 aria-pressed:text-[#00CEC9] cursor-pointer flex items-center justify-center"
+              >
+                Panel Guides {showGuides ? "ON" : "OFF"}
+              </button>
             </div>
-          </div>
-        )}
+          )}
+        </div>
 
-        {/* Transport Toolbar */}
-        <div
-          role="toolbar"
-          aria-label="Comic playback controls"
-          className="flex items-center justify-between gap-2 flex-wrap"
-        >
-          <div role="group" aria-label="Navigation" className="flex items-center gap-1.5">
+        {/* Voices */}
+        <div className="space-y-1.5 pt-2 border-t border-white/[0.08]">
+          <p className="text-[10px] font-semibold uppercase tracking-wider text-[#8C93A3]">
+            Voices
+          </p>
+          <div
+            role="group"
+            aria-label="Voice Mode"
+            className="grid grid-cols-2 bg-[#0B0C0F] p-0.5 rounded-lg border border-white/[0.08] gap-0.5"
+          >
             <button
               type="button"
-              aria-label="Previous page"
-              title="Previous page (Shift+Left)"
-              onClick={() => jumpPage(-1)}
-              className="min-h-[38px] min-w-[38px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[#E6E8EC] flex items-center justify-center cursor-pointer"
-            >
-              <SkipBack className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              data-testid="player-prev-beat"
-              aria-label="Previous beat"
-              title="Previous beat (Left)"
-              onClick={() => advanceBeat(-1)}
-              className="min-h-[38px] min-w-[38px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[#E6E8EC] flex items-center justify-center cursor-pointer"
-            >
-              <ChevronLeft className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              data-testid="player-play-pause"
-              aria-label={isPlaying ? "Pause comic" : "Play comic"}
-              aria-pressed={isPlaying}
+              data-testid="player-voice-cast"
+              aria-pressed={voiceMode === "cast"}
               onClick={() => {
-                if (isPlaying) {
-                  stopBeatAudio();
-                  ambientAudioRef.current?.pause();
-                  setIsPlaying(false);
-                } else if (beats.length > 0) {
-                  setIsPlaying(true);
-                }
+                stopAllAudio();
+                setVoiceMode("cast");
               }}
-              className="min-h-[40px] px-4 rounded-lg bg-[#E5484D] hover:bg-[#d63b40] text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+              className="min-h-[36px] px-2.5 rounded-md text-[11px] font-medium flex items-center justify-center gap-1 cursor-pointer aria-pressed:bg-[#E5484D]/25 aria-pressed:text-[#E6E8EC] text-[#8C93A3]"
             >
-              {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
-              <span>{isPlaying ? "Pause" : "Play"}</span>
+              <Users className="w-3 h-3" />
+              <span>Cast Voices</span>
             </button>
             <button
               type="button"
-              data-testid="player-next-beat"
-              aria-label="Next beat"
-              title="Next beat (Right)"
-              onClick={() => advanceBeat(1)}
-              className="min-h-[38px] min-w-[38px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[#E6E8EC] flex items-center justify-center cursor-pointer"
+              data-testid="player-voice-single"
+              aria-pressed={voiceMode === "single"}
+              onClick={() => {
+                stopAllAudio();
+                setVoiceMode("single");
+              }}
+              className="min-h-[36px] px-2.5 rounded-md text-[11px] font-medium flex items-center justify-center gap-1 cursor-pointer aria-pressed:bg-[#E5484D]/25 aria-pressed:text-[#E6E8EC] text-[#8C93A3]"
             >
-              <ChevronRight className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              aria-label="Next page"
-              title="Next page (Shift+Right)"
-              onClick={() => jumpPage(1)}
-              className="min-h-[38px] min-w-[38px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[#E6E8EC] flex items-center justify-center cursor-pointer"
-            >
-              <SkipForward className="w-4 h-4" />
+              <Mic className="w-3 h-3" />
+              <span>Single Narrator</span>
             </button>
           </div>
 
-          <div role="group" aria-label="Audio Options" className="flex items-center gap-1.5 flex-wrap text-[11px]">
+          {voiceMode === "single" && (
+            <div className="p-2 rounded-lg bg-[#0E1015] border border-white/[0.06] space-y-2 text-[11px]">
+              <span className="text-[#8C93A3] font-medium block">Narrator Style</span>
+              <div className="flex flex-wrap gap-1">
+                {NARRATOR_VOICE_PRESETS.map((p) => (
+                  <button
+                    key={p.label}
+                    type="button"
+                    onClick={() => {
+                      setSingleInstruct(p.instruct);
+                    }}
+                    className={`px-2 py-1 rounded border cursor-pointer ${
+                      singleInstruct === p.instruct
+                        ? "bg-[#E5484D]/20 border-[#E5484D]/60 text-[#E6E8EC]"
+                        : "bg-[#181B22] border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC]"
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+              <input
+                type="text"
+                aria-label="Single Narrator Voice Instruction"
+                value={singleInstruct}
+                onChange={(e) => setSingleInstruct(e.target.value)}
+                className="w-full px-2 py-1.5 rounded bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+              />
+              <button
+                type="button"
+                onClick={() => void loadScript(true)}
+                className="w-full py-1.5 rounded bg-[#00CEC9]/15 border border-[#00CEC9]/50 text-[#00CEC9] font-medium cursor-pointer"
+              >
+                Apply Voice
+              </button>
+            </div>
+          )}
+
+          <button
+            type="button"
+            data-testid="player-autocast-btn"
+            disabled={autoCastBusy}
+            title="Use Qwen4 to design distinct Qwen3-VoiceDesign character voices"
+            onClick={async () => {
+              setAutoCastBusy(true);
+              setStatusMessage("Auto-casting character voices with Qwen4...");
+              try {
+                const res = await autoCastVoices(project.slug, false);
+                onProjectUpdated?.(res.project);
+                await loadScript(true);
+                setStatusMessage("Cast voice profiles updated!");
+              } catch (err) {
+                setStatusMessage(err instanceof Error ? err.message : "Auto-cast failed");
+              } finally {
+                setAutoCastBusy(false);
+              }
+            }}
+            className="w-full min-h-[36px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.1] text-[11px] font-medium text-[#E6E8EC] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <Sparkles className="w-3 h-3 text-[#00CEC9]" />
+            <span>{autoCastBusy ? "Casting..." : "Auto-Cast Voices"}</span>
+          </button>
+        </div>
+
+        {/* Playback */}
+        <div className="space-y-1.5 pt-2 border-t border-white/[0.08]">
+          <p className="text-[10px] font-semibold uppercase tracking-wider text-[#8C93A3]">
+            Playback
+          </p>
+          <div className="grid grid-cols-2 gap-1.5 text-[11px]">
             <button
               type="button"
               data-testid="player-autoadvance-toggle"
               aria-pressed={autoAdvance}
               onClick={() => setAutoAdvance((v) => !v)}
-              className="min-h-[34px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-[#8C93A3] aria-pressed:border-[#00CEC9]/60 aria-pressed:text-[#00CEC9] cursor-pointer"
+              className="min-h-[36px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-[#8C93A3] aria-pressed:border-[#00CEC9]/60 aria-pressed:text-[#00CEC9] cursor-pointer"
             >
               Auto-Advance {autoAdvance ? "ON" : "OFF"}
             </button>
@@ -1185,30 +1334,245 @@ export function ComicPlayerModal({
                 stopBeatAudio();
                 setIncludeSfx((v) => !v);
               }}
-              className="min-h-[34px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-[#8C93A3] aria-pressed:border-white/[0.25] aria-pressed:text-[#E6E8EC] cursor-pointer"
+              className="min-h-[36px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-[#8C93A3] aria-pressed:border-white/[0.25] aria-pressed:text-[#E6E8EC] cursor-pointer"
             >
               SFX {includeSfx ? "ON" : "OFF"}
             </button>
+          </div>
+          <label className="flex items-center justify-between gap-2 text-[11px] text-[#8C93A3]">
+            <span>Speed</span>
             <select
               aria-label="Playback speed"
               value={String(speed)}
               onChange={(e) => setSpeed(Number(e.target.value) || 1.0)}
-              className="h-9 px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px] text-[#E6E8EC] cursor-pointer"
+              className="h-9 px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px] text-[#E6E8EC] cursor-pointer"
             >
               <option value="0.85">0.85×</option>
               <option value="1">1.0×</option>
               <option value="1.15">1.15×</option>
               <option value="1.25">1.25×</option>
             </select>
-            <button
-              type="button"
-              aria-label={muted ? "Unmute audio" : "Mute audio"}
-              aria-pressed={muted}
-              onClick={() => setMuted((m) => !m)}
-              className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg bg-[#181B22] border border-white/[0.08] text-[#E6E8EC] cursor-pointer"
+          </label>
+        </div>
+
+        {/* Export & Status */}
+        <div className="space-y-2 pt-2 border-t border-white/[0.08]">
+          {project.pdf_path && (
+            <a
+              href={pdfUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="w-full min-h-[36px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] text-[#E6E8EC] flex items-center justify-center gap-1.5"
             >
-              {muted ? <VolumeX className="w-4 h-4 text-[#E5484D]" /> : <Volume2 className="w-4 h-4" />}
-            </button>
+              <FileDown className="w-3 h-3 text-[#E5484D]" />
+              <span>Download PDF</span>
+            </a>
+          )}
+          <p role="status" className="text-[11px] text-[#8C93A3] leading-snug">
+            {loadingScript ? "Compiling beats..." : statusMessage}
+          </p>
+        </div>
+      </section>
+
+      {/* Floating Bottom Captions + Essential Transport Bar */}
+      <footer
+        data-watch-chrome="true"
+        onPointerEnter={() => setHudInteracting(true)}
+        onPointerLeave={() => setHudInteracting(false)}
+        onFocusCapture={() => setHudInteracting(true)}
+        onBlurCapture={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setHudInteracting(false);
+          }
+        }}
+        className="absolute bottom-0 inset-x-0 z-20 pb-[max(0.75rem,env(safe-area-inset-bottom))] px-3 sm:px-5 pt-8 bg-gradient-to-t from-black/75 via-black/25 to-transparent pointer-events-none flex flex-col items-center gap-2.5"
+      >
+        {shouldShowCaption && beatDisplay && (
+          <div
+            className={`pointer-events-auto max-w-2xl rounded-xl bg-black/75 backdrop-blur-md border border-white/[0.1] px-3.5 py-2 shadow-xl transition-transform duration-200 ${
+              isChromeVisible ? "translate-y-0" : "translate-y-6"
+            }`}
+          >
+            <div className="flex items-baseline justify-center gap-2 flex-wrap text-center">
+              {beatDisplay.sfxBadgeText ? (
+                <span
+                  data-testid="player-sfx-badge"
+                  className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-[10px] font-bold uppercase tracking-wide text-amber-200 shrink-0"
+                >
+                  {beatDisplay.sfxBadgeText}
+                </span>
+              ) : (
+                <span className="text-[11px] font-bold uppercase tracking-wide text-[#E5484D] shrink-0">
+                  {beatDisplay.speakerLabel}
+                </span>
+              )}
+              {beatDisplay.styleCue && (
+                <span
+                  data-testid="player-style-cue"
+                  className="px-2 py-0.5 rounded-full bg-violet-500/20 border border-violet-400/40 text-[10px] font-semibold uppercase tracking-wider text-violet-200 shrink-0"
+                >
+                  {beatDisplay.styleCue}
+                </span>
+              )}
+              <p
+                data-testid="player-active-line"
+                className="text-sm sm:text-base font-medium text-white break-words"
+              >
+                {beatDisplay.lineText}
+              </p>
+            </div>
+          </div>
+        )}
+
+        <div
+          data-testid="player-watch-hud"
+          role="toolbar"
+          aria-label="Comic playback controls"
+          className={`pointer-events-auto w-full max-w-xl rounded-2xl bg-[#0E1015]/85 backdrop-blur-xl border border-white/[0.12] px-3 py-2 shadow-2xl space-y-1.5 transition-all duration-200 ${
+            isChromeVisible
+              ? "opacity-100 translate-y-0"
+              : "opacity-0 translate-y-2 pointer-events-none"
+          }`}
+        >
+          {/* Scrubber */}
+          {beats.length > 0 && (
+            <div className="flex items-center gap-2">
+              <span className="text-[10px] font-mono text-white/75 w-12 shrink-0">
+                {activeIndex + 1} / {beats.length}
+              </span>
+              <input
+                type="range"
+                aria-label="Comic playback beat scrubber"
+                min={0}
+                max={Math.max(0, beats.length - 1)}
+                value={activeIndex}
+                onChange={(e) => {
+                  stopBeatAudio();
+                  setProgressPct(0);
+                  setActiveIndex(Number(e.target.value));
+                  wakeHud();
+                }}
+                className="flex-1 accent-[#E5484D] cursor-pointer"
+              />
+              <div className="w-12 h-1 rounded-full bg-white/15 overflow-hidden shrink-0">
+                <div
+                  className="h-full bg-[#00CEC9] transition-all duration-150"
+                  style={{ width: `${progressPct}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Essential Controls */}
+          <div className="flex items-center justify-between gap-2">
+            <div role="group" aria-label="Navigation" className="flex items-center gap-1.5">
+              <button
+                type="button"
+                aria-label="Previous page"
+                title="Previous page (Shift+Left)"
+                onClick={() => {
+                  jumpPage(-1);
+                  wakeHud();
+                }}
+                className="hidden sm:flex min-h-[38px] min-w-[38px] rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-white/90 items-center justify-center cursor-pointer"
+              >
+                <SkipBack className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                data-testid="player-prev-beat"
+                aria-label="Previous beat"
+                title="Previous beat (Left)"
+                onClick={() => {
+                  advanceBeat(-1);
+                  wakeHud();
+                }}
+                className="min-h-[40px] min-w-[40px] sm:min-h-[38px] sm:min-w-[38px] rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-white/90 flex items-center justify-center cursor-pointer"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                autoFocus
+                data-testid="player-play-pause"
+                aria-label={isPlaying ? "Pause comic" : "Play comic"}
+                aria-pressed={isPlaying}
+                onClick={() => {
+                  if (isPlaying) {
+                    stopBeatAudio();
+                    ambientAudioRef.current?.pause();
+                    setIsPlaying(false);
+                  } else if (beats.length > 0) {
+                    setIsPlaying(true);
+                  }
+                  wakeHud();
+                }}
+                className="min-h-[40px] px-4 rounded-full bg-[#E5484D] hover:bg-[#d63b40] text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer shadow-[0_0_16px_rgba(229,72,77,0.4)]"
+              >
+                {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
+                <span>{isPlaying ? "Pause" : "Play"}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="player-next-beat"
+                aria-label="Next beat"
+                title="Next beat (Right)"
+                onClick={() => {
+                  advanceBeat(1);
+                  wakeHud();
+                }}
+                className="min-h-[40px] min-w-[40px] sm:min-h-[38px] sm:min-w-[38px] rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-white/90 flex items-center justify-center cursor-pointer"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                aria-label="Next page"
+                title="Next page (Shift+Right)"
+                onClick={() => {
+                  jumpPage(1);
+                  wakeHud();
+                }}
+                className="hidden sm:flex min-h-[38px] min-w-[38px] rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-white/90 items-center justify-center cursor-pointer"
+              >
+                <SkipForward className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div role="group" aria-label="Display & Audio" className="flex items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="player-captions-toggle"
+                aria-label={showCaptions ? "Hide captions" : "Show captions"}
+                aria-pressed={showCaptions}
+                title="Captions (C)"
+                onClick={() => {
+                  setShowCaptions((c) => !c);
+                  wakeHud();
+                }}
+                className="min-h-[40px] min-w-[40px] sm:min-h-[38px] sm:min-w-[38px] rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-white/70 aria-pressed:text-[#00CEC9] aria-pressed:bg-[#00CEC9]/15 flex items-center justify-center cursor-pointer"
+              >
+                <Subtitles className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                data-testid="player-mute-toggle"
+                aria-label={muted ? "Unmute audio" : "Mute audio"}
+                aria-pressed={muted}
+                title="Mute (M)"
+                onClick={() => {
+                  setMuted((m) => !m);
+                  wakeHud();
+                }}
+                className="min-h-[40px] min-w-[40px] sm:min-h-[38px] sm:min-w-[38px] rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-white/90 flex items-center justify-center cursor-pointer"
+              >
+                {muted ? (
+                  <VolumeX className="w-4 h-4 text-[#E5484D]" />
+                ) : (
+                  <Volume2 className="w-4 h-4" />
+                )}
+              </button>
+            </div>
           </div>
         </div>
       </footer>
