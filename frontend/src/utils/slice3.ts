@@ -47,13 +47,13 @@ export function resolveEngineImageModel(
   if (extraDefault && !isNonImageModelName(extraDefault)) {
     return extraDefault;
   }
-  const active = (engineMeta.last_probe?.active_model ?? "").trim();
-  if (active && active !== "blueprint-grid-v1" && !isNonImageModelName(active)) {
-    return active;
-  }
   const fallbackDefault = (engineMeta.default_model ?? "").trim();
   if (fallbackDefault && fallbackDefault !== "blueprint-grid-v1" && !isNonImageModelName(fallbackDefault)) {
     return fallbackDefault;
+  }
+  const active = (engineMeta.last_probe?.active_model ?? "").trim();
+  if (active && active !== "blueprint-grid-v1" && !isNonImageModelName(active)) {
+    return active;
   }
   return null;
 }

@@ -126,6 +126,7 @@ describe("Wave 2 Cinema Player & Voice Cast UI", () => {
     expect(html).toContain('data-testid="player-voice-single"');
     expect(html).toContain('data-testid="player-play-pause"');
     expect(html).toContain('data-testid="player-autoadvance-toggle"');
+    expect(html).toContain('data-testid="player-ambient-toggle"');
     expect(html).toContain('role="toolbar"');
   });
 
@@ -572,7 +573,7 @@ describe("Wave 2 Cinema Player & Voice Cast UI", () => {
     };
     const currentSrcRef = { current: "" };
 
-    // 1. Start playing in location A (unmuted -> volume 0.22)
+    // 1. Start playing in location A (unmuted -> volume 0.10)
     syncAmbientAudio(ambientEl, {
       open: true,
       isPlaying: true,
@@ -583,7 +584,7 @@ describe("Wave 2 Cinema Player & Voice Cast UI", () => {
     });
     expect(ambientEl.src).toBe("/api/projects/demo-noir/files/audio/amb_dock.wav?cb=12");
     expect(ambientEl.volume).toBe(AMBIENT_BED_VOLUME);
-    expect(ambientEl.volume).toBe(0.22);
+    expect(ambientEl.volume).toBe(0.1);
     expect(ambientEl.muted).toBe(false);
     expect(playSpy).toHaveBeenCalledTimes(1);
 
@@ -624,8 +625,21 @@ describe("Wave 2 Cinema Player & Voice Cast UI", () => {
     });
     expect(ambientEl.src).toBe("/api/projects/demo-noir/files/audio/amb_alley.wav?cb=12");
     expect(ambientEl.currentTime).toBe(0);
-    expect(ambientEl.volume).toBe(0.22);
+    expect(ambientEl.volume).toBe(0.1);
     expect(playSpy).toHaveBeenCalledTimes(2);
+
+    // 4b. Ambient toggle OFF -> pauses ambient bed and sets volume to 0
+    syncAmbientAudio(ambientEl, {
+      open: true,
+      isPlaying: true,
+      ambientBedUrl: "/api/projects/demo-noir/files/audio/amb_alley.wav",
+      muted: false,
+      enabled: false,
+      cacheBust: 12,
+      currentSrcRef,
+    });
+    expect(ambientEl.volume).toBe(0);
+    expect(pauseSpy).toHaveBeenCalledTimes(1);
 
     // 5. Pause -> pauses without clearing currentSrcRef
     syncAmbientAudio(ambientEl, {
@@ -636,7 +650,7 @@ describe("Wave 2 Cinema Player & Voice Cast UI", () => {
       cacheBust: 12,
       currentSrcRef,
     });
-    expect(pauseSpy).toHaveBeenCalledTimes(1);
+    expect(pauseSpy).toHaveBeenCalledTimes(2);
     expect(currentSrcRef.current).toBe("/api/projects/demo-noir/files/audio/amb_alley.wav?cb=12");
 
     // 6. Close -> pauses, resets currentTime, clears src tracker

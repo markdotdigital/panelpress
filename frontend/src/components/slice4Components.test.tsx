@@ -611,6 +611,46 @@ describe("Slice 4 UI & SSE components", () => {
     expect(html).toContain("S3 · Queued");
   });
 
+  it("prefers live SSE primary model over stale batchState model and maps friendly model labels", () => {
+    const html = renderToStaticMarkup(
+      <RenderStatusBanner
+        activePageNumber={3}
+        busyAction="render_page"
+        batchState={{
+          pageNumber: 3,
+          slotOrder: ["s1", "s2"],
+          completedSlots: [],
+          failedSlots: [],
+          activeSlotId: "s1",
+          engineName: "Mac Draw Things",
+          model: "qwen_image_2.1_turbo_q8p.ckpt",
+          startedAt: Date.now() - 5_000,
+          stopping: false,
+        }}
+        renderProgress={{
+          "p3:s1": {
+            job_id: "job_live",
+            slot_id: "s1",
+            page_number: 3,
+            step: 2,
+            total_steps: 20,
+            stage: "sampling",
+            status: "rendering",
+            model: "flux_3_klein_q8p.ckpt",
+          },
+        }}
+        modelLabels={{
+          "flux_3_klein_q8p.ckpt": "FLUX.3 [klein] 5.6B",
+          "qwen_image_2.1_turbo_q8p.ckpt": "Qwen Image 2.1 Turbo",
+        }}
+        onStopBatch={() => {}}
+      />
+    );
+
+    expect(html).toContain("Mac Draw Things · FLUX.3 [klein] 5.6B");
+    expect(html).not.toContain("qwen_image_2.1_turbo_q8p.ckpt");
+  });
+
   it("renders live preview image and progress card inside B5Canvas slot overlay even when page is composited", () => {
     const project = makeProject();
     const page = {

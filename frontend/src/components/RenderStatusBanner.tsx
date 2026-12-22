@@ -25,6 +25,7 @@ interface RenderStatusBannerProps {
   busyAction: string | null;
   externalBusyEngines?: ExternalBusyEngine[];
   failedBatch?: FailedBatchSummary | null;
+  modelLabels?: Record<string, string>;
   onStopBatch?: () => void;
   onJumpToPage?: (pageNumber: number) => void;
   onRetryFailed?: () => void;
@@ -65,6 +66,7 @@ export function RenderStatusBanner({
   busyAction,
   externalBusyEngines = [],
   failedBatch = null,
+  modelLabels = {},
   onStopBatch,
   onJumpToPage,
   onRetryFailed,
@@ -226,9 +228,11 @@ export function RenderStatusBanner({
       }${primary.slot_id.toUpperCase()}`
     : formatBusyLabel(busyAction) ?? "Working…";
 
-  const engineModelTag = batchState
-    ? [batchState.engineName, batchState.model].filter(Boolean).join(" · ")
-    : [primary?.engine_name || primary?.engine_id, primary?.model].filter(Boolean).join(" · ");
+  const rawModel = (primary?.model || batchState?.model || "").trim();
+  const displayModel = rawModel ? modelLabels[rawModel] || rawModel : null;
+  const engineLabel =
+    batchState?.engineName || primary?.engine_name || primary?.engine_id || null;
+  const engineModelTag = [engineLabel, displayModel].filter(Boolean).join(" · ");
 
   const targetPageNum = batchState?.pageNumber ?? primary?.page_number ?? null;
   const showJumpToPage =

@@ -119,7 +119,8 @@ interface ComicPlayerModalProps {
   initialBeats?: PlaybackBeat[];
 }
 
-export const AMBIENT_BED_VOLUME = 0.22;
+export const AMBIENT_BED_VOLUME = 0.1;
+export const BEAT_GAP_MS = 320;
 export const WATCH_HUD_IDLE_MS = 2500;
 
 export function shouldAutoHideWatchHud(opts: {
@@ -164,12 +165,14 @@ export function syncAmbientAudio(
     isPlaying: boolean;
     ambientBedUrl: string | null | undefined;
     muted: boolean;
+    enabled?: boolean;
     cacheBust: number;
     currentSrcRef: { current: string };
   }
 ): void {
   if (!ambientEl) return;
-  ambientEl.volume = opts.muted ? 0 : AMBIENT_BED_VOLUME;
+  const ambientOn = opts.enabled !== false;
+  ambientEl.volume = opts.muted || !ambientOn ? 0 : AMBIENT_BED_VOLUME;
   ambientEl.muted = opts.muted;
 
   if (!opts.open) {
@@ -179,7 +182,7 @@ export function syncAmbientAudio(
     return;
   }
 
-  if (!opts.isPlaying || !opts.ambientBedUrl) {
+  if (!ambientOn || !opts.isPlaying || !opts.ambientBedUrl) {
     ambientEl.pause();
     if (!opts.ambientBedUrl) {
       ambientEl.currentTime = 0;
@@ -318,6 +321,7 @@ export function ComicPlayerModal({
     () => project.narrator_voice_description || NARRATOR_VOICE_PRESETS[0].instruct
   );
   const [includeSfx, setIncludeSfx] = useState(true);
+  const [ambientEnabled, setAmbientEnabled] = useState(true);
   const [autoAdvance, setAutoAdvance] = useState(true);
   const [speed, setSpeed] = useState(1.0);
   const [muted, setMuted] = useState(false);
@@ -679,7 +683,14 @@ export function ComicPlayerModal({
           muted,
           onEnded: () => {
             if (!cancelled && autoAdvance) {
-              advanceBeat(1);
+              const gapMs = Math.round(BEAT_GAP_MS / speed);
+              if (typeof window !== "undefined") {
+                silentTimerRef.current = window.setTimeout(() => {
+                  if (!cancelled) advanceBeat(1);
+                }, gapMs);
+              } else {
+                advanceBeat(1);
+              }
             } else if (!cancelled) {
               setIsPlaying(false);
             }
@@ -716,8 +727,14 @@ export function ComicPlayerModal({
         utt.rate = speed;
         utt.volume = muted ? 0 : 1;
         utt.onend = () => {
-          if (!cancelled && autoAdvance) advanceBeat(1);
-          else if (!cancelled) setIsPlaying(false);
+          if (!cancelled && autoAdvance) {
+            const gapMs = Math.round(BEAT_GAP_MS / speed);
+            silentTimerRef.current = window.setTimeout(() => {
+              if (!cancelled) advanceBeat(1);
+            }, gapMs);
+          } else if (!cancelled) {
+            setIsPlaying(false);
+          }
         };
         setStatusMessage(`${activeBeat.speaker || "Narrator"} — Browser Speech fallback`);
         window.speechSynthesis.speak(utt);
@@ -760,10 +777,11 @@ export function ComicPlayerModal({
       isPlaying,
       ambientBedUrl: activeBeat?.ambient_bed_url,
       muted,
+      enabled: ambientEnabled,
       cacheBust,
       currentSrcRef: ambientSrcRef,
     });
-  }, [open, isPlaying, activeBeat?.ambient_bed_url, muted, cacheBust]);
+  }, [open, isPlaying, activeBeat?.ambient_bed_url, muted, ambientEnabled, cacheBust]);
 
   // Keyboard navigation
   useEffect(() => {
@@ -1529,15 +1547,15 @@ export function ComicPlayerModal({
           <p className="text-[10px] font-semibold uppercase tracking-wider text-[#8C93A3]">
             Playback
           </p>
-          <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+          <div className="grid grid-cols-3 gap-1.5 text-[11px]">
             <button
               type="button"
               data-testid="player-autoadvance-toggle"
               aria-pressed={autoAdvance}
               onClick={() => setAutoAdvance((v) => !v)}
-              className="min-h-[36px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-[#8C93A3] aria-pressed:border-[#00CEC9]/60 aria-pressed:text-[#00CEC9] cursor-pointer"
+              className="min-h-[36px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-[#8C93A3] aria-pressed:border-[#00CEC9]/60 aria-pressed:text-[#00CEC9] cursor-pointer"
             >
-              Auto-Advance {autoAdvance ? "ON" : "OFF"}
+              Auto {autoAdvance ? "ON" : "OFF"}
             </button>
             <button
               type="button"
@@ -1547,9 +1565,18 @@ export function ComicPlayerModal({
                 stopBeatAudio();
                 setIncludeSfx((v) => !v);
               }}
-              className="min-h-[36px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-[#8C93A3] aria-pressed:border-white/[0.25] aria-pressed:text-[#E6E8EC] cursor-pointer"
+              className="min-h-[36px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-[#8C93A3] aria-pressed:border-white/[0.25] aria-pressed:text-[#E6E8EC] cursor-pointer"
             >
               SFX {includeSfx ? "ON" : "OFF"}
+            </button>
+            <button
+              type="button"
+              data-testid="player-ambient-toggle"
+              aria-pressed={ambientEnabled}
+              onClick={() => setAmbientEnabled((v) => !v)}
+              className="min-h-[36px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-[#8C93A3] aria-pressed:border-emerald-400/50 aria-pressed:text-emerald-200 cursor-pointer"
+            >
+              Ambient {ambientEnabled ? "ON" : "OFF"}
             </button>
           </div>
           <label className="flex items-center justify-between gap-2 text-[11px] text-[#8C93A3]">

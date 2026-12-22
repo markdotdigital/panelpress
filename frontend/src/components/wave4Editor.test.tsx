@@ -647,6 +647,30 @@ describe("Wave 4 Frontend: Interactive Studio Editor (B5Canvas & PanelQuickDrawe
     expect(resolveEngineMaxRefs(tiinyEngine, "Tongyi-MAI/Z-Image-Turbo")).toBe(1);
     expect(resolveEngineMaxRefs(tiinyEngine, "abenzerps/Qwen-Image-2.1-Uncensored-Quantized")).toBe(3);
 
+    const drawThingsEngine: EngineEntry = {
+      ...SAMPLE_ENGINES[1],
+      id: "dt-local",
+      name: "Mac Draw Things",
+      role: "image",
+      adapter: "draw_things_grpc",
+      default_model: "flux_3_klein_q8p.ckpt",
+      extra: {},
+      last_probe: {
+        ...SAMPLE_ENGINES[1].last_probe!,
+        engine_id: "dt-local",
+        adapter: "draw_things_grpc",
+        active_model: "qwen_image_2.1_turbo_q8p.ckpt",
+        models: ["flux_3_klein_q8p.ckpt", "qwen_image_2.1_turbo_q8p.ckpt"],
+      },
+    };
+    expect(resolveEngineImageModel(drawThingsEngine, null)).toBe("flux_3_klein_q8p.ckpt");
+    expect(resolveEngineImageModel(drawThingsEngine, "custom_slot_model.ckpt")).toBe(
+      "custom_slot_model.ckpt"
+    );
+    expect(
+      resolveEngineImageModel({ ...drawThingsEngine, default_model: null }, null)
+    ).toBe("qwen_image_2.1_turbo_q8p.ckpt");
+
     const slot = makeSlot({ engine_id: "local-tiiny" });
     const project = makeProject(slot);
     const html = renderToStaticMarkup(

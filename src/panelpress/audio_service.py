@@ -227,6 +227,108 @@ def _encode_pcm16_wav(samples: np.ndarray, sample_rate: int = 24000, nchannels: 
     return buf.getvalue()
 
 
+def _trim_edge_silence_bounds(
+    envelope: np.ndarray,
+    sample_rate: int,
+    *,
+    threshold: float = 0.012,
+    keep_lead_sec: float = 0.04,
+    keep_tail_sec: float = 0.06,
+    min_active_sec: float = 0.15,
+    min_trim_sec: float = 0.12,
+) -> tuple[int, int]:
+    """Return `(start, end)` sample indices trimming long dead-air edges safely."""
+    n = int(envelope.size)
+    if n <= 0:
+        return (0, 0)
+    active_idx = np.flatnonzero(envelope > threshold)
+    if active_idx.size == 0:
+        return (0, n)
+    first = int(active_idx[0])
+    last = int(active_idx[-1])
+    sr = max(8000, int(sample_rate))
+    active_span = last - first + 1
+    if active_span < int(round(min_active_sec * sr)):
+        return (0, n)
+    start = max(0, first - int(round(keep_lead_sec * sr)))
+    end = min(n, last + 1 + int(round(keep_tail_sec * sr)))
+    min_trim = int(round(min_trim_sec * sr))
+    new_start = start if start >= min_trim else 0
+    new_end = end if (n - end) >= min_trim else n
+    if new_end <= new_start:
+        return (0, n)
+    return (new_start, new_end)
+
+
+def _apply_edge_fades(
+    sig: np.ndarray,
+    sample_rate: int,
+    *,
+    fade_in_sec: float = 0.012,
+    fade_out_sec: float = 0.018,
+) -> np.ndarray:
+    """Apply click-free raised-cosine fade-in and fade-out envelopes."""
+    if sig.size < 4:
+        return sig
+    out = sig.copy()
+    sr = max(8000, int(sample_rate))
+    max_fade = max(1, out.size // 6)
+    fi = min(max_fade, max(1, int(round(fade_in_sec * sr))))
+    fo = min(max_fade, max(1, int(round(fade_out_sec * sr))))
+    if fi > 1:
+        t_in = np.linspace(0.0, 1.0, fi, endpoint=False)
+        out[:fi] *= 0.5 * (1.0 - np.cos(np.pi * t_in))
+    if fo > 1:
+        t_out = np.linspace(1.0, 0.0, fo, endpoint=False)
+        out[-fo:] *= 0.5 * (1.0 - np.cos(np.pi * t_out))
+    return out
+
+
+def _rms_master(
+    sig: np.ndarray,
+    *,
+    target_rms: float,
+    peak_ceiling: float,
+    max_gain: float = 6.0,
+) -> np.ndarray:
+    """Remove DC, normalize active RMS to target, and apply soft-knee peak limiting."""
+    if sig.size == 0:
+        return sig
+    centered = sig - float(np.mean(sig))
+    active = centered[np.abs(centered) > 0.01]
+    if active.size >= 64:
+        rms = float(np.sqrt(np.mean(active * active)))
+    else:
+        rms = float(np.sqrt(np.mean(centered * centered)))
+    if rms <= 1e-7:
+        return np.zeros_like(centered)
+    gain = min(float(max_gain), float(target_rms) / rms)
+    scaled = centered * gain
+    ceil = float(peak_ceiling)
+    knee = ceil * 0.85
+    mag = np.abs(scaled)
+    above = mag > knee
+    if np.any(above):
+        headroom = max(1e-6, ceil - knee)
+        compressed = knee + headroom * np.tanh((mag[above] - knee) / headroom)
+        scaled = scaled.copy()
+        scaled[above] = np.sign(scaled[above]) * compressed
+    return scaled
+
+
+def _highpass_1st_order(sig: np.ndarray, sample_rate: int, cutoff_hz: float) -> np.ndarray:
+    """Zero-artifact first-order high-pass filter via exact transfer function."""
+    n = sig.size
+    sr = max(8000, int(sample_rate))
+    alpha = float(np.exp(-2.0 * np.pi * float(cutoff_hz) / sr))
+    freqs = np.fft.rfftfreq(n, d=1.0 / sr)
+    omega = 2.0 * np.pi * freqs / sr
+    z_inv = np.exp(-1j * omega)
+    gain_norm = (1.0 + alpha) * 0.5
+    hp_response = gain_norm * (1.0 - z_inv) / (1.0 - alpha * z_inv)
+    return np.fft.irfft(np.fft.rfft(sig) * hp_response, n=n)
+
+
 def _process_voice_channel_dsp(x: np.ndarray, style: str, sample_rate: int) -> np.ndarray:
     if x.size == 0:
         return x
@@ -236,50 +338,32 @@ def _process_voice_channel_dsp(x: np.ndarray, style: str, sample_rate: int) -> n
         return np.zeros_like(sig)
 
     if style == "whisper":
-        # First-order high-pass filter via exact transfer function H(z) = ((1+a)/2)*(1 - z^-1)/(1 - a*z^-1)
-        # Cutoff ~320 Hz at 24 kHz attenuates low frequencies while keeping crisp whisper breathiness.
-        n = sig.size
-        alpha = float(np.exp(-2.0 * np.pi * 320.0 / max(8000, sample_rate)))
-        freqs = np.fft.rfftfreq(n, d=1.0 / max(8000, sample_rate))
-        omega = 2.0 * np.pi * freqs / max(8000, sample_rate)
-        z_inv = np.exp(-1j * omega)
-        gain_norm = (1.0 + alpha) * 0.5
-        hp_response = gain_norm * (1.0 - z_inv) / (1.0 - alpha * z_inv)
-        filtered = np.fft.irfft(np.fft.rfft(sig) * hp_response, n=n)
-        # Hushed amplitude scale (~0.68x) with safe peak ceiling
-        peak = float(np.max(np.abs(filtered)))
-        if peak > 1e-6:
-            filtered = filtered * (0.68 / peak) if peak > 0.68 else filtered * 0.68
-        return filtered
+        # Cutoff ~320 Hz attenuates low frequencies while keeping crisp whisper breathiness.
+        filtered = _highpass_1st_order(sig, sample_rate, 320.0)
+        mastered = _rms_master(filtered, target_rms=0.105, peak_ceiling=0.66)
+        return _apply_edge_fades(mastered, sample_rate)
 
     if style == "shout":
-        # Soft saturation drive + presence peak normalize (0.95x)
-        driven = np.tanh(sig * 1.45)
-        peak = float(np.max(np.abs(driven)))
-        if peak > 1e-6:
-            driven = driven * (0.95 / peak)
-        return driven
+        # Gentle soft saturation drive + punchy RMS master (0.95x ceiling)
+        driven = np.tanh(sig * 1.35)
+        mastered = _rms_master(driven, target_rms=0.225, peak_ceiling=0.95)
+        return _apply_edge_fades(mastered, sample_rate)
 
     if style == "thought":
-        # Gentle 3-tap smoothing + subtle dual-tap spatial echo (55ms @ 0.28, 110ms @ 0.14)
-        smoothed = np.convolve(sig, np.array([0.2, 0.6, 0.2], dtype=np.float64), mode="same")
-        out = smoothed.copy()
-        tap1 = max(1, int(round(0.055 * max(8000, sample_rate))))
-        tap2 = max(1, int(round(0.110 * max(8000, sample_rate))))
-        if tap1 < out.size:
-            out[tap1:] = out[tap1:] + 0.28 * smoothed[:-tap1]
-        if tap2 < out.size:
-            out[tap2:] = out[tap2:] + 0.14 * smoothed[:-tap2]
-        peak = float(np.max(np.abs(out)))
-        if peak > 1e-6:
-            out = out * (0.86 / peak)
-        return out
+        # Light 150 Hz high-pass clears mud without dulling consonants + subtle diffused reflections.
+        sr = max(8000, int(sample_rate))
+        clean = _highpass_1st_order(sig, sr, 150.0)
+        out = clean.copy()
+        for delay_sec, gain in ((0.048, 0.16), (0.096, 0.09), (0.148, 0.045)):
+            tap = max(1, int(round(delay_sec * sr)))
+            if tap < out.size:
+                out[tap:] = out[tap:] + gain * clean[:-tap]
+        mastered = _rms_master(out, target_rms=0.145, peak_ceiling=0.84)
+        return _apply_edge_fades(mastered, sr)
 
-    # Default "speech": clean peak normalize (0.90x)
-    peak = float(np.max(np.abs(sig)))
-    if peak > 1e-6:
-        sig = sig * (0.90 / peak)
-    return sig
+    # Default "speech": consistent active RMS leveling + soft-knee limiting + smooth edge fades
+    mastered = _rms_master(sig, target_rms=0.175, peak_ceiling=0.90)
+    return _apply_edge_fades(mastered, sample_rate)
 
 
 def apply_voice_style_dsp(wav_bytes: bytes, style: str = "speech") -> bytes:
@@ -304,12 +388,17 @@ def apply_voice_style_dsp(wav_bytes: bytes, style: str = "speech") -> bytes:
 
     pcm = np.frombuffer(raw_frames, dtype="<i2").astype(np.float64) / 32768.0
     if nchannels == 1:
-        processed = _process_voice_channel_dsp(pcm, norm_style, framerate)
+        start, end = _trim_edge_silence_bounds(np.abs(pcm), framerate)
+        trimmed = pcm[start:end]
+        processed = _process_voice_channel_dsp(trimmed, norm_style, framerate)
     else:
         usable = (pcm.size // nchannels) * nchannels
         reshaped = pcm[:usable].reshape(-1, nchannels)
+        envelope = np.max(np.abs(reshaped), axis=1)
+        start, end = _trim_edge_silence_bounds(envelope, framerate)
+        trimmed = reshaped[start:end, :]
         cols = [
-            _process_voice_channel_dsp(reshaped[:, ch], norm_style, framerate)
+            _process_voice_channel_dsp(trimmed[:, ch], norm_style, framerate)
             for ch in range(nchannels)
         ]
         processed = np.stack(cols, axis=1).reshape(-1)
@@ -393,10 +482,7 @@ def synthesize_sfx_stinger_wav(sfx_text: str, sample_rate: int = 24000) -> bytes
         sig[:fade] *= np.linspace(0.0, 1.0, fade)
         sig[-fade:] *= np.linspace(1.0, 0.0, fade)
 
-    sig = sig - float(np.mean(sig))
-    peak = float(np.max(np.abs(sig)))
-    if peak > 1e-6:
-        sig = sig * (0.85 / peak)
+    sig = _rms_master(sig, target_rms=0.125, peak_ceiling=0.68)
     return _encode_pcm16_wav(sig, sample_rate=sr, nchannels=1)
 
 
@@ -1622,8 +1708,9 @@ def auto_cast_project_voices(
             ]
             prompt = (
                 "Design distinct, expressive Qwen3-VoiceDesign natural-language voice descriptions for each "
-                "comic character and the narrator. Keep each voice_description under 18 words specifying "
-                "timbre, pitch, age/personality, and cadence.\n"
+                "comic character and the narrator. Keep each voice_description concise (10-18 words) specifying "
+                "gender/age, consistent pitch register, vocal texture, and steady studio-clear cadence. "
+                "Never combine contradictory traits (e.g. never pair baritone/deep with high-pitched, or raspy with silky).\n"
                 f"Title: {project.title}\nRender Mode: {project.render_mode}\n"
                 f"Synopsis: {project.synopsis or '(short comic)'}\n"
                 f"Cast JSON: {json.dumps(cast_lines)}\n"

@@ -750,6 +750,16 @@ export function App() {
     return candidate && !isNonImageModelName(candidate) ? candidate : null;
   }, [activeImageEngine]);
 
+  const activeEngineModelLabels = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const m of activeEngineModels) {
+      if (m.file && m.name) {
+        map[m.file] = m.name;
+      }
+    }
+    return map;
+  }, [activeEngineModels]);
+
   useEffect(() => {
     if (!activeImageEngineId || activeImageEngineId === "blueprint-local") {
       setActiveEngineModels([]);
@@ -2647,6 +2657,7 @@ export function App() {
                 busyAction={busyAction}
                 externalBusyEngines={externalBusyEngines}
                 failedBatch={failedBatch}
+                modelLabels={activeEngineModelLabels}
                 onStopBatch={() => {
                   stopBatchRef.current = true;
                   setPageBatch((prev) => (prev ? { ...prev, stopping: true } : prev));

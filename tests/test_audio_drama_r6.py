@@ -97,28 +97,63 @@ def test_voice_style_hints_and_dsp_waveforms() -> None:
     assert sr == 24000
     assert nch == 1
 
-    # Speech removes DC and normalizes peak near 0.90
+    # Speech removes DC, levels RMS consistently, and respects 0.90 peak ceiling
     assert abs(float(np.mean(s_speech))) < 0.01
-    assert 0.87 <= float(np.max(np.abs(s_speech))) <= 0.92
+    assert float(np.max(np.abs(s_speech))) <= 0.91
+    speech_rms = float(np.sqrt(np.mean(s_speech**2)))
+    assert 0.12 <= speech_rms <= 0.24
 
-    # Shout applies soft saturation + peak normalize ~0.95 (louder peak than speech)
-    assert 0.92 <= float(np.max(np.abs(s_shout))) <= 0.97
-    assert float(np.max(np.abs(s_shout))) > float(np.max(np.abs(s_speech)))
+    # Loud vs quiet speech clips master to closely matched active RMS
+    loud_wav = _make_tone_wav([(220.0, 0.75)], duration_sec=0.5)
+    quiet_wav = _make_tone_wav([(220.0, 0.08)], duration_sec=0.5)
+    s_loud, _, _ = _decode_pcm16(apply_voice_style_dsp(loud_wav, "speech"))
+    s_quiet, _, _ = _decode_pcm16(apply_voice_style_dsp(quiet_wav, "speech"))
+    rms_loud = float(np.sqrt(np.mean(s_loud**2)))
+    rms_quiet = float(np.sqrt(np.mean(s_quiet**2)))
+    assert 0.85 <= (rms_quiet / max(1e-9, rms_loud)) <= 1.18
+    assert float(np.max(np.abs(s_loud))) <= 0.91
+    assert float(np.max(np.abs(s_quiet))) <= 0.91
 
-    # Whisper attenuates low frequency (110Hz) vs 1800Hz and stays hushed (<= 0.69 peak)
-    assert float(np.max(np.abs(s_whisper))) <= 0.69
-    assert float(np.max(np.abs(s_whisper))) < float(np.max(np.abs(s_speech)))
+    # Long leading/trailing dead air trims safely and fades smoothly at edges
+    pad_lead = np.zeros(int(0.5 * sr), dtype=np.float64)
+    pad_body = 0.25 * np.sin(2.0 * np.pi * 320.0 * np.linspace(0.0, 0.4, int(0.4 * sr), endpoint=False))
+    pad_tail = np.zeros(int(0.8 * sr), dtype=np.float64)
+    padded = np.concatenate([pad_lead, pad_body, pad_tail])
+    pbuf = io.BytesIO()
+    with wave.open(pbuf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(np.clip(padded * 32767.0, -32768.0, 32767.0).astype("<i2").tobytes())
+    trimmed_out, _, _ = _decode_pcm16(apply_voice_style_dsp(pbuf.getvalue(), "speech"))
+    assert trimmed_out.size < int(0.75 * sr)
+    assert trimmed_out.size >= int(0.45 * sr)
+    assert abs(float(trimmed_out[0])) < 0.02
+    assert abs(float(trimmed_out[-1])) < 0.02
+
+    # Shout has higher RMS than speech and peak <= 0.96
+    shout_rms = float(np.sqrt(np.mean(s_shout**2)))
+    assert shout_rms > speech_rms
+    assert float(np.max(np.abs(s_shout))) <= 0.96
+
+    # Whisper attenuates low frequency (110Hz) vs 1800Hz, stays quieter than speech, peak <= 0.68
+    whisper_rms = float(np.sqrt(np.mean(s_whisper**2)))
+    assert whisper_rms < speech_rms
+    assert float(np.max(np.abs(s_whisper))) <= 0.68
 
     freqs = np.fft.rfftfreq(s_whisper.size, d=1.0 / sr)
     spec_wh = np.abs(np.fft.rfft(s_whisper))
     spec_sp = np.abs(np.fft.rfft(s_speech))
+    spec_th = np.abs(np.fft.rfft(s_thought))
     low_idx = int(np.argmin(np.abs(freqs - 110.0)))
     high_idx = int(np.argmin(np.abs(freqs - 1800.0)))
     low_ratio_wh = spec_wh[low_idx] / max(1e-9, spec_wh[high_idx])
     low_ratio_sp = spec_sp[low_idx] / max(1e-9, spec_sp[high_idx])
     assert low_ratio_wh < low_ratio_sp * 0.5
+    # Thought preserves mid-high vocal clarity (not crushed by low-pass)
+    assert spec_th[high_idx] > spec_sp[high_idx] * 0.6
 
-    # Thought creates dual-tap echo tail at 55ms and 110ms on a short pulse
+    # Thought creates subtle diffused reflection tail at 48ms and 96ms on a short pulse
     n_pulse = int(0.4 * sr)
     pulse = np.zeros(n_pulse, dtype=np.float64)
     pulse[: int(0.01 * sr)] = 0.6 * np.sin(2.0 * np.pi * 600.0 * np.linspace(0.0, 0.01, int(0.01 * sr), endpoint=False))
@@ -129,16 +164,23 @@ def test_voice_style_hints_and_dsp_waveforms() -> None:
         wf.setframerate(sr)
         wf.writeframes(np.clip(pulse * 32767.0, -32768.0, 32767.0).astype("<i2").tobytes())
     thought_pulse, _, _ = _decode_pcm16(apply_voice_style_dsp(buf.getvalue(), "thought"))
-    tap1 = int(0.055 * sr)
-    tap2 = int(0.110 * sr)
-    assert float(np.max(np.abs(thought_pulse[tap1 : tap1 + 200]))) > 0.10
-    assert float(np.max(np.abs(thought_pulse[tap2 : tap2 + 200]))) > 0.05
+    tap1 = int(0.048 * sr)
+    tap2 = int(0.096 * sr)
+    assert float(np.max(np.abs(thought_pulse[tap1 : tap1 + 200]))) > 0.05
+    assert float(np.max(np.abs(thought_pulse[tap2 : tap2 + 200]))) > 0.03
 
-    # Edge cases: stereo, silence, and malformed bytes never crash
-    stereo_wav = _make_tone_wav([(440.0, 0.4)], nchannels=2)
-    stereo_out, _, out_ch = _decode_pcm16(apply_voice_style_dsp(stereo_wav, "whisper"))
+    # Edge cases: stereo silence-padded, silence, and malformed bytes never crash
+    stereo_padded = np.stack([padded, padded * 0.5], axis=1).reshape(-1)
+    sbuf = io.BytesIO()
+    with wave.open(sbuf, "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(np.clip(stereo_padded * 32767.0, -32768.0, 32767.0).astype("<i2").tobytes())
+    stereo_out, _, out_ch = _decode_pcm16(apply_voice_style_dsp(sbuf.getvalue(), "whisper"))
     assert out_ch == 2
-    assert stereo_out.size > 0
+    assert stereo_out.size % 2 == 0
+    assert (stereo_out.size // 2) < int(0.75 * sr)
 
     silent_wav = _make_tone_wav([], duration_sec=0.1)
     silent_out, _, _ = _decode_pcm16(apply_voice_style_dsp(silent_wav, "shout"))
@@ -236,7 +278,8 @@ def test_procedural_sfx_and_ambient_bed_generators() -> None:
         pcm, sr, nch = _decode_pcm16(wav_bytes)
         assert sr == 24000
         assert nch == 1
-        assert float(np.sqrt(np.mean(pcm**2))) > 0.02
+        assert 0.02 < float(np.sqrt(np.mean(pcm**2))) <= 0.16
+        assert float(np.max(np.abs(pcm))) <= 0.70
 
     moods = ["rain", "neon_city", "forest_wind", "noir_interior", "action_drone"]
     amb_samples = {m: synthesize_ambient_bed_wav(m, duration_sec=2.0) for m in moods}

@@ -325,7 +325,7 @@ function resolveCloudMaxRefs(eng: EngineEntry): number | null {
   if (typeof eng.max_refs === "number" && eng.max_refs > 0) {
     return eng.max_refs;
   }
-  const modelLow = (eng.last_probe?.active_model || eng.default_model || "").toLowerCase();
+  const modelLow = (eng.default_model || eng.last_probe?.active_model || "").toLowerCase();
   if (eng.adapter === "gemini_image") return 14;
   if (eng.adapter === "fal_ai") {
     return modelLow.includes("flux-2") || modelLow.includes("flux.2") ? 10 : 4;
