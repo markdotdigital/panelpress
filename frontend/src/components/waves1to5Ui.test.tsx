@@ -12,6 +12,7 @@ import type {
   VlmQaReport,
 } from "../types/api";
 import { CastBibleModal } from "./CastBibleModal";
+import { CanvasToolbar } from "./CanvasToolbar";
 import { DirectorChatPane } from "./DirectorChatPane";
 import { SlotSheet } from "./SlotSheet";
 
@@ -1542,5 +1543,98 @@ describe("Waves 1-4 UI coverage", () => {
     expect(code?.textContent).toBe("P1 S1");
     expect(ul).not.toBeNull();
     expect(harness.container.textContent).not.toContain("**Pacing tip:**");
+  });
+
+  it("folds secondary CanvasToolbar actions into a More details menu", async () => {
+    const harness = await setupDom();
+    await act(async () => {
+      harness.root.render(
+        <CanvasToolbar
+          isCover={true}
+          busyAction={null}
+          showBadges={false}
+          showRawArt={false}
+          castCount={2}
+          pdfPath={null}
+          cbzPath={null}
+          webtoonZipPath={null}
+          continuityPath={null}
+          pdfUrl=""
+          cbzUrl=""
+          webtoonZipUrl=""
+          continuityUrl=""
+          onComposite={vi.fn()}
+          onBlueprintPage={vi.fn()}
+          onRenderPage={vi.fn()}
+          onOpenQuickDrawer={vi.fn()}
+          onAuditPage={vi.fn()}
+          onOpenCastBible={vi.fn()}
+          onExportPdf={vi.fn()}
+          onExportCbz={vi.fn()}
+          onExportWebtoon={vi.fn()}
+          onExportContinuity={vi.fn()}
+          onPlayComic={vi.fn()}
+          onOpenChapterStudio={vi.fn()}
+          onOpenCoverMeta={vi.fn()}
+          onToggleBadges={vi.fn()}
+          onToggleRawArt={vi.fn()}
+        />
+      );
+    });
+
+    const toolbar = harness.container.querySelector('[data-testid="canvas-toolbar"]')!;
+    const moreMenu = toolbar.querySelector('[data-testid="toolbar-more-menu"]')!;
+    const moreToggle = toolbar.querySelector('[data-testid="toolbar-more-toggle"]')!;
+    expect(moreMenu).not.toBeNull();
+    expect(moreToggle).not.toBeNull();
+
+    // Primary controls stay outside the More menu
+    expect(toolbar.querySelector('[data-testid="toolbar-composite-btn"]')).not.toBeNull();
+    expect(toolbar.querySelector('[data-testid="toolbar-render-page-btn"]')).not.toBeNull();
+    expect(toolbar.querySelector('[data-testid="toolbar-cast-bible-btn"]')).not.toBeNull();
+    expect(toolbar.querySelector('[data-testid="toolbar-audit-page-btn"]')).not.toBeNull();
+    expect(moreMenu.querySelector('[data-testid="toolbar-composite-btn"]')).toBeNull();
+    expect(moreMenu.querySelector('[data-testid="toolbar-render-page-btn"]')).toBeNull();
+
+    // Secondary export / view / preview controls live inside the More menu
+    for (const tid of [
+      "toolbar-export-pdf-btn",
+      "toolbar-export-cbz-btn",
+      "toolbar-export-webtoon-btn",
+      "toolbar-continuity-btn",
+      "toolbar-blueprint-page-btn",
+      "toolbar-raw-art-toggle",
+      "toolbar-toggle-badges-btn",
+      "toolbar-play-comic-btn",
+    ]) {
+      expect(moreMenu.querySelector(`[data-testid="${tid}"]`)).not.toBeNull();
+    }
+  });
+
+  it("wraps DirectorChatPane quick replies without overflow-x-auto and omits duplicate Play Comic when prop is absent", async () => {
+    const harness = await setupDom();
+    const project = makeProject();
+    await act(async () => {
+      harness.root.render(
+        <DirectorChatPane
+          project={project}
+          engines={SAMPLE_ENGINES}
+          activePageNumber={1}
+          activeSlotId="s1"
+          lastPlanPreview={null}
+          onChangeAutonomy={vi.fn(async () => {})}
+          onChangeWriterEngine={vi.fn(async () => {})}
+          onSendChat={vi.fn(async () => {})}
+        />
+      );
+    });
+    const quickReplies = harness.container.querySelector(
+      '[data-testid="director-quick-replies"]'
+    )!;
+    expect(quickReplies.className).toContain("flex-wrap");
+    expect(quickReplies.className).not.toContain("overflow-x-auto");
+    expect(
+      harness.container.querySelector('[data-testid="director-chip-play-comic"]')
+    ).toBeNull();
   });
 });

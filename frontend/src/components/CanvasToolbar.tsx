@@ -1,5 +1,7 @@
+import { useEffect, useRef, useState } from "react";
 import {
   BookOpen,
+  ChevronDown,
   Clapperboard,
   Dices,
   Eye,
@@ -8,6 +10,7 @@ import {
   FileDown,
   Grid,
   Layers,
+  MoreHorizontal,
   Play,
   ScrollText,
   ShieldCheck,
@@ -103,17 +106,56 @@ export function CanvasToolbar({
     activeImageModel && !isNonImageModelName(activeImageModel) ? activeImageModel : "";
   const showModelControl =
     Boolean(activeImageEngineId) && activeImageEngineId !== "blueprint-local";
+
+  const moreRef = useRef<HTMLDetailsElement | null>(null);
+  const summaryRef = useRef<HTMLElement | null>(null);
+  const [alignRight, setAlignRight] = useState(false);
+
+  const closeMoreMenu = () => {
+    if (moreRef.current) {
+      moreRef.current.open = false;
+    }
+  };
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onPointerDown = (e: Event) => {
+      const el = moreRef.current;
+      if (!el || !el.open) return;
+      if (!el.contains(e.target as Node)) {
+        el.open = false;
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && moreRef.current?.open) {
+        moreRef.current.open = false;
+        summaryRef.current?.focus();
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, []);
+
+  const moreHasActiveOrBusy =
+    Boolean(showRawArt) ||
+    Boolean(showBadges) ||
+    ["pdf", "cbz", "webtoon", "continuity", "blueprint"].includes(busyAction ?? "");
+
   return (
     <div
       data-testid="canvas-toolbar"
-      className="w-full px-2 py-1.5 border-b border-white/[0.06] bg-[#0B0C0F]/95 flex flex-wrap items-center gap-1.5 shrink-0"
+      className="w-full px-2 py-1 border-b border-white/[0.06] bg-[#0B0C0F]/95 flex flex-wrap items-center gap-1 shrink-0"
     >
       <button
         type="button"
         data-testid="toolbar-composite-btn"
         disabled={Boolean(busyAction)}
         onClick={onComposite}
-        className="min-h-[36px] min-w-[36px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+        className="min-h-[34px] min-w-[34px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
       >
         <Layers className="w-3.5 h-3.5 text-[#8C93A3]" />
         <span>{busyAction === "composite" ? "Assembling..." : "Assemble Page"}</span>
@@ -121,21 +163,10 @@ export function CanvasToolbar({
 
       <button
         type="button"
-        data-testid="toolbar-blueprint-page-btn"
-        disabled={Boolean(busyAction)}
-        onClick={onBlueprintPage}
-        className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
-      >
-        <Sparkles className="w-3.5 h-3.5 text-[#8C93A3]" />
-        <span>{busyAction === "blueprint" ? "Drafting..." : "Layout Preview"}</span>
-      </button>
-
-      <button
-        type="button"
         data-testid="toolbar-render-page-btn"
         disabled={Boolean(busyAction)}
         onClick={onRenderPage}
-        className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+        className="min-h-[34px] min-w-[34px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
       >
         <Play className="w-3.5 h-3.5 text-[#E5484D]" />
         <span>{busyAction === "render_page" ? "Rendering..." : "Render Page"}</span>
@@ -147,7 +178,7 @@ export function CanvasToolbar({
           data-testid="toolbar-render-missing-btn"
           disabled={Boolean(busyAction)}
           onClick={onRenderMissing}
-          className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/50 text-[11px] font-medium text-amber-200 flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+          className="min-h-[34px] min-w-[34px] px-2 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/50 text-[11px] font-medium text-amber-200 flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
         >
           <Play className="w-3.5 h-3.5 text-amber-300" />
           <span>Render Missing ({missingSlotCount})</span>
@@ -161,7 +192,7 @@ export function CanvasToolbar({
           disabled={Boolean(busyAction)}
           value={activeImageEngineId || "blueprint-local"}
           onChange={(e) => onChangeImageEngine(e.target.value)}
-          className="min-h-[40px] max-w-[155px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] shrink-0 cursor-pointer disabled:opacity-50"
+          className="min-h-[34px] max-w-[145px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] shrink-0 cursor-pointer disabled:opacity-50"
         >
           {imageEngines.map((eng) => (
             <option key={eng.id} value={eng.id}>
@@ -180,7 +211,7 @@ export function CanvasToolbar({
             value={effectiveActiveImageModel}
             onChange={(e) => onChangeImageModel(e.target.value)}
             title="Active checkpoint model for the selected image engine"
-            className="min-h-[40px] max-w-[185px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px] font-mono text-[#E6E8EC] shrink-0 cursor-pointer disabled:opacity-50"
+            className="min-h-[34px] max-w-[170px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px] font-mono text-[#E6E8EC] shrink-0 cursor-pointer disabled:opacity-50"
           >
             <option value="">Engine Auto Model</option>
             {effectiveActiveImageModel &&
@@ -199,7 +230,7 @@ export function CanvasToolbar({
           <span
             data-testid="toolbar-active-model-badge"
             title={`Active render model: ${effectiveActiveImageModel}`}
-            className="min-h-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px] font-mono text-[#8C93A3] flex items-center shrink-0 max-w-[180px] truncate"
+            className="min-h-[34px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px] font-mono text-[#8C93A3] flex items-center shrink-0 max-w-[170px] truncate"
           >
             {shortModelLabel(effectiveActiveImageModel)}
           </span>
@@ -211,7 +242,7 @@ export function CanvasToolbar({
           data-testid="toolbar-quick-drawer-btn"
           onClick={onOpenQuickDrawer}
           title="Regenerate Panel or Swap References"
-          className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#E5484D]/15 hover:bg-[#E5484D]/25 border border-[#E5484D]/45 text-[11px] font-semibold text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer"
+          className="min-h-[34px] min-w-[34px] px-2 rounded-lg bg-[#E5484D]/15 hover:bg-[#E5484D]/25 border border-[#E5484D]/45 text-[11px] font-semibold text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer"
         >
           <Dices className="w-3.5 h-3.5 text-[#E5484D]" />
           <span>Reroll / Refs</span>
@@ -228,7 +259,7 @@ export function CanvasToolbar({
               ? `${missingCastSheetCount} character(s) still need reference sheets`
               : "Open Character Cast"
           }
-          className={`min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer ${
+          className={`min-h-[34px] min-w-[34px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer ${
             missingCastSheetCount > 0 ? "border-amber-400/50" : "border-white/[0.08]"
           }`}
         >
@@ -252,96 +283,10 @@ export function CanvasToolbar({
           disabled={Boolean(busyAction)}
           onClick={onAuditPage}
           title="Check All Panels on This Page"
-          className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-emerald-500/35 text-[11px] font-medium text-emerald-300 flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+          className="min-h-[34px] min-w-[34px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-emerald-500/35 text-[11px] font-medium text-emerald-300 flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
         >
           <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
           <span>{busyAction === "audit_page" ? "Auditing..." : "Audit Page"}</span>
-        </button>
-      )}
-
-      <button
-        type="button"
-        data-testid="toolbar-export-pdf-btn"
-        disabled={Boolean(busyAction)}
-        onClick={onExportPdf}
-        className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
-      >
-        <FileDown className="w-3.5 h-3.5 text-[#8C93A3]" />
-        <span>{busyAction === "pdf" ? "Exporting..." : "Print PDF"}</span>
-      </button>
-
-      {pdfPath && (
-        <a
-          href={pdfUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#E5484D]/15 border border-[#E5484D]/40 text-[11px] font-medium text-[#E5484D] flex items-center shrink-0"
-        >
-          Open PDF
-        </a>
-      )}
-
-      {onExportCbz && (
-        <button
-          type="button"
-          data-testid="toolbar-export-cbz-btn"
-          disabled={Boolean(busyAction)}
-          onClick={onExportCbz}
-          title="Export CBZ Comic Archive"
-          className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
-        >
-          <FileArchive className="w-3.5 h-3.5 text-[#00CEC9]" />
-          <span>{busyAction === "cbz" ? "Packing CBZ..." : "CBZ"}</span>
-        </button>
-      )}
-
-      {cbzPath && cbzUrl && (
-        <a
-          href={cbzUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          data-testid="toolbar-open-cbz-link"
-          className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#00CEC9]/15 border border-[#00CEC9]/40 text-[11px] font-medium text-[#00CEC9] flex items-center shrink-0"
-        >
-          Open CBZ
-        </a>
-      )}
-
-      {onExportWebtoon && (
-        <button
-          type="button"
-          data-testid="toolbar-export-webtoon-btn"
-          disabled={Boolean(busyAction)}
-          onClick={onExportWebtoon}
-          title="Export Webtoon / Tapas vertical-scroll 800px sliced strip bundle"
-          className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
-        >
-          <ScrollText className="w-3.5 h-3.5 text-emerald-400" />
-          <span>{busyAction === "webtoon" ? "Slicing..." : "Webtoon"}</span>
-        </button>
-      )}
-
-      {webtoonZipPath && webtoonZipUrl && (
-        <a
-          href={webtoonZipUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          data-testid="toolbar-open-webtoon-link"
-          className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-[11px] font-medium text-emerald-300 flex items-center shrink-0"
-        >
-          Webtoon ZIP
-        </a>
-      )}
-
-      {onPlayComic && (
-        <button
-          type="button"
-          data-testid="toolbar-play-comic-btn"
-          onClick={onPlayComic}
-          className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#00CEC9]/15 hover:bg-[#00CEC9]/25 border border-[#00CEC9]/50 text-[11px] font-semibold text-[#00CEC9] flex items-center gap-1.5 shrink-0 cursor-pointer"
-        >
-          <Play className="w-3.5 h-3.5 fill-current" />
-          <span>Play Comic</span>
         </button>
       )}
 
@@ -350,7 +295,7 @@ export function CanvasToolbar({
           type="button"
           data-testid="toolbar-chapters-btn"
           onClick={onOpenChapterStudio}
-          className={`min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer ${
+          className={`min-h-[34px] min-w-[34px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer ${
             chapterJob?.status === "running"
               ? "border-emerald-500/60"
               : chapterJob?.status === "paused_approval"
@@ -382,79 +327,258 @@ export function CanvasToolbar({
         </button>
       )}
 
-      <button
-        type="button"
-        data-testid="toolbar-continuity-btn"
-        disabled={Boolean(busyAction)}
-        onClick={onExportContinuity}
-        className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
-      >
-        <Grid className="w-3.5 h-3.5 text-[#8C93A3]" />
-        <span>{busyAction === "continuity" ? "Building..." : "Continuity"}</span>
-      </button>
-
-      {continuityPath && (
-        <a
-          href={continuityUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center shrink-0"
-        >
-          Sheet
-        </a>
-      )}
-
       {isCover && (
         <button
           type="button"
           data-testid="toolbar-cover-meta-btn"
           onClick={onOpenCoverMeta}
-          className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-[#E5484D]/50 text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer"
+          className="min-h-[34px] min-w-[34px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-[#E5484D]/50 text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 shrink-0 cursor-pointer"
         >
           <BookOpen className="w-3.5 h-3.5 text-[#E5484D]" />
           <span>Cover Meta</span>
         </button>
       )}
 
-      {onToggleRawArt && (
-        <button
-          type="button"
-          data-testid="toolbar-raw-art-toggle"
-          aria-pressed={Boolean(showRawArt)}
-          onClick={onToggleRawArt}
-          title="Show clean panel artwork without dialogue, captions, or borders"
-          className={`min-h-[40px] min-w-[40px] px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 shrink-0 cursor-pointer ${
-            showRawArt
-              ? "bg-[#E5484D]/20 border-[#E5484D]/55 text-[#E6E8EC]"
-              : "bg-[#181B22] hover:bg-[#1F232C] border-white/[0.08] text-[#8C93A3]"
-          }`}
+      <details
+        ref={moreRef}
+        data-testid="toolbar-more-menu"
+        className="relative shrink-0"
+        onToggle={(e) => {
+          const el = e.currentTarget;
+          if (el.open && summaryRef.current && typeof window !== "undefined") {
+            const rect = summaryRef.current.getBoundingClientRect();
+            setAlignRight(rect.left + 230 > window.innerWidth);
+          }
+        }}
+      >
+        <summary
+          ref={summaryRef}
+          data-testid="toolbar-more-toggle"
+          title="Export, view toggles, and preview options"
+          className="min-h-[34px] min-w-[34px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1 cursor-pointer select-none list-none [&::-webkit-details-marker]:hidden"
         >
-          <Layers className="w-3.5 h-3.5 text-[#E5484D]" />
-          <span>{showRawArt ? "Lettered" : "Raw Art"}</span>
-        </button>
-      )}
-
-      {onToggleBadges && (
-        <button
-          type="button"
-          data-testid="toolbar-toggle-badges-btn"
-          aria-pressed={Boolean(showBadges)}
-          onClick={onToggleBadges}
-          title="Toggle panel and quality badges on canvas"
-          className={`min-h-[40px] min-w-[40px] px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 shrink-0 cursor-pointer ${
-            showBadges
-              ? "bg-[#1F232C] border-white/[0.2] text-[#E6E8EC]"
-              : "bg-[#181B22] hover:bg-[#1F232C] border-white/[0.08] text-[#8C93A3]"
-          }`}
-        >
-          {showBadges ? (
-            <Eye className="w-3.5 h-3.5 text-emerald-300" />
-          ) : (
-            <EyeOff className="w-3.5 h-3.5 text-[#8C93A3]" />
+          <MoreHorizontal className="w-3.5 h-3.5 text-[#8C93A3]" />
+          <span>More</span>
+          {moreHasActiveOrBusy && (
+            <span
+              aria-hidden="true"
+              className="w-1.5 h-1.5 rounded-full bg-[#00CEC9] shrink-0"
+            />
           )}
-          <span>Badges</span>
-        </button>
-      )}
+          <ChevronDown className="w-3 h-3 text-[#8C93A3]" />
+        </summary>
+
+        <div
+          className={`absolute top-full mt-1.5 ${
+            alignRight ? "right-0" : "left-0"
+          } w-56 p-2 rounded-xl bg-[#12141A] border border-white/[0.12] shadow-2xl z-30 space-y-2`}
+        >
+          <div className="space-y-1">
+            <div className="px-1.5 text-[10px] font-semibold uppercase tracking-wider text-[#8C93A3]">
+              Export
+            </div>
+            <div className="flex flex-col gap-1">
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  data-testid="toolbar-export-pdf-btn"
+                  disabled={Boolean(busyAction)}
+                  onClick={() => {
+                    closeMoreMenu();
+                    onExportPdf();
+                  }}
+                  className="flex-1 min-h-[32px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <FileDown className="w-3.5 h-3.5 text-[#8C93A3]" />
+                  <span>{busyAction === "pdf" ? "Exporting..." : "Print PDF"}</span>
+                </button>
+                {pdfPath && (
+                  <a
+                    href={pdfUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={closeMoreMenu}
+                    className="min-h-[32px] px-2 rounded-lg bg-[#E5484D]/15 border border-[#E5484D]/40 text-[10px] font-medium text-[#E5484D] flex items-center shrink-0"
+                  >
+                    Open PDF
+                  </a>
+                )}
+              </div>
+
+              {onExportCbz && (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    data-testid="toolbar-export-cbz-btn"
+                    disabled={Boolean(busyAction)}
+                    onClick={() => {
+                      closeMoreMenu();
+                      onExportCbz();
+                    }}
+                    title="Export CBZ Comic Archive"
+                    className="flex-1 min-h-[32px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <FileArchive className="w-3.5 h-3.5 text-[#00CEC9]" />
+                    <span>{busyAction === "cbz" ? "Packing CBZ..." : "CBZ"}</span>
+                  </button>
+                  {cbzPath && cbzUrl && (
+                    <a
+                      href={cbzUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      data-testid="toolbar-open-cbz-link"
+                      onClick={closeMoreMenu}
+                      className="min-h-[32px] px-2 rounded-lg bg-[#00CEC9]/15 border border-[#00CEC9]/40 text-[10px] font-medium text-[#00CEC9] flex items-center shrink-0"
+                    >
+                      Open CBZ
+                    </a>
+                  )}
+                </div>
+              )}
+
+              {onExportWebtoon && (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    data-testid="toolbar-export-webtoon-btn"
+                    disabled={Boolean(busyAction)}
+                    onClick={() => {
+                      closeMoreMenu();
+                      onExportWebtoon();
+                    }}
+                    title="Export Webtoon / Tapas vertical-scroll 800px sliced strip bundle"
+                    className="flex-1 min-h-[32px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <ScrollText className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>{busyAction === "webtoon" ? "Slicing..." : "Webtoon"}</span>
+                  </button>
+                  {webtoonZipPath && webtoonZipUrl && (
+                    <a
+                      href={webtoonZipUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      data-testid="toolbar-open-webtoon-link"
+                      onClick={closeMoreMenu}
+                      className="min-h-[32px] px-2 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-[10px] font-medium text-emerald-300 flex items-center shrink-0"
+                    >
+                      Webtoon ZIP
+                    </a>
+                  )}
+                </div>
+              )}
+
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  data-testid="toolbar-continuity-btn"
+                  disabled={Boolean(busyAction)}
+                  onClick={() => {
+                    closeMoreMenu();
+                    onExportContinuity();
+                  }}
+                  className="flex-1 min-h-[32px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <Grid className="w-3.5 h-3.5 text-[#8C93A3]" />
+                  <span>{busyAction === "continuity" ? "Building..." : "Continuity"}</span>
+                </button>
+                {continuityPath && (
+                  <a
+                    href={continuityUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={closeMoreMenu}
+                    className="min-h-[32px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-[10px] font-medium text-[#E6E8EC] flex items-center shrink-0"
+                  >
+                    Sheet
+                  </a>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="pt-2 border-t border-white/[0.06] space-y-1">
+            <div className="px-1.5 text-[10px] font-semibold uppercase tracking-wider text-[#8C93A3]">
+              View &amp; Preview
+            </div>
+            <div className="flex flex-col gap-1">
+              <button
+                type="button"
+                data-testid="toolbar-blueprint-page-btn"
+                disabled={Boolean(busyAction)}
+                onClick={() => {
+                  closeMoreMenu();
+                  onBlueprintPage();
+                }}
+                className="w-full min-h-[32px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-[#8C93A3]" />
+                <span>{busyAction === "blueprint" ? "Drafting..." : "Layout Preview"}</span>
+              </button>
+
+              {onToggleRawArt && (
+                <button
+                  type="button"
+                  data-testid="toolbar-raw-art-toggle"
+                  aria-pressed={Boolean(showRawArt)}
+                  onClick={() => {
+                    closeMoreMenu();
+                    onToggleRawArt();
+                  }}
+                  title="Show clean panel artwork without dialogue, captions, or borders"
+                  className={`w-full min-h-[32px] px-2 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 cursor-pointer ${
+                    showRawArt
+                      ? "bg-[#E5484D]/20 border-[#E5484D]/55 text-[#E6E8EC]"
+                      : "bg-[#181B22] hover:bg-[#1F232C] border-white/[0.08] text-[#8C93A3]"
+                  }`}
+                >
+                  <Layers className="w-3.5 h-3.5 text-[#E5484D]" />
+                  <span>{showRawArt ? "Lettered" : "Raw Art"}</span>
+                </button>
+              )}
+
+              {onToggleBadges && (
+                <button
+                  type="button"
+                  data-testid="toolbar-toggle-badges-btn"
+                  aria-pressed={Boolean(showBadges)}
+                  onClick={() => {
+                    closeMoreMenu();
+                    onToggleBadges();
+                  }}
+                  title="Toggle panel and quality badges on canvas"
+                  className={`w-full min-h-[32px] px-2 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 cursor-pointer ${
+                    showBadges
+                      ? "bg-[#1F232C] border-white/[0.2] text-[#E6E8EC]"
+                      : "bg-[#181B22] hover:bg-[#1F232C] border-white/[0.08] text-[#8C93A3]"
+                  }`}
+                >
+                  {showBadges ? (
+                    <Eye className="w-3.5 h-3.5 text-emerald-300" />
+                  ) : (
+                    <EyeOff className="w-3.5 h-3.5 text-[#8C93A3]" />
+                  )}
+                  <span>Badges</span>
+                </button>
+              )}
+
+              {onPlayComic && (
+                <button
+                  type="button"
+                  data-testid="toolbar-play-comic-btn"
+                  onClick={() => {
+                    closeMoreMenu();
+                    onPlayComic();
+                  }}
+                  className="w-full min-h-[32px] px-2 rounded-lg bg-[#00CEC9]/15 hover:bg-[#00CEC9]/25 border border-[#00CEC9]/50 text-[11px] font-semibold text-[#00CEC9] flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5 fill-current" />
+                  <span>Play Comic</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </details>
     </div>
   );
 }

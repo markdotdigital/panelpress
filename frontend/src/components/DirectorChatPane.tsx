@@ -1805,7 +1805,7 @@ export function DirectorChatPane({
       {/* Quick-Reply Chips + Composer */}
       <div
         data-testid="director-quick-replies"
-        className="px-2.5 pt-2 pb-1 border-t border-white/[0.08] bg-[#12141A] flex items-center gap-1.5 overflow-x-auto shrink-0"
+        className="px-2.5 pt-2 pb-1 border-t border-white/[0.08] bg-[#12141A] flex flex-wrap items-center gap-1.5 shrink-0"
       >
         {quickReplies.map((chip) => (
           <button

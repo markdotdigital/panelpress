@@ -127,6 +127,24 @@ export function App() {
   const attachActiveSlotImageRef = useRef<boolean>(true);
   attachActiveSlotImageRef.current = attachActiveSlotImage;
   const [cacheBust, setCacheBust] = useState<number>(() => Date.now());
+  const cacheBustTimerRef = useRef<number | null>(null);
+  const bumpCacheBust = useCallback(() => {
+    if (cacheBustTimerRef.current !== null) {
+      window.clearTimeout(cacheBustTimerRef.current);
+    }
+    cacheBustTimerRef.current = window.setTimeout(() => {
+      cacheBustTimerRef.current = null;
+      setCacheBust(Date.now());
+    }, 200);
+  }, []);
+  useEffect(() => {
+    return () => {
+      if (cacheBustTimerRef.current !== null) {
+        window.clearTimeout(cacheBustTimerRef.current);
+        cacheBustTimerRef.current = null;
+      }
+    };
+  }, []);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [bootLoading, setBootLoading] = useState(true);
   const [pageBatch, setPageBatch] = useState<PageRenderBatchState | null>(null);
@@ -333,7 +351,7 @@ export function App() {
   } = useProjectStream(project?.slug ?? null, {
     onProjectRefresh: () => void refreshActiveProject(),
     onEnginesRefresh: () => void refreshEnginesAndHealth(),
-    onCompositeBust: () => setCacheBust(Date.now()),
+    onCompositeBust: bumpCacheBust,
     onToast: pushToast,
     onShowrunnerPlan: (plan) => setLastPlanPreview(plan),
     onPageCriticCompleted: (pageNumber, report) => {
@@ -622,7 +640,7 @@ export function App() {
       setLastPlanPreview(null);
       setPlanNotices({});
       setApprovalAlert(null);
-      setCacheBust(Date.now());
+      bumpCacheBust();
       resetShowrunnerStream();
       pushToast(
         "success",
@@ -656,7 +674,7 @@ export function App() {
     if (visualSettingsChanged && activePage?.composite_path) {
       try {
         await api.compositePage(updated.slug, activePage.page_number, false);
-        setCacheBust(Date.now());
+        bumpCacheBust();
       } catch {
         // Non-fatal if composite refresh cannot run immediately
       }
@@ -684,7 +702,7 @@ export function App() {
       setPlanNotices({});
       setApprovalAlert(null);
       setFailedBatch(null);
-      setCacheBust(Date.now());
+      bumpCacheBust();
       resetShowrunnerStream();
       pushToast("success", `Started ${cloned.title} (${cloned.issue_badge})`);
     },
@@ -814,7 +832,7 @@ export function App() {
       });
       setProject(nextProj);
       setActivePageNumber(page.page_number);
-      setCacheBust(Date.now());
+      bumpCacheBust();
       pushToast("info", `Switched P${pageNumber} template to ${templateId}`);
     } catch (err) {
       handleApiError(err, "Failed to switch template");
@@ -934,7 +952,7 @@ export function App() {
           );
         }
       }
-      setCacheBust(Date.now());
+      bumpCacheBust();
       await loadProjectBySlug(project.slug);
       return "ok";
     } catch (err) {
@@ -1008,7 +1026,7 @@ export function App() {
       }
       const qaRes = data as SlotQaResponse;
       setProject(qaRes.project);
-      setCacheBust(Date.now());
+      bumpCacheBust();
       const passed = isQaPassed(qaRes.qa_report);
       pushToast(
         passed ? "success" : "warning",
@@ -1058,7 +1076,7 @@ export function App() {
       }
       const fixRes = data as SlotAutofixResponse;
       setProject(fixRes.project);
-      setCacheBust(Date.now());
+      bumpCacheBust();
       pushToast(
         fixRes.kept_candidate ? "success" : "info",
         fixRes.kept_candidate
@@ -1110,7 +1128,7 @@ export function App() {
       setProject(approved.project);
       setLastPlanPreview(approved.plan);
       clearPlanNotice(planId);
-      setCacheBust(Date.now());
+      bumpCacheBust();
       pushToast("success", `Changes ${approved.plan.status}`);
       return { status };
     } catch (err) {
@@ -1222,7 +1240,7 @@ export function App() {
         pushToast("warning", `Approval needed for ${alert.engine_id}`);
         return;
       }
-      setCacheBust(Date.now());
+      bumpCacheBust();
       await loadProjectBySlug(project.slug);
       pushToast("success", `Inpaint applied (${slotId.toUpperCase()})`);
     } catch (err) {
@@ -1239,7 +1257,7 @@ export function App() {
     if (!project) return;
     try {
       await api.recenterSlotCrop(project.slug, slotId, pageNumber, cropCenter, renderId);
-      setCacheBust(Date.now());
+      bumpCacheBust();
       await loadProjectBySlug(project.slug);
       pushToast("success", `Audit crop recentered [${cropCenter[0]}, ${cropCenter[1]}]`);
     } catch (err) {
@@ -1256,7 +1274,7 @@ export function App() {
     try {
       const res = await api.setSlotActiveRender(project.slug, slotId, renderId, pageNumber);
       setProject(res.project);
-      setCacheBust(Date.now());
+      bumpCacheBust();
       pushToast(
         "success",
         `Switched ${slotId.toUpperCase()} active take${res.recomposited ? " & refreshed page" : ""}`
@@ -1279,7 +1297,7 @@ export function App() {
       setProject(nextProj);
       try {
         await api.compositePage(project.slug, pageNumber, false);
-        setCacheBust(Date.now());
+        bumpCacheBust();
         await loadProjectBySlug(project.slug);
       } catch (compErr) {
         if (!(compErr instanceof ApiError && compErr.isUnimplementedRoute)) {
@@ -1297,7 +1315,7 @@ export function App() {
     setBusyAction("composite");
     try {
       await api.compositePage(project.slug, activePage.page_number, false);
-      setCacheBust(Date.now());
+      bumpCacheBust();
       await loadProjectBySlug(project.slug);
       pushToast("success", `Assembled Page ${activePage.page_number}`);
     } catch (err) {
@@ -1496,7 +1514,7 @@ export function App() {
             throw compErr;
           }
         }
-        setCacheBust(Date.now());
+        bumpCacheBust();
         await loadProjectBySlug(project.slug);
         if (haltedReason === "stopped") {
           pushToast("info", `Stopped Page ${targetPageNum} batch`);
@@ -1566,7 +1584,7 @@ export function App() {
           } else {
             failedCount += 1;
           }
-          setCacheBust(Date.now());
+          bumpCacheBust();
           await loadProjectBySlug(project.slug);
         } catch (err) {
           handleApiError(err, `QA audit failed on ${slot.slot_id.toUpperCase()}`);
@@ -1587,7 +1605,7 @@ export function App() {
     setBusyAction("pdf");
     try {
       await api.exportProjectPdf(project.slug);
-      setCacheBust(Date.now());
+      bumpCacheBust();
       await loadProjectBySlug(project.slug);
       pushToast("success", "Print-ready PDF exported");
     } catch (err) {
@@ -1602,7 +1620,7 @@ export function App() {
     setBusyAction("continuity");
     try {
       await api.exportContinuitySheet(project.slug);
-      setCacheBust(Date.now());
+      bumpCacheBust();
       await loadProjectBySlug(project.slug);
       pushToast("success", "Continuity progression sheet exported");
     } catch (err) {
@@ -1618,7 +1636,7 @@ export function App() {
     try {
       const res = await api.exportCbz(project.slug);
       setProject(res.project);
-      setCacheBust(Date.now());
+      bumpCacheBust();
       pushToast("success", `CBZ archive exported (${res.page_count} pages + ComicInfo.xml)`);
     } catch (err) {
       handleApiError(err, "CBZ export failed");
@@ -1637,7 +1655,7 @@ export function App() {
         mode: "panels",
       });
       setProject(res.project);
-      setCacheBust(Date.now());
+      bumpCacheBust();
       pushToast("success", `Webtoon strip exported (${res.slice_count} slices · ${res.width}px)`);
     } catch (err) {
       handleApiError(err, "Webtoon export failed");
@@ -1742,7 +1760,7 @@ export function App() {
       });
       if (!isApprovalRequiredResponse(status, data)) {
         setProject(data.project);
-        setCacheBust(Date.now());
+        bumpCacheBust();
         pushToast("success", `Pinned panel as reference for ${profileId}`);
       }
     } catch (err) {
@@ -1759,7 +1777,7 @@ export function App() {
     try {
       const res = await api.removeCastSheet(project.slug, profileId, imagePath, stateId);
       setProject(res.project);
-      setCacheBust(Date.now());
+      bumpCacheBust();
       pushToast("info", `Removed reference from ${profileId}`);
     } catch (err) {
       handleApiError(err, "Failed to remove character reference");
@@ -1866,7 +1884,7 @@ export function App() {
         return false;
       }
       setProject(data.project);
-      setCacheBust(Date.now());
+      bumpCacheBust();
       const modelLabel = data.model ? ` (${data.model.split("/").pop()})` : "";
       pushToast(
         "success",
@@ -1937,7 +1955,7 @@ export function App() {
         return;
       }
       setProject(data.project);
-      setCacheBust(Date.now());
+      bumpCacheBust();
       const modelLabel = data.model ? ` (${data.model.split("/").pop()})` : "";
       pushToast("success", `Built 3-view turnaround sheet for ${profileId}${modelLabel}`);
     } catch (err) {
@@ -2132,7 +2150,7 @@ export function App() {
               setProject(res.project);
               setLastPlanPreview(res.plan);
               if (res.auto_applied) {
-                setCacheBust(Date.now());
+                bumpCacheBust();
               }
               completeShowrunnerTurn(true, turnId);
             } catch (err) {
@@ -2232,7 +2250,6 @@ export function App() {
             setProject(nextProj);
             pushToast("success", "Saved Story Notes");
           },
-          onPlayComic: () => setPlayerModalOpen(true),
         }
       : undefined;
 

@@ -332,9 +332,19 @@ export function B5Canvas({
     const el = viewportRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
+    const cs =
+      typeof window !== "undefined" && typeof window.getComputedStyle === "function"
+        ? window.getComputedStyle(el)
+        : null;
+    const padX =
+      (parseFloat(cs?.paddingLeft || "0") || 0) +
+      (parseFloat(cs?.paddingRight || "0") || 0);
+    const padY =
+      (parseFloat(cs?.paddingTop || "0") || 0) +
+      (parseFloat(cs?.paddingBottom || "0") || 0);
     const pad = 8;
-    const availW = Math.max(120, rect.width - pad);
-    const availH = Math.max(160, rect.height - pad);
+    const availW = Math.max(120, rect.width - padX - pad);
+    const availH = Math.max(160, rect.height - padY - pad);
     const ratio = B5_WIDTH / B5_HEIGHT;
     let w = availW;
     let h = w / ratio;
