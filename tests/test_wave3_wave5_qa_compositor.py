@@ -669,3 +669,87 @@ def test_page_critic_skips_blueprint_wireframes_and_uses_plain_english(tmp_path:
     )
     drift_issues = [i for i in report.issues if i.code == "cross_panel_consistency_drift"]
     assert drift_issues == []
+
+
+def test_qa_clone_gate_ignores_crimson_coat_and_amber_lantern_props(tmp_path: Path) -> None:
+    prop_img = tmp_path / "solo_lantern_crimson.png"
+    im = Image.new("RGB", (1024, 640), (18, 22, 34))
+    draw = ImageDraw.Draw(im)
+    # Real face (peach skin with eye ovals)
+    draw.ellipse([380, 90, 560, 290], fill=(234, 188, 156))
+    draw.ellipse([425, 165, 452, 185], fill=(22, 24, 34))
+    draw.ellipse([488, 165, 515, 185], fill=(22, 24, 34))
+    # Crimson fabric patch + glowing amber lantern prop that previously triggered warm_deep_skin
+    draw.rectangle([120, 220, 310, 480], fill=(142, 77, 69))
+    draw.ellipse([660, 180, 820, 390], fill=(153, 94, 47))
+    im.save(prop_img, "PNG")
+    im.close()
+
+    solo_slot = Slot(
+        slot_id="s1",
+        panel_id="p3_s1",
+        panel_type="character",
+        character_profile_ids=["kaito"],
+        chunks=["Kaito in crimson cloak holding lantern", "ferry dock", "mist", "night"],
+    )
+    rep = audit_panel_image(image_path=prop_img, slot=solo_slot, use_vlm=False)
+    assert "unexpected_extra_faces_cv" not in rep.defects
+    assert rep.passed is True
+
+    # Ensure genuine two-face synthetic panel still fails strictly
+    two_face_png = _draw_two_face_panel(tmp_path / "still_two_faces.png")
+    rep_clone = audit_panel_image(image_path=two_face_png, slot=solo_slot, use_vlm=False)
+    assert "unexpected_extra_faces_cv" in rep_clone.defects
+    assert rep_clone.passed is False
+
+
+def test_page_critic_vlm_hybrid_coverage_note_clarifies_full_page_review(tmp_path: Path) -> None:
+    panel_img = _draw_two_face_panel(tmp_path / "p_single.png", left_box=(0.35, 0.16, 0.65, 0.48), right_box=(0.76, 0.22, 0.84, 0.30))
+    page_png = tmp_path / "page_hybrid.png"
+    page = Page(
+        page_number=1,
+        template_id="front_cover_hero",
+        slots={
+            "s1": Slot(
+                slot_id="s1",
+                panel_id="p1_s1",
+                character_profile_ids=["kaito"],
+                renders=[
+                    PanelRender(
+                        render_id="r1",
+                        image_path=str(panel_img),
+                        width=1024,
+                        height=640,
+                        seed=1,
+                        engine_id="blueprint-local",
+                        qa_report=VlmQaReport(passed=True, score=92, vlm_mode="deterministic_local"),
+                    )
+                ],
+                active_render_id="r1",
+            ),
+            "s2": Slot(slot_id="s2", panel_id="p1_s2"),
+        },
+    )
+    meta_out: dict[str, Any] = {}
+    render_koma_page(page, page_png, comic_title="HYBRID TEST", metadata_out=meta_out)
+    fake_vlm = _FakeVlmReg(
+        {
+            "pass": True,
+            "balloon_face_ok": True,
+            "reading_order_ok": True,
+            "cross_panel_consistency_ok": True,
+            "issues": [],
+            "notes": "Clean full-page layout.",
+        }
+    )
+    report = audit_composited_page(
+        page,
+        page_png,
+        meta_out,
+        config_manager=_FakeCfg(),  # type: ignore[arg-type]
+        engine_registry=fake_vlm,  # type: ignore[arg-type]
+        use_vlm=True,
+    )
+    assert report.mode == "vlm_hybrid"
+    assert "Full-page visual review (VLM) completed" in report.notes
+    assert "0/1 rendered panel(s) individually VLM-audited" in report.notes

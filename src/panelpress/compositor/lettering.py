@@ -956,12 +956,15 @@ def detect_face_and_eye_regions(
             fw = fx1_raw - fx0_raw
             fh = fy1_raw - fy0_raw
         if fh > fw * 1.32:
-            fy1_raw = min(1.0, fy0_raw + max(0.18, fw * 1.25))
+            fy1_raw = min(1.0, fy0_raw + min(fh, max(0.18, fw * 1.25)))
             fh = fy1_raw - fy0_raw
-        fx0 = max(0.0, fx0_raw - max(0.03, fw * 0.10))
-        fx1 = min(1.0, fx1_raw + max(0.03, fw * 0.10))
-        fy0 = max(0.0, fy0_raw - max(0.04, fh * 0.16))
-        fy1 = min(1.0, fy1_raw + max(0.02, fh * 0.06))
+        pad_x = min(0.03, max(0.012, fw * 0.15)) if fw < 0.15 else max(0.03, fw * 0.10)
+        pad_y_top = min(0.04, max(0.015, fh * 0.16)) if fh < 0.15 else max(0.04, fh * 0.16)
+        pad_y_bot = min(0.02, max(0.008, fh * 0.08)) if fh < 0.15 else max(0.02, fh * 0.06)
+        fx0 = max(0.0, fx0_raw - pad_x)
+        fx1 = min(1.0, fx1_raw + pad_x)
+        fy0 = max(0.0, fy0_raw - pad_y_top)
+        fy1 = min(1.0, fy1_raw + pad_y_bot)
         fb = _normalize_bbox_list([fx0, fy0, fx1, fy1], sw, sh)
         if fb is None:
             return None
@@ -994,6 +997,9 @@ def detect_face_and_eye_regions(
         return fb, eb, tr
 
     # Tier 5A: Grid-connected Human & Anime Skin Cluster Detector (light ivory through deep brown)
+    max_rgb = np.maximum(np.maximum(r, g), b)
+    min_rgb = np.minimum(np.minimum(r, g), b)
+    sat = (max_rgb - min_rgb) / np.maximum(1.0, max_rgb)
     not_pure_white = ~((r > 246) & (g > 246) & (b > 246))
     warm_light_skin = (
         (r > 155)
@@ -1001,20 +1007,23 @@ def detect_face_and_eye_regions(
         & (b > 85)
         & ((r - b) > 8)
         & (r >= g * 0.92)
-        & (g >= b * 0.86)
+        & (r <= g * 1.55)
+        & (g >= b * 0.88)
         & ((r + g + b) > 350)
+        & (sat <= 0.54)
         & not_pure_white
     )
     warm_deep_skin = (
-        (r >= 88)
-        & (g >= 50)
-        & (b >= 34)
+        (r >= 95)
+        & (g >= 60)
+        & (b >= 42)
         & (r > g * 1.04)
-        & (r <= g * 1.95)
-        & ((r - g) <= 95)
-        & (g >= b * 0.82)
+        & (r <= g * 1.58)
+        & ((r - g) <= 75)
+        & (g >= b * 0.90)
         & ((r - b) >= 14)
-        & ((r + g + b) >= 180)
+        & ((r + g + b) >= 210)
+        & (sat <= 0.54)
         & not_pure_white
     )
     skin_mask = warm_light_skin | warm_deep_skin
@@ -1089,6 +1098,15 @@ def detect_face_and_eye_regions(
                 break
             if len(skin_faces) >= 1 and sc_val < top_score * 0.28:
                 continue
+            if len(skin_faces) >= 1:
+                sy0 = max(0, int(fy0_c * sh))
+                sy1 = max(sy0 + 1, min(sh, int(fy1_c * sh)))
+                sx0 = max(0, int(fx0_c * sw))
+                sx1 = max(sx0 + 1, min(sw, int(fx1_c * sw)))
+                fill_density = float(np.mean(skin_mask[sy0:sy1, sx0:sx1]))
+                cy_c = 0.5 * (fy0_c + fy1_c)
+                if fill_density < 0.25 or cy_c > 0.72:
+                    continue
             refined = _refine_component_face(fx0_c, fy0_c, fx1_c, fy1_c, mask_2d=skin_mask)
             if refined is None:
                 continue

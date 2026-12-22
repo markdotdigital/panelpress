@@ -712,6 +712,8 @@ _CROWD_EXEMPTION_RE = re.compile(
 def _evaluate_extra_face_clone_gate(
     slot: Slot | None,
     face_bboxes: list[tuple[float, float, float, float]] | None,
+    *,
+    face_detection_method: str | None = None,
 ) -> tuple[bool, int, int]:
     """
     Deterministic check for unexpected extra foreground faces (character clones) on bound slots.
@@ -743,10 +745,14 @@ def _evaluate_extra_face_clone_gate(
         reverse=True,
     )
     primary_area = areas[expected_count - 1]
+    is_skin_heuristic = face_detection_method == "skin_focal_cluster"
     counted_faces = expected_count + sum(
         1
         for area in areas[expected_count:]
-        if not (area < 0.25 * primary_area and area < 0.015)
+        if not (
+            (area < 0.25 * primary_area and area < 0.015)
+            or (is_skin_heuristic and area < 0.028)
+        )
     )
     return counted_faces > expected_count, counted_faces, expected_count
 
@@ -790,7 +796,7 @@ def audit_panel_image(
     recommended_crop_center = cv["recommended_crop_center"]
 
     cv_clone_triggered, cv_counted_faces, cv_expected_faces = _evaluate_extra_face_clone_gate(
-        slot, all_face_bboxes
+        slot, all_face_bboxes, face_detection_method=face_method
     )
     if cv_clone_triggered:
         if "unexpected_extra_faces_cv" not in defects:
@@ -1122,7 +1128,7 @@ def audit_panel_image(
                     )
 
     post_clone_triggered, post_counted_faces, post_expected_faces = _evaluate_extra_face_clone_gate(
-        slot, all_face_bboxes
+        slot, all_face_bboxes, face_detection_method=face_method
     )
     if post_clone_triggered and "unexpected_extra_faces_cv" not in defects:
         defects.append("unexpected_extra_faces_cv")

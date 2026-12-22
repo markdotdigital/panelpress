@@ -1260,7 +1260,10 @@ export function DirectorChatPane({
         )}
 
         {controlsOpen && (
-          <div data-testid="director-controls-panel" className="space-y-2 pt-1">
+          <div
+            data-testid="director-controls-panel"
+            className="space-y-2 pt-1 max-h-[34vh] overflow-y-auto pr-0.5"
+          >
             {/* Autonomy 1-5 Slider */}
             <div className="p-2 rounded-xl bg-[#181B22] border border-white/[0.08] space-y-1">
               <div className="flex items-center justify-between text-xs">
@@ -1679,7 +1682,7 @@ export function DirectorChatPane({
       </div>
 
       {/* Chat History, Live Showrunner Stream & Interactive ActionPlan Cards */}
-      <div className="relative flex-1 min-h-0 flex flex-col">
+      <div className="relative flex-1 min-h-[160px] flex flex-col">
         <div
           ref={scrollContainerRef}
           data-testid="director-message-feed"
@@ -2191,7 +2194,7 @@ export function DirectorChatPane({
       {latestStoryOptions.length > 0 && (
         <div
           data-testid="director-story-options"
-          className="px-2.5 pt-2 pb-1 border-t border-white/[0.08] bg-[#12141A] space-y-1 shrink-0"
+          className="px-2.5 pt-2 pb-1 border-t border-white/[0.08] bg-[#12141A] space-y-1 shrink-0 max-h-[24vh] overflow-y-auto"
         >
           <div className="text-[10px] font-semibold uppercase tracking-wider text-[#00CEC9]">
             Continue the Story

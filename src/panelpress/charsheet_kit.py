@@ -933,14 +933,16 @@ def craft_charsheet_prompts(
     elif pose == "relaxed_standing":
         pose_prose = (
             "natural relaxed editorial standing posture with subtle weight shift on one hip, "
-            "relaxed shoulders and hands resting naturally (NOT a rigid arms-out A-pose or T-pose), "
+            "relaxed shoulders and hands resting naturally or holding at most one single prop "
+            "(never duplicating the same prop in both hands, NOT a rigid arms-out A-pose or T-pose), "
             "and feet/shoes clearly visible"
         )
     elif pose == "dynamic":
-        pose_prose = "full-body standing character pose with feet/shoes visible"
+        pose_prose = "full-body standing character pose holding at most one single prop (never duplicating the same prop in both hands) with feet/shoes visible"
     else:
         pose_prose = (
-            "neutral standing A-pose with arms slightly away from the hips and feet/shoes clearly visible"
+            "neutral standing A-pose with arms slightly away from the hips, relaxed empty hands or holding at most one single prop "
+            "(never duplicating the same prop in both hands), and feet/shoes clearly visible"
         )
 
     if family == "zimage_charsheet":
@@ -1074,7 +1076,7 @@ def craft_charsheet_prompts(
     neg_parts = [
         _sheet_negative_base(),
         bans,
-        "cropped legs, cut off feet, upper body only, close-up, cowboy shot, kneeling, sitting, dark background, heavy shadows, text, watermark, signature",
+        "cropped legs, cut off feet, upper body only, close-up, cowboy shot, kneeling, sitting, dark background, heavy shadows, duplicate prop, two identical props held in both hands, text, watermark, signature",
     ]
     if pose in ("a_pose", "relaxed_standing"):
         neg_parts.append("dynamic pose, arm behind head, hand on hip, pinup pose")

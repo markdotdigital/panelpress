@@ -725,7 +725,9 @@ def audit_composited_page(
             vlm_audited_slots += 1
         has_clone_defect = "unexpected_extra_faces_cv" in (qa_rep.defects or [])
         clone_triggered, counted_faces, _expected_faces = _evaluate_extra_face_clone_gate(
-            slot_obj, qa_rep.all_face_bboxes
+            slot_obj,
+            qa_rep.all_face_bboxes,
+            face_detection_method=qa_rep.face_detection_method,
         )
         if has_clone_defect or clone_triggered:
             expected = len(slot_obj.character_profile_ids or [])
@@ -904,12 +906,23 @@ def audit_composited_page(
     if not issues and not notes_parts:
         notes_parts.append("All post-composite page checks passed.")
 
-    coverage_note = (
-        f"Visual review (VLM) coverage: {vlm_audited_slots}/{total_rendered_slots} "
-        "rendered panel(s) VLM-audited."
-    )
-    if total_rendered_slots > 0 and vlm_audited_slots < total_rendered_slots:
-        coverage_note += " Remaining panels received basic local checks only."
+    if mode == "vlm_hybrid":
+        coverage_note = (
+            f"Full-page visual review (VLM) completed ({vlm_model or 'VLM'}); "
+            f"per-panel VLM coverage: {vlm_audited_slots}/{total_rendered_slots} "
+            "rendered panel(s) individually VLM-audited."
+        )
+        if total_rendered_slots > 0 and vlm_audited_slots < total_rendered_slots:
+            coverage_note += (
+                " Unaudited individual panels received basic local checks prior to full-page review."
+            )
+    else:
+        coverage_note = (
+            f"Visual review (VLM) coverage: {vlm_audited_slots}/{total_rendered_slots} "
+            "rendered panel(s) VLM-audited."
+        )
+        if total_rendered_slots > 0 and vlm_audited_slots < total_rendered_slots:
+            coverage_note += " Remaining panels received basic local checks only."
     notes_parts.append(coverage_note)
 
     return PageCriticReport(
