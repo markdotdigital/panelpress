@@ -14,6 +14,7 @@ from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from panelpress.adapters.base import EngineProbeResult
 from panelpress.app import create_app
 from panelpress.charsheet_kit import prefers_portrait_charsheet
 from panelpress.cli import build_mcp_parser
@@ -197,19 +198,50 @@ def test_llms_txt_and_mcp_discovery_lifecycle(tmp_path: Path) -> None:
     assert closed.status_code == 204
 
 
-def test_mcp_security_boundary_approval_and_directive5_under_opt(tmp_path: Path) -> None:
+def _mock_guarded_gpu_online_and_eligible(client: TestClient, monkeypatch: Any) -> None:
+    from panelpress import approval_gate as ag
+
+    registry = client.app.state.engine_registry  # type: ignore[attr-defined]
+    dt_adapter = registry.get_image_adapter("draw_things_grpc")
+    monkeypatch.setattr(
+        dt_adapter,
+        "probe",
+        lambda eng: EngineProbeResult(
+            engine_id=eng.id,
+            adapter=eng.adapter,
+            status="online",
+            online=True,
+            url=eng.endpoint,
+            active_model="sdxl.ckpt",
+        ),
+    )
+    monkeypatch.setattr(
+        ag,
+        "probe_node_headroom",
+        lambda *a, **kw: {
+            "reachable": True,
+            "power_source": "ac",
+            "lid_closed": False,
+            "memory_available_gb": 32.0,
+            "lmstudio_loaded_models": [],
+        },
+    )
+
+
+def test_mcp_security_boundary_approval_and_directive5_under_opt(tmp_path: Path, monkeypatch: Any) -> None:
     guarded_yaml = (
         "  - id: guarded-gpu\n"
         "    name: Guarded Local GPU\n"
         "    role: image\n"
         "    adapter: draw_things_grpc\n"
-        "    endpoint: 127.0.0.1:7859\n"
+        "    endpoint: 127.0.0.1:17859\n"
         "    enabled: true\n"
         "    guard_policy:\n"
-        "      headroom_url: http://127.0.0.1:7865/status\n"
+        "      headroom_url: http://127.0.0.1:17865/status\n"
         "      require_human_approval: true\n"
     )
     client = _make_studio_client(tmp_path, extra_engines_yaml=guarded_yaml)
+    _mock_guarded_gpu_online_and_eligible(client, monkeypatch)
 
     # Protected Node human-only boundary MUST reject MCP agent caller headers with 403.
     bypass = client.post(
@@ -474,7 +506,7 @@ def test_mcp_stdio_loop_and_cli_parser(tmp_path: Path) -> None:
     assert lines[2]["error"]["code"] == -32700
 
 
-def test_field_test_fixes_probe_templates_async_cv_seeds_and_defaults(tmp_path: Path) -> None:
+def test_field_test_fixes_probe_templates_async_cv_seeds_and_defaults(tmp_path: Path, monkeypatch: Any) -> None:
     dual_yaml = (
         "  - id: dual-tiiny\n"
         "    name: Dual Tiiny Pocket\n"
@@ -486,13 +518,14 @@ def test_field_test_fixes_probe_templates_async_cv_seeds_and_defaults(tmp_path: 
         "    name: Guarded GPU\n"
         "    role: image\n"
         "    adapter: draw_things_grpc\n"
-        "    endpoint: 127.0.0.1:7859\n"
+        "    endpoint: 127.0.0.1:17859\n"
         "    enabled: true\n"
         "    guard_policy:\n"
-        "      headroom_url: http://127.0.0.1:7865/status\n"
+        "      headroom_url: http://127.0.0.1:17865/status\n"
         "      require_human_approval: true\n"
     )
     client = _make_studio_client(tmp_path, extra_engines_yaml=dual_yaml)
+    _mock_guarded_gpu_online_and_eligible(client, monkeypatch)
 
     # 1. list_engines shows unknown hint before probe; list_engines(probe=true) and probe_engine refresh it.
     pre_engines = _parse_text_json(_call_tool(client, "list_engines", {}))

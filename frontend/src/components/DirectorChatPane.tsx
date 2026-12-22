@@ -680,11 +680,14 @@ export function DirectorChatPane({
   const [pendingUserMessage, setPendingUserMessage] = useState<string | null>(null);
   const [controlsOpen, setControlsOpen] = useState<boolean>(() => {
     if (embeddedInSlot) return false;
+    const hasMessages =
+      (project.chat_history?.length ?? 0) > 0 ||
+      (project.chat_threads?.some((t) => t.messages.length > 0) ?? false);
     if (
       typeof window !== "undefined" &&
       typeof window.innerWidth === "number" &&
       window.innerWidth < 1024 &&
-      (project.chat_history?.length ?? 0) > 0
+      hasMessages
     ) {
       return false;
     }
@@ -763,6 +766,23 @@ export function DirectorChatPane({
     [threads, activeThreadId]
   );
   const activeMessages = activeThread?.messages ?? project.chat_history;
+  useEffect(() => {
+    if (
+      embeddedInSlot ||
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return;
+    }
+    const mq = window.matchMedia("(max-width: 1023px)");
+    const onChange = (e: MediaQueryListEvent) => {
+      if (e.matches && activeMessages.length > 0) {
+        setControlsOpen(false);
+      }
+    };
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, [embeddedInSlot, activeMessages.length]);
   const worldbookTitleById = useMemo(() => {
     const map = new Map<string, string>();
     for (const e of project.worldbook ?? []) {

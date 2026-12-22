@@ -1658,11 +1658,11 @@ export function ComicPlayerModal({
 
         {shouldShowCaption && beatDisplay && (
           <div
-            className={`pointer-events-auto max-w-2xl rounded-xl bg-black/75 backdrop-blur-md border border-white/[0.1] px-3.5 py-2 shadow-xl transition-transform duration-200 ${
+            className={`pointer-events-auto max-w-2xl w-fit mx-2 rounded-2xl bg-black/75 backdrop-blur-md border border-white/[0.1] px-4 sm:px-5 py-2.5 shadow-xl transition-transform duration-200 ${
               isChromeVisible ? "translate-y-0" : "translate-y-6"
             }`}
           >
-            <div className="flex items-baseline justify-center gap-2 flex-wrap text-center">
+            <div className="flex items-baseline justify-center gap-x-2.5 gap-y-1 flex-wrap text-center">
               {beatDisplay.sfxBadgeText ? (
                 <span
                   data-testid="player-sfx-badge"
