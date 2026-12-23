@@ -38,7 +38,9 @@ export type AdapterType =
   | "openrouter"
   | "mlx_local"
   | "kokoro_tts"
-  | "qwen3_tts";
+  | "qwen3_tts"
+  | "openai_tts"
+  | "elevenlabs_tts";
 
 export type EngineStatus =
   | "online"
@@ -672,6 +674,7 @@ export interface ProjectState {
   writing_pacing?: WritingPacingMode;
   default_image_engine_id: string | null;
   default_writer_engine_id: string | null;
+  default_tts_engine_id?: string | null;
   cast_sheet_engine_id?: string | null;
   cast_sheet_model?: string | null;
   cast: Record<string, CastMember>;
@@ -719,6 +722,7 @@ export interface ProjectCreateRequest {
   writing_pacing?: WritingPacingMode;
   default_image_engine_id?: string | null;
   default_writer_engine_id?: string | null;
+  default_tts_engine_id?: string | null;
   cast_sheet_engine_id?: string | null;
   cast_sheet_model?: string | null;
   initial_template?: KomaTemplateId;
@@ -745,6 +749,7 @@ export interface ProjectPatchRequest {
   writing_pacing?: WritingPacingMode;
   default_image_engine_id?: string | null;
   default_writer_engine_id?: string | null;
+  default_tts_engine_id?: string | null;
   cast_sheet_engine_id?: string | null;
   cast_sheet_model?: string | null;
   director_notes?: string;

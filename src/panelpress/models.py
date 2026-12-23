@@ -68,6 +68,8 @@ AdapterType = Literal[
     "mlx_local",
     "kokoro_tts",
     "qwen3_tts",
+    "openai_tts",
+    "elevenlabs_tts",
 ]
 EngineStatus = Literal["online", "degraded", "offline", "approval_needed", "wedged", "unknown"]
 
@@ -1171,6 +1173,7 @@ class ProjectState(BaseModel):
     writing_pacing: WritingPacingMode = "co_write"
     default_image_engine_id: str | None = "blueprint-local"
     default_writer_engine_id: str | None = None
+    default_tts_engine_id: str | None = None
     cast_sheet_engine_id: str | None = None
     cast_sheet_model: str | None = None
     cast: dict[str, CastMember] = Field(default_factory=dict)
@@ -1399,7 +1402,7 @@ class EngineConfig(BaseModel):
             and self.role != "writer"
         ):
             raise ValueError(f"Adapter {self.adapter!r} requires role='writer'")
-        if self.adapter in {"kokoro_tts", "qwen3_tts"} and self.role != "tts":
+        if self.adapter in {"kokoro_tts", "qwen3_tts", "openai_tts", "elevenlabs_tts"} and self.role != "tts":
             raise ValueError(f"Adapter {self.adapter!r} requires role='tts'")
         if self.adapter == "openrouter" and (not self.endpoint or not self.endpoint.strip()):
             self.endpoint = "https://openrouter.ai/api/v1"
@@ -1409,6 +1412,10 @@ class EngineConfig(BaseModel):
             self.endpoint = "local://kokoro-82m"
         elif self.adapter == "qwen3_tts" and (not self.endpoint or not self.endpoint.strip()):
             self.endpoint = "local://qwen3-tts"
+        elif self.adapter == "openai_tts" and (not self.endpoint or not self.endpoint.strip()):
+            self.endpoint = "https://api.openai.com/v1"
+        elif self.adapter == "elevenlabs_tts" and (not self.endpoint or not self.endpoint.strip()):
+            self.endpoint = "https://api.elevenlabs.io/v1"
         elif self.adapter == "fal_ai" and (not self.endpoint or not self.endpoint.strip()):
             self.endpoint = "https://queue.fal.run"
         elif self.adapter == "gemini_image" and (not self.endpoint or not self.endpoint.strip()):
@@ -1417,6 +1424,10 @@ class EngineConfig(BaseModel):
             self.endpoint = "https://api.openai.com/v1"
         elif self.adapter != "blueprint" and (not self.endpoint or not self.endpoint.strip()):
             raise ValueError(f"Adapter {self.adapter!r} requires a non-empty endpoint")
+        if self.adapter == "openai_tts" and "api.openai.com" in (self.endpoint or "").lower() and not (self.api_key_env or "").strip():
+            self.api_key_env = "OPENAI_API_KEY"
+        if self.adapter == "elevenlabs_tts" and not (self.api_key_env or "").strip():
+            self.api_key_env = "ELEVENLABS_API_KEY"
         if self.adapter in {"fal_ai", "gemini_image"}:
             ep_norm = (self.endpoint or "").strip()
             if not (ep_norm.startswith("http://") or ep_norm.startswith("https://")):
@@ -1559,6 +1570,7 @@ class ProjectCreateRequest(BaseModel):
     writing_pacing: WritingPacingMode = "co_write"
     default_image_engine_id: str | None = None
     default_writer_engine_id: str | None = None
+    default_tts_engine_id: str | None = None
     cast_sheet_engine_id: str | None = None
     cast_sheet_model: str | None = None
     initial_template: str = "escalation_hero_insets"
@@ -1618,6 +1630,7 @@ class ProjectPatchRequest(BaseModel):
     writing_pacing: WritingPacingMode | None = None
     default_image_engine_id: str | None = None
     default_writer_engine_id: str | None = None
+    default_tts_engine_id: str | None = None
     cast_sheet_engine_id: str | None = None
     cast_sheet_model: str | None = None
     cast: dict[str, CastMember] | None = None

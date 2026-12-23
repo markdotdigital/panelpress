@@ -268,6 +268,17 @@ class EngineRegistry:
         except ImportError:
             pass
 
+        try:
+            from panelpress.adapters.cloud_tts import (  # type: ignore
+                ElevenLabsTTSAdapter,
+                OpenAITTSAdapter,
+            )
+
+            self.register_tts_adapter("openai_tts", OpenAITTSAdapter())
+            self.register_tts_adapter("elevenlabs_tts", ElevenLabsTTSAdapter())
+        except ImportError:
+            pass
+
     def register_image_adapter(self, adapter_type: str, adapter: ImageEngineAdapter) -> None:
         with self._lock:
             self._image_adapters[adapter_type] = adapter

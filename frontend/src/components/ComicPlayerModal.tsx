@@ -25,6 +25,7 @@ import {
   X,
 } from "lucide-react";
 import type {
+  EngineEntry,
   NormRect,
   Page,
   PlaybackBeat,
@@ -43,7 +44,7 @@ import { buildStudioUrl } from "../utils/urlState";
 export const NARRATOR_VOICE_PRESETS: Array<{ label: string; instruct: string }> = [
   {
     label: "Noir Storyteller",
-    instruct: "Cool smoky noir graphic-novel storyteller, low composed cadence and crisp diction.",
+    instruct: "Cool composed noir graphic-novel storyteller, low steady cadence and crisp studio diction.",
   },
   {
     label: "Warm Fairy-Tale",
@@ -112,6 +113,7 @@ interface ComicPlayerModalProps {
   open: boolean;
   onClose: () => void;
   project: ProjectState;
+  engines?: EngineEntry[];
   cacheBust: number;
   initialPageNumber?: number;
   pdfUrl: string;
@@ -269,7 +271,10 @@ export function humanizeAmbientMood(raw: string): string {
   return trimmed;
 }
 
-export function formatBeatDisplay(beat: PlaybackBeat): BeatDisplayInfo {
+export function formatBeatDisplay(
+  beat: PlaybackBeat,
+  locationNames?: Record<string, string>
+): BeatDisplayInfo {
   const isSfx = beat.kind === "sfx" || (beat.speaker === "" && Boolean(beat.sfx_text));
   const sfxDisplay = (beat.sfx_text || beat.text || "SFX").trim();
   const speakerLabel = isSfx ? "SFX" : beat.speaker || "Visual Beat";
@@ -280,9 +285,12 @@ export function formatBeatDisplay(beat: PlaybackBeat): BeatDisplayInfo {
       : null;
   const ambientMood = humanizeAmbientMood(beat.ambient_mood || "");
   const locationId = (beat.location_id || "").trim();
+  const locationLabel = locationId
+    ? (locationNames?.[locationId] || "").trim() || locationId
+    : "";
   const ambientLabel = ambientMood
-    ? locationId
-      ? `${locationId} · ${ambientMood}`
+    ? locationLabel
+      ? `${locationLabel} · ${ambientMood}`
       : ambientMood
     : null;
   const lineText = isSfx
@@ -302,6 +310,7 @@ export function ComicPlayerModal({
   open,
   onClose,
   project,
+  engines = [],
   cacheBust,
   initialPageNumber = 1,
   pdfUrl,
@@ -330,6 +339,11 @@ export function ComicPlayerModal({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [allowBrowserSpeechFallback, setAllowBrowserSpeechFallback] = useState(false);
   const [voiceMode, setVoiceMode] = useState<PlaybackVoiceMode>("cast");
+  const [selectedTtsEngineId, setSelectedTtsEngineId] = useState<string>(
+    () => project.default_tts_engine_id ?? ""
+  );
+  const [activeTtsModel, setActiveTtsModel] = useState<string | null>(null);
+  const [scriptReadingDir, setScriptReadingDir] = useState<"ltr" | "rtl" | null>(null);
   const [singleInstruct, setSingleInstruct] = useState(
     () => project.narrator_voice_description || NARRATOR_VOICE_PRESETS[0].instruct
   );
@@ -476,6 +490,23 @@ export function ComicPlayerModal({
     }
   }, [open]);
 
+  useEffect(() => {
+    setSelectedTtsEngineId(project.default_tts_engine_id ?? "");
+  }, [project.slug, project.default_tts_engine_id]);
+
+  const ttsEngines = useMemo(
+    () => engines.filter((e) => e.enabled && (e.role === "tts" || e.adapter === "tiiny_ai")),
+    [engines]
+  );
+
+  const locationNames = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const [id, loc] of Object.entries(project.locations ?? {})) {
+      if (loc?.name) map[id] = loc.name;
+    }
+    return map;
+  }, [project.locations]);
+
   const loadScript = useCallback(
     async (keepCurrentBeat = false) => {
       if (!open) return;
@@ -485,8 +516,13 @@ export function ComicPlayerModal({
           voiceMode,
           singleVoiceInstruct: voiceMode === "single" ? singleInstruct : "",
           includeSfx,
+          engineId: selectedTtsEngineId || null,
         });
         setBeats(res.beats ?? []);
+        setActiveTtsModel(res.tts_model ?? null);
+        if (res.reading_direction === "rtl" || res.reading_direction === "ltr") {
+          setScriptReadingDir(res.reading_direction);
+        }
         const nextUrls: Record<string, string> = {};
         for (const b of res.beats ?? []) {
           if (b.audio_url) nextUrls[b.beat_id] = b.audio_url;
@@ -510,7 +546,7 @@ export function ComicPlayerModal({
         setLoadingScript(false);
       }
     },
-    [open, project.slug, voiceMode, singleInstruct, includeSfx, initialPageNumber]
+    [open, project.slug, voiceMode, singleInstruct, includeSfx, initialPageNumber, selectedTtsEngineId]
   );
 
   useEffect(() => {
@@ -534,7 +570,7 @@ export function ComicPlayerModal({
       stopAllAudio();
       clearHudTimer();
     };
-  }, [open, project.slug, voiceMode, includeSfx]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [open, project.slug, voiceMode, includeSfx, selectedTtsEngineId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const activeBeat = beats[activeIndex] ?? null;
 
@@ -555,6 +591,7 @@ export function ComicPlayerModal({
           voice_mode: voiceMode,
           single_voice_instruct: voiceMode === "single" ? singleInstruct : "",
           include_sfx: includeSfx,
+          engine_id: selectedTtsEngineId || null,
         });
         const items: SynthesizeBeatResult[] = res.results ?? [res];
         setAudioUrls((prev) => {
@@ -575,7 +612,7 @@ export function ComicPlayerModal({
         for (const bid of lookahead) prefetchedRef.current.delete(bid);
       }
     },
-    [project.slug, voiceMode, singleInstruct, includeSfx]
+    [project.slug, voiceMode, singleInstruct, includeSfx, selectedTtsEngineId]
   );
 
   const advanceBeat = useCallback(
@@ -656,6 +693,7 @@ export function ComicPlayerModal({
             voice_mode: voiceMode,
             single_voice_instruct: voiceMode === "single" ? singleInstruct : "",
             include_sfx: includeSfx,
+            engine_id: selectedTtsEngineId || null,
           });
           if (cancelled) return;
           url = res.audio_url ?? null;
@@ -863,8 +901,8 @@ export function ComicPlayerModal({
   }, [spreadPairs, activePageNum]);
 
   const beatDisplay = useMemo(
-    () => (activeBeat ? formatBeatDisplay(activeBeat) : null),
-    [activeBeat]
+    () => (activeBeat ? formatBeatDisplay(activeBeat, locationNames) : null),
+    [activeBeat, locationNames]
   );
 
   const spokenBeats = useMemo(
@@ -898,6 +936,7 @@ export function ComicPlayerModal({
             voice_mode: voiceMode,
             single_voice_instruct: voiceMode === "single" ? singleInstruct : "",
             include_sfx: includeSfx,
+            engine_id: selectedTtsEngineId || null,
           });
           const items: SynthesizeBeatResult[] = res.results ?? [res];
           setAudioUrls((prev) => {
@@ -946,6 +985,7 @@ export function ComicPlayerModal({
     voiceMode,
     singleInstruct,
     includeSfx,
+    selectedTtsEngineId,
     spokenBeats.length,
   ]);
 
@@ -968,6 +1008,7 @@ export function ComicPlayerModal({
         voice_mode: voiceMode,
         single_voice_instruct: voiceMode === "single" ? singleInstruct : "",
         include_sfx: includeSfx,
+        engine_id: selectedTtsEngineId || null,
       });
       const item: SynthesizeBeatResult = res.results?.[0] ?? res;
       if (item.audio_url) {
@@ -989,7 +1030,7 @@ export function ComicPlayerModal({
     } finally {
       setRegenBusyBeatId(null);
     }
-  }, [activeBeat, regenBusyBeatId, stopBeatAudio, project.slug, voiceMode, singleInstruct, includeSfx]);
+  }, [activeBeat, regenBusyBeatId, stopBeatAudio, project.slug, voiceMode, singleInstruct, includeSfx, selectedTtsEngineId]);
 
   const copyWatchLink = useCallback(async () => {
     if (typeof window === "undefined") return;
@@ -1263,6 +1304,15 @@ export function ComicPlayerModal({
           <span className="text-[11px] font-mono text-white/70 shrink-0 drop-shadow">
             P{activePageNum}
           </span>
+          {(scriptReadingDir ?? project.reading_direction) === "rtl" && (
+            <span
+              data-testid="player-rtl-badge"
+              className="px-1.5 py-0.5 rounded bg-black/55 backdrop-blur-sm border border-white/20 text-[10px] font-mono font-semibold text-white/90 shrink-0"
+              title="Right-to-Left manga reading order"
+            >
+              RTL
+            </span>
+          )}
           {beatDisplay?.ambientLabel && (
             <span
               data-testid="player-ambient-badge"
@@ -1476,14 +1526,40 @@ export function ComicPlayerModal({
             </div>
           )}
 
+          <div className="space-y-1">
+            <label
+              htmlFor="player-tts-engine-select"
+              className="text-[10px] text-[#8C93A3] block"
+            >
+              Voice Engine
+            </label>
+            <select
+              id="player-tts-engine-select"
+              data-testid="player-tts-engine-select"
+              value={selectedTtsEngineId}
+              onChange={(e) => {
+                stopAllAudio();
+                setSelectedTtsEngineId(e.target.value);
+              }}
+              className="w-full min-h-[34px] px-2 rounded-lg bg-[#0B0C0F] border border-white/[0.1] text-[11px] text-[#E6E8EC] focus:outline-none focus:border-[#00CEC9]"
+            >
+              <option value="">Auto (Best Available)</option>
+              {ttsEngines.map((eng) => (
+                <option key={eng.id} value={eng.id}>
+                  {eng.name} ({eng.adapter})
+                </option>
+              ))}
+            </select>
+          </div>
+
           <button
             type="button"
             data-testid="player-autocast-btn"
             disabled={autoCastBusy}
-            title="Use Qwen4 to design distinct Qwen3-VoiceDesign character voices"
+            title="Design distinct, natural character voices with your active writer LLM"
             onClick={async () => {
               setAutoCastBusy(true);
-              setStatusMessage("Auto-casting character voices with Qwen4...");
+              setStatusMessage("Auto-casting character voices...");
               try {
                 const res = await autoCastVoices(project.slug, false);
                 onProjectUpdated?.(res.project);
@@ -1516,6 +1592,15 @@ export function ComicPlayerModal({
                 {readyClipCount}/{spokenBeats.length} line clips ready
               </span>
             </div>
+            {activeTtsModel && (
+              <p
+                data-testid="player-tts-model-label"
+                className="text-[10px] font-mono text-[#8C93A3] truncate"
+                title={activeTtsModel}
+              >
+                {activeTtsModel}
+              </p>
+            )}
             <button
               type="button"
               data-testid="player-generate-missing-clips"

@@ -1293,6 +1293,7 @@ export async function getPlaybackScript(
     singleVoiceInstruct?: string;
     includeSfx?: boolean;
     startPage?: number;
+    engineId?: string | null;
   }
 ): Promise<PlaybackScriptResponse> {
   const params = new URLSearchParams();
@@ -1300,6 +1301,7 @@ export async function getPlaybackScript(
   if (opts?.singleVoiceInstruct) params.set("single_voice_instruct", opts.singleVoiceInstruct);
   if (opts?.includeSfx !== undefined) params.set("include_sfx", String(opts.includeSfx));
   if (opts?.startPage !== undefined) params.set("start_page", String(opts.startPage));
+  if (opts?.engineId) params.set("engine_id", opts.engineId);
   const qs = params.toString();
   const { data } = await requestJson<PlaybackScriptResponse>(
     `/api/projects/${encodeURIComponent(slug)}/playback/script${qs ? `?${qs}` : ""}`

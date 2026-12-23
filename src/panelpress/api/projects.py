@@ -224,6 +224,7 @@ def create_project(request: Request, body: ProjectCreateRequest) -> dict[str, An
             writing_pacing=body.writing_pacing,
             default_image_engine_id=resolved_image_engine_id,
             default_writer_engine_id=resolved_writer_engine_id,
+            default_tts_engine_id=body.default_tts_engine_id,
             cast_sheet_engine_id=body.cast_sheet_engine_id,
             cast_sheet_model=body.cast_sheet_model,
             initial_template=body.initial_template,

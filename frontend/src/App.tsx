@@ -2878,6 +2878,7 @@ export function App() {
           open={playerModalOpen}
           onClose={() => setPlayerModalOpen(false)}
           project={project}
+          engines={engines}
           cacheBust={cacheBust}
           initialPageNumber={activePageNumber}
           pdfUrl={pdfUrl}

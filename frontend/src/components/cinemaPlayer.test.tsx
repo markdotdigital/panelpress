@@ -245,6 +245,83 @@ describe("Wave 2 Cinema Player & Voice Cast UI", () => {
     expect(missingHtml).toContain('data-testid="player-missing-clips-banner"');
     expect(missingHtml).toContain("0/1 voice clips ready");
     expect(missingHtml).toContain("Generate 1 missing clip");
+    expect(missingHtml).toContain('data-testid="player-tts-engine-select"');
+
+    const rtlProject = {
+      ...makeProject(),
+      reading_direction: "rtl" as const,
+      locations: {
+        skybridge_nine: {
+          id: "skybridge_nine",
+          name: "Sector Nine Skybridge",
+          visual_description: "Wet bridge",
+          lighting_mood: "Neon",
+          ambient_mood: "rain_night",
+          art_style: "",
+          sheet_paths: [],
+          notes: "",
+        },
+      },
+    };
+    const locBeat: PlaybackBeat = {
+      ...silentBeat,
+      location_id: "skybridge_nine",
+      ambient_mood: "rain_night",
+    };
+    const rtlHtml = renderToStaticMarkup(
+      <ComicPlayerModal
+        open={true}
+        onClose={vi.fn()}
+        project={rtlProject}
+        engines={[
+          {
+            id: "openai-tts",
+            name: "OpenAI TTS",
+            role: "tts",
+            adapter: "openai_tts",
+            enabled: true,
+            endpoint: "https://api.openai.com/v1",
+            secret_env: "OPENAI_API_KEY",
+            api_key_env: "OPENAI_API_KEY",
+            default_model: "gpt-4o-mini-tts",
+            npu_cap_pct: 100,
+            device_limits: null,
+            guard_policy: null,
+            extra: {},
+            last_probe: {
+              engine_id: "openai-tts",
+              adapter: "openai_tts",
+              status: "online",
+              online: true,
+              url: "https://api.openai.com/v1",
+              protocol: "https",
+              active_model: "gpt-4o-mini-tts",
+              models: ["gpt-4o-mini-tts"],
+              vlm_models: [],
+              loaded_models: [],
+              inventory: {},
+              samplers: [],
+              headroom: null,
+              npu_used: null,
+              npu_cap: null,
+              npu_headroom: null,
+              shared_secret_missing: false,
+              wedged: false,
+              error: null,
+              details: {},
+              probed_at: "2026-12-22T00:00:00Z",
+            },
+            approval: null,
+          },
+        ]}
+        cacheBust={1}
+        pdfUrl="/api/projects/demo-noir/files/exports/demo-noir.pdf"
+        initialBeats={[locBeat]}
+      />
+    );
+    expect(rtlHtml).toContain('data-testid="player-rtl-badge"');
+    expect(rtlHtml).toContain("Sector Nine Skybridge · Rain Night");
+    expect(rtlHtml).toContain("OpenAI TTS (openai_tts)");
   });
 
   it("renders TopBar Play Comic button and CastBibleModal Voice Design + Auto-Cast + Audition controls", () => {

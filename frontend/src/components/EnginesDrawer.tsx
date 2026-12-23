@@ -186,6 +186,18 @@ const ADAPTER_META: Record<
     roles: ["tts"],
     placeholder: "local://qwen3-tts",
   },
+  openai_tts: {
+    label: "OpenAI / Local OpenAI-Compat TTS (gpt-4o-mini-tts, Kokoro-FastAPI, Chatterbox)",
+    defaultRole: "tts",
+    roles: ["tts"],
+    placeholder: "https://api.openai.com/v1",
+  },
+  elevenlabs_tts: {
+    label: "ElevenLabs TTS (Cloud Voice Acting)",
+    defaultRole: "tts",
+    roles: ["tts"],
+    placeholder: "https://api.elevenlabs.io/v1",
+  },
   blueprint: {
     label: "Blueprint (Zero-GPU)",
     defaultRole: "image",
@@ -239,6 +251,16 @@ export function resolveAdapterSelectionDefaults(
     if (endpoint.trim() === "local://qwen3-tts") endpoint = "";
     if (defaultModel.trim() === "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign") defaultModel = "";
   }
+  if (next !== "openai_tts") {
+    if (endpoint.trim() === "https://api.openai.com/v1" && next !== "openai_image") endpoint = "";
+    if (apiKeyEnv.trim() === "OPENAI_API_KEY" && next !== "openai_image") apiKeyEnv = "";
+    if (defaultModel.trim() === "gpt-4o-mini-tts") defaultModel = "";
+  }
+  if (next !== "elevenlabs_tts") {
+    if (endpoint.trim() === "https://api.elevenlabs.io/v1") endpoint = "";
+    if (apiKeyEnv.trim() === "ELEVENLABS_API_KEY") apiKeyEnv = "";
+    if (defaultModel.trim() === "eleven_multilingual_v2") defaultModel = "";
+  }
 
   if (next === "fal_ai") {
     if (!endpoint.trim()) endpoint = "https://queue.fal.run";
@@ -268,6 +290,14 @@ export function resolveAdapterSelectionDefaults(
   } else if (next === "qwen3_tts") {
     if (!endpoint.trim()) endpoint = "local://qwen3-tts";
     if (!defaultModel.trim()) defaultModel = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign";
+  } else if (next === "openai_tts") {
+    if (!endpoint.trim()) endpoint = "https://api.openai.com/v1";
+    if (!apiKeyEnv.trim()) apiKeyEnv = "OPENAI_API_KEY";
+    if (!defaultModel.trim()) defaultModel = "gpt-4o-mini-tts";
+  } else if (next === "elevenlabs_tts") {
+    if (!endpoint.trim()) endpoint = "https://api.elevenlabs.io/v1";
+    if (!apiKeyEnv.trim()) apiKeyEnv = "ELEVENLABS_API_KEY";
+    if (!defaultModel.trim()) defaultModel = "eleven_multilingual_v2";
   }
 
   return {

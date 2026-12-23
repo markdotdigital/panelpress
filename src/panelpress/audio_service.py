@@ -14,6 +14,14 @@ from typing import Any, Literal
 
 import numpy as np
 
+from panelpress.adapters.cloud_tts import (
+    ELEVENLABS_TTS_DEFAULT_MODEL,
+    OPENAI_TTS_DEFAULT_MODEL,
+    ElevenLabsTTSAdapter,
+    OpenAITTSAdapter,
+    select_elevenlabs_voice,
+    select_openai_voice,
+)
 from panelpress.adapters.kokoro_tts import (
     KOKORO_DEFAULT_MODEL,
     KOKORO_LOCAL_ENDPOINT,
@@ -47,8 +55,28 @@ DEFAULT_NARRATOR_VOICE_INSTRUCT = (
     "and atmospheric dramatic tension."
 )
 DEFAULT_BW_MANGA_NARRATOR_INSTRUCT = (
-    "Cool, smoky noir manga storyteller voice with composed gravity and crisp articulation."
+    "Cool, composed noir manga storyteller voice with steady gravity and crisp studio articulation."
 )
+
+_VOICEDESIGN_DEGRAVEL_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:slightly\s+)?gravelly\b", re.IGNORECASE), "deep warm"),
+    (re.compile(r"\b(?:slightly\s+)?raspy\b", re.IGNORECASE), "low steady"),
+    (re.compile(r"\b(?:warm\s+)?smoky\b", re.IGNORECASE), "smooth warm"),
+    (re.compile(r"\bhoarse\b", re.IGNORECASE), "low measured"),
+    (re.compile(r"\bcreaky\b", re.IGNORECASE), "calm resonant"),
+    (re.compile(r"\bdry\s+textured\b", re.IGNORECASE), "crisp clear"),
+    (re.compile(r"\bbreathy\s+static\b", re.IGNORECASE), "soft clear"),
+)
+
+
+def _sanitize_voicedesign_instruct(instruct: str) -> str:
+    """Replace codec-degrading texture buzzwords on VoiceDesign models (Qwen3-TTS-12Hz)."""
+    cleaned = str(instruct or "").strip()
+    if not cleaned:
+        return cleaned
+    for pat, repl in _VOICEDESIGN_DEGRAVEL_RULES:
+        cleaned = pat.sub(repl, cleaned)
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
 
 _STYLE_DELIVERY_HINT: dict[str, str] = {
     "speech": "",
@@ -696,7 +724,7 @@ def derive_default_voice_instruct(
         ).lower()
         cues: list[str] = []
         if any(w in traits for w in ("goblin", "gnome", "imp", "gremlin")):
-            cues.append("raspy, spirited, slightly gravelly character voice")
+            cues.append("spirited, expressive, studio-clear character voice")
         elif any(w in traits for w in ("robot", "android", "cyborg", "visor", "chrome")):
             cues.append("measured, crisp, slightly metallic flat authoritative cadence")
         elif any(w in traits for w in ("owl", "mob boss", "don ", "commander", "captain", "professor")):
@@ -876,29 +904,41 @@ def build_playback_script(
     audio_dir = project_dir / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
     rdir: Literal["ltr", "rtl"] = project.reading_direction
+    eff_requested_engine_id = requested_engine_id or getattr(project, "default_tts_engine_id", None)
     tier, active_tts_eng, active_tts_adapter, _, _ = _resolve_tts_routing(
         config_manager,
         engine_registry,
-        requested_engine_id=requested_engine_id,
+        requested_engine_id=eff_requested_engine_id,
     )
     use_kokoro_keys = (
         (tts_model_id == KOKORO_DEFAULT_MODEL or (tts_model_id or "").startswith(f"{KOKORO_DEFAULT_MODEL}:"))
         if tts_model_id is not None
         else (tier == "kokoro_tts")
     )
-    resolved_tts_model = (
-        tts_model_id
-        if tts_model_id is not None
-        else (
-            KOKORO_DEFAULT_MODEL
-            if use_kokoro_keys
-            else (
-                (active_tts_eng.default_model if active_tts_eng and active_tts_eng.default_model else QWEN3_TTS_DEFAULT_VOICEDESIGN_MODEL)
-                if tier == "qwen3_tts"
-                else TIINY_TTS_VOICEDESIGN_MODEL
-            )
+    if tts_model_id is not None:
+        resolved_tts_model = tts_model_id
+    elif use_kokoro_keys:
+        resolved_tts_model = KOKORO_DEFAULT_MODEL
+    elif tier == "openai_tts":
+        resolved_tts_model = (
+            active_tts_eng.default_model
+            if active_tts_eng and active_tts_eng.default_model
+            else OPENAI_TTS_DEFAULT_MODEL
         )
-    )
+    elif tier == "elevenlabs_tts":
+        resolved_tts_model = (
+            active_tts_eng.default_model
+            if active_tts_eng and active_tts_eng.default_model
+            else ELEVENLABS_TTS_DEFAULT_MODEL
+        )
+    elif tier == "qwen3_tts":
+        resolved_tts_model = (
+            active_tts_eng.default_model
+            if active_tts_eng and active_tts_eng.default_model
+            else QWEN3_TTS_DEFAULT_VOICEDESIGN_MODEL
+        )
+    else:
+        resolved_tts_model = TIINY_TTS_VOICEDESIGN_MODEL
     narrator_base = (single_voice_instruct or "").strip() or (
         (project.narrator_voice_description or "").strip()
         or (
@@ -1025,6 +1065,12 @@ def build_playback_script(
                     if tts_model_id and ":" in tts_model_id
                     else f"{KOKORO_DEFAULT_MODEL}:{voice_id}"
                 )
+            elif tier == "openai_tts":
+                voice_id = select_openai_voice(instruct, speaker=speaker)
+                cache_model = f"{resolved_tts_model}:{voice_id}"
+            elif tier == "elevenlabs_tts":
+                voice_id = select_elevenlabs_voice(instruct, speaker=speaker)
+                cache_model = f"{resolved_tts_model}:{voice_id}"
             elif tier == "qwen3_tts":
                 voice_id = None
                 safe_ref = (
@@ -1330,7 +1376,7 @@ def _resolve_tts_routing(
     Resolve active TTS tier and optional fallback Kokoro engine.
 
     Returns `(tier, primary_engine, primary_adapter, fallback_engine, fallback_adapter)`
-    where `tier` is `"tiiny_ai"`, `"qwen3_tts"`, `"kokoro_tts"`, or `"none"`.
+    where `tier` is `"openai_tts"`, `"elevenlabs_tts"`, `"tiiny_ai"`, `"qwen3_tts"`, `"kokoro_tts"`, or `"none"`.
     """
     engines: list[EngineConfig] = []
     if config_manager is not None:
@@ -1339,6 +1385,8 @@ def _resolve_tts_routing(
         except Exception:
             engines = []
 
+    openai_tts_engines = [e for e in engines if e.enabled and e.adapter == "openai_tts"]
+    elevenlabs_engines = [e for e in engines if e.enabled and e.adapter == "elevenlabs_tts"]
     tiiny_engines = [e for e in engines if e.enabled and e.adapter == "tiiny_ai"]
     qwen3_engines = [e for e in engines if e.enabled and e.adapter == "qwen3_tts"]
     kokoro_engines = [e for e in engines if e.enabled and e.adapter == "kokoro_tts"]
@@ -1352,13 +1400,35 @@ def _resolve_tts_routing(
         tiiny_adapter, "synthesize_speech"
     ):
         tiiny_adapter = None
+    openai_tts_adapter = (
+        engine_registry.get_tts_adapter("openai_tts") if engine_registry is not None else None
+    ) or OpenAITTSAdapter()
+    elevenlabs_adapter = (
+        engine_registry.get_tts_adapter("elevenlabs_tts") if engine_registry is not None else None
+    ) or ElevenLabsTTSAdapter()
     qwen3_adapter = _get_qwen3_tts_adapter(engine_registry)
     kokoro_adapter = _get_kokoro_adapter(engine_registry)
+
+    def _cloud_tts_ready(eng_cfg: EngineConfig) -> bool:
+        ep = (eng_cfg.endpoint or "").strip().lower()
+        if eng_cfg.adapter == "elevenlabs_tts":
+            key_env = (eng_cfg.api_key_env or "ELEVENLABS_API_KEY").strip()
+            return bool((os.environ.get(key_env) or "").strip())
+        if eng_cfg.adapter == "openai_tts":
+            if not ep or "api.openai.com" in ep:
+                key_env = (eng_cfg.api_key_env or "OPENAI_API_KEY").strip()
+                return bool((os.environ.get(key_env) or "").strip())
+            return True
+        return False
 
     req_id = (requested_engine_id or "").strip()
     if req_id:
         exact = next((e for e in engines if e.enabled and e.id == req_id), None)
         if exact is not None:
+            if exact.adapter == "openai_tts":
+                return ("openai_tts", exact, openai_tts_adapter, None, None)
+            if exact.adapter == "elevenlabs_tts":
+                return ("elevenlabs_tts", exact, elevenlabs_adapter, None, None)
             if exact.adapter == "tiiny_ai":
                 if tiiny_adapter is not None:
                     return ("tiiny_ai", exact, tiiny_adapter, None, None)
@@ -1379,6 +1449,14 @@ def _resolve_tts_routing(
                 return ("kokoro_tts", local_eng, kokoro_adapter, None, None)
             return ("none", None, None, None, None)
         return ("none", None, None, None, None)
+
+    for el_eng in elevenlabs_engines:
+        if _cloud_tts_ready(el_eng):
+            return ("elevenlabs_tts", el_eng, elevenlabs_adapter, None, None)
+
+    for oa_eng in openai_tts_engines:
+        if _cloud_tts_ready(oa_eng):
+            return ("openai_tts", oa_eng, openai_tts_adapter, None, None)
 
     if tiiny_engines and tiiny_adapter is not None:
         fb_eng = qwen3_engines[0] if qwen3_engines else (kokoro_engines[0] if kokoro_engines else None)
@@ -1490,6 +1568,16 @@ def synthesize_text_cached(
         )
         cache_model_id = f"{KOKORO_DEFAULT_MODEL}:{voice_id}"
         display_model = KOKORO_DEFAULT_MODEL
+    elif tier == "openai_tts":
+        base_model = eng.default_model if eng and eng.default_model else OPENAI_TTS_DEFAULT_MODEL
+        voice_id = select_openai_voice(clean_instruct, speaker=speaker, voice_override=voice)
+        display_model = base_model
+        cache_model_id = f"{base_model}:{voice_id}"
+    elif tier == "elevenlabs_tts":
+        base_model = eng.default_model if eng and eng.default_model else ELEVENLABS_TTS_DEFAULT_MODEL
+        voice_id = select_elevenlabs_voice(clean_instruct, speaker=speaker, voice_override=voice)
+        display_model = base_model
+        cache_model_id = f"{base_model}:{voice_id}"
     elif tier == "qwen3_tts":
         voice_id = voice
         base_qwen = eng.default_model if eng and eng.default_model else QWEN3_TTS_DEFAULT_VOICEDESIGN_MODEL
@@ -1544,12 +1632,22 @@ def synthesize_text_cached(
                 response_format="wav",
             )
             eff_voice = str(res.get("voice") or voice_id or "") or None
-        elif tier == "qwen3_tts":
+        elif tier in {"openai_tts", "elevenlabs_tts"}:
             res = adapter.synthesize_speech(
                 eng,
                 clean_text,
                 model=display_model,
                 instruct=clean_instruct,
+                voice=voice_id,
+                response_format="wav",
+            )
+            eff_voice = str(res.get("voice") or voice_id or "") or None
+        elif tier == "qwen3_tts":
+            res = adapter.synthesize_speech(
+                eng,
+                clean_text,
+                model=display_model,
+                instruct=_sanitize_voicedesign_instruct(clean_instruct),
                 voice=voice_id,
                 ref_audio=ref_audio,
                 ref_text=ref_text,
@@ -1561,7 +1659,7 @@ def synthesize_text_cached(
                 eng,
                 clean_text,
                 model=display_model,
-                instruct=clean_instruct,
+                instruct=_sanitize_voicedesign_instruct(clean_instruct),
                 response_format="wav",
             )
             eff_voice = None
@@ -1754,10 +1852,12 @@ def auto_cast_project_voices(
                 for cid, m in project.cast.items()
             ]
             prompt = (
-                "Design distinct, expressive Qwen3-VoiceDesign natural-language voice descriptions for each "
-                "comic character and the narrator. Keep each voice_description concise (10-18 words) specifying "
-                "gender/age, consistent pitch register, vocal texture, and steady studio-clear cadence. "
-                "Never combine contradictory traits (e.g. never pair baritone/deep with high-pitched, or raspy with silky).\n"
+                "Design distinct, natural, actor-grade voice descriptions for each comic character and the narrator. "
+                "Keep each voice_description concise (10-18 words) specifying gender/age, consistent pitch register, "
+                "warmth/timbre, pacing, and steady studio-clear diction. "
+                "IMPORTANT: Never use codec-degrading texture words like 'gravelly', 'raspy', 'smoky', 'hoarse', "
+                "'creaky', 'dry textured', or 'breathy static' — describe clean human voices instead. "
+                "Never combine contradictory traits (e.g. never pair baritone/deep with high-pitched).\n"
                 f"Title: {project.title}\nRender Mode: {project.render_mode}\n"
                 f"Synopsis: {project.synopsis or '(short comic)'}\n"
                 f"Cast JSON: {json.dumps(cast_lines)}\n"

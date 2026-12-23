@@ -43,7 +43,7 @@ def _resolve_safe_voice_ref_audio(raw_path: str | None, pdir: Path) -> Path | No
 
 class SynthesizeRequest(BaseModel):
     beat_id: str | None = None
-    beat_ids: list[str] = Field(default_factory=list, max_length=6)
+    beat_ids: list[str] = Field(default_factory=list, max_length=30)
     voice_mode: Literal["cast", "single"] = "cast"
     single_voice_instruct: str = ""
     include_sfx: bool = True
@@ -88,6 +88,7 @@ def get_playback_script(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
+    eff_engine_id = engine_id or project.default_tts_engine_id
     return build_playback_script(
         project,
         pdir,
@@ -97,7 +98,7 @@ def get_playback_script(
         start_page=start_page,
         config_manager=config_manager,
         engine_registry=engine_registry,
-        requested_engine_id=engine_id,
+        requested_engine_id=eff_engine_id,
     )
 
 
@@ -126,13 +127,14 @@ def synthesize_playback_beats(
         clean_bid = str(bid or "").strip()
         if clean_bid and clean_bid not in target_ids:
             target_ids.append(clean_bid)
-    target_ids = target_ids[:6]
+    target_ids = target_ids[:30]
     if not target_ids:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="beat_id or beat_ids is required",
         )
 
+    eff_engine_id = body.engine_id or project.default_tts_engine_id
     script = build_playback_script(
         project,
         pdir,
@@ -142,7 +144,7 @@ def synthesize_playback_beats(
         start_page=body.start_page,
         config_manager=config_manager,
         engine_registry=engine_registry,
-        requested_engine_id=body.engine_id,
+        requested_engine_id=eff_engine_id,
     )
     beat_map = {b["beat_id"]: b for b in script["beats"]}
 
@@ -214,7 +216,7 @@ def synthesize_playback_beats(
             instruct=beat["voice_instruct"],
             config_manager=config_manager,
             engine_registry=engine_registry,
-            requested_engine_id=body.engine_id,
+            requested_engine_id=eff_engine_id,
             style=str(beat.get("style") or "speech"),
             speaker=str(beat.get("speaker") or ""),
             ref_audio=ref_audio_path,
@@ -288,7 +290,7 @@ def preview_character_voice(
             instruct=instruct,
             config_manager=config_manager,
             engine_registry=engine_registry,
-            requested_engine_id=body.engine_id,
+            requested_engine_id=body.engine_id or project.default_tts_engine_id,
             style=body.style,
             speaker=speaker,
             voice=body.voice,
