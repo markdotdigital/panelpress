@@ -79,6 +79,27 @@ def build_mcp_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def build_study_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="panelpress study-library",
+        description="Analyze local .cbz/.pdf comic volumes for abstract craft & layout patterns.",
+    )
+    parser.add_argument("input", help="Path to a .cbz/.pdf file or directory of comic archives")
+    parser.add_argument("--tradition", default="general", help="Tradition/genre tag for summary stats")
+    parser.add_argument("--out-dir", required=True, help="Directory for JSONL checkpoints and summary YAML/JSON")
+    parser.add_argument("--vlm-endpoint", default=None, help="Optional OpenAI-compatible VLM base URL")
+    parser.add_argument("--vlm-model", default=None, help="Optional VLM model name")
+    parser.add_argument("--vlm-samples", type=int, default=10, help="Stratified VLM pages per volume")
+    parser.add_argument("--skip-front", type=int, default=4, help="Front-matter pages to skip")
+    parser.add_argument("--skip-back", type=int, default=4, help="Back-matter pages to skip")
+    parser.add_argument(
+        "--insecure-tls",
+        action="store_true",
+        help="Disable TLS cert verification for self-signed local tailnet endpoints",
+    )
+    return parser
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     argv_list = list(sys.argv[1:] if argv is None else argv)
     if argv_list and argv_list[0] == "mcp":
@@ -91,6 +112,48 @@ def main(argv: Sequence[str] | None = None) -> int:
             local_config_path=mcp_args.local_config,
             projects_dir=mcp_args.projects_dir,
         )
+    if argv_list and argv_list[0] == "study-library":
+        from pathlib import Path
+
+        from panelpress.craft_study import distill_study_results, study_local_volume
+
+        s_args = build_study_parser().parse_args(argv_list[1:])
+        in_path = Path(s_args.input).expanduser().resolve()
+        out_dir = Path(s_args.out_dir).expanduser().resolve()
+        cv_jsonl = out_dir / "cv_pages.jsonl"
+        vlm_jsonl = out_dir / "vlm_pages.jsonl"
+        targets = (
+            [in_path]
+            if in_path.is_file()
+            else sorted(
+                p for p in in_path.iterdir() if p.is_file() and p.suffix.lower() in {".cbz", ".pdf"}
+            )
+        )
+        results = []
+        for t in targets:
+            res = study_local_volume(
+                t,
+                tradition=s_args.tradition,
+                cv_jsonl=cv_jsonl,
+                vlm_jsonl=vlm_jsonl if (s_args.vlm_endpoint and s_args.vlm_model) else None,
+                endpoint=s_args.vlm_endpoint,
+                model=s_args.vlm_model,
+                api_key=os.environ.get("OPENAI_API_KEY") or None,
+                max_vlm_samples=s_args.vlm_samples,
+                skip_front=s_args.skip_front,
+                skip_back=s_args.skip_back,
+                insecure_tls=s_args.insecure_tls,
+            )
+            results.append(res)
+            print(json.dumps(res), flush=True)
+        summary = distill_study_results(
+            cv_jsonl,
+            vlm_jsonl if vlm_jsonl.is_file() else None,
+            out_summary_json=out_dir / "summary.json",
+            out_yaml=out_dir / "craft_recipes.local.yaml",
+        )
+        print(json.dumps({"ok": True, "volumes": len(results), "summary": summary}), flush=True)
+        return 0
 
     parser = build_parser()
     args = parser.parse_args(argv_list)

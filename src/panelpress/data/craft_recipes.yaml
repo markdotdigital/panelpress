@@ -1,0 +1,228 @@
+schema_version: 1
+source: empirical_comic_craft_catalog
+empirical_benchmarks:
+  corpus_volumes: 30
+  corpus_pages_analyzed: 4360
+  vlm_critiqued_pages: 277
+  extracted_principles_count: 636
+  speaking_balloon_median_words: 6
+  speaking_balloon_mean_words: 7.9
+  speaking_balloon_p90_words: 13
+  silent_page_rate_pct: 33.1
+  disciplined_color_script_pct: 91.3
+  mean_panels_per_page: 3.7
+  median_panels_per_page: 4
+
+camera_composition_recipes:
+  - id: three_plane_ots
+    label: Foreground-Occluded Over-the-Shoulder
+    shot_scale: medium_close_up
+    styles: [any, indie_widescreen_scifi, graphic_noir_chiaroscuro, cyberpunk_2d_comic, dialogue]
+    beats: [dialogue, encounter, tension, confrontation]
+    directive: Stage a dark or soft-focus foreground shoulder/doorframe edge, midground speaking subject off-center, and deep environmental anchor behind.
+    prompt_cues: "over-the-shoulder framing, dark foreground shoulder silhouette on edge, midground subject off-center, deep background depth plane"
+
+  - id: scale_dwarfing_extreme_wide
+    label: Architectural Scale-Dwarfing Extreme Wide
+    shot_scale: wide_shot
+    styles: [any, indie_widescreen_scifi, watercolor_fable, whimsical_fantasy, cyberpunk_2d_comic]
+    beats: [opening, establishing, reveal, arrival]
+    directive: Shrink characters to under 15% of frame height against towering architecture, sky, or landscape to let scale communicate vulnerability and awe.
+    prompt_cues: "extreme wide establishing shot, tiny figure dwarfed by towering architecture and vast sky, atmospheric distance haze"
+
+  - id: ecu_micro_insert
+    label: Extreme Close-Up Hand/Eye/Object Insert
+    shot_scale: extreme_close_up
+    styles: [any, bw_noir_manga, graphic_noir_chiaroscuro, kinetic_ink_action, horror_occult]
+    beats: [reaction, suspense, turn, climax, decompression]
+    directive: Replace talking heads with tight tactile inserts (gripping fingers, trembling eye, ticking latch, cooling cup) before or after a crucial line.
+    prompt_cues: "extreme close-up detail insert, tight crop on hands or eyes, shallow background wash, crisp tactile ink linework"
+
+  - id: negative_space_profile
+    label: Cropped Profile + Negative-Space Lettering Zone
+    shot_scale: close_up
+    styles: [any, indie_widescreen_scifi, slice_of_life_indie, watercolor_fable, bw_noir_manga]
+    beats: [opening, emotional, confession, dialogue, aftermath]
+    directive: Push the cropped profile to one side and leave the opposite third calm and low-detail so balloons and gaze travel cleanly without covering eyes or mouth.
+    prompt_cues: "cropped side profile on edge of frame, wide calm negative space occupying opposite third, unmodulated flat background field"
+
+  - id: low_angle_power_hero
+    label: Low-Angle Worm's-Eye Power Frame
+    shot_scale: medium_shot
+    styles: [any, color_shonen, kinetic_ink_action, cyberpunk_2d_comic, graphic_noir_chiaroscuro]
+    beats: [entrance, confrontation, climax, splash]
+    directive: Place the horizon in the bottom sixth looking sharply up past foreground debris so the subject towers dynamically with authority.
+    prompt_cues: "dramatic low-angle worm's-eye view, horizon low near bottom edge, towering heroic posture, foreshortened perspective"
+
+  - id: overhead_isolation
+    label: High-Angle Overhead Isolation
+    shot_scale: wide_shot
+    styles: [any, horror_occult, graphic_noir_chiaroscuro, indie_widescreen_scifi, slice_of_life_indie]
+    beats: [aftermath, suspense, loneliness, decompression, establishing]
+    directive: Drop the camera straight overhead so floor tiles, crosswalks, or snow surround a small isolated figure and carry geometric dread.
+    prompt_cues: "high-angle bird's-eye overhead shot, geometric floor plane surrounding small isolated figure, long diagonal shadows"
+
+  - id: silhouette_aperture
+    label: Backlit Doorway or Window Silhouette
+    shot_scale: medium_shot
+    styles: [any, graphic_noir_chiaroscuro, bw_noir_manga, horror_occult, cyberpunk_2d_comic]
+    beats: [entrance, reveal, suspense, cliffhanger]
+    directive: Frame the subject inside an interior doorway, corridor, or window arch with bright backlight carving crisp rim silhouettes.
+    prompt_cues: "framed inside dark doorway aperture, strong backlight creating razor silhouette, crisp rim lighting on shoulders"
+
+  - id: eyeline_match_duel
+    label: Eyeline-Locked Shot-Reverse-Shot
+    shot_scale: medium_close_up
+    styles: [any, dialogue, slice_of_life_indie, modern_anime, indie_widescreen_scifi]
+    beats: [dialogue, interrogation, duel, negotiation]
+    directive: Aim opposing speakers across the center gutter with matching eye height and contrasting brow/mouth tension; avoid straight-on mugshot stares.
+    prompt_cues: "three-quarter angle facing across frame, locked directional eyeline, expressive brow and mouth acting, soft neutral backdrop"
+
+  - id: dutch_kinetic_plunge
+    label: Tilted Dutch-Angle Kinetic Plunge
+    shot_scale: medium_shot
+    styles: [any, kinetic_ink_action, color_shonen, cyberpunk_2d_comic, horror_occult]
+    beats: [action, chase, escalation, impact, climax]
+    directive: Tilt the horizon 15-30 degrees and run motion lines, limbs, and structural beams along a shared diagonal vector for visceral speed.
+    prompt_cues: "tilted Dutch angle, aggressive diagonal composition, foreshortened foreground motion, dynamic wind and debris lines"
+
+  - id: shrinking_intimacy_cascade
+    label: Progressive Scale-In Escalation
+    shot_scale: close_up
+    styles: [any, bw_noir_manga, horror_occult, graphic_noir_chiaroscuro, modern_anime]
+    beats: [escalation, tension, reveal, turn]
+    directive: Step across consecutive panels from wide room to medium posture to eyes/mouth without moving the camera axis, compressing time into a countdown.
+    prompt_cues: "tight escalating close-up, locked camera axis, intense gaze compression, minimal distracting background detail"
+
+  - id: flat_wash_emotional_hold
+    label: Background-Dissolved Emotional Hold
+    shot_scale: close_up
+    styles: [any, watercolor_fable, indie_widescreen_scifi, modern_anime, slice_of_life_indie]
+    beats: [emotional, climax, turning_point, confession]
+    directive: On a single high-feeling beat, dissolve set dressing into a pure tonal color wash so micro-expression and lighting temperature carry the entire world.
+    prompt_cues: "tight emotional close-up, background dissolved into unmodulated smooth color wash, warm-to-cool key lighting on face"
+
+  - id: foreground_prop_frame
+    label: Foreground Silhouette and Prop Framing
+    shot_scale: medium_shot
+    styles: [any, vice_sunset_gta, indie_widescreen_scifi, cyberpunk_2d_comic, horror_occult]
+    beats: [opening, encounter, eavesdrop, transition]
+    directive: Tuck a blurred foreground prop (railings, glass rim, signage, foliage, dashboard) into a lower corner to create immediate voyeuristic depth.
+    prompt_cues: "foreground silhouette prop framing lower edge, layered midground action, atmospheric background separation"
+
+lighting_color_recipes:
+  - id: single_hue_emotional_wash
+    label: Single-Hue Emotional Scene Wash
+    styles: [any, indie_widescreen_scifi, horror_occult, watercolor_fable]
+    beats: [opening, decompression, emotional, dialogue]
+    directive: Unify every panel in a scene under one dominant ambient hue (ochre dusk, slate fog, teal rain) so world mood reads instantly before dialogue.
+    prompt_cues: "unified single-hue atmospheric scene wash, restrained palette harmony, clean tonal separation"
+
+  - id: final_panel_temperature_turn
+    label: Final-Panel Temperature Turn
+    styles: [any, indie_widescreen_scifi, kinetic_ink_action, graphic_noir_chiaroscuro, modern_anime]
+    beats: [turn, cliffhanger, reveal, climax]
+    directive: Hold one color temperature across the page and break it cleanly once on the final panel (e.g. cool cyan shifting to warm amber beacon) to signal the twist.
+    prompt_cues: "dramatic sudden color temperature contrast shifting from cool slate ambient to sharp warm amber key light"
+
+  - id: duotone_analogous_harmony
+    label: Duotone / Analogous Palette Restraint
+    styles: [any, vice_sunset_gta, indie_widescreen_scifi, slice_of_life_indie, color_shonen]
+    beats: [opening, dialogue, travel, montage]
+    directive: Lock scenes to 2 harmonious analogous hues plus neutral paper/ink (matched by 91% of studied real comic pages) to keep focal figures unmistakably readable.
+    prompt_cues: "restrained two-tone analogous color palette, crisp ink outlines, muted background values behind vivid focal accent"
+
+  - id: chiaroscuro_shadow_spotting
+    label: Chiaroscuro 50% Ink Shadow Spotting
+    styles: [any, graphic_noir_chiaroscuro, bw_noir_manga, horror_occult]
+    beats: [suspense, interrogation, reveal, climax]
+    directive: Commit 45-60% of the frame to bold flat solid-black shadow shapes carving stark white light planes across faces, jaws, and floor edges.
+    prompt_cues: "high-contrast chiaroscuro ink lighting, heavy solid black shadow blocking, razor light planes, stark dramatic contrast"
+
+  - id: single_spot_accent_noir
+    label: Cold Base + Single Surgical Spot Accent
+    styles: [any, graphic_noir_chiaroscuro, horror_occult, cyberpunk_2d_comic]
+    beats: [reveal, danger, climax, suspense]
+    directive: Desaturate the entire page into cool slate or monochrome ink, reserving one vivid accent hue solely for the critical clue, signal, or threat.
+    prompt_cues: "desaturated cold monochrome-slate base with one isolated surgical crimson or amber spot-color accent"
+
+  - id: warm_interior_cool_exterior
+    label: Warm-Interior / Cool-Exterior Split
+    styles: [any, indie_widescreen_scifi, slice_of_life_indie, watercolor_fable, horror_occult]
+    beats: [opening, sanctuary, tension, dialogue]
+    directive: Pair warm amber lamp/beacon interiors against deep indigo-blue rain, night, or vacuum exteriors to make thresholds feel emotionally charged.
+    prompt_cues: "warm amber interior key light contrasting against cool blue-indigo exterior night lighting through glass or doorway"
+
+  - id: backlit_rim_terminator
+    label: Backlit Rim & Shadow Terminator
+    styles: [any, indie_widescreen_scifi, modern_anime, color_shonen, cyberpunk_2d_comic]
+    beats: [splash, entrance, aftermath, reveal]
+    directive: Keep a bright off-axis rim tracing one edge of silhouette, helmet, or horizon while leaving the opposite mass deep and quiet for captions.
+    prompt_cues: "crisp off-axis backlit rim light carving clean bright terminator edge against deep dark shadow mass"
+
+  - id: overcast_watercolor_negative_space
+    label: Airy Watercolor Negative Space
+    styles: [any, watercolor_fable, slice_of_life_indie, whimsical_fantasy]
+    beats: [decompression, quiet, opening, epilogue]
+    directive: Leave luminous textured paper untouched across sky or margins so soft pigment washes breathe around delicate ink contours.
+    prompt_cues: "luminous airy paper negative space, soft translucent pigment washes, delicate dip-pen ink contours, muted earthy palette"
+
+  - id: inked_neon_rain_specular
+    label: 2D Inked Neon-Rain Specular
+    styles: [any, cyberpunk_2d_comic, kinetic_ink_action]
+    beats: [chase, action, entrance, night]
+    directive: Render electric cyan and amber reflections as crisp stylized flat cel-blocks and white ink rain streaks instead of muddy photoreal bloom.
+    prompt_cues: "stylized 2D inked cyan and amber neon highlights, crisp cel-shaded rain reflections, clean black ink shadows, NOT photorealistic"
+
+  - id: vertical_hue_ramp_escalation
+    label: Vertical Page Hue Ramp
+    styles: [any, kinetic_ink_action, horror_occult, indie_widescreen_scifi, cyberpunk_2d_comic]
+    beats: [escalation, action, fall, descent]
+    directive: Progress dominant lighting hue smoothly from cool upper tiers into warmer high-saturation lower tiers so urgency rises visually down the page.
+    prompt_cues: "heightened atmospheric lighting ramp shifting from cool pale upper light into tense saturated warm glow below"
+
+dialogue_pacing_rules:
+  - id: subtext_iceberg_economy
+    label: Subtext Iceberg Economy (4-13 Words)
+    directive: Keep most speech balloons to 4-13 words (corpus median 6, p90 13); let faces, posture, and objects carry unspoken tension instead of stating emotions aloud.
+
+  - id: silent_beat_breathing_room
+    label: Silent Beat Breathing Room (~33% Rate)
+    directive: Give major turns or emotional beats room to land silently — aim for at least 1 wordless panel or quiet reaction hold every 1-2 pages.
+
+  - id: counterpoint_caption
+    label: Counterpoint Narration Captions
+    directive: Use captions to introduce an ironic, reflective, or emotionally contrasting angle rather than transcribing what readers already see drawn in frame.
+
+  - id: negative_space_lettering_zones
+    label: Clean Negative-Space Lettering Zones
+    directive: Compose quiet sky, wall, ceiling, or shadow pockets in the upper corners of wide/anchor panels so balloons never collide with eyes or mouths.
+
+  - id: interruption_and_cadence
+    label: Clipped Cadence in Tight Grids
+    directive: On 5-6 panel grids, drive tempo with crisp fragments, interruptions, and uneven rhythm rather than symmetrical full-sentence exchanges.
+
+  - id: visual_before_verbal_reveal
+    label: Visual Before Verbal Reveal
+    directive: Stage the physical clue, gesture, or silhouette a full beat before any character names or explains it.
+
+page_rhythm_patterns:
+  - id: dense_to_breather_oscillation
+    label: Dense-to-Breather Oscillation
+    directive: Alternate higher-count dialogue/action pages (5-6 panels) with open widescreen or splash breather pages (1-3 panels) to prevent visual fatigue.
+
+  - id: widescreen_emotional_decompression
+    label: Widescreen Emotional Decompression
+    directive: Use `widescreen_3tier_cinema` or `silent_decompression_4panel` when quiet tension, longing, or awe matters more than plot velocity.
+
+  - id: splash_plus_two_beat_payoff
+    label: Dominant Splash + Two-Beat Payoff
+    directive: Spend ~66% of the page on one scale-dwarfing reveal (`splash_hero_2beat`), then ground it with two compact silent or terse reaction beats below.
+
+  - id: tight_grid_countdown
+    label: Tight Grid Countdown
+    directive: Use `asymmetric_6panel_grid` for interrogations, escalating dread, or compressed time sequences where equal beat height builds pressure.
+
+  - id: vertical_scale_drop
+    label: Vertical Architecture Drop
+    directive: Use `vertical_drop_3panel` when altitude, falling, towering monoliths, or vertical pursuit carry the emotional weight of the page.

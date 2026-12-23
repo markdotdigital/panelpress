@@ -38,6 +38,7 @@ from panelpress.compositor.fonts import (
 from panelpress.compositor.koma import render_koma_page
 from panelpress.compositor.lettering import normalize_sfx_text
 from panelpress.config import ConfigManager
+from panelpress.craft_library import format_craft_guide_for_prompt
 from panelpress.json_utils import sanitize_for_json
 from panelpress.model_manager import (
     download_engine_model,
@@ -8363,6 +8364,7 @@ def _build_system_prompt(
             f"Vision Context: NOT ATTACHED ({vision_reason}) — you CANNOT see panel pixels on this turn.\n"
         )
     layout_catalog = format_template_catalog_for_prompt()
+    craft_guide = format_craft_guide_for_prompt(style_preset=project.style_preset)
     if installed_loras is None:
         lora_line = "Installed Image LoRAs: (unknown — leave lora_name null unless user provides an exact installed weight file)"
     elif installed_loras:
@@ -8421,6 +8423,7 @@ def _build_system_prompt(
         f"{caps_block}"
         f"{lora_line}\n"
         f"Koma-Wari Layout Guide:\n{layout_catalog}\n"
+        f"{craft_guide}\n"
         f"{notes_block}\n"
         "Directing & Workflow Rules:\n"
         "0. Human-First Conversational Partner: Talk like a sharp, friendly comic co-creator — NOT a robotic tool manual. "

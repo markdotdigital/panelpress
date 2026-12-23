@@ -14,6 +14,7 @@ import io
 import json
 import os
 import re
+import struct
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -51,6 +52,33 @@ OPENAI_VOICES: tuple[str, ...] = (
 )
 _OPENAI_VOICE_SET = frozenset(OPENAI_VOICES)
 
+CLASSIC_OPENAI_VOICES: tuple[str, ...] = (
+    "alloy",
+    "echo",
+    "fable",
+    "onyx",
+    "nova",
+    "shimmer",
+)
+
+KOKORO_COMPAT_VOICES: tuple[str, ...] = (
+    "af_heart",
+    "af_bella",
+    "af_nicole",
+    "af_aoede",
+    "af_kore",
+    "am_michael",
+    "am_fenrir",
+    "am_adam",
+    "am_eric",
+    "am_onyx",
+    "bf_emma",
+    "bf_isabella",
+    "bm_george",
+    "bm_lewis",
+)
+_KOKORO_COMPAT_VOICE_SET = frozenset(KOKORO_COMPAT_VOICES)
+
 # Stable premade ElevenLabs public voice IDs grouped by register/persona.
 ELEVENLABS_PREMADE_VOICES: dict[str, str] = {
     "aria": "9BWtsMINqrJLrRacOk9x",
@@ -75,7 +103,7 @@ ELEVENLABS_PREMADE_VOICES: dict[str, str] = {
     "bill": "pqHfZKP75CvOlQylNhV4",
 }
 
-_EXPLICIT_VOICE_RE = re.compile(r"\bvoice\s*:\s*([A-Za-z0-9_-]{2,64})\b", re.IGNORECASE)
+_EXPLICIT_VOICE_RE = re.compile(r"\bvoice\s*:\s*([A-Za-z0-9_+\-]{2,64})\b", re.IGNORECASE)
 _MALE_CUES = (
     "male",
     "man",
@@ -129,6 +157,56 @@ def _wav_duration_from_bytes(wav_bytes: bytes) -> float:
         return 0.0
 
 
+def _repair_streaming_wav_bytes(wav_bytes: bytes) -> bytes:
+    """Repair streaming 0xFFFFFFFF RIFF headers and convert IEEE float32 WAV (tag 3) to PCM16."""
+    if len(wav_bytes) < 44 or wav_bytes[:4] != b"RIFF" or wav_bytes[8:12] != b"WAVE":
+        return wav_bytes
+    pos = 12
+    fmt_tag = 1
+    channels = 1
+    sample_rate = OPENAI_TTS_SAMPLE_RATE
+    bits_per_sample = 16
+    data_offset = -1
+    data_size = 0
+    while pos + 8 <= len(wav_bytes):
+        chunk_id = wav_bytes[pos : pos + 4]
+        chunk_size = struct.unpack_from("<I", wav_bytes, pos + 4)[0]
+        if chunk_id == b"fmt " and chunk_size >= 16 and pos + 8 + 16 <= len(wav_bytes):
+            fmt_tag, channels, sample_rate, _byte_rate, _block_align, bits_per_sample = (
+                struct.unpack_from("<HHIIHH", wav_bytes, pos + 8)
+            )
+        elif chunk_id == b"data":
+            data_offset = pos
+            data_size = chunk_size
+            break
+        if chunk_size >= 0xFFFFFFF0:
+            break
+        pos += 8 + chunk_size + (chunk_size % 2)
+    if data_offset < 0:
+        return wav_bytes
+    actual_data_len = len(wav_bytes) - (data_offset + 8)
+    raw_payload = wav_bytes[data_offset + 8 :]
+
+    # Convert IEEE float32 WAV (tag 3) to canonical 16-bit mono PCM WAV so stdlib `wave` works everywhere.
+    if fmt_tag == 3 and bits_per_sample == 32:
+        usable = len(raw_payload) - (len(raw_payload) % 4)
+        samples = np.frombuffer(raw_payload[:usable], dtype="<f4").astype(np.float32)
+        if channels > 1:
+            trim = len(samples) - (len(samples) % channels)
+            samples = samples[:trim].reshape(-1, channels).mean(axis=1)
+        pcm_wav, _ = encode_pcm16_wav(samples, sample_rate)
+        return pcm_wav
+
+    expected_riff_len = len(wav_bytes) - 8
+    declared_riff_len = struct.unpack_from("<I", wav_bytes, 4)[0]
+    if data_size == actual_data_len and declared_riff_len == expected_riff_len:
+        return wav_bytes
+    buf = bytearray(wav_bytes)
+    struct.pack_into("<I", buf, 4, expected_riff_len)
+    struct.pack_into("<I", buf, data_offset + 4, actual_data_len)
+    return bytes(buf)
+
+
 def _pick_by_speaker(candidates: tuple[str, ...], speaker: str) -> str:
     if not candidates:
         return ""
@@ -156,6 +234,10 @@ def _resolve_secret(engine: EngineConfig, default_env: str) -> tuple[str, str | 
     return env_name, (val or None), bool(val)
 
 
+def _has_cue(text: str, cues: tuple[str, ...]) -> bool:
+    return any(re.search(r"\b" + re.escape(tok.strip()) + r"\b", text) for tok in cues)
+
+
 def select_openai_voice(
     instruct: str,
     *,
@@ -170,13 +252,13 @@ def select_openai_voice(
     if m:
         return m.group(1).strip()
 
-    low = f" {raw.lower()} "
-    is_male = any(tok in low for tok in _MALE_CUES) and not any(tok in low for tok in _FEMALE_CUES)
-    is_female = any(tok in low for tok in _FEMALE_CUES) and not any(tok in low for tok in _MALE_CUES)
-    is_young = any(tok in low for tok in _YOUNG_CUES)
-    is_deep = any(tok in low for tok in _DEEP_CUES)
-    is_british = any(tok in low for tok in _BRITISH_CUES)
-    is_narrator = any(tok in low for tok in ("narrator", "storyteller", "audiobook"))
+    low = raw.lower()
+    is_male = _has_cue(low, _MALE_CUES) and not _has_cue(low, _FEMALE_CUES)
+    is_female = _has_cue(low, _FEMALE_CUES) and not _has_cue(low, _MALE_CUES)
+    is_young = _has_cue(low, _YOUNG_CUES)
+    is_deep = _has_cue(low, _DEEP_CUES)
+    is_british = _has_cue(low, _BRITISH_CUES)
+    is_narrator = _has_cue(low, ("narrator", "storyteller", "audiobook"))
 
     if is_male:
         if is_british:
@@ -197,6 +279,142 @@ def select_openai_voice(
     return _pick_by_speaker(OPENAI_VOICES, speaker)
 
 
+def is_kokoro_compat_engine(engine: EngineConfig | None, model: str | None = None) -> bool:
+    """Return True when an OpenAI-compatible TTS engine targets Kokoro voice IDs."""
+    if engine is None:
+        return False
+    extra = engine.extra or {}
+    tokens = " ".join(
+        str(v or "")
+        for v in (
+            model,
+            engine.default_model,
+            engine.id,
+            extra.get("voice_preset"),
+        )
+    ).lower()
+    return "kokoro" in tokens
+
+
+def _select_kokoro_compat_voice(
+    instruct: str,
+    *,
+    speaker: str = "",
+    voice_override: str | None = None,
+) -> str:
+    if voice_override and str(voice_override).strip():
+        return str(voice_override).strip()
+    raw = str(instruct or "")
+    m = _EXPLICIT_VOICE_RE.search(raw)
+    if m:
+        return m.group(1).strip()
+
+    low = raw.lower()
+    is_male = _has_cue(low, _MALE_CUES) and not _has_cue(low, _FEMALE_CUES)
+    is_female = _has_cue(low, _FEMALE_CUES) and not _has_cue(low, _MALE_CUES)
+    is_young = _has_cue(low, _YOUNG_CUES)
+    is_deep = _has_cue(low, _DEEP_CUES)
+    is_british = _has_cue(low, _BRITISH_CUES)
+    is_narrator = _has_cue(low, ("narrator", "storyteller", "audiobook"))
+
+    if is_male:
+        if is_british:
+            return _pick_by_speaker(("bm_george", "bm_lewis"), speaker)
+        if is_deep:
+            return _pick_by_speaker(("bm_george", "am_onyx", "am_fenrir"), speaker)
+        if is_young:
+            return _pick_by_speaker(("am_michael", "am_eric"), speaker)
+        if is_narrator:
+            return _pick_by_speaker(("bm_george", "am_adam", "am_onyx"), speaker)
+        return _pick_by_speaker(("am_michael", "am_eric", "am_adam", "am_fenrir", "am_onyx"), speaker)
+    if is_female:
+        if is_british:
+            return _pick_by_speaker(("bf_emma", "bf_isabella"), speaker)
+        if is_deep or is_narrator:
+            return _pick_by_speaker(("af_kore", "af_nicole", "bf_emma"), speaker)
+        if is_young:
+            return _pick_by_speaker(("af_heart", "af_bella", "af_aoede"), speaker)
+        return _pick_by_speaker(("af_heart", "af_bella", "af_aoede", "af_kore", "af_nicole"), speaker)
+    if is_narrator:
+        return _pick_by_speaker(("bm_george", "af_kore", "am_adam"), speaker)
+    return _pick_by_speaker(KOKORO_COMPAT_VOICES, speaker)
+
+
+def _select_classic_openai_voice(
+    instruct: str,
+    *,
+    speaker: str = "",
+    voice_override: str | None = None,
+    allowed_voices: tuple[str, ...] | None = None,
+) -> str:
+    if voice_override and str(voice_override).strip():
+        return str(voice_override).strip()
+    raw = str(instruct or "")
+    m = _EXPLICIT_VOICE_RE.search(raw)
+    if m:
+        return m.group(1).strip()
+    if allowed_voices:
+        return _pick_by_speaker(allowed_voices, speaker)
+
+    low = raw.lower()
+    is_male = _has_cue(low, _MALE_CUES) and not _has_cue(low, _FEMALE_CUES)
+    is_female = _has_cue(low, _FEMALE_CUES) and not _has_cue(low, _MALE_CUES)
+    is_young = _has_cue(low, _YOUNG_CUES)
+    is_deep = _has_cue(low, _DEEP_CUES)
+    is_british = _has_cue(low, _BRITISH_CUES)
+    is_narrator = _has_cue(low, ("narrator", "storyteller", "audiobook"))
+
+    if is_male:
+        if is_british:
+            return "fable"
+        if is_deep:
+            return _pick_by_speaker(("onyx", "fable"), speaker)
+        if is_young:
+            return _pick_by_speaker(("echo", "alloy"), speaker)
+        return _pick_by_speaker(("onyx", "echo", "fable"), speaker)
+    if is_female:
+        if is_young:
+            return _pick_by_speaker(("nova", "shimmer"), speaker)
+        if is_deep or is_narrator:
+            return _pick_by_speaker(("alloy", "nova"), speaker)
+        return _pick_by_speaker(("nova", "shimmer", "alloy"), speaker)
+    if is_narrator:
+        return _pick_by_speaker(("fable", "onyx", "alloy"), speaker)
+    return _pick_by_speaker(CLASSIC_OPENAI_VOICES, speaker)
+
+
+def select_openai_compat_voice(
+    engine: EngineConfig | None,
+    instruct: str,
+    *,
+    speaker: str = "",
+    voice_override: str | None = None,
+    model: str | None = None,
+) -> str:
+    """Select a voice ID compatible with native OpenAI, Kokoro-FastAPI, or generic compat servers."""
+    if engine is None:
+        return select_openai_voice(instruct, speaker=speaker, voice_override=voice_override)
+    base = (engine.endpoint or OPENAI_TTS_DEFAULT_ENDPOINT).strip().rstrip("/")
+    if _is_native_openai_tts(base):
+        return select_openai_voice(instruct, speaker=speaker, voice_override=voice_override)
+    if is_kokoro_compat_engine(engine, model=model):
+        chosen = _select_kokoro_compat_voice(instruct, speaker=speaker, voice_override=voice_override)
+        # Allow any explicit custom Kokoro blend/voice override; default picks come from KOKORO_COMPAT_VOICES
+        return chosen if chosen in _KOKORO_COMPAT_VOICE_SET or voice_override or _EXPLICIT_VOICE_RE.search(str(instruct or "")) else _pick_by_speaker(KOKORO_COMPAT_VOICES, speaker)
+    raw_voices = (engine.extra or {}).get("voices")
+    custom_voices = (
+        tuple(str(v).strip() for v in raw_voices if isinstance(v, str) and str(v).strip())
+        if isinstance(raw_voices, list)
+        else None
+    )
+    return _select_classic_openai_voice(
+        instruct,
+        speaker=speaker,
+        voice_override=voice_override,
+        allowed_voices=custom_voices or None,
+    )
+
+
 def select_elevenlabs_voice(
     instruct: str,
     *,
@@ -213,13 +431,13 @@ def select_elevenlabs_voice(
         cand = m.group(1).strip()
         return ELEVENLABS_PREMADE_VOICES.get(cand.lower(), cand)
 
-    low = f" {raw.lower()} "
-    is_male = any(tok in low for tok in _MALE_CUES) and not any(tok in low for tok in _FEMALE_CUES)
-    is_female = any(tok in low for tok in _FEMALE_CUES) and not any(tok in low for tok in _MALE_CUES)
-    is_young = any(tok in low for tok in _YOUNG_CUES)
-    is_deep = any(tok in low for tok in _DEEP_CUES)
-    is_british = any(tok in low for tok in _BRITISH_CUES)
-    is_narrator = any(tok in low for tok in ("narrator", "storyteller", "audiobook"))
+    low = raw.lower()
+    is_male = _has_cue(low, _MALE_CUES) and not _has_cue(low, _FEMALE_CUES)
+    is_female = _has_cue(low, _FEMALE_CUES) and not _has_cue(low, _MALE_CUES)
+    is_young = _has_cue(low, _YOUNG_CUES)
+    is_deep = _has_cue(low, _DEEP_CUES)
+    is_british = _has_cue(low, _BRITISH_CUES)
+    is_narrator = _has_cue(low, ("narrator", "storyteller", "audiobook"))
 
     if is_male:
         if is_british:
@@ -315,41 +533,58 @@ class OpenAITTSAdapter:
         if secret_val:
             headers["Authorization"] = f"Bearer {secret_val}"
         models: list[str] = []
+        voices: list[str] = []
+        reachable = False
         last_err = ""
-        for probe_path in ("/models", "/health"):
+        for probe_path in ("/models", "/audio/voices", "/health"):
             url = f"{base}{probe_path}"
             req = urllib.request.Request(url, headers=headers, method="GET")
             try:
                 with urllib.request.urlopen(req, timeout=4.0) as resp:
                     if 200 <= resp.status < 300:
+                        reachable = True
                         raw = resp.read()
                         try:
                             data = json.loads(raw.decode("utf-8"))
-                            items = data.get("data") if isinstance(data, dict) else None
-                            if isinstance(items, list):
-                                models = [
-                                    str(it.get("id") or "")
-                                    for it in items
-                                    if isinstance(it, dict) and str(it.get("id") or "").strip()
-                                ]
+                            if probe_path == "/models":
+                                items = data.get("data") if isinstance(data, dict) else None
+                                if isinstance(items, list):
+                                    models = [
+                                        str(it.get("id") or "")
+                                        for it in items
+                                        if isinstance(it, dict) and str(it.get("id") or "").strip()
+                                    ]
+                            elif probe_path == "/audio/voices":
+                                raw_v = data if isinstance(data, list) else (data.get("voices") if isinstance(data, dict) else None)
+                                if isinstance(raw_v, list):
+                                    voices = [
+                                        str(v.get("id") or v.get("name") or "") if isinstance(v, dict) else str(v)
+                                        for v in raw_v
+                                    ]
+                                    voices = [v.strip() for v in voices if v.strip()]
                         except Exception:
                             pass
-                        active = default_model or (models[0] if models else "openai-tts-compat")
-                        return EngineProbeResult(
-                            engine_id=engine.id,
-                            adapter=self.adapter_type,
-                            status="online",
-                            online=True,
-                            url=base,
-                            protocol=urllib.parse.urlparse(base).scheme or "http",
-                            active_model=active,
-                            models=models or [active],
-                            secret_env=env_name if configured else None,
-                            secret_configured=configured if configured else None,
-                            details={"mode": "openai_tts_compat"},
-                        )
             except Exception as exc:
                 last_err = _redact_secret(str(exc), secret_val)
+
+        if reachable:
+            active = default_model or (models[0] if models else "openai-tts-compat")
+            details: dict[str, Any] = {"mode": "openai_tts_compat"}
+            if voices:
+                details["voices"] = voices
+            return EngineProbeResult(
+                engine_id=engine.id,
+                adapter=self.adapter_type,
+                status="online",
+                online=True,
+                url=base,
+                protocol=urllib.parse.urlparse(base).scheme or "http",
+                active_model=active,
+                models=models or [active],
+                secret_env=env_name if configured else None,
+                secret_configured=configured if configured else None,
+                details=details,
+            )
 
         return EngineProbeResult(
             engine_id=engine.id,
@@ -370,6 +605,7 @@ class OpenAITTSAdapter:
         *,
         model: str | None = None,
         instruct: str = "",
+        speaker: str = "",
         voice: str | None = None,
         ref_audio: Any = None,  # noqa: ARG002
         ref_text: str = "",  # noqa: ARG002
@@ -386,9 +622,15 @@ class OpenAITTSAdapter:
             raise RuntimeError(f"Missing {env_name} in environment for OpenAI TTS.")
 
         chosen_model = (model or engine.default_model or OPENAI_TTS_DEFAULT_MODEL).strip()
-        chosen_voice = select_openai_voice(instruct, voice_override=voice)
+        chosen_voice = select_openai_compat_voice(
+            engine,
+            instruct,
+            speaker=speaker,
+            voice_override=voice,
+            model=chosen_model,
+        )
         if native_openai and chosen_voice not in _OPENAI_VOICE_SET:
-            chosen_voice = select_openai_voice(instruct)
+            chosen_voice = select_openai_voice(instruct, speaker=speaker)
 
         payload: dict[str, Any] = {
             "model": chosen_model,
@@ -397,7 +639,10 @@ class OpenAITTSAdapter:
             "response_format": response_format or "wav",
         }
         clean_instruct = str(instruct or "").strip()
-        if clean_instruct and chosen_model.lower() not in {"tts-1", "tts-1-hd"}:
+        send_instructions = (
+            native_openai and chosen_model.lower() not in {"tts-1", "tts-1-hd"}
+        ) or bool((engine.extra or {}).get("send_instructions"))
+        if clean_instruct and send_instructions:
             payload["instructions"] = clean_instruct
 
         headers = {"Content-Type": "application/json"}
@@ -423,7 +668,7 @@ class OpenAITTSAdapter:
         if not raw_bytes or len(raw_bytes) < 44:
             raise RuntimeError("OpenAI TTS returned empty or truncated audio.")
         if raw_bytes[:4] == b"RIFF":
-            wav_bytes = raw_bytes
+            wav_bytes = _repair_streaming_wav_bytes(raw_bytes)
             dur = _wav_duration_from_bytes(wav_bytes)
         else:
             # Treat unexpected raw stream as 24kHz signed 16-bit mono PCM if even length
@@ -556,7 +801,7 @@ class ElevenLabsTTSAdapter:
             raise RuntimeError("ElevenLabs TTS returned empty or truncated audio.")
 
         if raw_bytes[:4] == b"RIFF":
-            wav_bytes = raw_bytes
+            wav_bytes = _repair_streaming_wav_bytes(raw_bytes)
             dur = _wav_duration_from_bytes(wav_bytes)
         else:
             usable = raw_bytes[: len(raw_bytes) - (len(raw_bytes) % 2)]

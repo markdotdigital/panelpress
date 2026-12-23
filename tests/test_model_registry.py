@@ -271,7 +271,7 @@ def test_override_deep_merge_and_per_project_cache_isolation(
 
 def test_genre_ranked_recommendations_across_all_presets_and_vram() -> None:
     clear_model_registry_cache()
-    assert len(GENRE_STYLE_PRESETS) == 7
+    assert len(GENRE_STYLE_PRESETS) == 13
 
     # All 7 canonical presets + aliases produce non-empty recommendations
     for preset_id in GENRE_STYLE_PRESETS:

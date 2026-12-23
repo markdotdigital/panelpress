@@ -8,7 +8,13 @@ export type KomaTemplateId =
   | "domino_contagion_insets"
   | "harem_ensemble_spread"
   | "front_cover_hero"
-  | "back_cover_dossier";
+  | "back_cover_dossier"
+  | "widescreen_3tier_cinema"
+  | "splash_hero_2beat"
+  | "asymmetric_6panel_grid"
+  | "vertical_drop_3panel"
+  | "silent_decompression_4panel"
+  | "inset_bleed_reveal_3panel";
 
 export type PanelType = "character" | "environment";
 export type ShotScale =

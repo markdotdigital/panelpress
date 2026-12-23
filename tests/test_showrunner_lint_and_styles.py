@@ -486,7 +486,7 @@ def test_style_presets_and_project_create_patch_endpoints(tmp_path: Path) -> Non
     presets_resp = client.get("/api/style-presets")
     assert presets_resp.status_code == 200
     presets = presets_resp.json()["presets"]
-    assert len(presets) == 7
+    assert len(presets) == 13
     assert any(p["id"] == "cyberpunk_hyperreal" for p in presets)
 
     create_resp = client.post(

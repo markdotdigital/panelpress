@@ -247,6 +247,100 @@ def _slot_sfx_priority(slot_order: int, slot: Slot) -> tuple[int, int, int, int]
     return (has_action, has_chunks, has_content, -slot_order)
 
 
+_CRAFT_CAMERA_LIGHT_CUE_RE = re.compile(
+    r"\b(?:low[- ]angle|high[- ]angle|bird'?s[- ]eye|worm'?s[- ]eye|overhead|over[- ]the[- ]shoulder|"
+    r"foreground|silhouette|rim[- ]?lit|backlit|chiaroscuro|shadow|negative space|wide|horizon|"
+    r"close[- ]?up|ecu|dutch angle|tilt|aperture|doorway|rain|glow|neon|amber|warm|cool|"
+    r"contrast|spotlight|sunlit|dusk|moonlight|candlelight|reflection|depth|blur|framing|profile)\b",
+    re.IGNORECASE,
+)
+
+
+def _append_craft_advisories(
+    page_number: int,
+    ordered_slot_ids: list[str],
+    slots_map: dict[str, Slot],
+    issues: list[ScriptLintIssue],
+) -> None:
+    """Append non-blocking craft advisories (shot variety, balloon punchiness, camera/light cues)."""
+    consec_scale: str | None = None
+    consec_count = 0
+    flagged_monotonous = False
+
+    for sid in ordered_slot_ids:
+        slot = slots_map[sid]
+        panel_loc = slot.panel_id or f"p{page_number}_{sid}"
+
+        # Advisory 1: Overwordy speech balloons (> 22 words)
+        for b_idx, bal in enumerate(slot.balloons):
+            words = [w for w in str(bal.text or "").split() if w.strip()]
+            if len(words) > 22:
+                issues.append(
+                    ScriptLintIssue(
+                        code="overwordy_balloon",
+                        severity="warning",
+                        location=f"{panel_loc}.balloons[{b_idx}]",
+                        message=(
+                            f"Speech balloon has {len(words)} words (modern comic median is 6, "
+                            f"90th percentile is 13; consider tightening or splitting into subtext beats)."
+                        ),
+                        auto_cleaned=False,
+                        before=bal.text,
+                        after=None,
+                    )
+                )
+
+        # Advisory 2: 3+ consecutive character slots with identical shot_scale
+        if slot.panel_type == "character":
+            sc = str(slot.shot_scale or "").strip().lower()
+            if sc and sc == consec_scale:
+                consec_count += 1
+                if consec_count >= 3 and not flagged_monotonous:
+                    flagged_monotonous = True
+                    issues.append(
+                        ScriptLintIssue(
+                            code="monotonous_shot_scale",
+                            severity="warning",
+                            location=panel_loc,
+                            message=(
+                                f"Three or more consecutive character panels on page {page_number} "
+                                f"reuse shot_scale={sc!r}. Vary framing (wide / ECU / OTS / low-angle)."
+                            ),
+                            auto_cleaned=False,
+                            before=sc,
+                            after=None,
+                        )
+                    )
+            else:
+                consec_scale = sc
+                consec_count = 1
+        else:
+            consec_scale = None
+            consec_count = 0
+
+        # Advisory 3: Non-inset primary panel lacking camera/depth/lighting cues
+        chunks_joined = " ".join(c for c in (slot.chunks or []) if c).strip()
+        if (
+            chunks_joined
+            and "inset" not in str(sid).lower()
+            and not _CRAFT_CAMERA_LIGHT_CUE_RE.search(chunks_joined)
+        ):
+            issues.append(
+                ScriptLintIssue(
+                    code="flat_visual_direction",
+                    severity="warning",
+                    location=panel_loc,
+                    message=(
+                        f"Panel {panel_loc} lacks explicit camera angle, depth plane, or lighting cues "
+                        f"(add foreground/background framing or temperature contrast)."
+                    ),
+                    auto_cleaned=False,
+                    before=chunks_joined[:120],
+                    after=None,
+                )
+            )
+
+
 def lint_project_script(project: ProjectState, *, auto_clean: bool = True) -> ScriptLintReport:
     """
     Run the 5 deterministic R4 pre-render script lint checks across `project`:
@@ -580,6 +674,9 @@ def lint_project_script(project: ProjectState, *, auto_clean: bool = True) -> Sc
                         after="2",
                     )
                 )
+
+        # 4. Non-blocking modern comic craft advisories
+        _append_craft_advisories(page.page_number, ordered_slot_ids, page.slots, issues)
 
     auto_cleaned_count = sum(1 for item in issues if item.severity == "cleaned" or item.auto_cleaned)
     blocking_count = sum(1 for item in issues if item.severity == "blocking")

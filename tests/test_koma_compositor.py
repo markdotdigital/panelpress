@@ -168,11 +168,11 @@ def test_health_and_all_10_koma_templates_with_polygons(tmp_path: Path) -> None:
     data = resp.json()
 
     templates = data["koma_templates"]
-    assert len(templates) == 10
+    assert len(templates) == 16
     assert set(templates.keys()) == set(KOMA_TEMPLATES.keys())
     assert "front_cover_hero" in templates
     assert "back_cover_dossier" in templates
-    assert len(data["template_aliases"]) == 27
+    assert len(data["template_aliases"]) == 39
 
     cover_names = {"front_cover_hero", "back_cover_dossier"}
     for tpl_name, tpl in templates.items():
@@ -182,7 +182,7 @@ def test_health_and_all_10_koma_templates_with_polygons(tmp_path: Path) -> None:
             assert len(tpl["slots"]) == 2
         else:
             assert tpl["is_cover"] is False
-            assert len(tpl["slots"]) >= 4
+            assert len(tpl["slots"]) >= 3
         for slot in tpl["slots"]:
             w, h = slot["native_size"]
             assert w % 64 == 0, f"{tpl_name}:{slot['slot_id']} width {w} not 64px aligned"

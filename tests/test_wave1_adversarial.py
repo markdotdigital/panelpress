@@ -228,7 +228,7 @@ def test_registry_concurrent_project_override_isolation_and_malformed_handling(
 
 def test_recommend_models_vram_tiers_multiref_and_all_7_presets_non_alphabetical() -> None:
     clear_model_registry_cache()
-    assert len(GENRE_STYLE_PRESETS) == 7
+    assert len(GENRE_STYLE_PRESETS) == 13
 
     for preset_id in GENRE_STYLE_PRESETS:
         recs = recommend_models(genre=preset_id, limit=50)

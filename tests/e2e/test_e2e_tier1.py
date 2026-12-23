@@ -88,8 +88,8 @@ def test_t1_a1_02_health_payload_templates_and_aliases(shared_server: PanelPress
     assert data["dot_status"] == "online"
     engine_ids = {e["id"] for e in data["engines"]}
     assert "blueprint-local" in engine_ids
-    assert len(data["koma_templates"]) == 10
-    assert len(data["template_aliases"]) == 27
+    assert len(data["koma_templates"]) == 16
+    assert len(data["template_aliases"]) == 39
 
 
 def test_t1_a1_03_health_probe_true(shared_server: PanelPressServer) -> None:
@@ -644,7 +644,7 @@ def test_t1_a6_02_composite_all_10_koma_templates(shared_server: PanelPressServe
     with shared_server.make_client() as cli:
         health = cli.get("/api/health").json()
         templates = list(health["koma_templates"].keys())
-        assert len(templates) == 10
+        assert len(templates) == 16
         _create_project(cli, slug=slug)
         for tpl in templates:
             p_resp = cli.patch(f"/api/projects/{slug}/pages/1", json={"template_id": tpl})

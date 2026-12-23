@@ -68,7 +68,9 @@ def test_lint_non_ascii_auto_clean_and_unrecoverable_blocking() -> None:
     assert rep_strict.passed is False
     assert rep_strict.warning_count >= 4
     assert rep_strict.blocking_count == 3  # 1 chunk heart + 1 balloon heart + 1 SFX heart
-    assert all(i.code == "non_ascii_leak" for i in rep_strict.issues)
+    non_ascii_issues = [i for i in rep_strict.issues if i.code == "non_ascii_leak"]
+    assert len(non_ascii_issues) >= 7
+    assert all(i.code in {"non_ascii_leak", "flat_visual_direction", "monotonous_shot_scale", "overwordy_balloon"} for i in rep_strict.issues)
     assert any(
         i.location == "p1.scene_header" and i.severity == "warning"
         for i in rep_strict.issues

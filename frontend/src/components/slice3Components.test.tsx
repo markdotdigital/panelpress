@@ -872,6 +872,12 @@ describe("Slice 3 components SSR rendering", () => {
           harem_ensemble_spread: TEMPLATE_META,
           front_cover_hero: TEMPLATE_META,
           back_cover_dossier: TEMPLATE_META,
+          widescreen_3tier_cinema: TEMPLATE_META,
+          splash_hero_2beat: TEMPLATE_META,
+          asymmetric_6panel_grid: TEMPLATE_META,
+          vertical_drop_3panel: TEMPLATE_META,
+          silent_decompression_4panel: TEMPLATE_META,
+          inset_bleed_reveal_3panel: TEMPLATE_META,
         }}
         engines={withDt}
         onSelectProject={() => {}}

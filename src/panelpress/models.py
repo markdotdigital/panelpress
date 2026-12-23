@@ -31,6 +31,12 @@ KomaTemplateId = Literal[
     "harem_ensemble_spread",
     "front_cover_hero",
     "back_cover_dossier",
+    "widescreen_3tier_cinema",
+    "splash_hero_2beat",
+    "asymmetric_6panel_grid",
+    "vertical_drop_3panel",
+    "silent_decompression_4panel",
+    "inset_bleed_reveal_3panel",
 ]
 
 PanelType = Literal["character", "environment"]
@@ -91,7 +97,7 @@ _HEX_RRGGBB_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,79}$")
 _ENGINE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 _RENDER_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-_SLOT_ID_RE = re.compile(r"^s[1-5]$")
+_SLOT_ID_RE = re.compile(r"^s[1-9]$")
 
 _SHOT_SCALE_ALIASES = {
     "wide": "wide_shot",
@@ -483,7 +489,7 @@ class Slot(BaseModel):
     @classmethod
     def _check_slot_id(cls, v: str) -> str:
         if not _SLOT_ID_RE.fullmatch(v):
-            raise ValueError(f"Invalid slot_id {v!r}; expected s1..s5")
+            raise ValueError(f"Invalid slot_id {v!r}; expected s1..s9")
         return v
 
     @field_validator("shot_scale", mode="before")

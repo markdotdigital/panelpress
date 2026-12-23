@@ -12,10 +12,14 @@ import numpy as np
 import pytest
 
 from panelpress.adapters.cloud_tts import (
+    CLASSIC_OPENAI_VOICES,
     ELEVENLABS_PREMADE_VOICES,
+    KOKORO_COMPAT_VOICES,
     ElevenLabsTTSAdapter,
     OpenAITTSAdapter,
+    is_kokoro_compat_engine,
     select_elevenlabs_voice,
+    select_openai_compat_voice,
     select_openai_voice,
 )
 from panelpress.adapters.kokoro_tts import encode_pcm16_wav
@@ -228,3 +232,176 @@ def test_routing_prefers_configured_cloud_tts_and_skips_unconfigured(
 def test_synthesize_request_accepts_up_to_30_beats() -> None:
     req = SynthesizeRequest(beat_ids=[f"b_{i:04d}" for i in range(1, 13)])
     assert len(req.beat_ids) == 12
+
+
+def test_kokoro_compat_voice_selection_and_omits_instructions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    eng = EngineConfig(
+        id="local-kokoro",
+        name="Local Kokoro",
+        role="tts",
+        adapter="openai_tts",
+        enabled=True,
+        endpoint="http://127.0.0.1:8880/v1",
+        default_model="kokoro",
+        extra={"voice_preset": "kokoro"},
+    )
+    assert is_kokoro_compat_engine(eng) is True
+    assert select_openai_compat_voice(eng, "Adult female, warm young tone", speaker="Lyra") in {
+        "af_heart",
+        "af_bella",
+        "af_aoede",
+    }
+    assert select_openai_compat_voice(eng, "Deep authoritative male baritone", speaker="Vex") in {
+        "bm_george",
+        "am_onyx",
+        "am_fenrir",
+    }
+    assert select_openai_compat_voice(eng, "British female narrator", speaker="Narrator") in {
+        "bf_emma",
+        "bf_isabella",
+    }
+    assert select_openai_compat_voice(eng, "voice:af_bella+af_sky warm", speaker="Mira") == "af_bella+af_sky"
+
+    wav_bytes, _ = encode_pcm16_wav(np.zeros(4800, dtype=np.float32), 24000)
+    captured: dict[str, Any] = {}
+
+    def _fake_urlopen(req: Any, timeout: float = 0.0) -> _FakeHttpResponse:  # noqa: ARG001
+        if req.get_method() == "GET":
+            if req.full_url.endswith("/models"):
+                return _FakeHttpResponse(json.dumps({"data": [{"id": "kokoro"}]}).encode("utf-8"))
+            if req.full_url.endswith("/audio/voices"):
+                return _FakeHttpResponse(json.dumps({"voices": ["af_heart", "am_michael"]}).encode("utf-8"))
+            return _FakeHttpResponse(b"{}")
+        captured["payload"] = json.loads(req.data.decode("utf-8"))
+        return _FakeHttpResponse(wav_bytes)
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+    adp = OpenAITTSAdapter()
+    pr = adp.probe(eng)
+    assert pr.online is True
+    assert pr.details.get("voices") == ["af_heart", "am_michael"]
+
+    out = adp.synthesize_speech(eng, "Hold the bridge.", instruct="Young male urgent", speaker="Kai")
+    assert out["voice"] in KOKORO_COMPAT_VOICES
+    assert "instructions" not in captured["payload"]
+
+
+def test_openai_tts_repairs_streaming_wav_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    import struct
+
+    eng = EngineConfig(
+        id="local-kokoro",
+        name="Local Kokoro",
+        role="tts",
+        adapter="openai_tts",
+        enabled=True,
+        endpoint="http://127.0.0.1:8880/v1",
+        default_model="kokoro",
+    )
+    good_wav, _ = encode_pcm16_wav(np.zeros(12000, dtype=np.float32), 24000)
+    bad = bytearray(good_wav)
+    struct.pack_into("<I", bad, 4, 0xFFFFFFFF)
+    data_idx = bad.index(b"data")
+    struct.pack_into("<I", bad, data_idx + 4, 0xFFFFFFFF)
+
+    def _fake_urlopen(req: Any, timeout: float = 0.0) -> _FakeHttpResponse:  # noqa: ARG001
+        return _FakeHttpResponse(bytes(bad))
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+    out = OpenAITTSAdapter().synthesize_speech(eng, "Test duration.", instruct="Adult female")
+    assert abs(out["duration_sec"] - 0.5) < 0.02
+    with wave.open(io.BytesIO(out["audio_bytes"]), "rb") as wf:
+        assert abs((wf.getnframes() / wf.getframerate()) - 0.5) < 0.02
+
+
+def test_openai_tts_converts_float32_wav_to_pcm16(monkeypatch: pytest.MonkeyPatch) -> None:
+    import struct
+
+    sr = 24000
+    t = np.linspace(0.0, 0.25, int(sr * 0.25), endpoint=False, dtype=np.float32)
+    samples = (0.3 * np.sin(2.0 * np.pi * 440.0 * t)).astype("<f4")
+    raw_data = samples.tobytes()
+    fmt_chunk = struct.pack("<HHIIHH", 3, 1, sr, sr * 4, 4, 32)
+    f32_wav = (
+        b"RIFF"
+        + struct.pack("<I", 36 + len(raw_data))
+        + b"WAVEfmt "
+        + struct.pack("<I", 16)
+        + fmt_chunk
+        + b"data"
+        + struct.pack("<I", len(raw_data))
+        + raw_data
+    )
+    eng = EngineConfig(
+        id="local-chatterbox",
+        name="Local Chatterbox",
+        role="tts",
+        adapter="openai_tts",
+        enabled=True,
+        endpoint="http://127.0.0.1:8881/v1",
+        default_model="chatterbox",
+    )
+
+    def _fake_urlopen(req: Any, timeout: float = 0.0) -> _FakeHttpResponse:  # noqa: ARG001
+        return _FakeHttpResponse(f32_wav)
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+    out = OpenAITTSAdapter().synthesize_speech(eng, "Float test.", instruct="Adult male")
+    assert abs(out["duration_sec"] - 0.25) < 0.02
+    with wave.open(io.BytesIO(out["audio_bytes"]), "rb") as wf:
+        assert wf.getsampwidth() == 2
+        assert wf.getnchannels() == 1
+        assert wf.getframerate() == 24000
+
+
+def test_generic_compat_uses_classic_voices_and_auto_skips_unconfigured_cloud(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    eng = EngineConfig(
+        id="local-chatterbox",
+        name="Local Chatterbox",
+        role="tts",
+        adapter="openai_tts",
+        enabled=True,
+        endpoint="http://127.0.0.1:8881/v1",
+        default_model="chatterbox",
+    )
+    assert is_kokoro_compat_engine(eng) is False
+    for speaker in ("A", "B", "C", "D"):
+        v = select_openai_compat_voice(eng, "Adult male deep voice", speaker=speaker)
+        assert v in CLASSIC_OPENAI_VOICES
+
+    wav_bytes, _ = encode_pcm16_wav(np.zeros(4800, dtype=np.float32), 24000)
+    captured: dict[str, Any] = {}
+
+    def _fake_urlopen(req: Any, timeout: float = 0.0) -> _FakeHttpResponse:  # noqa: ARG001
+        captured["payload"] = json.loads(req.data.decode("utf-8"))
+        return _FakeHttpResponse(wav_bytes)
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+    adp = OpenAITTSAdapter()
+    adp.synthesize_speech(eng, "Quiet now.", instruct="Adult male deep calm", speaker="Vex")
+    assert "instructions" not in captured["payload"]
+    assert captured["payload"]["voice"] in CLASSIC_OPENAI_VOICES
+
+    # Auto-routing prefers live local openai_tts over unconfigured cloud engines
+    cfg_path = tmp_path / "studio.yaml"
+    local_cfg = tmp_path / "studio.local.yaml"
+    cfg_path.write_text(
+        "server:\n  host: 127.0.0.1\n  port: 8090\n  projects_dir: ./projects\n"
+        "engines:\n"
+        "  - id: elevenlabs-tts\n    name: ElevenLabs\n    role: tts\n    adapter: elevenlabs_tts\n    enabled: true\n"
+        "  - id: openai-tts\n    name: OpenAI Cloud\n    role: tts\n    adapter: openai_tts\n    enabled: true\n"
+        "  - id: local-kokoro\n    name: Local Kokoro\n    role: tts\n    adapter: openai_tts\n    enabled: true\n    endpoint: http://127.0.0.1:8880/v1\n    default_model: kokoro\n",
+        encoding="utf-8",
+    )
+    cm = ConfigManager(config_path=cfg_path, local_config_path=local_cfg)
+    reg = EngineRegistry()
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
+    tier, picked, _, _, _ = _resolve_tts_routing(cm, reg)
+    assert tier == "openai_tts"
+    assert picked is not None and picked.id == "local-kokoro"

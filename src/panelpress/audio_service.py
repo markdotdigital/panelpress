@@ -20,7 +20,7 @@ from panelpress.adapters.cloud_tts import (
     ElevenLabsTTSAdapter,
     OpenAITTSAdapter,
     select_elevenlabs_voice,
-    select_openai_voice,
+    select_openai_compat_voice,
 )
 from panelpress.adapters.kokoro_tts import (
     KOKORO_DEFAULT_MODEL,
@@ -1066,7 +1066,12 @@ def build_playback_script(
                     else f"{KOKORO_DEFAULT_MODEL}:{voice_id}"
                 )
             elif tier == "openai_tts":
-                voice_id = select_openai_voice(instruct, speaker=speaker)
+                voice_id = select_openai_compat_voice(
+                    active_tts_eng,
+                    instruct,
+                    speaker=speaker,
+                    model=resolved_tts_model,
+                )
                 cache_model = f"{resolved_tts_model}:{voice_id}"
             elif tier == "elevenlabs_tts":
                 voice_id = select_elevenlabs_voice(instruct, speaker=speaker)
@@ -1570,7 +1575,13 @@ def synthesize_text_cached(
         display_model = KOKORO_DEFAULT_MODEL
     elif tier == "openai_tts":
         base_model = eng.default_model if eng and eng.default_model else OPENAI_TTS_DEFAULT_MODEL
-        voice_id = select_openai_voice(clean_instruct, speaker=speaker, voice_override=voice)
+        voice_id = select_openai_compat_voice(
+            eng,
+            clean_instruct,
+            speaker=speaker,
+            voice_override=voice,
+            model=base_model,
+        )
         display_model = base_model
         cache_model_id = f"{base_model}:{voice_id}"
     elif tier == "elevenlabs_tts":
@@ -1632,7 +1643,18 @@ def synthesize_text_cached(
                 response_format="wav",
             )
             eff_voice = str(res.get("voice") or voice_id or "") or None
-        elif tier in {"openai_tts", "elevenlabs_tts"}:
+        elif tier == "openai_tts":
+            res = adapter.synthesize_speech(
+                eng,
+                clean_text,
+                model=display_model,
+                instruct=clean_instruct,
+                speaker=speaker,
+                voice=voice_id,
+                response_format="wav",
+            )
+            eff_voice = str(res.get("voice") or voice_id or "") or None
+        elif tier == "elevenlabs_tts":
             res = adapter.synthesize_speech(
                 eng,
                 clean_text,

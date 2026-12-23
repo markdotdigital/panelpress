@@ -433,6 +433,242 @@ KOMA_TEMPLATES: dict[str, dict[str, Any]] = {
             },
         ],
     },
+    "widescreen_3tier_cinema": {
+        "description": "Three stacked wide horizontal cinema strips for quiet tension, landscape drama, and measured conversational beats.",
+        "is_cover": False,
+        "cover_role": None,
+        "inset_slots": [],
+        "slot_count": 3,
+        "slot_ids": ["s1", "s2", "s3"],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "top_widescreen_strip",
+                "bbox": (32, 68, 1248, 622),
+                "polygon": [(32, 68), (1248, 68), (1248, 622), (32, 622)],
+                "is_inset": False,
+                "native_size": (1152, 512),
+            },
+            {
+                "slot_id": "s2",
+                "role": "middle_widescreen_strip",
+                "bbox": (32, 648, 1248, 1202),
+                "polygon": [(32, 648), (1248, 648), (1248, 1202), (32, 1202)],
+                "is_inset": False,
+                "native_size": (1152, 512),
+            },
+            {
+                "slot_id": "s3",
+                "role": "bottom_widescreen_strip",
+                "bbox": (32, 1228, 1248, 1784),
+                "polygon": [(32, 1228), (1248, 1228), (1248, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (1152, 512),
+            },
+        ],
+    },
+    "splash_hero_2beat": {
+        "description": "Dominant upper splash (~66% height) establishing scale or impact, anchored by two compact reaction/follow-through panels below.",
+        "is_cover": False,
+        "cover_role": None,
+        "inset_slots": [],
+        "slot_count": 3,
+        "slot_ids": ["s1", "s2", "s3"],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "dominant_top_splash",
+                "bbox": (32, 68, 1248, 1206),
+                "polygon": [(32, 68), (1248, 68), (1248, 1206), (32, 1206)],
+                "is_inset": False,
+                "native_size": (1024, 960),
+            },
+            {
+                "slot_id": "s2",
+                "role": "bottom_left_beat",
+                "bbox": (32, 1234, 626, 1784),
+                "polygon": [(32, 1234), (626, 1234), (626, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (896, 768),
+            },
+            {
+                "slot_id": "s3",
+                "role": "bottom_right_beat",
+                "bbox": (650, 1234, 1248, 1784),
+                "polygon": [(650, 1234), (1248, 1234), (1248, 1784), (650, 1784)],
+                "is_inset": False,
+                "native_size": (896, 768),
+            },
+        ],
+    },
+    "asymmetric_6panel_grid": {
+        "description": "Alternating asymmetric 3x2 grid for tight verbal sparring, suspense escalation, and rhythmic cutaways.",
+        "is_cover": False,
+        "cover_role": None,
+        "inset_slots": [],
+        "slot_count": 6,
+        "slot_ids": ["s1", "s2", "s3", "s4", "s5", "s6"],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "row1_wide_left",
+                "bbox": (32, 68, 708, 614),
+                "polygon": [(32, 68), (708, 68), (708, 614), (32, 614)],
+                "is_inset": False,
+                "native_size": (896, 768),
+            },
+            {
+                "slot_id": "s2",
+                "role": "row1_tight_right",
+                "bbox": (730, 68, 1248, 614),
+                "polygon": [(730, 68), (1248, 68), (1248, 614), (730, 614)],
+                "is_inset": False,
+                "native_size": (768, 832),
+            },
+            {
+                "slot_id": "s3",
+                "role": "row2_tight_left",
+                "bbox": (32, 642, 550, 1188),
+                "polygon": [(32, 642), (550, 642), (550, 1188), (32, 1188)],
+                "is_inset": False,
+                "native_size": (768, 832),
+            },
+            {
+                "slot_id": "s4",
+                "role": "row2_wide_right",
+                "bbox": (572, 642, 1248, 1188),
+                "polygon": [(572, 642), (1248, 642), (1248, 1188), (572, 1188)],
+                "is_inset": False,
+                "native_size": (896, 768),
+            },
+            {
+                "slot_id": "s5",
+                "role": "row3_left_turn",
+                "bbox": (32, 1216, 628, 1784),
+                "polygon": [(32, 1216), (628, 1216), (628, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (832, 832),
+            },
+            {
+                "slot_id": "s6",
+                "role": "row3_right_button",
+                "bbox": (650, 1216, 1248, 1784),
+                "polygon": [(650, 1216), (1248, 1216), (1248, 1784), (650, 1784)],
+                "is_inset": False,
+                "native_size": (832, 832),
+            },
+        ],
+    },
+    "vertical_drop_3panel": {
+        "description": "Tall full-height left vertical anchor paired with two stacked vertical right counter-panels for gravity, architecture, or pursuit.",
+        "is_cover": False,
+        "cover_role": None,
+        "inset_slots": [],
+        "slot_count": 3,
+        "slot_ids": ["s1", "s2", "s3"],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "tall_left_vertical_drop",
+                "bbox": (32, 68, 760, 1784),
+                "polygon": [(32, 68), (760, 68), (760, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (768, 1280),
+            },
+            {
+                "slot_id": "s2",
+                "role": "top_right_counter",
+                "bbox": (784, 68, 1248, 912),
+                "polygon": [(784, 68), (1248, 68), (1248, 912), (784, 912)],
+                "is_inset": False,
+                "native_size": (768, 1088),
+            },
+            {
+                "slot_id": "s3",
+                "role": "bottom_right_counter",
+                "bbox": (784, 938, 1248, 1784),
+                "polygon": [(784, 938), (1248, 938), (1248, 1784), (784, 1784)],
+                "is_inset": False,
+                "native_size": (768, 1088),
+            },
+        ],
+    },
+    "silent_decompression_4panel": {
+        "description": "Wide atmospheric opener, twin quiet aspect-to-aspect middle beats, and wide bottom emotional payoff.",
+        "is_cover": False,
+        "cover_role": None,
+        "inset_slots": [],
+        "slot_count": 4,
+        "slot_ids": ["s1", "s2", "s3", "s4"],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "top_wide_atmosphere",
+                "bbox": (32, 68, 1248, 560),
+                "polygon": [(32, 68), (1248, 68), (1248, 560), (32, 560)],
+                "is_inset": False,
+                "native_size": (1152, 512),
+            },
+            {
+                "slot_id": "s2",
+                "role": "mid_left_detail",
+                "bbox": (32, 586, 628, 1188),
+                "polygon": [(32, 586), (628, 586), (628, 1188), (32, 1188)],
+                "is_inset": False,
+                "native_size": (832, 832),
+            },
+            {
+                "slot_id": "s3",
+                "role": "mid_right_detail",
+                "bbox": (652, 586, 1248, 1188),
+                "polygon": [(652, 586), (1248, 586), (1248, 1188), (652, 1188)],
+                "is_inset": False,
+                "native_size": (832, 832),
+            },
+            {
+                "slot_id": "s4",
+                "role": "bottom_wide_payoff",
+                "bbox": (32, 1214, 1248, 1784),
+                "polygon": [(32, 1214), (1248, 1214), (1248, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (1152, 576),
+            },
+        ],
+    },
+    "inset_bleed_reveal_3panel": {
+        "description": "Near-full-bleed dominant scenic canvas with two staggered floating reaction/detail insets for dramatic reveals.",
+        "is_cover": False,
+        "cover_role": None,
+        "inset_slots": ["s2", "s3"],
+        "slot_count": 3,
+        "slot_ids": ["s1", "s2", "s3"],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "full_bleed_reveal_canvas",
+                "bbox": (24, 64, 1256, 1792),
+                "polygon": [(24, 64), (1256, 64), (1256, 1792), (24, 1792)],
+                "is_inset": False,
+                "native_size": (896, 1280),
+            },
+            {
+                "slot_id": "s2",
+                "role": "upper_left_floating_inset",
+                "bbox": (64, 148, 468, 616),
+                "polygon": [(64, 148), (468, 148), (468, 616), (64, 616)],
+                "is_inset": True,
+                "native_size": (768, 896),
+            },
+            {
+                "slot_id": "s3",
+                "role": "lower_right_floating_inset",
+                "bbox": (808, 1248, 1216, 1720),
+                "polygon": [(808, 1248), (1216, 1248), (1216, 1720), (808, 1720)],
+                "is_inset": True,
+                "native_size": (768, 896),
+            },
+        ],
+    },
 }
 
 KOMA_TEMPLATE_META = KOMA_TEMPLATES
@@ -465,6 +701,18 @@ TEMPLATE_ALIASES: dict[str, str] = {
     "ensemble": "harem_ensemble_spread",
     "domino": "domino_contagion_insets",
     "tension_5panel_wave": "domino_contagion_insets",
+    "widescreen": "widescreen_3tier_cinema",
+    "cinema_3tier": "widescreen_3tier_cinema",
+    "3tier_widescreen": "widescreen_3tier_cinema",
+    "splash": "splash_hero_2beat",
+    "splash_2beat": "splash_hero_2beat",
+    "grid_6panel": "asymmetric_6panel_grid",
+    "six_panel_grid": "asymmetric_6panel_grid",
+    "vertical_drop": "vertical_drop_3panel",
+    "decompression": "silent_decompression_4panel",
+    "quiet_4panel": "silent_decompression_4panel",
+    "bleed_reveal": "inset_bleed_reveal_3panel",
+    "full_bleed_insets": "inset_bleed_reveal_3panel",
 }
 
 
@@ -510,12 +758,19 @@ STORY_TEMPLATE_GUIDE: dict[str, str] = {
     "domino_contagion_insets": "chain reaction, simultaneous shock, twin reaction eye insets (5 panels)",
     "harem_ensemble_spread": "ensemble lineup or multi-character convergence (5 panels)",
     "climax_resolution_spread": "major showdown/climax top splash + 2-panel aftermath/resolution (4 panels)",
+    "widescreen_3tier_cinema": "cinematic 3-strip widescreen drama, landscape horizon, quiet tension (3 panels)",
+    "splash_hero_2beat": "scale-dwarfing reveal or hero impact splash + 2 follow-through beats (3 panels)",
+    "asymmetric_6panel_grid": "tight asymmetric 3x2 grid for rapid dialogue, suspense, or claustrophobic beats (6 panels)",
+    "vertical_drop_3panel": "tall vertical architecture, falling/ascending motion, towering stakes + 2 counter beats (3 panels)",
+    "silent_decompression_4panel": "wide opener, twin quiet aspect-to-aspect detail beats, wide payoff (4 panels)",
+    "inset_bleed_reveal_3panel": "near-full-bleed scenic reveal canvas with 2 staggered floating insets (3 panels)",
     "front_cover_hero": "Tankobon front cover only (2 panels, cover)",
     "back_cover_dossier": "Tankobon back cover & synopsis dossier only (2 panels, cover)",
 }
 
 _INTERIOR_ROTATION_4 = (
     "turning_point_4panel",
+    "silent_decompression_4panel",
     "escalation_hero_insets",
     "chapter_cover_splash",
     "climax_resolution_spread",
@@ -622,23 +877,20 @@ def recommend_template_for_beat(
         )
     ):
         candidates.extend(["escalation_hero_insets", "turning_point_4panel", "domino_contagion_insets"])
-    if any(tok in text for tok in ("chapter", "splash", "prologue", "entrance", "reveal")):
+    if any(tok in text for tok in ("chapter", "prologue", "entrance")):
         candidates.extend(["chapter_cover_splash", "establishing_5panel"])
-    if any(
-        tok in text
-        for tok in (
-            "establish",
-            "depart",
-            "morning",
-            "village",
-            "home",
-            "send",
-            "opening",
-            "basket",
-            "begin",
-        )
-    ):
-        candidates.extend(["establishing_5panel", "chapter_cover_splash"])
+    if any(tok in text for tok in ("widescreen", "cinema", "horizon", "vast", "quiet drive", "landscape")):
+        candidates.extend(["widescreen_3tier_cinema", "silent_decompression_4panel"])
+    if any(tok in text for tok in ("splash", "awe", "impact", "monument", "arrival", "reveal")):
+        candidates.extend(["splash_hero_2beat", "inset_bleed_reveal_3panel", "chapter_cover_splash"])
+    if any(tok in text for tok in ("vertical", "fall", "tower", "skyscraper", "descent", "elevator", "cliff")):
+        candidates.extend(["vertical_drop_3panel", "escalation_hero_insets"])
+    if any(tok in text for tok in ("silent", "breath", "stillness", "pause", "aftermath", "decompression")):
+        candidates.extend(["silent_decompression_4panel", "widescreen_3tier_cinema"])
+    if any(tok in text for tok in ("interrogat", "argument", "claustrophob", "rapid", "tight grid", "6-panel")):
+        candidates.extend(["asymmetric_6panel_grid", "dialogue_duel_5panel"])
+    if any(tok in text for tok in ("establish", "depart", "morning", "village", "home", "send", "opening", "basket", "begin")):
+        candidates.extend(["establishing_5panel", "widescreen_3tier_cinema", "chapter_cover_splash"])
 
     # Arc-position defaults when scene header gives few explicit cues
     if not candidates:
