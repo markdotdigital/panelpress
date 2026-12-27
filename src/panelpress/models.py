@@ -1407,6 +1407,9 @@ class ServerConfig(BaseModel):
     host: str = "0.0.0.0"
     port: int = Field(default=8090, ge=1, le=65535)
     projects_dir: str = "./projects"
+    # Cost guard for POST /api/projects/{slug}/vlm/ask (ask_vlm_about_image): max accepted calls
+    # per project per rolling 60 minutes. 0 = unlimited. Env: PANELPRESS_VLM_ASK_HOURLY_LIMIT.
+    vlm_ask_hourly_limit: int = Field(default=30, ge=0, le=1_000_000)
 
 
 class DeviceLimits(BaseModel):

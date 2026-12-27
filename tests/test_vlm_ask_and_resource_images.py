@@ -562,4 +562,168 @@ def test_discovery_and_instructions_mention_new_options(tmp_path: Path) -> None:
     for text in (SERVER_INSTRUCTIONS, llms):
         assert "image_block='resource'" in text
         assert "ask_vlm_about_image" in text
-    assert client.get("/mcp").json()["tools_count"] == 54
+    assert client.get("/mcp").json()["tools_count"] == len(MCP_TOOLS)
+
+
+# ---------------------------------------------------------------------------
+# Cost guard: per-project sliding-window rate limit on /vlm/ask
+# ---------------------------------------------------------------------------
+
+
+def _limited_client(tmp_path: Path, fake: _FakeVlm, limit: int | None = 2) -> Any:
+    if limit is not None:
+        (tmp_path / "studio.local.yaml").write_text(
+            f"server:\n  vlm_ask_hourly_limit: {limit}\n", encoding="utf-8"
+        )
+    client = _vlm_client(tmp_path, fake)
+    _mk_project(client)
+    _write_image(tmp_path, "va", "pages/p.png", (640, 640))
+    return client
+
+
+def _ask(client: Any, slug: str = "va", **extra: Any) -> Any:
+    body = {"rel_path": "pages/p.png", "question": "?", **extra}
+    return client.post(f"/api/projects/{slug}/vlm/ask", json=body)
+
+
+def test_ask_rate_limit_default_is_30_per_hour(tmp_path: Path) -> None:
+    from panelpress.api.vlm_ask import VLM_ASK_WINDOW_S
+
+    client = _limited_client(tmp_path, _FakeVlm(), limit=None)
+    assert client.app.state.config_manager.config.server.vlm_ask_hourly_limit == 30  # type: ignore[attr-defined]
+    assert VLM_ASK_WINDOW_S == 3600
+
+
+def test_ask_rate_limit_429_body_header_and_per_project(tmp_path: Path) -> None:
+    fake = _FakeVlm()
+    client = _limited_client(tmp_path, fake, limit=2)
+    _mk_project(client, "vb")
+    _write_image(tmp_path, "vb", "pages/p.png", (640, 640))
+
+    assert _ask(client).status_code == 200
+    assert _ask(client).status_code == 200
+    r = _ask(client)
+    assert r.status_code == 429, r.text
+    body = r.json()
+    assert body["error"] == "vlm_ask_rate_limited"
+    assert body["limit"] == 2 and body["window_s"] == 3600
+    assert 1 <= body["retry_after_s"] <= 3600
+    assert r.headers["retry-after"] == str(body["retry_after_s"])
+    assert len(fake.calls) == 2  # the refused call never reached the model
+
+    # Another project has its own budget.
+    assert _ask(client, "vb").status_code == 200
+    assert len(fake.calls) == 3
+
+
+def test_ask_rate_limit_counts_async_and_mcp_calls(tmp_path: Path) -> None:
+    fake = _FakeVlm()
+    client = _limited_client(tmp_path, fake, limit=2)
+    args = {"slug": "va", "rel_path": "pages/p.png", "question": "?"}
+    q = _parse_text_json(_call_tool(client, "ask_vlm_about_image", {**args, "async_mode": True}))
+    assert q["status"] == "running"
+    assert _call_tool(client, "ask_vlm_about_image", args)["isError"] is False
+    res = _call_tool(client, "ask_vlm_about_image", args)
+    assert res["isError"] is True
+    assert _parse_text_json(res)["detail"]["error"] == "vlm_ask_rate_limited"
+    assert _parse_text_json(res)["detail"]["retry_after_s"] >= 1
+    # Async submissions are refused the same way (before a job is created).
+    r = _ask(client, async_mode=True)
+    assert r.status_code == 429 and "job_id" not in r.json()
+
+
+def test_ask_rate_limit_ignores_validation_and_no_engine_errors(tmp_path: Path) -> None:
+    fake = _FakeVlm()
+    client = _limited_client(tmp_path, fake, limit=1)
+    for _ in range(5):
+        assert _ask(client, question="x" * 1001).status_code == 422
+        assert _ask(client, rel_path="pages/none.png").status_code == 404
+        assert _ask(client, rel_path="../x.png").status_code in (400, 404, 422)
+        assert _ask(client, crop_box=[0.9, 0.9, 0.1, 0.1]).status_code in (400, 422)
+        assert _ask(client, "no-such-proj").status_code == 404
+    assert fake.calls == []
+    assert _ask(client).status_code == 200  # the single budgeted call is still available
+    assert _ask(client).status_code == 429
+
+
+def test_ask_rate_limit_not_consumed_when_no_vision_engine(tmp_path: Path) -> None:
+    (tmp_path / "studio.local.yaml").write_text(
+        "server:\n  vlm_ask_hourly_limit: 1\n", encoding="utf-8"
+    )
+    client = _make_studio_client(tmp_path)  # blueprint only: no vision engine
+    _mk_project(client)
+    _write_image(tmp_path, "va", "pages/p.png", (640, 640))
+    for _ in range(3):
+        assert _ask(client).status_code == 409
+
+
+def test_ask_rate_limit_counts_failed_model_calls(tmp_path: Path) -> None:
+    client = _limited_client(tmp_path, _FakeVlm(fail=True), limit=1)
+    assert _ask(client).status_code == 502  # billable attempt
+    assert _ask(client).status_code == 429
+
+
+def test_ask_rate_limit_env_override_and_zero_is_unlimited(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PANELPRESS_VLM_ASK_HOURLY_LIMIT", "1")
+    client = _limited_client(tmp_path, _FakeVlm(), limit=50)  # env beats the file
+    assert _ask(client).status_code == 200
+    assert _ask(client).status_code == 429
+
+    monkeypatch.setenv("PANELPRESS_VLM_ASK_HOURLY_LIMIT", "0")
+    sub = tmp_path / "unl"
+    sub.mkdir()
+    client2 = _limited_client(sub, _FakeVlm(), limit=1)
+    for _ in range(40):
+        assert _ask(client2).status_code == 200
+
+    monkeypatch.setenv("PANELPRESS_VLM_ASK_HOURLY_LIMIT", "banana")  # malformed -> ignored
+    sub2 = tmp_path / "bad"
+    sub2.mkdir()
+    client3 = _limited_client(sub2, _FakeVlm(), limit=1)
+    assert _ask(client3).status_code == 200
+    assert _ask(client3).status_code == 429
+
+
+def test_rate_limiter_sliding_window_and_thread_safety() -> None:
+    import threading
+
+    from panelpress.api.vlm_ask import VlmAskRateLimiter
+
+    lim = VlmAskRateLimiter(window_s=60)
+    assert lim.try_acquire("a", 2, now=0.0) == (True, 0)
+    assert lim.try_acquire("a", 2, now=10.0) == (True, 0)
+    allowed, retry = lim.try_acquire("a", 2, now=20.0)
+    assert allowed is False and retry == 40  # oldest hit (t=0) leaves the window at t=60
+    # Refused calls are not recorded, so the window frees exactly when the oldest hit expires.
+    assert lim.try_acquire("a", 2, now=59.9)[0] is False
+    assert lim.try_acquire("a", 2, now=60.0) == (True, 0)  # t=0 expired, t=10 + t=60 hold
+    assert lim.try_acquire("a", 2, now=60.5)[0] is False
+    assert lim.try_acquire("b", 2, now=60.5)[0] is True  # per-key
+    assert lim.try_acquire("a", 0, now=61.0) == (True, 0)  # 0 = unlimited
+
+    hammer = VlmAskRateLimiter(window_s=3600)
+    results: list[bool] = []
+
+    def _worker() -> None:
+        for _ in range(20):
+            results.append(hammer.try_acquire("k", 30, now=1.0)[0])
+
+    threads = [threading.Thread(target=_worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(results) == 160 and sum(results) == 30  # exactly the limit got through
+
+
+def test_ask_rate_limit_documented(tmp_path: Path) -> None:
+    desc = next(t for t in MCP_TOOLS if t["name"] == "ask_vlm_about_image")["description"]
+    for token in ("vlm_ask_rate_limited", "30 calls", "PANELPRESS_VLM_ASK_HOURLY_LIMIT", "retry_after_s"):
+        assert token in desc
+    client = _make_studio_client(tmp_path)
+    assert "vlm_ask_rate_limited" in client.get("/llms.txt").text
+    ops = client.get("/openapi.json").json()["paths"]["/api/projects/{slug}/vlm/ask"]["post"]
+    assert "429" in ops["responses"]
+

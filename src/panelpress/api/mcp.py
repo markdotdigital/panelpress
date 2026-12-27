@@ -233,7 +233,9 @@ def build_llms_txt() -> str:
         "- If your client displays no image from inspect_image / inspect_page_panels (some MCP clients silently drop image blocks), "
         "pass image_block='resource' (embedded resource with a base64 blob; 'both' returns image + resource and doubles the payload) "
         "or call ask_vlm_about_image(slug, rel_path | page_number+slot_id, question, crop_box?) to have the server's own vision model answer one focused question "
-        "(read-only; may incur per-call cost on paid engines; supports async_mode=true + get_job_status).\n"
+        "(read-only; may incur per-call cost on paid engines, so it is rate-limited to 30 calls per project per rolling hour by default - "
+        "HTTP 429 vlm_ask_rate_limited with retry_after_s; set server.vlm_ask_hourly_limit or PANELPRESS_VLM_ASK_HOURLY_LIMIT, 0 = unlimited; "
+        "supports async_mode=true + get_job_status).\n"
         "\n"
         "## MCP Tools\n"
         + "\n".join(f"- {t['name']}: {t['description']}" for t in MCP_TOOLS)

@@ -241,6 +241,8 @@ def _extract_error_detail(resp: httpx.Response) -> Any:
     try:
         data = resp.json()
         if isinstance(data, dict):
+            if "detail" not in data and "retry_after_s" in data:
+                return data  # structured rate-limit body ({error, limit, window_s, retry_after_s})
             return data.get("detail") or data.get("error") or data
         return data
     except Exception:
@@ -1297,6 +1299,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "Use crop_box [x0,y0,x1,y1] (normalized 0..1) to zoom in on hands, glyphs/lettering, door gaps, or other small details before the image is sent. "
         "Returns {answer, observations[], confidence ('low'|'medium'|'high'), issues[{kind, location_hint, severity}], vlm_model, image_size_sent, crop_box, elapsed_s}; plain-text model replies fall back to answer with parse_fallback=true. "
         "Read-only: nothing is saved to the project. Fails with a clear error naming the config to set when no vision engine is enabled and online. "
+        "Cost guard: rate-limited per project to 30 calls per rolling 60 minutes by default (server.vlm_ask_hourly_limit in studio config or PANELPRESS_VLM_ASK_HOURLY_LIMIT; 0 = unlimited); the 31st call returns an error {error:'vlm_ask_rate_limited', limit, window_s, retry_after_s} - wait retry_after_s rather than retrying, and batch your questions. Invalid requests and 'no vision engine' errors do not count. "
         "Set async_mode=true to get a job_id and poll get_job_status (recommended for slow local models).",
         {
             "slug": {"type": "string", "description": "Target project slug."},

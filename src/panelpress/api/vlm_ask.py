@@ -12,8 +12,10 @@ model. Nothing is written to the project.
 from __future__ import annotations
 
 import io
+import math
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -49,6 +51,87 @@ MIN_CROP_PIXELS = 8
 
 _CONFIDENCE = ("low", "medium", "high")
 _SEVERITY = ("low", "medium", "high")
+
+# Per-project cost guard: at most ``server.vlm_ask_hourly_limit`` accepted asks per rolling window.
+VLM_ASK_WINDOW_S = 3600
+
+
+class VlmAskRateLimiter:
+    """Thread-safe in-memory sliding-window limiter keyed by project slug."""
+
+    def __init__(self, window_s: float = VLM_ASK_WINDOW_S) -> None:
+        self.window_s = float(window_s)
+        self._lock = threading.Lock()
+        self._hits: dict[str, deque[float]] = {}
+
+    def try_acquire(self, key: str, limit: int, *, now: float | None = None) -> tuple[bool, int]:
+        """Record one call for ``key`` unless it would exceed ``limit`` in the window.
+
+        Returns ``(allowed, retry_after_s)``; a refused call is not recorded. ``limit <= 0``
+        means unlimited (nothing is recorded).
+        """
+        if limit <= 0:
+            return True, 0
+        t = time.monotonic() if now is None else now
+        cutoff = t - self.window_s
+        with self._lock:
+            q = self._hits.setdefault(key, deque())
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) >= limit:
+                return False, max(1, math.ceil(q[0] + self.window_s - t))
+            q.append(t)
+            return True, 0
+
+
+_LIMITER_INIT_LOCK = threading.Lock()
+
+
+def _get_limiter(request: Request) -> VlmAskRateLimiter:
+    state = request.app.state
+    limiter = getattr(state, "vlm_ask_limiter", None)
+    if not isinstance(limiter, VlmAskRateLimiter):
+        with _LIMITER_INIT_LOCK:
+            limiter = getattr(state, "vlm_ask_limiter", None)
+            if not isinstance(limiter, VlmAskRateLimiter):
+                limiter = VlmAskRateLimiter()
+                state.vlm_ask_limiter = limiter
+    return limiter
+
+
+def _configured_limit(request: Request) -> int:
+    cm = getattr(request.app.state, "config_manager", None)
+    try:
+        return int(cm.config.server.vlm_ask_hourly_limit) if cm is not None else 30
+    except Exception:
+        return 30
+
+
+def _enforce_rate_limit(request: Request, slug: str) -> JSONResponse | None:
+    """Count this ask against the project's budget; return a 429 response when exhausted."""
+    limit = _configured_limit(request)
+    limiter = _get_limiter(request)
+    allowed, retry_after = limiter.try_acquire(slug, limit)
+    if allowed:
+        return None
+    window_s = int(limiter.window_s)
+    return JSONResponse(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        headers={"Retry-After": str(retry_after)},
+        content={
+            "error": "vlm_ask_rate_limited",
+            "message": (
+                f"ask_vlm_about_image is limited to {limit} call(s) per {window_s // 60} minutes "
+                f"per project (cost guard); retry in {retry_after}s. Raise or disable it with "
+                "server.vlm_ask_hourly_limit in studio.local.yaml or PANELPRESS_VLM_ASK_HOURLY_LIMIT "
+                "(0 = unlimited)."
+            ),
+            "limit": limit,
+            "window_s": window_s,
+            "retry_after_s": retry_after,
+        },
+    )
+
 
 _SYSTEM_PROMPT = (
     "You are a careful visual inspector for comic and manga production. Answer the user's single "
@@ -372,7 +455,16 @@ def _execute_ask(
     "/api/projects/{slug}/vlm/ask",
     response_model=VlmAskResponse,
     response_model_by_alias=False,
-    responses={202: {"model": AsyncJobQueuedResponse}},
+    responses={
+        202: {"model": AsyncJobQueuedResponse},
+        429: {
+            "description": (
+                "Per-project cost guard exceeded (server.vlm_ask_hourly_limit calls per rolling "
+                "60 minutes). Body: {error: 'vlm_ask_rate_limited', limit, window_s, retry_after_s}; "
+                "Retry-After header set."
+            )
+        },
+    },
 )
 def ask_vlm_about_image_endpoint(request: Request, slug: str, body: VlmAskBody) -> Any:
     store = request.app.state.project_store
@@ -389,6 +481,11 @@ def ask_vlm_about_image_endpoint(request: Request, slug: str, body: VlmAskBody) 
         getattr(request.app.state, "engine_registry", None),
     )
     data_url, image_info = _prepare_image(path, crop)
+    # Request is valid and an engine is online: from here on the call is billable, so count it
+    # (sync and async alike) before any VLM work starts.
+    limited = _enforce_rate_limit(request, clean_slug)
+    if limited is not None:
+        return limited
     engine_registry = request.app.state.engine_registry
     messages = _build_messages(body.question, data_url, crop is not None)
     base: dict[str, Any] = {"slug": clean_slug, "rel_path": rel, **extra, **image_info}
