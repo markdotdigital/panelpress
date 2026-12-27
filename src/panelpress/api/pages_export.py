@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import copy
+import threading
 import time
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
+from fastapi.responses import JSONResponse
 from PIL import UnidentifiedImageError
 from pydantic import BaseModel, ValidationError
 
 from panelpress.adapters.blueprint import BlueprintAdapter, register_blueprint_adapter
+from panelpress.adapters.cloud_image import RenderCancelledError
 from panelpress.adapters.registry import EngineRegistry
 from panelpress.api.responses import (
     ActiveRenderResponse,
+    AsyncJobQueuedResponse,
     ExportCbzResponse,
     ExportContinuityResponse,
     ExportPdfResponse,
@@ -32,6 +37,7 @@ from panelpress.compositor.export import (
     extract_512_audit_crop,
 )
 from panelpress.compositor.koma import render_koma_page
+from panelpress.jobs import get_job_manager
 from panelpress.models import (
     CoverMeta,
     CropRequest,
@@ -61,6 +67,7 @@ class PageCompositeBody(BaseModel):
 
 class PageCriticBody(BaseModel):
     use_vlm: bool = True
+    async_mode: bool = False
 
 
 class ActiveRenderBody(BaseModel):
@@ -329,17 +336,69 @@ def composite_page(
     }
 
 
+PAGE_CRITIC_ENGINE_ID = "page_critic"
+
+
+def _persist_page_critic(
+    store: Any,
+    sse_bus: Any,
+    clean_slug: str,
+    n: int,
+    report: Any,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Save a finished critic report on page ``n``, publish SSE, and build the response dict.
+
+    Shared by the synchronous endpoint and the async job worker. When ``cancel_event`` is
+    set before the save, nothing is persisted and ``RenderCancelledError`` is raised.
+    """
+    with store.get_lock(clean_slug):
+        if cancel_event is not None and cancel_event.is_set():
+            raise RenderCancelledError("Page critic job cancelled before saving report")
+        fresh = store.get_project(clean_slug)
+        if n < 1 or n > len(fresh.pages):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Page {n} not found in project {clean_slug!r}",
+            )
+        fresh.pages[n - 1].critic_report = report
+        saved = store.save_project(fresh)
+        saved_page = saved.pages[n - 1]
+
+    if "page.critic_completed" in SSE_EVENT_TYPES:
+        sse_bus.publish(
+            clean_slug,
+            "page.critic_completed",
+            {
+                "page_number": n,
+                "passed": report.passed,
+                "score": report.score,
+                "mode": report.mode,
+                "updated_at": saved.updated_at,
+            },
+        )
+
+    return {
+        "ok": True,
+        "page_number": n,
+        "critic_report": report.model_dump(mode="json"),
+        "page": saved_page.model_dump(mode="json"),
+    }
+
+
 @router.post(
     "/api/projects/{slug}/pages/{n}/critic",
     response_model=PageCriticResponse,
     response_model_by_alias=False,
+    responses={202: {"model": AsyncJobQueuedResponse}},
 )
 def run_page_critic_endpoint(
     request: Request,
     slug: str,
     n: int,
     body: PageCriticBody | None = Body(default=None),
-) -> dict[str, Any]:
+) -> Any:
     store = request.app.state.project_store
     sse_bus = request.app.state.sse_bus
     req = body or PageCriticBody()
@@ -386,49 +445,54 @@ def run_page_critic_endpoint(
             else {}
         )
 
-    # Run critic (including any online VLM call) OUTSIDE store.get_lock(clean_slug)
-    report = audit_composited_page(
-        page_snap,
-        page_img_path,
-        meta_out,
-        adjacent_page=adj_snap,
-        project=proj_snap,
-        project_dir=pdir,
-        config_manager=getattr(request.app.state, "config_manager", None),
-        engine_registry=getattr(request.app.state, "engine_registry", None),
-        use_vlm=req.use_vlm,
-    )
+    def _run_audit() -> Any:
+        # Run critic (including any online VLM call) OUTSIDE store.get_lock(clean_slug)
+        return audit_composited_page(
+            page_snap,
+            page_img_path,
+            meta_out,
+            adjacent_page=adj_snap,
+            project=proj_snap,
+            project_dir=pdir,
+            config_manager=getattr(request.app.state, "config_manager", None),
+            engine_registry=getattr(request.app.state, "engine_registry", None),
+            use_vlm=req.use_vlm,
+        )
 
-    with store.get_lock(clean_slug):
-        fresh = store.get_project(clean_slug)
-        if n < 1 or n > len(fresh.pages):
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Page {n} not found in project {clean_slug!r}",
+    if req.async_mode:
+        job_id = f"pcjob_{uuid4().hex[:10]}"
+
+        def _critic_job(cancel_event: threading.Event) -> dict[str, Any]:
+            report = _run_audit()
+            return _persist_page_critic(
+                store, sse_bus, clean_slug, n, report, cancel_event=cancel_event
             )
-        fresh.pages[n - 1].critic_report = report
-        saved = store.save_project(fresh)
-        saved_page = saved.pages[n - 1]
 
-    if "page.critic_completed" in SSE_EVENT_TYPES:
-        sse_bus.publish(
-            clean_slug,
-            "page.critic_completed",
-            {
+        get_job_manager(request).submit(
+            job_id,
+            meta={
+                "kind": "page_critic",
+                "slug": clean_slug,
                 "page_number": n,
-                "passed": report.passed,
-                "score": report.score,
-                "mode": report.mode,
-                "updated_at": saved.updated_at,
+                "engine_id": PAGE_CRITIC_ENGINE_ID,
+            },
+            fn=_critic_job,
+            thread_name=f"panelpress-critic-{job_id}",
+        )
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content={
+                "ok": True,
+                "status": "running",
+                "job_id": job_id,
+                "slug": clean_slug,
+                "page_number": n,
+                "engine_id": PAGE_CRITIC_ENGINE_ID,
+                "poll_url": f"/api/jobs/{job_id}",
             },
         )
 
-    return {
-        "ok": True,
-        "page_number": n,
-        "critic_report": report.model_dump(mode="json"),
-        "page": saved_page.model_dump(mode="json"),
-    }
+    return _persist_page_critic(store, sse_bus, clean_slug, n, _run_audit())
 
 
 @router.post(

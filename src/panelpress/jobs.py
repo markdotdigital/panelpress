@@ -11,7 +11,13 @@ from panelpress.adapters.cloud_image import RenderCancelledError
 from panelpress.approval_gate import ApprovalRequiredError
 from panelpress.json_utils import sanitize_for_json
 
-JobKind = Literal["render_slot", "inpaint_slot", "render_cast_sheet", "render_location_sheet"]
+JobKind = Literal[
+    "render_slot",
+    "inpaint_slot",
+    "render_cast_sheet",
+    "render_location_sheet",
+    "page_critic",
+]
 JobStatus = Literal["running", "completed", "failed", "approval_needed", "cancelled"]
 
 _MAX_JOBS = 200
