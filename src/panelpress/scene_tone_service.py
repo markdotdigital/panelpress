@@ -96,24 +96,37 @@ def _is_locked(slot: Slot) -> bool:
     return bool(slot.locked or slot.approval_state == "approved")
 
 
-def _source_render(slot: Slot, project_dir: Path) -> tuple[PanelRender, Path] | None:
+def _source_render(slot: Slot, project_dir: Path) -> tuple[PanelRender, Path] | str:
     """Pick the image to grade: the active take, or its un-graded root when it is already a tone_match take.
 
-    Grading from the root keeps repeated runs from compounding.
+    Grading from the root keeps repeated runs from compounding. Returns ``(render, path)`` on
+    success or a ``skipped_reason`` string: ``render_file_missing`` (active take's file is gone)
+    or ``root_missing`` (the active take is itself a tone_match take whose un-graded root is
+    unknown / deleted / missing on disk - grading the graded take again would compound, so skip).
     """
     active = _get_active_render(slot)
     if active is None:
-        return None
+        return "render_file_missing"
     src = active
-    if active.postprocess == POSTPROCESS_TONE_MATCH and active.derived_from:
-        root = next((r for r in slot.renders if r.render_id == active.derived_from), None)
-        if root is not None and root.postprocess != POSTPROCESS_TONE_MATCH:
-            root_path = resolve_safe_repo_path(root.image_path, project_dir)
-            if root_path is not None and root_path.is_file():
-                src = root
+    if active.postprocess == POSTPROCESS_TONE_MATCH:
+        by_id = {r.render_id: r for r in slot.renders}
+        root: PanelRender | None = active
+        seen: set[str] = set()
+        while root is not None and root.postprocess == POSTPROCESS_TONE_MATCH:
+            if root.render_id in seen or not root.derived_from:
+                root = None
+                break
+            seen.add(root.render_id)
+            root = by_id.get(root.derived_from)
+        if root is None:
+            return "root_missing"
+        root_path = resolve_safe_repo_path(root.image_path, project_dir)
+        if root_path is None or not root_path.is_file():
+            return "root_missing"
+        return root, root_path
     path = resolve_safe_repo_path(src.image_path, project_dir)
     if path is None or not path.is_file():
-        return None
+        return "render_file_missing"
     return src, path
 
 
@@ -298,8 +311,8 @@ def match_scene_tones(
                     oc.skipped_reason = "already_close"
                 else:
                     picked = _source_render(m.slot, pdir)
-                    if picked is None:
-                        oc.skipped_reason = "render_file_missing"
+                    if isinstance(picked, str):
+                        oc.skipped_reason = picked
                     else:
                         src_render, src_path = picked
                         norm = character_patch_norm(m.slot)

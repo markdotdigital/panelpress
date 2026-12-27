@@ -426,6 +426,83 @@ def test_match_scene_tones_repeat_run_grades_from_root_and_is_stable(tmp_path: P
     assert slot.active_render_id == new1 or slot.renders[-1].derived_from == ids["s3"]
 
 
+def test_match_scene_tones_skips_root_missing_instead_of_compounding(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    ids = _seed_project(client)
+    store = client.app.state.project_store
+    pdir = store.project_dir(SLUG)
+
+    first = client.post(f"/api/projects/{SLUG}/tone-match", json={"page_number": 1}).json()
+    new1 = next(s["new_render_id"] for s in first["slots"] if s["panel"] == "p1_s3")
+    graded_rel = f"panels/p1_s3_{new1}.png"
+    # The graded take drifts again (e.g. a later edit) while its un-graded root file is gone.
+    _make_panel(pdir / graded_rel, *BRIGHT_C, seed=3)
+    (pdir / f"panels/p1_s3_{ids['s3']}.png").unlink()
+    renders_before = [r.render_id for r in store.get_project(SLUG).pages[0].slots["s3"].renders]
+    graded_bytes = (pdir / graded_rel).read_bytes()
+
+    for dry_run in (True, False):
+        data = client.post(
+            f"/api/projects/{SLUG}/tone-match", json={"page_number": 1, "dry_run": dry_run}
+        ).json()
+        s3 = next(s for s in data["slots"] if s["panel"] == "p1_s3")
+        assert s3["status"] == "skipped" and s3["skipped_reason"] == "root_missing", s3
+        assert s3["new_render_id"] is None
+
+    after = store.get_project(SLUG).pages[0].slots["s3"]
+    assert [r.render_id for r in after.renders] == renders_before  # no new (compounded) take
+    assert after.active_render_id == new1
+    assert (pdir / graded_rel).read_bytes() == graded_bytes  # graded file untouched
+
+
+def test_match_scene_tones_regrades_from_root_when_root_present(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    ids = _seed_project(client)
+    store = client.app.state.project_store
+    pdir = store.project_dir(SLUG)
+    first = client.post(f"/api/projects/{SLUG}/tone-match", json={"page_number": 1}).json()
+    new1 = next(s["new_render_id"] for s in first["slots"] if s["panel"] == "p1_s3")
+    _make_panel(pdir / f"panels/p1_s3_{new1}.png", *BRIGHT_C, seed=3)  # drifts again
+    data = client.post(f"/api/projects/{SLUG}/tone-match", json={"page_number": 1}).json()
+    s3 = next(s for s in data["slots"] if s["panel"] == "p1_s3")
+    assert s3["status"] == "created", s3
+    new2 = next(
+        r for r in store.get_project(SLUG).pages[0].slots["s3"].renders if r.render_id == s3["new_render_id"]
+    )
+    assert new2.derived_from == ids["s3"]  # graded from the root, not from the graded take
+
+
+def test_source_render_unknown_or_cyclic_root_is_root_missing(tmp_path: Path) -> None:
+    from panelpress.models import Slot
+    from panelpress.scene_tone_service import _source_render
+
+    (tmp_path / "panels").mkdir()
+    _make_panel(tmp_path / "panels/g.png", *DARK_A, seed=1)
+
+    def _r(rid: str, derived: str | None, post: str | None) -> PanelRender:
+        return PanelRender(
+            render_id=rid, image_path="panels/g.png", width=W, height=H, seed=1,
+            engine_id="blueprint-local", derived_from=derived, postprocess=post,
+        )
+
+    slot = Slot(slot_id="s1", panel_id="p1_s1")
+    slot.renders = [_r("g", None, "tone_match")]  # graded take with no recorded root
+    slot.active_render_id = "g"
+    assert _source_render(slot, tmp_path) == "root_missing"
+
+    slot.renders = [_r("g", "ghost", "tone_match")]  # root id not in the slot's takes
+    assert _source_render(slot, tmp_path) == "root_missing"
+
+    slot.renders = [_r("a", "b", "tone_match"), _r("b", "a", "tone_match")]  # cycle
+    slot.active_render_id = "a"
+    assert _source_render(slot, tmp_path) == "root_missing"
+
+    slot.renders = [_r("a", None, None)]  # plain take still resolves
+    slot.active_render_id = "a"
+    picked = _source_render(slot, tmp_path)
+    assert not isinstance(picked, str) and picked[0].render_id == "a"
+
+
 def test_match_scene_tones_recomposites_pages_that_already_have_a_composite(tmp_path: Path) -> None:
     client = _make_client(tmp_path)
     _seed_project(client)
