@@ -11,7 +11,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 from uuid import uuid4
 
 import numpy as np
@@ -245,23 +245,36 @@ def build_region_mask_image(width: int, height: int, region: Any) -> Image.Image
     )
 
 
-def prepare_inpaint_mask_image(
+class InpaintMaskCandidate(NamedTuple):
+    """Decoded-but-not-yet-validated inpaint mask (see ``decode_inpaint_mask_candidate``)."""
+
+    is_masked: bool
+    existing_mask_path: Path | None
+    mask_im: Image.Image | None
+    source: str  # "mask_b64" | "mask_path" | "region" | "none"
+    region_resolved: Any  # named region str, resolved [x0,y0,x1,y1] box, or None
+
+
+def decode_inpaint_mask_candidate(
     *,
     req: InpaintRequest,
     pdir: Path,
     init_image_path: Path,
     target_width: int,
     target_height: int,
-) -> tuple[bool, Path | None, Image.Image | None]:
-    """
-    Directive 5 fail-fast mask validation BEFORE Protected Node Gate or GPU queueing.
-    Returns `(is_masked, existing_mask_path, pending_mask_image_to_save)` without
-    creating files in `pdir/masks/` until the gate/queue checks pass.
+) -> InpaintMaskCandidate:
+    """Decode / synthesize the inpaint mask from ``req`` (precedence: mask_b64 > mask_path > region).
+
+    Raises ``MaskValidationError`` for undecodable payloads. Directive 5 size/alignment/
+    active-pixel checks live in ``validate_inpaint_mask``.
     """
     mask_im: Image.Image | None = None
     existing_mask_path: Path | None = None
+    source = "none"
+    region_resolved: Any = None
 
     if req.mask_b64 is not None:
+        source = "mask_b64"
         raw_b64 = req.mask_b64.strip()
         if not raw_b64:
             raise MaskValidationError("mask_b64 cannot be empty")
@@ -280,6 +293,7 @@ def prepare_inpaint_mask_image(
             raise MaskValidationError(f"Corrupt mask image data: {exc}") from exc
 
     elif req.mask_path is not None and req.mask_path.strip():
+        source = "mask_path"
         resolved_m = resolve_safe_repo_path(req.mask_path.strip(), pdir)
         if resolved_m is None:
             raise PermissionError("mask_path escapes project root")
@@ -293,13 +307,14 @@ def prepare_inpaint_mask_image(
         existing_mask_path = resolved_m
 
     elif req.region is not None:
+        source = "region"
         if isinstance(req.region, str) and req.region.strip().lower() in (
             "full_img2img",
             "full",
             "none",
             "",
         ):
-            return False, None, None
+            return InpaintMaskCandidate(False, None, None, source, "full_img2img")
 
         effective_region: Any = req.region
         if isinstance(req.region, str) and req.region.strip().lower() == "face":
@@ -319,9 +334,29 @@ def prepare_inpaint_mask_image(
             except Exception:
                 pass
         mask_im = build_region_mask_image(target_width, target_height, effective_region)
+        region_resolved = (
+            [round(float(v), 4) for v in effective_region]
+            if isinstance(effective_region, (list, tuple))
+            else str(effective_region).strip().lower()
+        )
     else:
-        return False, None, None
+        return InpaintMaskCandidate(False, None, None, source, None)
 
+    return InpaintMaskCandidate(True, existing_mask_path, mask_im, source, region_resolved)
+
+
+def validate_inpaint_mask(
+    mask_im: Image.Image | None,
+    existing_mask_path: Path | None,
+    *,
+    auto_align: bool,
+    target_width: int,
+    target_height: int,
+) -> tuple[Path | None, Image.Image]:
+    """Directive 5 checks: >= 64x64, 64px-aligned (or ``auto_align``), >= 100 pixels > 127.
+
+    Returns ``(existing_mask_path_or_None, validated_mask_image)``; raises ``MaskValidationError``.
+    """
     if mask_im is None:
         raise MaskValidationError("Inpaint mask could not be decoded")
     w, h = mask_im.size
@@ -337,7 +372,7 @@ def prepare_inpaint_mask_image(
         existing_mask_path = None
 
     if w % 64 != 0 or h % 64 != 0:
-        if req.auto_align:
+        if auto_align:
             resized = mask_im.resize(
                 (target_width, target_height), Image.Resampling.BILINEAR
             )
@@ -363,8 +398,42 @@ def prepare_inpaint_mask_image(
         )
 
     if existing_mask_path is not None:
-        return True, existing_mask_path, None
+        return existing_mask_path, mask_im
 
+    return None, mask_im
+
+
+def prepare_inpaint_mask_image(
+    *,
+    req: InpaintRequest,
+    pdir: Path,
+    init_image_path: Path,
+    target_width: int,
+    target_height: int,
+) -> tuple[bool, Path | None, Image.Image | None]:
+    """
+    Directive 5 fail-fast mask validation BEFORE Protected Node Gate or GPU queueing.
+    Returns `(is_masked, existing_mask_path, pending_mask_image_to_save)` without
+    creating files in `pdir/masks/` until the gate/queue checks pass.
+    """
+    cand = decode_inpaint_mask_candidate(
+        req=req,
+        pdir=pdir,
+        init_image_path=init_image_path,
+        target_width=target_width,
+        target_height=target_height,
+    )
+    if not cand.is_masked:
+        return False, None, None
+    existing_mask_path, mask_im = validate_inpaint_mask(
+        cand.mask_im,
+        cand.existing_mask_path,
+        auto_align=req.auto_align,
+        target_width=target_width,
+        target_height=target_height,
+    )
+    if existing_mask_path is not None:
+        return True, existing_mask_path, None
     return True, None, mask_im
 
 
@@ -2575,6 +2644,120 @@ class RenderService:
             "slot": updated_slot.model_dump(mode="json"),
             "render": panel_render.model_dump(mode="json"),
             "generated_cast_sheets": generated_cast_sheets,
+        }
+
+    def preview_inpaint_mask(
+        self,
+        slug: str,
+        slot_id_or_panel_id: str,
+        req: InpaintRequest,
+    ) -> dict[str, Any]:
+        """Read-only dry run of an inpaint request's mask (nothing is rendered or queued).
+
+        Builds the mask with the exact decode/validate functions ``inpaint_slot`` uses
+        (``decode_inpaint_mask_candidate`` + ``validate_inpaint_mask``), so
+        ``would_pass_directive5`` predicts precisely whether a real call clears the Directive 5
+        fail-fast gate. Never resolves an engine, never consults the Protected Node gate,
+        never writes mask files, and never submits a job.
+        """
+        clean_slug = validate_slug(slug)
+        project = self.project_store.get_project(clean_slug)
+        page, slot = self.project_store.resolve_slot(
+            project, slot_id_or_panel_id, page_number=req.page_number
+        )
+        pdir = self.project_store.project_dir(clean_slug)
+        active_ren = next(
+            (r for r in slot.renders if r.render_id == slot.active_render_id),
+            slot.renders[-1] if slot.renders else None,
+        )
+        if active_ren is None:
+            raise FileNotFoundError(f"Slot {slot.panel_id} has no rendered image to inpaint.")
+        init_path = resolve_safe_repo_path(active_ren.image_path, pdir)
+        if init_path is None:
+            raise PermissionError("Active render image path escapes project root")
+        if not init_path.is_file():
+            raise FileNotFoundError(f"Active render image not found: {active_ren.image_path}")
+        try:
+            with Image.open(init_path) as init_im:
+                init_im.load()
+                img_w, img_h = init_im.size
+        except (UnidentifiedImageError, OSError) as exc:
+            raise MaskValidationError(
+                f"Corrupt or unreadable active render image {active_ren.image_path}: {exc}"
+            ) from exc
+        width = max(64, (img_w // 64) * 64)
+        height = max(64, (img_h // 64) * 64)
+
+        error: str | None = None
+        cand: InpaintMaskCandidate | None = None
+        candidate_copy: Image.Image | None = None
+        validated: Image.Image | None = None
+        try:
+            cand = decode_inpaint_mask_candidate(
+                req=req,
+                pdir=pdir,
+                init_image_path=init_path,
+                target_width=width,
+                target_height=height,
+            )
+            if cand.is_masked:
+                if cand.mask_im is not None:
+                    candidate_copy = cand.mask_im.copy()
+                _, validated = validate_inpaint_mask(
+                    cand.mask_im,
+                    cand.existing_mask_path,
+                    auto_align=req.auto_align,
+                    target_width=width,
+                    target_height=height,
+                )
+        except MaskValidationError as exc:
+            error = str(exc)
+
+        shown = validated if validated is not None else candidate_copy
+        mask_size: list[int] | None = None
+        active_pixels = 0
+        bbox: list[int] | None = None
+        mask_png_b64: str | None = None
+        if shown is not None:
+            mask_size = [shown.width, shown.height]
+            mask_l = extract_mask_luma(shown)
+            try:
+                active_pixels = int(np.count_nonzero(np.asarray(mask_l, dtype=np.uint8) > 127))
+                view = mask_l.resize((img_w, img_h), Image.Resampling.NEAREST)
+            finally:
+                mask_l.close()
+            view_arr = np.asarray(view, dtype=np.uint8) > 127
+            ys, xs = np.nonzero(view_arr)
+            if xs.size:
+                bbox = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
+            buf = io.BytesIO()
+            view.save(buf, format="PNG", optimize=True)
+            mask_png_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            view.close()
+
+        is_masked = bool(cand is not None and cand.is_masked)
+        locked = bool(slot.locked or slot.approval_state == "approved")
+        return {
+            "ok": True,
+            "dry_run": True,
+            "slot_id": slot.slot_id,
+            "panel_id": slot.panel_id,
+            "page_number": page.page_number,
+            "render_id": active_ren.render_id,
+            "image_path": active_ren.image_path,
+            "image_size": [img_w, img_h],
+            "aligned_size": [width, height],
+            "masked": is_masked,
+            "mask_source": cand.source if cand is not None else "none",
+            "region_resolved": cand.region_resolved if cand is not None else None,
+            "mask_size": mask_size,
+            "mask_active_pixels": active_pixels,
+            "mask_bbox_px": bbox,
+            "would_pass_directive5": error is None,
+            "directive5_error": error,
+            "slot_locked": locked,
+            "requires_override_locked": bool(locked and not req.override_locked),
+            "mask_png_b64": mask_png_b64,
         }
 
     def inpaint_slot(

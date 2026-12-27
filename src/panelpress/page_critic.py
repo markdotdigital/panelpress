@@ -26,6 +26,7 @@ from panelpress.sfx_lexicon import (
     suggest_canonical_sfx,
 )
 from panelpress.templates_meta import KOMA_TEMPLATES, PAGE_H, PAGE_W, resolve_template_id
+from panelpress.waivers import CRITIC_CODE_CATEGORY, apply_critic_waivers
 
 _PAGE_TRIM_BOUNDS: tuple[float, float, float, float] = (
     6.0,
@@ -893,6 +894,37 @@ def audit_composited_page(
             if vlm_note:
                 notes_parts.append(vlm_note)
 
+    waived_issues: list[PageCriticIssue] = []
+    if project is not None and project.waivers:
+        issues, waived_issues = apply_critic_waivers(
+            issues, project.waivers, page_number=page.page_number
+        )
+        if waived_issues:
+            category_flags = {
+                "balloon_face_ok": balloon_face_ok,
+                "tail_starburst_bounds_ok": tail_starburst_bounds_ok,
+                "reading_order_ok": reading_order_ok,
+                "sfx_spelling_ok": sfx_spelling_ok,
+                "cross_panel_consistency_ok": cross_panel_consistency_ok,
+            }
+            still_failing = {
+                CRITIC_CODE_CATEGORY[iss.code] for iss in issues if iss.code in CRITIC_CODE_CATEGORY
+            }
+            for waived_iss in waived_issues:
+                category = CRITIC_CODE_CATEGORY.get(waived_iss.code)
+                if category is not None and category not in still_failing:
+                    category_flags[category] = True
+            balloon_face_ok = category_flags["balloon_face_ok"]
+            tail_starburst_bounds_ok = category_flags["tail_starburst_bounds_ok"]
+            reading_order_ok = category_flags["reading_order_ok"]
+            sfx_spelling_ok = category_flags["sfx_spelling_ok"]
+            cross_panel_consistency_ok = category_flags["cross_panel_consistency_ok"]
+            notes_parts.append(
+                f"{len(waived_issues)} issue(s) waived by project waiver(s): "
+                + ", ".join(sorted({str(w.details.get('waiver_id')) for w in waived_issues}))
+                + "."
+            )
+
     passed = (
         balloon_face_ok
         and tail_starburst_bounds_ok
@@ -936,5 +968,7 @@ def audit_composited_page(
         sfx_spelling_ok=sfx_spelling_ok,
         cross_panel_consistency_ok=cross_panel_consistency_ok,
         issues=issues,
+        waived_issues=waived_issues,
+        waived_count=len(waived_issues),
         notes=" ".join(notes_parts),
     )

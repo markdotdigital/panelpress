@@ -192,6 +192,8 @@ def build_llms_txt() -> str:
         "branch sequels via clone_chapter.\n"
         "4. Audio Drama Playback: Auto-assign cast voices with auto_cast_voices, compile beat scripts via get_playback_script, "
         "and synthesize cached dialogue/SFX/ambient stems via synthesize_playback.\n"
+        "5. Targeted fixes & intentional findings: for small localized defects call inpaint_slot with region_box=[x0,y0,x1,y1] (normalized 0..1) and dry_run=true first - it returns the active render with the mask tinted red plus {mask_active_pixels, mask_bbox_px, aligned_size, would_pass_directive5, region_resolved} and renders/queues nothing - then repeat without dry_run (strength ~0.35-0.55, async_mode=true). "
+        "When run_page_critic or lint_script flags something deliberate (e.g. a stylised 'HSSSS-THUNK!' SFX), record it with manage_waivers (scope='critic'|'lint', code, match, reason) so it moves to waived_issues instead of failing the page or being auto-rewritten; non_ascii_leak cannot be waived.\n"
         "\n"
         "## Async Jobs & Cancellation\n"
         "- Pass `async_mode=true` to `render_slot`, `inpaint_slot`, `render_cast_sheet`, `render_location_sheet`, or `run_page_critic` (recommended with `use_vlm=true`) to receive HTTP 202 / `job_id` immediately; a completed `run_page_critic` job's `result` is the critic report plus a small page pointer (MCP polls omit the full page).\n"

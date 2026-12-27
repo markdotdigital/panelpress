@@ -95,8 +95,9 @@ def test_llms_txt_and_mcp_discovery_lifecycle(tmp_path: Path) -> None:
     djson = disc.json()
     assert djson["ok"] is True
     assert djson["transport"] == "streamable-http"
-    assert djson["tools_count"] == 55
+    assert djson["tools_count"] == 56
     assert "inspect_image" in djson["tools"]
+    assert "manage_waivers" in djson["tools"]
     assert "inspect_page_panels" in djson["tools"]
     assert {
         "probe_engine",
@@ -714,7 +715,7 @@ def test_showrunner_turn_cancel_stops_active_turn_before_mutations(tmp_path: Pat
 def test_mcp_tool_annotations_and_protocol_version_negotiation(tmp_path: Path) -> None:
     assert PROTOCOL_VERSION == "2025-03-26"
     assert SUPPORTED_PROTOCOL_VERSIONS == ("2025-03-26", "2024-11-05")
-    assert len(MCP_TOOLS) == 55
+    assert len(MCP_TOOLS) == 56
 
     expected_annotations: dict[str, dict[str, bool]] = {
         "list_engines": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
@@ -728,6 +729,7 @@ def test_mcp_tool_annotations_and_protocol_version_negotiation(tmp_path: Path) -
         "director_turn": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
         "cancel_director_turn": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
         "manage_plan": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+        "manage_waivers": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
         "upsert_cast": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         "render_cast_sheet": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
         "add_page": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
@@ -777,7 +779,7 @@ def test_mcp_tool_annotations_and_protocol_version_negotiation(tmp_path: Path) -
 
     client = _make_studio_client(tmp_path)
     listed = _rpc(client, "tools/list", req_id=101).json()["result"]["tools"]
-    assert len(listed) == 55
+    assert len(listed) == 56
     for tool in listed:
         ann = tool.get("annotations")
         assert isinstance(ann, dict), f"Missing annotations on {tool['name']}"

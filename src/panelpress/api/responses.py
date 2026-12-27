@@ -26,6 +26,7 @@ from panelpress.models import (
     ScriptLintReport,
     Slot,
     VlmQaReport,
+    Waiver,
 )
 
 
@@ -774,6 +775,46 @@ class SlotInpaintResponse(BaseModel):
     page_number: int
     slot: Slot
     render: PanelRender
+
+
+class InpaintPreviewResponse(BaseModel):
+    """Read-only inpaint mask dry run (``POST .../inpaint/preview``): nothing rendered or queued."""
+
+    ok: bool = True
+    dry_run: bool = True
+    slot_id: str
+    panel_id: str
+    page_number: int
+    render_id: str
+    image_path: str
+    image_size: list[int]
+    aligned_size: list[int]
+    masked: bool
+    mask_source: str
+    region_resolved: Any = None
+    mask_size: list[int] | None = None
+    mask_active_pixels: int
+    mask_bbox_px: list[int] | None = None
+    would_pass_directive5: bool
+    directive5_error: str | None = None
+    slot_locked: bool = False
+    requires_override_locked: bool = False
+    mask_png_b64: str | None = None
+
+
+class WaiverResponse(BaseModel):
+    ok: bool = True
+    waiver: Waiver
+
+
+class WaiverListResponse(BaseModel):
+    ok: bool = True
+    waivers: list[Waiver]
+
+
+class WaiverDeleteResponse(BaseModel):
+    ok: bool = True
+    removed: Waiver
 
 
 class SlotQaResponse(BaseModel):
