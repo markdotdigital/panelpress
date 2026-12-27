@@ -687,6 +687,11 @@ class SceneToneGroupReport(BaseModel):
     reference_panel: str | None = None
     before: dict[str, Any]
     after: dict[str, Any]
+    graded: bool = False
+    resolved: bool | None = None
+    tripped_after: list[str] = Field(default_factory=list)
+    hint: str | None = None
+    rejected_after: dict[str, Any] | None = None
 
 
 class SceneToneSlotReport(BaseModel):
@@ -707,6 +712,7 @@ class SceneToneMatchResponse(BaseModel):
     strength: float
     color_space: str
     groups: list[SceneToneGroupReport]
+    unresolved_groups: int = 0
     slots: list[SceneToneSlotReport]
     created_count: int
     would_create_count: int

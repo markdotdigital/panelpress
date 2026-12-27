@@ -340,21 +340,54 @@ def scene_drift_metrics(
         for j_h in range(i_h + 1, len(hues)):
             max_hue_diff = max(max_hue_diff, _circular_hue_diff_deg(hues[i_h], hues[j_h]))
 
-    diverged = (
-        (luma_spread > 95.0)
-        if is_bw_manga
-        else (
-            luma_spread > 90.0
-            or rgb_spread > 85.0
-            or (min(sats) > 0.20 and max_hue_diff > 95.0 and rgb_spread > 55.0)
-        )
-    )
+    tripped = _scene_drift_tripped(luma_spread, rgb_spread, max_hue_diff, min(sats), is_bw_manga)
     return {
         "luma_spread": luma_spread,
         "rgb_spread": rgb_spread,
         "max_hue_diff": max_hue_diff,
-        "diverged": bool(diverged),
+        "diverged": bool(tripped),
     }
+
+
+# Cross-panel drift thresholds (single source of truth for ``scene_drift_metrics``).
+DRIFT_LUMA_SPREAD_BW = 95.0
+DRIFT_LUMA_SPREAD = 90.0
+DRIFT_RGB_SPREAD = 85.0
+DRIFT_HUE_MIN_SAT = 0.20
+DRIFT_HUE_DIFF_DEG = 95.0
+DRIFT_HUE_RGB_SPREAD = 55.0
+
+
+def _scene_drift_tripped(
+    luma_spread: float,
+    rgb_spread: float,
+    max_hue_diff: float,
+    min_sat: float,
+    is_bw_manga: bool,
+) -> list[str]:
+    if is_bw_manga:
+        return ["luma"] if luma_spread > DRIFT_LUMA_SPREAD_BW else []
+    tripped: list[str] = []
+    if luma_spread > DRIFT_LUMA_SPREAD:
+        tripped.append("luma")
+    if rgb_spread > DRIFT_RGB_SPREAD:
+        tripped.append("rgb")
+    if min_sat > DRIFT_HUE_MIN_SAT and max_hue_diff > DRIFT_HUE_DIFF_DEG and rgb_spread > DRIFT_HUE_RGB_SPREAD:
+        tripped.append("hue")
+    return tripped
+
+
+def scene_drift_tripped(stats_list: list[dict[str, Any]], is_bw_manga: bool) -> list[str]:
+    """Which ``scene_drift_metrics`` rules trip for this group: any of ``luma``, ``rgb``, ``hue``.
+
+    ``diverged`` is exactly ``bool(scene_drift_tripped(...))``. ``hue`` means saturated panels
+    whose dominant hues are far apart with a meaningful rgb spread (a lighting/colour clash).
+    """
+    if len(stats_list) < 2:
+        return []
+    m = scene_drift_metrics(stats_list, is_bw_manga)
+    min_sat = min(s["mean_sat"] for s in stats_list)
+    return _scene_drift_tripped(m["luma_spread"], m["rgb_spread"], m["max_hue_diff"], min_sat, is_bw_manga)
 
 
 def collect_scene_groups(

@@ -21,12 +21,18 @@ from PIL import Image
 from panelpress.compositor.export import extract_512_audit_crop
 from panelpress.models import PanelRender, ProjectState, Slot, utc_now_iso
 from panelpress.page_critic import (
+    DRIFT_HUE_DIFF_DEG,
+    DRIFT_HUE_RGB_SPREAD,
+    DRIFT_LUMA_SPREAD,
+    DRIFT_LUMA_SPREAD_BW,
+    DRIFT_RGB_SPREAD,
     _get_active_render,
     _resolve_active_render_path,
     character_patch_norm,
     collect_scene_groups,
     patch_stats_from_rgb,
     scene_drift_metrics,
+    scene_drift_tripped,
 )
 from panelpress.project_store import ProjectStore, resolve_safe_repo_path
 from panelpress.sse import SSEBus
@@ -90,6 +96,54 @@ def _round_metrics(m: dict[str, Any]) -> dict[str, Any]:
         "max_hue_diff_deg": round(float(m["max_hue_diff"]), 1),
         "diverged": bool(m["diverged"]),
     }
+
+
+_NEXT_STEPS = (
+    "Options: pick a reference_panel with the intended lighting; re-render that panel with "
+    "reference_images or an adjusted lighting prompt; or waive it via manage_waivers if the "
+    "difference is intentional."
+)
+
+
+def _is_worse(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    """True when grading made the group strictly worse on luma, rgb AND hue spread."""
+    return (
+        after["luma_spread"] > before["luma_spread"]
+        and after["rgb_spread"] > before["rgb_spread"]
+        and after["max_hue_diff"] > before["max_hue_diff"]
+    )
+
+
+def _tripped_clauses(tripped: list[str], m: dict[str, Any], is_bw: bool) -> str:
+    parts: list[str] = []
+    if "luma" in tripped:
+        thr = DRIFT_LUMA_SPREAD_BW if is_bw else DRIFT_LUMA_SPREAD
+        parts.append(f"luma_spread {m['luma_spread']:.1f} > {thr:g}")
+    if "rgb" in tripped:
+        parts.append(f"rgb_spread {m['rgb_spread']:.1f} > {DRIFT_RGB_SPREAD:g}")
+    if "hue" in tripped:
+        parts.append(
+            f"hue gap {m['max_hue_diff']:.1f} deg > {DRIFT_HUE_DIFF_DEG:g} "
+            f"with rgb_spread {m['rgb_spread']:.1f} > {DRIFT_HUE_RGB_SPREAD:g}"
+        )
+    return "; ".join(parts)
+
+
+def _unresolved_hint(tripped: list[str], after: dict[str, Any], is_bw: bool) -> str:
+    return (
+        "Still diverged after grading: the residual drift is driven by hue/lighting differences "
+        "(e.g. cool vs warm light) that mean/std tone transfer cannot resolve. Still tripping: "
+        f"{_tripped_clauses(tripped, after, is_bw)}. {_NEXT_STEPS}"
+    )
+
+
+def _worsen_hint(before: dict[str, Any], rejected: dict[str, Any]) -> str:
+    return (
+        "Grading would have made this group worse on luma_spread, rgb_spread and max_hue_diff "
+        f"({before['luma_spread']:.1f}/{before['rgb_spread']:.1f}/{before['max_hue_diff']:.1f} -> "
+        f"{rejected['luma_spread']:.1f}/{rejected['rgb_spread']:.1f}/{rejected['max_hue_diff']:.1f}), "
+        f"so no takes were created. {_NEXT_STEPS}"
+    )
 
 
 def _is_locked(slot: Slot) -> bool:
@@ -204,9 +258,16 @@ def match_scene_tones(
     strength: float = DEFAULT_STRENGTH,
     dry_run: bool = False,
     include_locked: bool = False,
+    only_diverged: bool = True,
     refresh_composite: Callable[[str, int], None] | None = None,
 ) -> dict[str, Any]:
-    """Grade drifting character panels toward their scene's reference/median tone as new takes."""
+    """Grade drifting character panels toward their scene's reference/median tone as new takes.
+
+    With ``only_diverged`` (default) a group whose BEFORE metrics are not ``diverged`` is left
+    alone (members: ``group_not_diverged``), also for explicit ``panels``. A group whose grade
+    would be worse on luma_spread, rgb_spread AND max_hue_diff is not graded either
+    (members: ``would_worsen``).
+    """
     if bool(panels) == (page_number is not None):
         raise ValueError("Provide exactly one of `panels` (list of panel refs) or `page_number`.")
     if not 0.0 <= float(strength) <= 1.0:
@@ -248,6 +309,7 @@ def match_scene_tones(
         members: dict[SlotKey, _Member] = {}
         outcomes: dict[SlotKey, _Outcome] = {}
         group_reports: list[dict[str, Any]] = []
+        unresolved_groups = 0
 
         def _member_for(pnum: int, slot: Slot, img_path: Path, stats: dict[str, Any]) -> _Member:
             key = (pnum, slot.slot_id)
@@ -270,8 +332,45 @@ def match_scene_tones(
             bucket = g["bucket"]
             group_members = [_member_for(p, s, ip, st) for p, s, ip, st in g["items"]]
             before = scene_drift_metrics([m.stats for m in group_members], is_bw)
-
             ref_member = next((m for m in group_members if m.key == ref_key), None)
+            group_label = f"{cid}@{bucket}"
+            panel_labels = [_panel_label(m.page_number, m.slot) for m in group_members]
+            ref_label = _panel_label(ref_member.page_number, ref_member.slot) if ref_member else None
+
+            if only_diverged and not before["diverged"]:
+                for m in group_members:
+                    # setdefault: never replace a real result or a more specific earlier skip
+                    outcomes.setdefault(
+                        m.key,
+                        _Outcome(
+                            m.key,
+                            m.page_number,
+                            m.slot,
+                            m.slot.active_render_id,
+                            skipped_reason=(
+                                "reference_panel" if m is ref_member else "group_not_diverged"
+                            ),
+                            group=group_label,
+                        ),
+                    )
+                group_reports.append(
+                    {
+                        "character_id": cid,
+                        "scene_bucket": bucket,
+                        "panels": panel_labels,
+                        "target": "reference" if ref_member else "median",
+                        "reference_panel": ref_label,
+                        "before": _round_metrics(before),
+                        "after": _round_metrics(before),
+                        "graded": False,
+                        "resolved": None,
+                        "tripped_after": [],
+                        "hint": None,
+                        "rejected_after": None,
+                    }
+                )
+                continue
+
             if ref_member is not None:
                 target = _tone_of(ref_member)
                 target_kind = "reference"
@@ -279,7 +378,7 @@ def match_scene_tones(
                 target = median_tone_stats([_tone_of(m) for m in group_members])
                 target_kind = "median"
 
-            group_label = f"{cid}@{bucket}"
+            fresh: list[tuple[_Member, dict[str, Any], _Outcome]] = []
             for m in group_members:
                 if m is ref_member:
                     outcomes.setdefault(
@@ -328,6 +427,7 @@ def match_scene_tones(
                         else:
                             oc.src_render = src_render
                             oc.graded = graded
+                            fresh.append((m, m.stats, oc))
                             m.graded = graded
                             m.stats = after_stats
                             m.tone = None  # recomputed lazily from the graded pixels
@@ -336,17 +436,46 @@ def match_scene_tones(
                     outcomes[m.key] = oc
 
             after = scene_drift_metrics([m.stats for m in group_members], is_bw)
+            rejected: dict[str, Any] | None = None
+            rejected_raw: dict[str, Any] = after
+            if fresh and _is_worse(before, after):
+                # Deterministic guard: revert only the grades made by this group, in memory.
+                for m, orig_stats, oc in fresh:
+                    m.graded = None
+                    m.stats = orig_stats
+                    m.tone = None
+                    oc.graded = None
+                    oc.src_render = None
+                    oc.skipped_reason = "would_worsen"
+                rejected = _round_metrics(after)
+                rejected_raw = after
+                fresh = []
+                after = scene_drift_metrics([m.stats for m in group_members], is_bw)
+
+            did_grade = bool(fresh)
+            resolved = (not after["diverged"]) if did_grade else None
+            tripped_after = scene_drift_tripped([m.stats for m in group_members], is_bw)
+            hint: str | None = None
+            if did_grade and not resolved:
+                hint = _unresolved_hint(tripped_after, after, is_bw)
+            elif rejected is not None:
+                hint = _worsen_hint(before, rejected_raw)
+            if (did_grade and not resolved) or (rejected is not None and before["diverged"]):
+                unresolved_groups += 1
             group_reports.append(
                 {
                     "character_id": cid,
                     "scene_bucket": bucket,
-                    "panels": [_panel_label(m.page_number, m.slot) for m in group_members],
+                    "panels": panel_labels,
                     "target": target_kind,
-                    "reference_panel": (
-                        _panel_label(ref_member.page_number, ref_member.slot) if ref_member else None
-                    ),
+                    "reference_panel": ref_label,
                     "before": _round_metrics(before),
                     "after": _round_metrics(after),
+                    "graded": did_grade,
+                    "resolved": resolved,
+                    "tripped_after": tripped_after,
+                    "hint": hint,
+                    "rejected_after": rejected,
                 }
             )
 
@@ -470,6 +599,7 @@ def match_scene_tones(
         "strength": float(strength),
         "color_space": "luma_only_srgb" if is_bw else "cielab_d65",
         "groups": group_reports,
+        "unresolved_groups": unresolved_groups,
         "slots": slot_reports,
         "created_count": len(created),
         "would_create_count": len(graded_outcomes) if dry_run else 0,

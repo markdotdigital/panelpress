@@ -184,6 +184,8 @@ def build_llms_txt() -> str:
         "crop_slot / lock_slot -> composite_page -> run_page_critic -> inspect_page_panels / inspect_image -> export_issue (pdf | cbz | webtoon). "
         "If run_page_critic flags cross_panel_consistency_drift, do not reroll clean art: call match_scene_tones(dry_run=true) "
         "then match_scene_tones (new, revertible tone-matched takes; undo with switch_take), then composite_page + run_page_critic. "
+        "match_scene_tones grades only diverged groups by default (only_diverged=true; others get skipped_reason group_not_diverged); "
+        "read each group's resolved/hint and unresolved_groups: a hue/lighting clash is not fixable by grading (use reference_panel, re-render with reference_images, or manage_waivers), and would_worsen means grading was refused because it made the group worse. "
         "To lock character/prop/setting identity per panel, set slot `reference_images` (project-relative cast-sheet or location-sheet paths) via update_page_slots; "
         "multi-reference models honor them and each take records what it received in `reference_images_used`. "
         "Use delete_page or delete_project (REST: DELETE /api/projects/{slug}) for cleanup. Fix lettering without resending lists via "

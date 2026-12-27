@@ -19,6 +19,7 @@ from panelpress.page_critic import (
     audit_composited_page,
     patch_stats_from_rgb,
     scene_drift_metrics,
+    scene_drift_tripped,
 )
 from panelpress.tone_match import (
     compute_tone_stats,
@@ -182,6 +183,18 @@ def test_scene_drift_metrics_matches_legacy_thresholds() -> None:
         False,
     )
     assert low_sat["diverged"] is False
+
+
+def test_scene_drift_tripped_names_the_rules_and_matches_diverged() -> None:
+    assert scene_drift_tripped([_stat(50.0)], False) == []
+    assert scene_drift_tripped([_stat(50.0), _stat(141.0)], False) == ["luma"]
+    assert scene_drift_tripped([_stat(50.0), _stat(141.0)], True) == []
+    hue_pair = [_stat(100.0, (100, 100, 100), sat=0.4, hue=0.0), _stat(100.0, (100, 160, 100), sat=0.4, hue=2.0)]
+    assert scene_drift_tripped(hue_pair, False) == ["hue"]
+    rgb_pair = [_stat(100.0, (100, 100, 100)), _stat(100.0, (100, 186, 100))]
+    assert scene_drift_tripped(rgb_pair, False) == ["rgb"]
+    for pair in (hue_pair, rgb_pair, [_stat(50.0), _stat(139.0)]):
+        assert bool(scene_drift_tripped(pair, False)) is scene_drift_metrics(pair, False)["diverged"]
 
 
 # ---------------------------------------------------------------------------
@@ -559,8 +572,10 @@ def test_match_scene_tones_mcp_schema_and_annotations() -> None:
     spec = next(t for t in MCP_TOOLS if t["name"] == "match_scene_tones")
     assert spec["inputSchema"]["required"] == ["slug"]
     props = spec["inputSchema"]["properties"]
-    for key in ("panels", "page_number", "include_adjacent", "reference_panel", "strength", "dry_run", "include_locked"):
+    for key in ("panels", "page_number", "include_adjacent", "reference_panel", "strength", "dry_run", "include_locked", "only_diverged"):
         assert key in props
+    for word in ("only_diverged", "group_not_diverged", "resolved", "hint", "would_worsen", "unresolved_groups"):
+        assert word in spec["description"]
     assert spec["annotations"] == {
         "readOnlyHint": False,
         "destructiveHint": False,
@@ -608,3 +623,151 @@ def test_match_scene_tones_mcp_handler_passes_through(tmp_path: Path) -> None:
 
     bad = _call({"slug": SLUG})  # neither panels nor page_number -> REST 400 surfaces as tool error
     assert bad["isError"] is True
+
+
+# ---------------------------------------------------------------------------
+# only_diverged / resolved / hint / would_worsen
+# ---------------------------------------------------------------------------
+
+# Not diverged (luma spread well under 90) but not "already close" either: a real grade is possible.
+MID_C = ((95, 105, 135), (205, 175, 150))
+# Lighting clash: cool cyan vs warm amber with similar luma. Both saturated, hues ~135 deg apart.
+CYAN_A = ((20, 105, 135), (95, 200, 220))
+AMBER_C = ((150, 100, 20), (240, 185, 80))
+
+
+def _post(client: TestClient, body: dict[str, Any]) -> dict[str, Any]:
+    resp = client.post(f"/api/projects/{SLUG}/tone-match", json=body)
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def test_only_diverged_default_skips_non_diverged_group_and_creates_no_takes(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    ids = _seed_project(client, specs={"s1": DARK_A, "s2": DARK_B, "s3": MID_C})
+    store = client.app.state.project_store
+    pdir = store.project_dir(SLUG)
+    before_tree = _tree(pdir)
+    before_json = store.get_project(SLUG).model_dump_json()
+
+    for body in ({"page_number": 1}, {"panels": ["p1_s1", "p1_s2", "p1_s3"]}):  # panels honor it too
+        data = _post(client, body)
+        grp = data["groups"][0]
+        assert grp["before"]["diverged"] is False
+        assert grp["graded"] is False and grp["resolved"] is None and grp["hint"] is None
+        assert data["unresolved_groups"] == 0
+        assert data["created_count"] == 0 and data["would_create_count"] == 0
+        assert {s["skipped_reason"] for s in data["slots"]} == {"group_not_diverged"}
+        assert all(s["status"] == "skipped" and s["new_render_id"] is None for s in data["slots"])
+    assert _tree(pdir) == before_tree
+    assert store.get_project(SLUG).model_dump_json() == before_json
+    assert store.get_project(SLUG).pages[0].slots["s3"].active_render_id == ids["s3"]
+
+
+def test_only_diverged_false_grades_non_diverged_group(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    ids = _seed_project(client, specs={"s1": DARK_A, "s2": DARK_B, "s3": MID_C})
+    dry = _post(client, {"page_number": 1, "only_diverged": False, "dry_run": True})
+    assert dry["would_create_count"] >= 1
+
+    data = _post(client, {"page_number": 1, "only_diverged": False})
+    grp = data["groups"][0]
+    assert grp["before"]["diverged"] is False
+    assert grp["graded"] is True and grp["resolved"] is True and grp["hint"] is None
+    assert data["unresolved_groups"] == 0
+    assert data["created_count"] >= 1
+    s3 = next(s for s in data["slots"] if s["panel"] == "p1_s3")
+    assert s3["status"] == "created" and s3["old_render_id"] == ids["s3"]
+
+
+def test_diverged_group_reports_graded_and_resolved(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    _seed_project(client)
+    data = _post(client, {"page_number": 1})
+    grp = data["groups"][0]
+    assert grp["graded"] is True and grp["resolved"] is True and grp["hint"] is None
+    assert grp["tripped_after"] == []
+    assert data["unresolved_groups"] == 0
+
+
+def test_hue_clash_group_is_graded_but_unresolved_with_hint(tmp_path: Path) -> None:
+    # Synthetic clean cyan-vs-amber patches ARE fully fixable by full-strength Lab mean/std transfer
+    # (verified: strength=1.0 resolves them), so a deterministic "graded but still diverged" case
+    # is a partial grade (strength 0.5): luma/rgb drop but the hue gap stays > 95 deg. The grade
+    # improves every metric, so would_worsen does not trigger; the response must say so via `hint`.
+    client = _make_client(tmp_path)
+    _seed_project(client, specs={"s1": CYAN_A, "s2": AMBER_C})
+    data = _post(client, {"page_number": 1, "strength": 0.5})
+    grp = data["groups"][0]
+    assert grp["before"]["diverged"] is True
+    assert grp["before"]["luma_spread"] < 90.0  # not a luma problem: colour/lighting clash
+    assert grp["graded"] is True
+    assert grp["resolved"] is False and grp["after"]["diverged"] is True
+    assert grp["tripped_after"] == ["hue"]
+    hint = grp["hint"]
+    assert hint and "hue/lighting" in hint and "hue gap" in hint
+    assert "reference_panel" in hint and "reference_images" in hint and "manage_waivers" in hint
+    assert data["unresolved_groups"] == 1
+    assert data["created_count"] >= 1  # graded, not refused: metrics improved, so no would_worsen
+
+
+def test_is_worse_requires_all_three_metrics_to_worsen() -> None:
+    from panelpress.scene_tone_service import _is_worse
+
+    base = {"luma_spread": 40.0, "rgb_spread": 50.0, "max_hue_diff": 30.0}
+    assert _is_worse(base, {"luma_spread": 41.0, "rgb_spread": 51.0, "max_hue_diff": 31.0}) is True
+    assert _is_worse(base, {"luma_spread": 41.0, "rgb_spread": 51.0, "max_hue_diff": 30.0}) is False
+    assert _is_worse(base, {"luma_spread": 41.0, "rgb_spread": 49.0, "max_hue_diff": 31.0}) is False
+    assert _is_worse(base, base) is False
+
+
+def test_would_worsen_group_is_not_graded_and_reverted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import panelpress.scene_tone_service as svc
+
+    client = _make_client(tmp_path)
+    ids = _seed_project(client)
+    store = client.app.state.project_store
+    pdir = store.project_dir(SLUG)
+    before_tree = _tree(pdir)
+    vec = np.array([40.0, 10.0, -30.0], dtype=np.float32)
+
+    def _push_away(img: Image.Image, src: Any, tgt: Any, **kw: Any) -> Image.Image:
+        # Adversarial grader: moves each panel AWAY from the target (brighter+warmer if it was
+        # brighter, darker+cooler if darker). Verified to raise luma, rgb and hue spread at once.
+        sign = 1.0 if src.luma_mean >= tgt.luma_mean else -1.0
+        arr = np.asarray(img.convert("RGB"), dtype=np.float32) + sign * vec
+        return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8))
+
+    monkeypatch.setattr(svc, "tone_match_image", _push_away)
+    data = _post(client, {"page_number": 1})
+    grp = data["groups"][0]
+    assert grp["before"]["diverged"] is True
+    assert grp["graded"] is False and grp["resolved"] is None
+    assert grp["rejected_after"]["luma_spread"] >= grp["before"]["luma_spread"]
+    assert grp["after"] == grp["before"]  # reverted in memory: reported state is the un-graded one
+    assert grp["hint"] and "worse" in grp["hint"] and "reference_panel" in grp["hint"]
+    assert data["unresolved_groups"] == 1
+    assert data["created_count"] == 0 and data["recomposited_pages"] == []
+    assert {s["skipped_reason"] for s in data["slots"] if s["panel"] == "p1_s3"} == {"would_worsen"}
+    assert all(s["new_render_id"] is None for s in data["slots"])
+    assert _tree(pdir) == before_tree
+    assert store.get_project(SLUG).pages[0].slots["s3"].active_render_id == ids["s3"]
+
+
+def test_later_non_diverged_group_does_not_overwrite_earlier_graded_result(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    ids = _seed_project(client)
+    store = client.app.state.project_store
+    proj = store.get_project(SLUG)
+    for sid in ("s1", "s2", "s3"):
+        proj.pages[0].slots[sid].character_profile_ids = ["hero", "sidekick"]
+    store.save_project(proj)
+
+    data = _post(client, {"page_number": 1})
+    assert len(data["groups"]) == 2
+    assert data["groups"][0]["graded"] is True
+    # sidekick's group sees the already-graded stats: not diverged any more, and it must not
+    # replace the real 'created' outcome with group_not_diverged.
+    assert data["groups"][1]["before"]["diverged"] is False and data["groups"][1]["graded"] is False
+    s3 = next(s for s in data["slots"] if s["panel"] == "p1_s3")
+    assert s3["status"] == "created" and s3["old_render_id"] == ids["s3"]

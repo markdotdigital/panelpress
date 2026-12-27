@@ -113,6 +113,7 @@ class SceneToneMatchBody(BaseModel):
     strength: float = Field(default=0.85, ge=0.0, le=1.0)
     dry_run: bool = False
     include_locked: bool = False
+    only_diverged: bool = True
 
 
 class ExportPdfBody(BaseModel):
@@ -1291,6 +1292,7 @@ def match_scene_tones_endpoint(
             strength=body.strength,
             dry_run=body.dry_run,
             include_locked=body.include_locked,
+            only_diverged=body.only_diverged,
             refresh_composite=(
                 None if body.dry_run else get_render_service(request)._refresh_existing_page_composite
             ),

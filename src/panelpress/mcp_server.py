@@ -65,6 +65,9 @@ SERVER_INSTRUCTIONS = (
     "cross_panel_consistency_drift (one panel of the same character/scene is brighter or off-color), "
     "do NOT reroll clean art: call match_scene_tones(dry_run=true), then match_scene_tones for real "
     "(non-destructive new takes; undo with switch_take), then composite_page + run_page_critic. "
+    "Only diverged groups are graded by default (only_diverged=true); check each group's resolved/hint and "
+    "unresolved_groups: a hue/lighting clash needs a reference_panel, a re-render, or manage_waivers, not more grading; "
+    "skipped_reason would_worsen means grading would have made the group worse. "
     "Slot reference_images (project-relative cast/location sheet paths set via update_page_slots) "
     "lock identity/props on multi-reference models; a take's reference_images_used shows what was passed. "
     "If your client shows "
@@ -1152,7 +1155,16 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "predicate the critic uses; nothing is written), then call again with dry_run=false, then composite_page "
             "(pages that already had a composite are re-composited automatically) and run_page_critic to confirm. "
             "Locked/approved slots are skipped unless include_locked=true; blueprint-grid placeholder renders are "
-            "skipped. Per-slot results report {panel, old_render_id, new_render_id, skipped_reason}. Note: the "
+            "skipped. By default (only_diverged=true, also for explicit `panels`) only groups the critic would flag "
+            "(before.diverged=true) are graded; the rest report skipped_reason='group_not_diverged' and create no takes "
+            "(pass only_diverged=false to force). Each group reports graded and resolved (null if not graded; false = "
+            "still diverged after grading) plus, when unresolved, a `hint` naming the metric(s) still tripping "
+            "(luma/rgb/hue); the response carries unresolved_groups. Mean/std transfer cannot fix a hue/lighting clash "
+            "(e.g. cyan vs amber light): then pick a reference_panel with the intended lighting, re-render that panel "
+            "with reference_images or an adjusted lighting prompt, or waive via manage_waivers if intentional. If grading "
+            "would make a group worse on luma_spread, rgb_spread and max_hue_diff alike, it is not applied "
+            "(skipped_reason='would_worsen', graded=false). "
+            "Per-slot results report {panel, old_render_id, new_render_id, skipped_reason}. Note: the "
             "compositor still applies its gentle page-level tone harmonizer on top of the matched takes; this only "
             "moves panels toward the page median and does not undo the match."
         ),
@@ -1186,6 +1198,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "include_locked": {
                 "type": "boolean",
                 "description": "Also grade locked/approved slots (default false: they are skipped and reported).",
+            },
+            "only_diverged": {
+                "type": "boolean",
+                "description": "Default true: only grade (character, scene) groups the critic would flag (before.diverged=true); other groups' panels are skipped with skipped_reason='group_not_diverged' and no takes are created. Applies to explicit `panels` too. Pass false to force grading of non-diverged groups.",
             },
         },
         required=["slug"],
