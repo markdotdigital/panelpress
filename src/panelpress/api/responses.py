@@ -679,6 +679,43 @@ class SlotsSwapResponse(BaseModel):
     hint: str
 
 
+class SceneToneGroupReport(BaseModel):
+    character_id: str
+    scene_bucket: str
+    panels: list[str]
+    target: Literal["reference", "median"]
+    reference_panel: str | None = None
+    before: dict[str, Any]
+    after: dict[str, Any]
+
+
+class SceneToneSlotReport(BaseModel):
+    panel: str
+    page_number: int
+    slot_id: str
+    old_render_id: str | None = None
+    new_render_id: str | None = None
+    status: Literal["created", "would_create", "skipped"]
+    skipped_reason: str | None = None
+    group: str | None = None
+
+
+class SceneToneMatchResponse(BaseModel):
+    ok: bool = True
+    slug: str
+    dry_run: bool
+    strength: float
+    color_space: str
+    groups: list[SceneToneGroupReport]
+    slots: list[SceneToneSlotReport]
+    created_count: int
+    would_create_count: int
+    skipped_count: int
+    recomposited_pages: list[int]
+    updated_at: str | None = None
+    reminder: str
+
+
 class ExportPdfResponse(BaseModel):
     ok: bool = True
     slug: str
