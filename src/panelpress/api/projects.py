@@ -425,6 +425,12 @@ def patch_page(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
+    # Slot lettering / template edits invalidate the cached last-composite layout (the
+    # nudge path also fingerprint-checks, this just frees the stale entry eagerly).
+    meta_cache = getattr(request.app.state, "page_composite_meta", None)
+    if isinstance(meta_cache, dict):
+        meta_cache.pop((slug, n), None)
+
     return {
         "ok": True,
         "page": page.model_dump(mode="json"),

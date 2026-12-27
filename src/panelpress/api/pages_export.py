@@ -46,6 +46,7 @@ from panelpress.lettering_edit import (
     LetteringEditError,
     LetteringItemNotFoundError,
     aspect_warning_for,
+    lettering_inputs_fingerprint,
     nudge_lettering_item,
     swap_slot_contents,
 )
@@ -68,6 +69,21 @@ from panelpress.scene_tone_service import match_scene_tones
 from panelpress.sse import SSE_EVENT_TYPES
 from panelpress.telemetry import log_studio_event
 from panelpress.templates_meta import KOMA_TEMPLATES, PAGE_H, PAGE_W, resolve_template_id
+
+# Key under which composite_page stamps the cached page_composite_meta entry with the
+# fingerprint of the composite it describes (see nudge_slot_lettering).
+_META_FINGERPRINT_KEY = "_fingerprint"
+
+
+def _composite_file_fingerprint(rel_path: str | None, path: Path | None) -> list[Any] | None:
+    """``[rel_path, mtime_ns, size]`` of a composite file, or ``None`` if it is missing."""
+    if not rel_path or path is None:
+        return None
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return [rel_path, st.st_mtime_ns, st.st_size]
 
 
 class PageCompositeBody(BaseModel):
@@ -293,7 +309,13 @@ def composite_page(
         if not isinstance(meta_cache, dict):
             meta_cache = {}
             request.app.state.page_composite_meta = meta_cache
-        meta_cache[(clean_slug, n)] = dict(meta_out)
+        cached_meta = dict(meta_out)
+        # Fingerprint what this metadata describes so relative nudges can refuse a stale base.
+        cached_meta[_META_FINGERPRINT_KEY] = {
+            "composite": _composite_file_fingerprint(rel_composite, page_out),
+            "inputs": lettering_inputs_fingerprint(page_to_render),
+        }
+        meta_cache[(clean_slug, n)] = cached_meta
 
         adjacent_page = (
             validated.pages[n - 2]
@@ -673,9 +695,25 @@ def nudge_slot_lettering(
         page, slot = store.resolve_slot(project, slot_id, page_number=n)
 
         panel_entry: dict[str, Any] | None = None
+        stale_reason: str | None = None
         meta_cache = getattr(request.app.state, "page_composite_meta", None)
-        if isinstance(meta_cache, dict):
-            cached = meta_cache.get((clean_slug, n)) or {}
+        cached = meta_cache.get((clean_slug, n)) if isinstance(meta_cache, dict) else None
+        if not cached:
+            stale_reason = "no composite metadata is cached for this page"
+        elif not page.composite_path:
+            stale_reason = "the page has no current composite"
+        else:
+            pdir = store.project_dir(clean_slug)
+            fp = cached.get(_META_FINGERPRINT_KEY) or {}
+            safe = resolve_safe_repo_path(page.composite_path, pdir)
+            cur_fp = _composite_file_fingerprint(page.composite_path, safe)
+            if cur_fp is None or fp.get("composite") != cur_fp:
+                stale_reason = "the page composite changed since the cached layout was captured"
+            elif fp.get("inputs") != lettering_inputs_fingerprint(page):
+                stale_reason = (
+                    "lettering text/style or the template changed since the last composite"
+                )
+        if stale_reason is None and cached:
             for entry in cached.get("panel_lettering") or []:
                 if isinstance(entry, dict) and entry.get("slot_id") == slot.slot_id:
                     panel_entry = entry
@@ -694,6 +732,7 @@ def nudge_slot_lettering(
                 tail_target=body.tail_target,
                 unpin=body.unpin,
                 panel_entry=panel_entry,
+                base_unavailable_reason=stale_reason,
             )
         except LetteringItemNotFoundError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

@@ -8,6 +8,8 @@ The API layer owns locking, persistence, and the in-memory composite metadata ca
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from typing import Any, Literal
 
@@ -44,6 +46,31 @@ class LetteringItemNotFoundError(LetteringEditError):
 
 def _clamp(v: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, v))
+
+
+def lettering_inputs_fingerprint(page: Page) -> str:
+    """Stable hash of every input that decides where auto-placed lettering lands on ``page``.
+
+    Covers the template and each slot's balloon/caption/SFX identity, text, style and
+    ``position`` hint. Explicit placement fields (``coords``, ``lock_coords``, ``tail_target``)
+    are deliberately excluded: a nudge only rewrites those, and the cached last-composite boxes
+    stay the right base for the *other* un-pinned items. Cached composite metadata is only a
+    valid nudge base while this fingerprint (and the composite file) still match.
+    """
+    payload: list[Any] = [resolve_template_id(page.template_id)]
+    for slot_id in sorted(page.slots):
+        slot = page.slots[slot_id]
+        payload.append(
+            [
+                slot_id,
+                slot.panel_id,
+                [[b.id, b.speaker, b.text, b.style, b.position] for b in slot.balloons],
+                [[c.id, c.text, c.position] for c in slot.captions],
+                [[s.id, s.text, s.position] for s in slot.sfx],
+            ]
+        )
+    blob = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
 def _find_item(
@@ -167,12 +194,18 @@ def nudge_lettering_item(
     tail_target: list[float] | tuple[float, float] | None = None,
     unpin: bool = False,
     panel_entry: dict[str, Any] | None = None,
+    base_unavailable_reason: str | None = None,
 ) -> dict[str, Any]:
     """Apply one surgical edit to ``slot`` in place; returns a result summary.
 
     ``panel_entry`` is the slot's entry from the last composite's ``panel_lettering`` metadata
     (resolved boxes), used only when a relative nudge targets an item without stored coords.
+    ``base_unavailable_reason`` (e.g. "the cached layout is stale") is appended to the 409
+    message when no usable base exists.
     """
+    no_base_msg = _NO_BASE_MSG.format(kind=kind)
+    if base_unavailable_reason:
+        no_base_msg = f"{no_base_msg} ({base_unavailable_reason})"
     relative = dx is not None or dy is not None
     if unpin and (relative or coords is not None):
         raise LetteringEditError("unpin cannot be combined with dx/dy or coords")
@@ -219,7 +252,7 @@ def nudge_lettering_item(
             else:
                 pt = _resolved_base_point(panel_entry, item)
                 if pt is None:
-                    raise LetteringBaseUnavailableError(_NO_BASE_MSG.format(kind=kind))
+                    raise LetteringBaseUnavailableError(no_base_msg)
                 bx, by = pt
                 base_source = "last_composite"
             item.coords = (
@@ -233,7 +266,7 @@ def nudge_lettering_item(
             else:
                 resolved = _resolved_base_rect(panel_entry, kind, item)
                 if resolved is None:
-                    raise LetteringBaseUnavailableError(_NO_BASE_MSG.format(kind=kind))
+                    raise LetteringBaseUnavailableError(no_base_msg)
                 rect = resolved
                 base_source = "last_composite"
             w = rect[2] - rect[0]

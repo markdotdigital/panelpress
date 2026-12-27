@@ -500,3 +500,73 @@ def test_mcp_handlers_pass_through(lab: TestClient) -> None:
 
     same = _mcp_call(lab, "swap_slots", {"slug": SLUG, "page_number": 1, "slot_a": "s1", "slot_b": "s1"})
     assert same["isError"] is True
+
+
+# ---------------------------------------------------------------------------
+# Stale-base guard: cached composite layout must match the current page state
+# ---------------------------------------------------------------------------
+
+
+def _set_balloon_text_via_rest(lab: TestClient, text: str) -> None:
+    r = lab.patch(
+        f"/api/projects/{SLUG}/pages/1",
+        json={"slots": {"s1": {"balloons": [{"id": "bal_s1_a", "speaker": "Ana", "text": text}]}}},
+    )
+    assert r.status_code == 200, r.text
+
+
+def test_nudge_409_after_update_page_slots_text_change_until_recomposite(lab: TestClient) -> None:
+    _composite(lab)
+    _set_balloon_text_via_rest(lab, "A much longer line of dialogue that reflows the balloon box")
+    r = _nudge(lab, kind="balloon", item_id="bal_s1_a", dx=0.05)
+    assert r.status_code == 409, r.text
+    assert "composite_page" in r.json()["detail"]
+    assert _slot(lab)["balloons"][0]["coords"] is None  # nothing was written
+
+    _composite(lab)
+    r = _nudge(lab, kind="balloon", item_id="bal_s1_a", dx=0.05)
+    assert r.status_code == 200, r.text
+    assert r.json()["base_source"] == "last_composite"
+
+
+def test_nudge_409_when_text_edited_behind_the_caches_back(lab: TestClient) -> None:
+    """The fingerprint (not just cache eviction) must catch edits that bypass the REST patch."""
+    _composite(lab)
+    store = lab.app.state.project_store
+    with store.get_lock(SLUG):
+        proj = store.get_project(SLUG)
+        proj.pages[0].slots["s1"].balloons[0].text = "Edited directly in the store"
+        store.save_project(proj)
+    assert (SLUG, 1) in lab.app.state.page_composite_meta
+    r = _nudge(lab, kind="balloon", item_id="bal_s1_a", dx=0.05)
+    assert r.status_code == 409, r.text
+    assert "changed" in r.json()["detail"]
+
+
+def test_nudge_409_when_composite_file_regenerated_without_cache_update(lab: TestClient) -> None:
+    """Mirrors _refresh_existing_page_composite: the PNG is rewritten but the cache is not."""
+    comp = _composite(lab)
+    pdir = lab.app.state.project_store.project_dir(SLUG)
+    png = pdir / comp["composite_path"]
+    png.write_bytes(png.read_bytes() + b"\0")  # size/mtime change
+    r = _nudge(lab, kind="balloon", item_id="bal_s1_a", dx=0.05)
+    assert r.status_code == 409, r.text
+
+
+def test_nudge_409_when_composite_path_cleared_but_cache_present(lab: TestClient) -> None:
+    _composite(lab)
+    store = lab.app.state.project_store
+    with store.get_lock(SLUG):
+        proj = store.get_project(SLUG)
+        proj.pages[0].composite_path = None
+        store.save_project(proj)
+    assert _nudge(lab, kind="balloon", item_id="bal_s1_a", dx=0.05).status_code == 409
+
+
+def test_nudge_after_nudge_does_not_invalidate_other_items(lab: TestClient) -> None:
+    """Nudging rewrites coords only; the layout of other un-pinned items stays a valid base."""
+    _composite(lab)
+    assert _nudge(lab, kind="balloon", item_id="bal_s1_a", dx=0.02).status_code == 200
+    r = _nudge(lab, kind="caption", item_id="cap_s1_a", dy=0.01)
+    assert r.status_code == 200, r.text
+    assert r.json()["base_source"] == "last_composite"
