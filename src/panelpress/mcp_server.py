@@ -18,6 +18,7 @@ import base64
 import inspect
 import io
 import json
+import math
 import os
 import sys
 from collections.abc import Callable
@@ -26,10 +27,11 @@ from typing import Any
 from uuid import uuid4
 
 import httpx
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
 
 from panelpress import __version__
 from panelpress.project_store import validate_slug
+from panelpress.templates_meta import KOMA_TEMPLATES
 
 PROTOCOL_VERSION = "2025-03-26"
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-03-26", "2024-11-05")
@@ -52,12 +54,34 @@ SERVER_INSTRUCTIONS = (
     "(director_chat / director_turn / manage_plan) or drive studio production directly "
     "(create_project -> upsert_cast -> render_cast_sheet -> update_page_slots -> "
     "render_slot / inpaint_slot -> composite_page -> run_page_critic -> inspect_image -> "
-    "export_issue). Always inspect rendered images visually with inspect_image and check "
+    "export_issue). Always inspect rendered images visually with inspect_image (or eyeball a "
+    "whole page's panels in one call with inspect_page_panels) and check "
     "Page Critic reports before considering a comic publication-ready. Protected GPU/cloud "
     "engines require human-only UI approval: when a render returns status='approval_needed', "
     "ask the user to click Approve in the PanelPress Engines drawer and wait rather than "
     "attempting to bypass approval."
 )
+
+
+def _compact_critic_payload(data: Any) -> Any:
+    """Strip the full page/project objects from a Page Critic result for MCP transport.
+
+    The REST critic response embeds the whole saved page (slots, every render take,
+    snapshots), which can exceed 1 MB and get truncated by MCP clients. Agents only
+    need the critic report plus a small page pointer; get_project remains available
+    for the full page state.
+    """
+    if not isinstance(data, dict):
+        return data
+    out = {k: v for k, v in data.items() if k not in ("project", "page")}
+    page = data.get("page")
+    if isinstance(page, dict):
+        out["page"] = {
+            "page_number": page.get("page_number"),
+            "template_id": page.get("template_id"),
+            "composite_path": page.get("composite_path"),
+        }
+    return out
 
 
 def _compact_slot(slot: dict[str, Any]) -> dict[str, Any]:
@@ -207,6 +231,223 @@ def _extract_error_detail(resp: httpx.Response) -> Any:
         return data
     except Exception:
         return (resp.text or f"HTTP {resp.status_code}")[:600]
+
+
+IMAGE_FORMATS: tuple[str, ...] = ("auto", "jpeg", "webp", "png")
+DEFAULT_IMAGE_MAX_BYTES = 400_000
+MIN_IMAGE_MAX_BYTES = 50_000
+MAX_IMAGE_MAX_BYTES = 3_000_000
+IMAGE_MIN_EDGE = 256
+IMAGE_QUALITY_LADDER: tuple[int, ...] = (85, 75, 68, 60)
+IMAGE_SHRINK_FACTOR = 0.8
+_IMAGE_MIME: dict[str, str] = {"jpeg": "image/jpeg", "webp": "image/webp", "png": "image/png"}
+
+
+def _normalize_image_format(value: Any) -> str:
+    fmt = str(value if value is not None else "auto").strip().lower() or "auto"
+    if fmt == "jpg":
+        fmt = "jpeg"
+    if fmt not in IMAGE_FORMATS:
+        raise ValueError(f"format must be one of {', '.join(IMAGE_FORMATS)}")
+    return fmt
+
+
+def _flatten_to_rgb(im: Image.Image) -> Image.Image:
+    """Return an RGB copy; any transparency is composited over white."""
+    if im.mode in {"RGBA", "LA", "PA"} or "transparency" in im.info:
+        rgba = im.convert("RGBA")
+        bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        return Image.alpha_composite(bg, rgba).convert("RGB")
+    return im.convert("RGB")
+
+
+def _encode_once(rgb: Image.Image, fmt: str, quality: int | None) -> bytes:
+    buf = io.BytesIO()
+    if fmt == "png":
+        rgb.save(buf, format="PNG", optimize=True)
+    elif fmt == "webp":
+        rgb.save(buf, format="WEBP", quality=int(quality or 80), method=4)
+    else:
+        rgb.save(buf, format="JPEG", quality=int(quality or 85), optimize=True)
+    return buf.getvalue()
+
+
+def encode_image_for_transport(
+    im: Image.Image,
+    *,
+    fmt: str = "auto",
+    max_dim: int = 1024,
+    max_bytes: int = DEFAULT_IMAGE_MAX_BYTES,
+) -> dict[str, Any]:
+    """Encode ``im`` for an MCP image block, stepping down until it fits ``max_bytes``.
+
+    ``fmt``: ``auto`` (JPEG q85) | ``jpeg`` | ``webp`` | ``png``. Transparency is
+    flattened over white. The image is first thumbnailed to ``max_dim`` (longest edge,
+    never upscaled). If the encoded payload exceeds ``max_bytes``: lossy formats walk the
+    quality ladder (85 -> 60), then shrink dimensions by 0.8x per step; png only shrinks.
+    The longest edge is never shrunk below ``IMAGE_MIN_EDGE`` (or the starting size if it
+    is already smaller). If the floor is hit and the payload is still over budget, the
+    smallest attempt is returned with ``within_budget=False``.
+
+    Returns ``data`` (bytes), ``format``, ``mime_type``, ``size`` (w, h), ``bytes``,
+    ``quality`` (None for png), ``downscaled_for_transport`` (True when the byte budget
+    forced any quality or dimension reduction) and ``within_budget``.
+    """
+    resolved = _normalize_image_format(fmt)
+    out_fmt = "jpeg" if resolved == "auto" else resolved
+    lossy = out_fmt != "png"
+    budget = int(max_bytes)
+
+    base = _flatten_to_rgb(im)
+    if max(base.size) > max_dim:
+        base.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+    base_w, base_h = base.size
+    floor_scale = min(1.0, IMAGE_MIN_EDGE / max(base_w, base_h))
+
+    ladder: tuple[int | None, ...] = IMAGE_QUALITY_LADDER if lossy else (None,)
+    scale = 1.0
+    stepped = False
+    best: tuple[bytes, tuple[int, int], int | None] | None = None
+    while True:
+        if scale == 1.0:
+            candidate = base
+        else:
+            candidate = base.resize(
+                (max(1, round(base_w * scale)), max(1, round(base_h * scale))),
+                Image.Resampling.LANCZOS,
+            )
+        # The quality ladder is walked at full size only; shrunken tries use the lowest rung.
+        for q in ladder if scale == 1.0 else ladder[-1:]:
+            data = _encode_once(candidate, out_fmt, q)
+            if best is None or len(data) < len(best[0]):
+                best = (data, candidate.size, q)
+            if len(data) <= budget:
+                return {
+                    "data": data,
+                    "format": out_fmt,
+                    "mime_type": _IMAGE_MIME[out_fmt],
+                    "size": candidate.size,
+                    "bytes": len(data),
+                    "quality": q,
+                    "downscaled_for_transport": stepped,
+                    "within_budget": True,
+                }
+            stepped = True
+        if scale <= floor_scale + 1e-9:
+            break
+        scale = max(floor_scale, scale * IMAGE_SHRINK_FACTOR)
+
+    if best is None:  # unreachable: the loop encodes at least once
+        raise RuntimeError("image encoding produced no candidate")
+    data, size, q = best
+    return {
+        "data": data,
+        "format": out_fmt,
+        "mime_type": _IMAGE_MIME[out_fmt],
+        "size": size,
+        "bytes": len(data),
+        "quality": q,
+        "downscaled_for_transport": True,
+        "within_budget": False,
+    }
+
+
+_SHEET_BG = (24, 26, 31)
+_SHEET_PLACEHOLDER = (92, 96, 104)
+
+
+def _sheet_font(size: int) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
+    bundled = Path(__file__).parent / "fonts" / "ComicNeue-Bold.ttf"
+    try:
+        return ImageFont.truetype(str(bundled), size)
+    except Exception:
+        return ImageFont.load_default(size=size)
+
+
+def build_contact_sheet(
+    tiles: list[tuple[str, Image.Image | None]],
+    *,
+    max_dim: int = 1024,
+    pad: int = 6,
+) -> tuple[Image.Image, int, int]:
+    """Tile ``(label, image-or-None)`` pairs into a roughly square grid.
+
+    Columns = ceil(sqrt(n)). Every cell is square so the sheet stays within ``max_dim``
+    on its longest edge; images are letterboxed (aspect preserved). A ``None`` image
+    renders as a grey placeholder tile with a centered ``no take`` note. The label is
+    drawn top-left on a dark backing so it stays legible over any art.
+    Returns ``(sheet, columns, rows)``.
+    """
+    n = len(tiles)
+    if n < 1:
+        raise ValueError("contact sheet needs at least one tile")
+    cols = math.ceil(math.sqrt(n))
+    rows = math.ceil(n / cols)
+    longest = max(cols, rows)
+    cell = max(64, (max_dim - pad * (longest + 1)) // longest)
+    sheet = Image.new(
+        "RGB", (cols * cell + pad * (cols + 1), rows * cell + pad * (rows + 1)), _SHEET_BG
+    )
+    draw = ImageDraw.Draw(sheet)
+    font = _sheet_font(max(12, cell // 16))
+    note_font = _sheet_font(max(14, cell // 10))
+
+    for idx, (label, tile_img) in enumerate(tiles):
+        x0 = pad + (idx % cols) * (cell + pad)
+        y0 = pad + (idx // cols) * (cell + pad)
+        if tile_img is None:
+            draw.rectangle((x0, y0, x0 + cell - 1, y0 + cell - 1), fill=_SHEET_PLACEHOLDER)
+            nb = draw.textbbox((0, 0), "no take", font=note_font)
+            draw.text(
+                (x0 + (cell - (nb[2] - nb[0])) // 2 - nb[0], y0 + (cell - (nb[3] - nb[1])) // 2 - nb[1]),
+                "no take",
+                font=note_font,
+                fill=(235, 235, 235),
+            )
+        else:
+            thumb = _flatten_to_rgb(tile_img)
+            thumb.thumbnail((cell, cell), Image.Resampling.LANCZOS)
+            sheet.paste(thumb, (x0 + (cell - thumb.width) // 2, y0 + (cell - thumb.height) // 2))
+        lb = draw.textbbox((0, 0), label, font=font)
+        draw.rectangle((x0, y0, x0 + (lb[2] - lb[0]) + 10, y0 + (lb[3] - lb[1]) + 8), fill=(0, 0, 0))
+        draw.text((x0 + 5 - lb[0], y0 + 3 - lb[1]), label, font=font, fill=(255, 230, 90))
+    return sheet, cols, rows
+
+
+def _image_budget_args(args: dict[str, Any]) -> tuple[str, int]:
+    fmt = _normalize_image_format(args.get("format"))
+    max_bytes = _clamp_int(
+        args.get("max_bytes"),
+        default=DEFAULT_IMAGE_MAX_BYTES,
+        lo=MIN_IMAGE_MAX_BYTES,
+        hi=MAX_IMAGE_MAX_BYTES,
+        name="max_bytes",
+    )
+    return fmt, max_bytes
+
+
+def _image_result(meta: dict[str, Any], enc: dict[str, Any]) -> dict[str, Any]:
+    meta.update(
+        {
+            "format": enc["format"],
+            "mime_type": enc["mime_type"],
+            "returned_size": list(enc["size"]),
+            "bytes": enc["bytes"],
+            "downscaled_for_transport": enc["downscaled_for_transport"],
+        }
+    )
+    if enc["quality"] is not None:
+        meta["quality"] = enc["quality"]
+    if not enc["within_budget"]:
+        meta["within_budget"] = False
+    b64 = base64.b64encode(enc["data"]).decode("ascii")
+    return {
+        "content": [
+            {"type": "text", "text": json.dumps(meta)},
+            {"type": "image", "data": b64, "mimeType": enc["mime_type"]},
+        ],
+        "isError": False,
+    }
 
 
 def _tool_spec(
@@ -616,7 +857,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "get_job_status",
-        "Poll an asynchronous render_slot, inpaint_slot, render_cast_sheet, or render_location_sheet job created with async_mode=true.",
+        "Poll an asynchronous render_slot, inpaint_slot, render_cast_sheet, render_location_sheet, or run_page_critic job created with async_mode=true.",
         {
             "job_id": {"type": "string", "description": "Job ID returned by an async_mode=true job."},
         },
@@ -628,7 +869,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "cancel_job",
-        "Cancel an active asynchronous render, inpaint, cast-sheet, or location-sheet job.",
+        "Cancel an active asynchronous render, inpaint, cast-sheet, location-sheet, or page-critic (run_page_critic) job.",
         {
             "job_id": {"type": "string", "description": "Job ID returned by an async_mode=true job."},
         },
@@ -697,11 +938,15 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "run_page_critic",
-        "Run Page Critic checks (balloon/face overlap, tail bounds, reading order, SFX spelling, cross-panel consistency) on a composited page.",
+        "Run Page Critic checks (balloon/face overlap, tail bounds, reading order, SFX spelling, cross-panel consistency) on a composited page. Set async_mode=true (recommended whenever use_vlm=true) to get a job_id immediately and poll get_job_status; the completed job's result is the critic_report plus a small page pointer (page_number, template_id, composite_path); use get_project for full page state.",
         {
             "slug": {"type": "string", "description": "Target project slug."},
             "page_number": {"type": "integer", "description": "1-based page number."},
             "use_vlm": {"type": "boolean", "description": "Include online VLM spread inspection when available (default true)."},
+            "async_mode": {
+                "type": "boolean",
+                "description": "Queue the critic in background and immediately return job_id for get_job_status polling (default false; recommended when use_vlm=true to avoid client timeouts).",
+            },
         },
         required=["slug", "page_number"],
         read_only=False,
@@ -711,7 +956,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "inspect_image",
-        "Fetch a rendered panel, cast sheet, audit crop, or composited page PNG from a project and return it as a native image block so you can visually inspect it for defects.",
+        "Fetch a rendered panel, cast sheet, audit crop, or composited page from a project and return it as a native image block so you can visually inspect it for defects. "
+        "Defaults are tuned for MCP clients with tool-result size limits: format='auto' returns JPEG (q85) and max_bytes (default 400000, clamped 50000..3000000) caps the encoded payload by stepping down quality and then dimensions (meta reports downscaled_for_transport). "
+        "Pass format='png' (lossless, larger) when you need to pixel-peep small details, and raise max_bytes if you need more fidelity.",
         {
             "slug": {"type": "string", "description": "Target project slug."},
             "rel_path": {
@@ -722,8 +969,48 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "type": "integer",
                 "description": "Resize longest edge to at most max_dim px (128..2048, default 1024) for compact transport.",
             },
+            "format": {
+                "type": "string",
+                "enum": ["auto", "jpeg", "webp", "png"],
+                "description": "Image encoding (default 'auto' = JPEG quality ~85). 'png' is lossless; 'webp' is smaller than JPEG on most art.",
+            },
+            "max_bytes": {
+                "type": "integer",
+                "description": "Max encoded image bytes (50000..3000000, default 400000). Larger images are re-encoded at lower quality, then downscaled (floor 256px).",
+            },
         },
         required=["slug", "rel_path"],
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "inspect_page_panels",
+        "Contact sheet: the fast way to eyeball every panel on a page in ONE call. Tiles each slot's current (active) take for the given page into a labelled grid (slot_id + short take id; unrendered slots show a grey 'no take' tile) and returns one image block plus JSON listing tiles [{slot_id, rel_path, take_id, tile_index}]. "
+        "Then call inspect_image with a tile's rel_path for detail. Same transport defaults as inspect_image (format/max_bytes). Set include_composite=true to append the composited page as an extra tile.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "page_number": {"type": "integer", "description": "1-based page number."},
+            "max_dim": {
+                "type": "integer",
+                "description": "Longest edge of the contact sheet in px (256..2048, default 1024).",
+            },
+            "format": {
+                "type": "string",
+                "enum": ["auto", "jpeg", "webp", "png"],
+                "description": "Image encoding (default 'auto' = JPEG quality ~85).",
+            },
+            "max_bytes": {
+                "type": "integer",
+                "description": "Max encoded image bytes (50000..3000000, default 400000).",
+            },
+            "include_composite": {
+                "type": "boolean",
+                "description": "Append the composited page (when it exists) as an extra final tile (default false).",
+            },
+        },
+        required=["slug", "page_number"],
         read_only=True,
         destructive=False,
         idempotent=True,
@@ -1502,6 +1789,8 @@ class PanelPressMCPServer:
             if not job_id or "/" in job_id or "\\" in job_id or ".." in job_id or "\x00" in job_id:
                 raise ValueError("job_id is required and must be a safe identifier")
             _, data, is_err = await self._request_json(client, "GET", f"/api/jobs/{job_id}")
+            if not is_err and isinstance(data, dict) and data.get("kind") == "page_critic":
+                data = {**data, "result": _compact_critic_payload(data.get("result"))}
             return _text_result(data, is_error=is_err)
 
         if name == "cancel_job":
@@ -1834,17 +2123,21 @@ class PanelPressMCPServer:
 
         if name == "run_page_critic":
             page_num = _clamp_int(args.get("page_number"), default=1, lo=1, hi=128, name="page_number")
-            payload = {"use_vlm": bool(args.get("use_vlm", True))}
+            payload = {
+                "use_vlm": bool(args.get("use_vlm", True)),
+                "async_mode": bool(args.get("async_mode", False)),
+            }
             _, data, is_err = await self._request_json(
                 client, "POST", f"/api/projects/{slug}/pages/{page_num}/critic", json_body=payload
             )
-            if not is_err and isinstance(data, dict) and "project" in data:
-                data = {k: v for k, v in data.items() if k != "project"}
+            if not is_err and isinstance(data, dict) and "critic_report" in data:
+                data = _compact_critic_payload(data)
             return _text_result(data, is_error=is_err)
 
         if name == "inspect_image":
             rel_path = _validate_rel_path(str(args.get("rel_path") or ""))
             max_dim = _clamp_int(args.get("max_dim"), default=1024, lo=128, hi=2048, name="max_dim")
+            fmt, max_bytes = _image_budget_args(args)
             resp = await client.get(f"/api/projects/{slug}/files/{rel_path}", headers=AGENT_HEADERS)
             if resp.status_code >= 400:
                 return _text_result(
@@ -1858,31 +2151,112 @@ class PanelPressMCPServer:
             try:
                 with Image.open(io.BytesIO(resp.content)) as im:
                     orig_w, orig_h = im.size
-                    rgb = im.convert("RGB")
-                    if max(rgb.size) > max_dim:
-                        rgb.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
-                    out_w, out_h = rgb.size
-                    buf = io.BytesIO()
-                    rgb.save(buf, format="PNG")
-                    png_bytes = buf.getvalue()
+                    enc = encode_image_for_transport(im, fmt=fmt, max_dim=max_dim, max_bytes=max_bytes)
             except UnidentifiedImageError as exc:
                 raise ValueError(f"File {rel_path!r} is not a supported image") from exc
-            b64 = base64.b64encode(png_bytes).decode("ascii")
             meta = {
                 "ok": True,
                 "slug": slug,
                 "rel_path": rel_path,
                 "original_size": [orig_w, orig_h],
-                "returned_size": [out_w, out_h],
-                "bytes": len(png_bytes),
             }
-            return {
-                "content": [
-                    {"type": "text", "text": json.dumps(meta)},
-                    {"type": "image", "data": b64, "mimeType": "image/png"},
-                ],
-                "isError": False,
+            return _image_result(meta, enc)
+
+        if name == "inspect_page_panels":
+            raw_page = args.get("page_number")
+            if isinstance(raw_page, bool) or not isinstance(raw_page, int) or raw_page < 1:
+                raise ValueError("page_number must be an integer >= 1 (1-based)")
+            max_dim = _clamp_int(args.get("max_dim"), default=1024, lo=256, hi=2048, name="max_dim")
+            fmt, max_bytes = _image_budget_args(args)
+            include_composite = bool(args.get("include_composite", False))
+
+            _, proj_data, proj_err = await self._request_json(client, "GET", f"/api/projects/{slug}")
+            if proj_err:
+                return _text_result(proj_data, is_error=True)
+            project = proj_data.get("project") if isinstance(proj_data, dict) else None
+            pages = (project or {}).get("pages") or []
+            page = next((p for p in pages if p.get("page_number") == raw_page), None)
+            if page is None:
+                available = sorted(p.get("page_number") for p in pages if p.get("page_number"))
+                raise ValueError(f"Page {raw_page} not found in project {slug!r} (pages: {available})")
+
+            # Slot order follows the page template; any slot the template doesn't list goes last.
+            slots = page.get("slots") or {}
+            template_ids = list((KOMA_TEMPLATES.get(page.get("template_id")) or {}).get("slot_ids") or [])
+            ordered_ids = [sid for sid in template_ids if sid in slots]
+            ordered_ids += sorted(sid for sid in slots if sid not in ordered_ids)
+
+            entries: list[dict[str, Any]] = []
+            for sid in ordered_ids:
+                slot = slots[sid]
+                active_id = slot.get("active_render_id")
+                renders = slot.get("renders") or []
+                take = next((r for r in renders if r.get("render_id") == active_id), None)
+                if take is None and renders:
+                    take = renders[-1]
+                entries.append(
+                    {
+                        "slot_id": sid,
+                        "kind": "slot",
+                        "rel_path": (take or {}).get("image_path") or None,
+                        "take_id": (take or {}).get("render_id"),
+                    }
+                )
+            composite_path = page.get("composite_path")
+            if include_composite and composite_path:
+                entries.append(
+                    {"slot_id": None, "kind": "composite", "rel_path": composite_path, "take_id": None}
+                )
+            if not entries:
+                raise ValueError(f"Page {raw_page} has no slots to display")
+
+            tile_inputs: list[tuple[str, Image.Image | None]] = []
+            tiles_meta: list[dict[str, Any]] = []
+            for idx, entry in enumerate(entries):
+                label = "composite" if entry["kind"] == "composite" else str(entry["slot_id"])
+                if entry["take_id"]:
+                    label += f" {str(entry['take_id']).removeprefix('ren_')[:6]}"
+                tile_img: Image.Image | None = None
+                error: str | None = None
+                rel = entry["rel_path"]
+                if rel:
+                    try:
+                        rel = _validate_rel_path(str(rel))
+                        tresp = await client.get(f"/api/projects/{slug}/files/{rel}", headers=AGENT_HEADERS)
+                        if tresp.status_code >= 400:
+                            error = f"HTTP {tresp.status_code}"
+                        else:
+                            tile_img = Image.open(io.BytesIO(tresp.content))
+                            tile_img.load()
+                    except (ValueError, UnidentifiedImageError, OSError) as exc:
+                        tile_img = None
+                        error = str(exc)[:200]
+                tile_inputs.append((label, tile_img))
+                tile_meta: dict[str, Any] = {
+                    "tile_index": idx,
+                    "slot_id": entry["slot_id"],
+                    "kind": entry["kind"],
+                    "rel_path": rel or None,
+                    "take_id": entry["take_id"],
+                }
+                if tile_img is None:
+                    tile_meta["placeholder"] = "no take"
+                    if error:
+                        tile_meta["error"] = error
+                tiles_meta.append(tile_meta)
+
+            sheet, cols, rows = build_contact_sheet(tile_inputs, max_dim=max_dim)
+            enc = encode_image_for_transport(sheet, fmt=fmt, max_dim=max_dim, max_bytes=max_bytes)
+            meta = {
+                "ok": True,
+                "slug": slug,
+                "page_number": raw_page,
+                "template_id": page.get("template_id"),
+                "grid": {"columns": cols, "rows": rows},
+                "tiles": tiles_meta,
+                "hint": "Call inspect_image with a tile's rel_path to see that panel in detail.",
             }
+            return _image_result(meta, enc)
 
         if name == "export_issue":
             fmt = str(args.get("format") or "pdf").strip().lower()
