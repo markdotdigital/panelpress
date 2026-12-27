@@ -429,6 +429,51 @@ def _image_result(meta: dict[str, Any], enc: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _validate_region_box(raw: Any) -> list[float]:
+    """Validate a normalized [x0, y0, x1, y1] box (0 <= x0 < x1 <= 1, 0 <= y0 < y1 <= 1)."""
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        raise ValueError("region_box must be an array of exactly 4 numbers [x0, y0, x1, y1]")
+    vals: list[float] = []
+    for v in raw:
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+            raise ValueError("region_box values must be finite numbers")
+        vals.append(float(v))
+    x0, y0, x1, y1 = vals
+    if not all(0.0 <= v <= 1.0 for v in vals):
+        raise ValueError(
+            "region_box values must be normalized to 0..1 of the active render "
+            f"(got {vals})"
+        )
+    if not (x0 < x1 and y0 < y1):
+        raise ValueError(
+            f"region_box must satisfy x0 < x1 and y0 < y1 (got x0={x0}, x1={x1}, y0={y0}, y1={y1})"
+        )
+    return vals
+
+
+INPAINT_REGION_NAMES: tuple[str, ...] = ("face", "hands", "upper_half", "lower_half", "full_img2img")
+_MASK_OVERLAY_ALPHA = 115  # ~45% red tint
+
+
+def _overlay_mask_on_render(render: Image.Image, mask_png: bytes) -> Image.Image:
+    """Tint ``render`` red (45%) where the mask is > 127 and outline the mask bounding box."""
+    base = _flatten_to_rgb(render)
+    with Image.open(io.BytesIO(mask_png)) as opened:
+        mask = opened.convert("L")
+    if mask.size != base.size:
+        mask = mask.resize(base.size, Image.Resampling.NEAREST)
+    alpha = mask.point([0] * 128 + [_MASK_OVERLAY_ALPHA] * 128)
+    base.paste(Image.new("RGB", base.size, (255, 0, 0)), mask=alpha)
+    bbox = mask.point([0] * 128 + [255] * 128).getbbox()
+    if bbox is not None:
+        ImageDraw.Draw(base).rectangle(
+            [bbox[0], bbox[1], max(bbox[0], bbox[2] - 1), max(bbox[1], bbox[3] - 1)],
+            outline=(255, 235, 0),
+            width=max(2, min(base.size) // 256),
+        )
+    return base
+
+
 def _tool_spec(
     name: str,
     description: str,
@@ -654,6 +699,34 @@ MCP_TOOLS: list[dict[str, Any]] = [
         open_world=True,
     ),
     _tool_spec(
+        "manage_waivers",
+        "Add, list, or remove project waivers for INTENTIONAL Page Critic (scope='critic') or script-lint (scope='lint') findings. A waiver matches an issue when `code` is equal and every optional constraint set (page_number, slot_id, match = case-insensitive substring of the issue message/details/original text, e.g. 'HSSSS-THUNK!') also matches. Waived findings are moved to waived_issues (annotated with the waiver id) instead of being hidden, and are excluded from pass/fail, score, and blocking/warning counts; a lint waiver on non_canonical_sfx also stops auto_clean from rewriting the matched SFX text. `reason` is required. non_ascii_leak lint findings can never be waived (they guard against model token leaks).",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "action": {
+                "type": "string",
+                "enum": ["add", "list", "remove"],
+                "description": "Operation to perform on project waivers.",
+            },
+            "scope": {
+                "type": "string",
+                "enum": ["critic", "lint"],
+                "description": "Required for add; optional filter for list.",
+            },
+            "code": {"type": "string", "description": "Required for add: exact issue code to waive (e.g. 'awkward_or_misspelled_sfx', 'non_canonical_sfx', 'sfx_per_page_cap')."},
+            "page_number": {"type": "integer", "description": "Optional: restrict the waiver to this 1-based page."},
+            "slot_id": {"type": "string", "description": "Optional: restrict the waiver to this slot ('s1' or 'p1_s1')."},
+            "match": {"type": "string", "description": "Optional case-insensitive substring that must appear in the issue message/details/original text (e.g. 'HSSSS-THUNK!')."},
+            "reason": {"type": "string", "description": "Required for add: why this finding is intentional."},
+            "waiver_id": {"type": "string", "description": "Required for remove."},
+        },
+        required=["slug", "action"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=False,
+    ),
+    _tool_spec(
         "upsert_cast",
         "Create or update a Cast Bible character profile in a project without overwriting existing characters or reference sheets.",
         {
@@ -860,13 +933,32 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "inpaint_slot",
-        "Perform localized Directive-5 masked inpainting on a panel's active render. Requires valid >=64x64 mask with >=100 active pixels (>127 alpha/luma) via mask_b64 (or mask_path).",
+        "Perform localized Directive-5 masked inpainting on a panel's active render. Requires a valid >=64x64 mask with >=100 active pixels (>127 alpha/luma); supply it via mask_b64 / mask_path, or let the server build a feathered mask from `region` (named area) or `region_box` ([x0,y0,x1,y1] normalized 0..1 within the active render). "
+        "Mask precedence: mask_b64 > mask_path > region_box/region (a given region is ignored when an explicit mask is present; pass only one of region / region_box). region='full_img2img' runs an unmasked whole-panel img2img denoise pass instead of a localized edit. "
+        "RECOMMENDED for small fixes (garbled glyph, door gap, stray hand): first call with region_box + dry_run=true to get the active render with the mask tinted red plus {mask_active_pixels, mask_bbox_px, aligned_size, would_pass_directive5, region_resolved} - nothing is rendered or queued - adjust the box until it hugs the defect, then repeat WITHOUT dry_run using strength ~0.35-0.55 and async_mode=true (poll get_job_status). Tiny boxes can fail Directive 5 (<100 active pixels); dry_run tells you before you commit.",
         {
             "slug": {"type": "string", "description": "Target project slug."},
             "slot_id": {"type": "string", "description": "Slot ID ('s1') or panel ID ('p1_s1')."},
             "page_number": {"type": "integer", "description": "1-based page number."},
-            "mask_b64": {"type": "string", "description": "Base64-encoded PNG alpha/luma mask (white > 127 = edit area)."},
-            "mask_path": {"type": "string", "description": "Project-relative mask image path (alternative to mask_b64)."},
+            "region": {
+                "type": "string",
+                "enum": ["face", "hands", "upper_half", "lower_half", "full_img2img"],
+                "description": "Named server-built mask area ('face' uses face detection; 'full_img2img' = unmasked whole-panel denoise). For a custom area use region_box instead. Ignored when mask_b64/mask_path is given; do not combine with region_box.",
+            },
+            "region_box": {
+                "type": "array",
+                "items": {"type": "number"},
+                "minItems": 4,
+                "maxItems": 4,
+                "description": "Custom edit box [x0, y0, x1, y1], normalized 0..1 of the panel's active render (origin top-left, 0 <= x0 < x1 <= 1, 0 <= y0 < y1 <= 1). Feathered and 64px-aligned by the server. Ignored when mask_b64/mask_path is given; do not combine with region.",
+            },
+            "dry_run": {
+                "type": "boolean",
+                "default": False,
+                "description": "When true, render and queue NOTHING: return the active render (JPEG image block) with the resulting mask overlaid in red (45% tint) plus JSON meta {mask_active_pixels, mask_bbox_px, aligned_size, would_pass_directive5, region_resolved, mask_source}. Uses the same mask builder and Directive 5 validator as the real call and never touches the Protected Node approval gate.",
+            },
+            "mask_b64": {"type": "string", "description": "Base64-encoded PNG alpha/luma mask (white > 127 = edit area). Takes precedence over mask_path and region/region_box."},
+            "mask_path": {"type": "string", "description": "Project-relative mask image path (alternative to mask_b64; takes precedence over region/region_box)."},
             "prompt": {"type": "string", "description": "Localized replacement/edit prompt."},
             "negative_prompt": {"type": "string", "description": "Optional negative prompt."},
             "strength": {"type": "number", "description": "Denoise strength (0.01..1.0, default 0.42)."},
@@ -917,7 +1009,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "run_page_critic",
-        "Run Page Critic checks (balloon/face overlap, tail bounds, reading order, SFX spelling, cross-panel consistency) on a composited page. Set async_mode=true (recommended whenever use_vlm=true) to get a job_id immediately and poll get_job_status; the completed job's result is the full critic report.",
+        "Run Page Critic checks (balloon/face overlap, tail bounds, reading order, SFX spelling, cross-panel consistency) on a composited page. Set async_mode=true (recommended whenever use_vlm=true) to get a job_id immediately and poll get_job_status; the completed job's result is the full critic report. Findings that are intentional (e.g. a deliberate 'HSSSS-THUNK!' SFX) can be exempted with manage_waivers (scope='critic'); waived findings move to the report's waived_issues / waived_count and no longer affect passed, score, or the per-category booleans.",
         {
             "slug": {"type": "string", "description": "Target project slug."},
             "page_number": {"type": "integer", "description": "1-based page number."},
@@ -1161,7 +1253,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "lint_script",
-        "Lint project panel scripts, balloons, captions, and character/location references; optionally auto-clean non-blocking hygiene issues.",
+        "Lint project panel scripts, balloons, captions, and character/location references; optionally auto-clean non-blocking hygiene issues. Intentional findings (e.g. a stylised SFX that non_canonical_sfx would auto-rewrite) can be waived with manage_waivers (scope='lint', code + match): waived findings are reported in waived_issues, do not count toward blocking/warning totals, and their text is NOT auto-cleaned. non_ascii_leak can never be waived.",
         {
             "slug": {"type": "string", "description": "Target project slug."},
             "auto_clean": {"type": "boolean", "description": "Automatically clean fixable script issues (default true)."},
@@ -2057,13 +2149,94 @@ class PanelPressMCPServer:
                 "prompt_override": "prompt",
                 "denoise_strength": "strength",
             }
+            dry_run = bool(args.get("dry_run", False))
+            region_name = args.get("region")
+            region_box = args.get("region_box")
+            if region_name is not None and region_box is not None:
+                raise ValueError("Pass only one of region (named area) or region_box ([x0,y0,x1,y1])")
+            if region_box is not None:
+                payload["region"] = _validate_region_box(region_box)
+            elif region_name is not None:
+                cleaned_region = str(region_name).strip().lower()
+                if cleaned_region not in INPAINT_REGION_NAMES:
+                    raise ValueError(
+                        f"region must be one of {', '.join(INPAINT_REGION_NAMES)} "
+                        "(use region_box for a custom [x0,y0,x1,y1] area)"
+                    )
+                payload["region"] = cleaned_region
             for k, v in args.items():
-                if k in {"slug", "slot_id"} or v is None:
+                if k in {"slug", "slot_id", "region", "region_box", "dry_run"} or v is None:
                     continue
                 target_k = aliases.get(k, k)
                 payload.setdefault(target_k, v)
+            if dry_run:
+                # Read-only preview: never renders, queues, or consults the approval gate.
+                payload.pop("async_mode", None)
+                _, prev, prev_err = await self._request_json(
+                    client,
+                    "POST",
+                    f"/api/projects/{slug}/slots/{slot_id}/inpaint/preview",
+                    json_body=payload,
+                )
+                if prev_err or not isinstance(prev, dict):
+                    return _text_result(prev, is_error=True)
+                mask_b64_png = prev.get("mask_png_b64")
+                meta = {
+                    k: v for k, v in prev.items() if k not in {"mask_png_b64", "ok"}
+                }
+                meta = {"ok": True, "slug": slug, **meta}
+                image_rel = _validate_rel_path(str(prev.get("image_path") or ""))
+                resp = await client.get(f"/api/projects/{slug}/files/{image_rel}", headers=AGENT_HEADERS)
+                if resp.status_code >= 400:
+                    meta["image_error"] = _extract_error_detail(resp)
+                    return _text_result(meta, is_error=True)
+                with Image.open(io.BytesIO(resp.content)) as render_im:
+                    render_im.load()
+                    if mask_b64_png:
+                        shown = _overlay_mask_on_render(render_im, base64.b64decode(mask_b64_png))
+                    else:
+                        shown = _flatten_to_rgb(render_im)
+                    enc = encode_image_for_transport(
+                        shown, fmt="jpeg", max_dim=1024, max_bytes=DEFAULT_IMAGE_MAX_BYTES
+                    )
+                return _image_result(meta, enc)
             _, data, is_err = await self._request_json(
                 client, "POST", f"/api/projects/{slug}/slots/{slot_id}/inpaint", json_body=payload
+            )
+            return _text_result(data, is_error=is_err)
+
+        if name == "manage_waivers":
+            action = str(args.get("action") or "").strip().lower()
+            if action not in {"add", "list", "remove"}:
+                raise ValueError("action must be one of: add, list, remove")
+            scope = args.get("scope")
+            if scope is not None and str(scope).strip().lower() not in {"critic", "lint"}:
+                raise ValueError("scope must be 'critic' or 'lint'")
+            if action == "list":
+                params = {"scope": str(scope).strip().lower()} if scope else None
+                _, data, is_err = await self._request_json(
+                    client, "GET", f"/api/projects/{slug}/waivers", params=params
+                )
+                return _text_result(data, is_error=is_err)
+            if action == "remove":
+                waiver_id = str(args.get("waiver_id") or "").strip()
+                if not waiver_id:
+                    raise ValueError("waiver_id is required for remove")
+                waiver_id = _validate_identifier(waiver_id, name="waiver_id")
+                _, data, is_err = await self._request_json(
+                    client, "DELETE", f"/api/projects/{slug}/waivers/{waiver_id}"
+                )
+                return _text_result(data, is_error=is_err)
+            code = str(args.get("code") or "").strip()
+            reason = str(args.get("reason") or "").strip()
+            if not scope or not code or not reason:
+                raise ValueError("scope, code, and a non-empty reason are required for add")
+            body = {"scope": str(scope).strip().lower(), "code": code, "reason": reason}
+            for key in ("page_number", "slot_id", "match"):
+                if args.get(key) is not None:
+                    body[key] = args[key]
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/waivers", json_body=body
             )
             return _text_result(data, is_error=is_err)
 

@@ -541,6 +541,41 @@ class PageCriticIssue(BaseModel):
     details: dict[str, Any] = Field(default_factory=dict)
 
 
+class Waiver(BaseModel):
+    """Intentional-finding waiver for Page Critic or script-lint issues.
+
+    A waiver matches an issue when ``code`` is equal AND every optional constraint that is
+    set (``page_number``, ``slot_id``, ``match``) also matches. ``match`` is a
+    case-insensitive substring tested against the issue message / details / before-text.
+    ``non_ascii_leak`` lint findings can never be waived (model token-leak guard).
+    """
+
+    id: str = Field(default_factory=lambda: f"wvr_{uuid4().hex[:10]}")
+    scope: Literal["critic", "lint"]
+    code: str
+    page_number: int | None = Field(default=None, ge=1)
+    slot_id: str | None = None
+    match: str | None = None
+    reason: str
+    created_at: str = Field(default_factory=utc_now_iso)
+
+    @field_validator("code", "reason", mode="before")
+    @classmethod
+    def _require_nonempty(cls, v: Any, info: Any) -> str:
+        text = str(v if v is not None else "").strip()
+        if not text:
+            raise ValueError(f"{info.field_name} must be a non-empty string")
+        return text
+
+    @field_validator("slot_id", "match", mode="before")
+    @classmethod
+    def _blank_to_none(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        text = str(v).strip()
+        return text or None
+
+
 class PageCriticReport(BaseModel):
     passed: bool = True
     score: int = Field(default=95, ge=0, le=100)
@@ -552,6 +587,8 @@ class PageCriticReport(BaseModel):
     sfx_spelling_ok: bool = True
     cross_panel_consistency_ok: bool = True
     issues: list[PageCriticIssue] = Field(default_factory=list)
+    waived_issues: list[PageCriticIssue] = Field(default_factory=list)
+    waived_count: int = 0
     notes: str = ""
     created_at: str = Field(default_factory=utc_now_iso)
 
@@ -825,12 +862,20 @@ class ScriptLintIssue(BaseModel):
     after: str | None = None
 
 
+class WaivedScriptLintIssue(ScriptLintIssue):
+    """A lint finding exempted by a project ``Waiver`` (never counted toward totals)."""
+
+    waiver_id: str
+
+
 class ScriptLintReport(BaseModel):
     passed: bool = True
     auto_cleaned_count: int = 0
     blocking_count: int = 0
     warning_count: int = 0
     issues: list[ScriptLintIssue] = Field(default_factory=list)
+    waived_issues: list[WaivedScriptLintIssue] = Field(default_factory=list)
+    waived_count: int = 0
 
 
 PageChromeBorderStyle = Literal[
@@ -1208,6 +1253,7 @@ class ProjectState(BaseModel):
     chat_threads: list[ChatThread] = Field(default_factory=list)
     active_thread_id: str | None = None
     action_plans: list[ActionPlan] = Field(default_factory=list)
+    waivers: list[Waiver] = Field(default_factory=list)
     pdf_path: str | None = None
     cbz_path: str | None = None
     webtoon_zip_path: str | None = None
