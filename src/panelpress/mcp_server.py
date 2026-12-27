@@ -30,6 +30,7 @@ import httpx
 from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
 
 from panelpress import __version__
+from panelpress.models import validate_region_box
 from panelpress.project_store import validate_slug
 from panelpress.templates_meta import KOMA_TEMPLATES
 
@@ -493,24 +494,7 @@ def _image_result(
 
 def _validate_region_box(raw: Any) -> list[float]:
     """Validate a normalized [x0, y0, x1, y1] box (0 <= x0 < x1 <= 1, 0 <= y0 < y1 <= 1)."""
-    if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)) or len(raw) != 4:
-        raise ValueError("region_box must be an array of exactly 4 numbers [x0, y0, x1, y1]")
-    vals: list[float] = []
-    for v in raw:
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
-            raise ValueError("region_box values must be finite numbers")
-        vals.append(float(v))
-    x0, y0, x1, y1 = vals
-    if not all(0.0 <= v <= 1.0 for v in vals):
-        raise ValueError(
-            "region_box values must be normalized to 0..1 of the active render "
-            f"(got {vals})"
-        )
-    if not (x0 < x1 and y0 < y1):
-        raise ValueError(
-            f"region_box must satisfy x0 < x1 and y0 < y1 (got x0={x0}, x1={x1}, y0={y0}, y1={y1})"
-        )
-    return vals
+    return validate_region_box(raw, label="region_box")
 
 
 INPAINT_REGION_NAMES: tuple[str, ...] = ("face", "hands", "upper_half", "lower_half", "full_img2img")
@@ -1112,7 +1096,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "dry_run": {
                 "type": "boolean",
                 "default": False,
-                "description": "When true, render and queue NOTHING: return the active render (JPEG image block) with the resulting mask overlaid in red (45% tint) plus JSON meta {mask_active_pixels, mask_bbox_px, aligned_size, would_pass_directive5, region_resolved, mask_source}. Uses the same mask builder and Directive 5 validator as the real call and never touches the Protected Node approval gate.",
+                "description": "When true, render and queue NOTHING: return the active render (JPEG image block) with the resulting mask overlaid in red (45% tint) plus JSON meta {mask_active_pixels, mask_bbox_px, aligned_size, would_pass_directive5, region_resolved, region_requested, mask_source}. Uses the same mask builder and Directive 5 validator as the real call and never touches the Protected Node approval gate.",
             },
             "mask_b64": {"type": "string", "description": "Base64-encoded PNG alpha/luma mask (white > 127 = edit area). Takes precedence over mask_path and region/region_box."},
             "mask_path": {"type": "string", "description": "Project-relative mask image path (alternative to mask_b64; takes precedence over region/region_box)."},

@@ -829,6 +829,7 @@ class InpaintPreviewResponse(BaseModel):
     masked: bool
     mask_source: str
     region_resolved: Any = None
+    region_requested: Any = None
     mask_size: list[int] | None = None
     mask_active_pixels: int
     mask_bbox_px: list[int] | None = None

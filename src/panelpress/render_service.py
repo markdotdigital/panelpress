@@ -216,33 +216,63 @@ def extract_512_audit_crop(
     return out_path
 
 
-def build_region_mask_image(width: int, height: int, region: Any) -> Image.Image:
-    """Create a feathered grayscale mask (`L`, 64px aligned) for a named region or [x0,y0,x1,y1] box."""
+_NAMED_REGION_BOXES: dict[str, tuple[float, float, float, float]] = {
+    "face": (0.20, 0.08, 0.80, 0.56),
+    "hands": (0.18, 0.42, 0.82, 0.90),
+    "upper_half": (0.04, 0.04, 0.96, 0.54),
+    "lower_half": (0.04, 0.46, 0.96, 0.96),
+}
+
+
+def resolve_region_pixel_box(width: int, height: int, region: Any) -> tuple[int, int, int, int]:
+    """Pixel rectangle ``build_region_mask_image`` actually paints for ``region``.
+
+    Applies the same clamping, inverted-box fallback, rounding and 16px minimum size the
+    mask builder uses, so previews can report the box that was *used*, not the one requested.
+    """
     if isinstance(region, (list, tuple)) and len(region) == 4:
         x0, y0, x1, y1 = [max(0.0, min(1.0, float(v))) for v in region]
     else:
         rname = str(region or "face").strip().lower()
-        boxes = {
-            "face": (0.20, 0.08, 0.80, 0.56),
-            "hands": (0.18, 0.42, 0.82, 0.90),
-            "upper_half": (0.04, 0.04, 0.96, 0.54),
-            "lower_half": (0.04, 0.46, 0.96, 0.96),
-        }
-        x0, y0, x1, y1 = boxes.get(rname, (0.20, 0.12, 0.80, 0.65))
+        x0, y0, x1, y1 = _NAMED_REGION_BOXES.get(rname, (0.20, 0.12, 0.80, 0.65))
 
     if x1 <= x0:
         x0, x1 = 0.2, 0.8
     if y1 <= y0:
         y0, y1 = 0.15, 0.65
 
-    mask = Image.new("L", (width, height), 0)
-    draw = ImageDraw.Draw(mask)
     px0, py0 = int(round(x0 * width)), int(round(y0 * height))
     px1, py1 = int(round(x1 * width)), int(round(y1 * height))
-    draw.rectangle([px0, py0, max(px0 + 16, px1), max(py0 + 16, py1)], fill=255)
+    return px0, py0, min(width, max(px0 + 16, px1)), min(height, max(py0 + 16, py1))
+
+
+def resolve_region_box(width: int, height: int, region: Any) -> list[float]:
+    """Normalized ``[x0, y0, x1, y1]`` of the box actually painted for ``region`` (4 decimals)."""
+    px0, py0, px1, py1 = resolve_region_pixel_box(width, height, region)
+    return [
+        round(px0 / width, 4),
+        round(py0 / height, 4),
+        round(px1 / width, 4),
+        round(py1 / height, 4),
+    ]
+
+
+def build_region_mask_image(width: int, height: int, region: Any) -> Image.Image:
+    """Create a feathered grayscale mask (`L`, 64px aligned) for a named region or [x0,y0,x1,y1] box."""
+    px0, py0, px1, py1 = resolve_region_pixel_box(width, height, region)
+    mask = Image.new("L", (width, height), 0)
+    draw = ImageDraw.Draw(mask)
+    draw.rectangle([px0, py0, px1, py1], fill=255)
     return mask.filter(
         ImageFilter.GaussianBlur(radius=max(4, min(width, height) // 64))
     )
+
+
+def _jsonable_region(region: Any) -> Any:
+    """Request ``region`` as JSON-friendly data (named region str or list of floats)."""
+    if isinstance(region, (list, tuple)):
+        return [float(v) for v in region]
+    return region
 
 
 class InpaintMaskCandidate(NamedTuple):
@@ -252,7 +282,8 @@ class InpaintMaskCandidate(NamedTuple):
     existing_mask_path: Path | None
     mask_im: Image.Image | None
     source: str  # "mask_b64" | "mask_path" | "region" | "none"
-    region_resolved: Any  # named region str, resolved [x0,y0,x1,y1] box, or None
+    region_resolved: Any  # named region str, EFFECTIVE [x0,y0,x1,y1] box actually painted, or None
+    region_requested: Any = None  # region exactly as requested (str name or [x0,y0,x1,y1])
 
 
 def decode_inpaint_mask_candidate(
@@ -272,6 +303,7 @@ def decode_inpaint_mask_candidate(
     existing_mask_path: Path | None = None
     source = "none"
     region_resolved: Any = None
+    region_requested: Any = None
 
     if req.mask_b64 is not None:
         source = "mask_b64"
@@ -314,7 +346,9 @@ def decode_inpaint_mask_candidate(
             "none",
             "",
         ):
-            return InpaintMaskCandidate(False, None, None, source, "full_img2img")
+            return InpaintMaskCandidate(
+                False, None, None, source, "full_img2img", _jsonable_region(req.region)
+            )
 
         effective_region: Any = req.region
         if isinstance(req.region, str) and req.region.strip().lower() == "face":
@@ -334,15 +368,19 @@ def decode_inpaint_mask_candidate(
             except Exception:
                 pass
         mask_im = build_region_mask_image(target_width, target_height, effective_region)
-        region_resolved = (
-            [round(float(v), 4) for v in effective_region]
-            if isinstance(effective_region, (list, tuple))
-            else str(effective_region).strip().lower()
-        )
+        if isinstance(effective_region, (list, tuple)):
+            # Report the box the mask really covers (clamped / pixel-rounded / min-size),
+            # not the raw request; ``region_requested`` keeps what the caller sent.
+            region_resolved = resolve_region_box(target_width, target_height, effective_region)
+        else:
+            region_resolved = str(effective_region).strip().lower()
+        region_requested = _jsonable_region(req.region)
     else:
         return InpaintMaskCandidate(False, None, None, source, None)
 
-    return InpaintMaskCandidate(True, existing_mask_path, mask_im, source, region_resolved)
+    return InpaintMaskCandidate(
+        True, existing_mask_path, mask_im, source, region_resolved, region_requested
+    )
 
 
 def validate_inpaint_mask(
@@ -2750,6 +2788,7 @@ class RenderService:
             "masked": is_masked,
             "mask_source": cand.source if cand is not None else "none",
             "region_resolved": cand.region_resolved if cand is not None else None,
+            "region_requested": cand.region_requested if cand is not None else None,
             "mask_size": mask_size,
             "mask_active_pixels": active_pixels,
             "mask_bbox_px": bbox,

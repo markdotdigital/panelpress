@@ -135,6 +135,31 @@ def _validate_norm_rect(v: Any) -> tuple[float, float, float, float]:
     return (round(x0, 4), round(y0, 4), round(x1, 4), round(y1, 4))
 
 
+def validate_region_box(raw: Any, *, label: str = "region_box") -> list[float]:
+    """Validate a normalized inpaint box [x0, y0, x1, y1] (0 <= x0 < x1 <= 1, 0 <= y0 < y1 <= 1).
+
+    Single source of truth shared by the REST ``InpaintRequest.region`` validator and the MCP
+    ``region_box`` argument. Strict: exactly four real, finite, non-bool numbers.
+    """
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        raise ValueError(f"{label} must be an array of exactly 4 numbers [x0, y0, x1, y1]")
+    vals: list[float] = []
+    for v in raw:
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+            raise ValueError(f"{label} values must be finite numbers")
+        vals.append(float(v))
+    x0, y0, x1, y1 = vals
+    if not all(0.0 <= v <= 1.0 for v in vals):
+        raise ValueError(
+            f"{label} values must be normalized to 0..1 of the active render (got {vals})"
+        )
+    if not (x0 < x1 and y0 < y1):
+        raise ValueError(
+            f"{label} must satisfy x0 < x1 and y0 < y1 (got x0={x0}, x1={x1}, y0={y0}, y1={y1})"
+        )
+    return vals
+
+
 def _validate_hex_color(v: str) -> str:
     if not isinstance(v, str) or not _HEX_COLOR_RE.fullmatch(v.strip()):
         raise ValueError(f"Invalid hex color: {v!r}")
@@ -1841,6 +1866,15 @@ class InpaintRequest(BaseModel):
     job_id: str | None = None
     force_raw_knobs: bool = False
     async_mode: bool = False
+
+    @field_validator("region", mode="before")
+    @classmethod
+    def _check_region_box(cls, v: Any) -> Any:
+        # Named regions (str) pass through; explicit boxes must be finite, in 0..1 and
+        # non-inverted (same rule as the MCP region_box argument).
+        if isinstance(v, (list, tuple)):
+            return tuple(validate_region_box(v, label="region"))
+        return v
 
 
 class CompositeRequest(BaseModel):

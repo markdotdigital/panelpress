@@ -328,7 +328,9 @@ def test_dry_run_returns_image_block_and_meta_without_side_effects(
     assert meta["would_pass_directive5"] is True
     assert meta["directive5_error"] is None
     assert meta["mask_active_pixels"] >= 100
-    assert meta["region_resolved"] == [0.2, 0.2, 0.6, 0.6]
+    # region_resolved is the pixel-snapped box the mask really covers; the request is echoed back.
+    assert meta["region_resolved"] == pytest.approx([0.2, 0.2, 0.6, 0.6], abs=0.005)
+    assert meta["region_requested"] == [0.2, 0.2, 0.6, 0.6]
     assert meta["mask_source"] == "region"
     aw, ah = meta["aligned_size"]
     assert aw % 64 == 0 and ah % 64 == 0
@@ -431,6 +433,101 @@ def test_mask_precedence_mask_b64_over_mask_path_over_region(rendered: tuple[Tes
         {"slug": slug, "slot_id": "s1", "mask_path": "masks/nope.png", "region_box": [0.2, 0.2, 0.6, 0.6], "dry_run": True},
     )
     assert dry3["isError"] is True  # missing mask_path file is reported, region is not silently used
+
+
+def test_rest_inpaint_region_box_validation_422(rendered: tuple[TestClient, str]) -> None:
+    """REST must reject what MCP rejects: inverted, out-of-range, non-finite, wrong length."""
+    client, slug = rendered
+    bad_boxes: list[Any] = [
+        [0.6, 0.2, 0.2, 0.6],  # inverted x
+        [0.2, 0.6, 0.6, 0.2],  # inverted y
+        [0.5, 0.1, 0.5, 0.4],  # zero width
+        [-0.1, 0.1, 0.4, 0.4],  # out of range low
+        [0.1, 0.1, 1.2, 0.4],  # out of range high
+        [0.1, 0.2, 0.3],  # wrong length
+        [0.1, 0.1, True, 0.4],  # bool is not a number
+    ]
+    for box in bad_boxes:
+        for path in ("inpaint", "inpaint/preview"):
+            r = client.post(
+                f"/api/projects/{slug}/slots/s1/{path}?page_number=1", json={"region": box}
+            )
+            assert r.status_code == 422, (path, box, r.text)
+    # Non-finite floats are not valid JSON; the raw-body path must reject them too.
+    r = client.post(
+        f"/api/projects/{slug}/slots/s1/inpaint/preview?page_number=1",
+        content='{"region": [0.1, 0.1, NaN, 0.4]}',
+        headers={"content-type": "application/json"},
+    )
+    assert r.status_code == 422, r.text
+    # Nothing was rendered by the rejected calls.
+    store = client.app.state.project_store  # type: ignore[attr-defined]
+    assert len(store.get_project(slug).pages[0].slots["s1"].renders) == 1
+
+    # Named regions and valid boxes are unchanged.
+    ok_named = client.post(
+        f"/api/projects/{slug}/slots/s1/inpaint/preview?page_number=1", json={"region": "hands"}
+    )
+    assert ok_named.status_code == 200, ok_named.text
+    ok_box = client.post(
+        f"/api/projects/{slug}/slots/s1/inpaint/preview?page_number=1",
+        json={"region": [0, 0, 1, 1]},
+    )
+    assert ok_box.status_code == 200, ok_box.text
+
+
+def test_preview_reports_effective_box_and_requested_box(rendered: tuple[TestClient, str]) -> None:
+    client, slug = rendered
+    requested = [0.2013, 0.2007, 0.6001, 0.6003]
+    r = client.post(
+        f"/api/projects/{slug}/slots/s1/inpaint/preview?page_number=1", json={"region": requested}
+    )
+    assert r.status_code == 200, r.text
+    meta = r.json()
+    assert meta["region_requested"] == requested
+    aw, ah = meta["aligned_size"]
+    px0, py0 = round(requested[0] * aw), round(requested[1] * ah)
+    px1, py1 = round(requested[2] * aw), round(requested[3] * ah)
+    assert meta["region_resolved"] == [
+        round(px0 / aw, 4),
+        round(py0 / ah, 4),
+        round(px1 / aw, 4),
+        round(py1 / ah, 4),
+    ]
+    assert meta["region_resolved"] != requested  # pixel-snapped, not the raw request
+
+    # A box thinner than the 16px minimum is reported at the size actually painted.
+    sliver = [0.5, 0.5, 0.5 + 4 / aw, 0.5 + 4 / ah]
+    r2 = client.post(
+        f"/api/projects/{slug}/slots/s1/inpaint/preview?page_number=1", json={"region": sliver}
+    )
+    assert r2.status_code == 200, r2.text
+    eff = r2.json()["region_resolved"]
+    assert (eff[2] - eff[0]) * aw == pytest.approx(16, abs=0.5)
+    assert (eff[3] - eff[1]) * ah == pytest.approx(16, abs=0.5)
+    assert r2.json()["region_requested"] == sliver
+
+    # Named regions: resolved is the name, requested is what was sent.
+    r3 = client.post(
+        f"/api/projects/{slug}/slots/s1/inpaint/preview?page_number=1", json={"region": "Lower_Half"}
+    )
+    assert r3.status_code == 200, r3.text
+    assert r3.json()["region_resolved"] == "lower_half"
+    assert r3.json()["region_requested"] == "Lower_Half"
+
+
+def test_build_region_mask_effective_box_matches_painted_pixels() -> None:
+    from panelpress.render_service import build_region_mask_image, resolve_region_box
+
+    w, h = 512, 640
+    region = [0.25, 0.25, 0.75, 0.5]
+    box = resolve_region_box(w, h, region)
+    mask = build_region_mask_image(w, h, region)
+    # Centre of the effective box is fully painted; well outside it is empty.
+    assert mask.getpixel((int((box[0] + box[2]) / 2 * w), int((box[1] + box[3]) / 2 * h))) == 255
+    assert mask.getpixel((5, 5)) == 0
+    # Inverted input (only reachable from internal callers now) reports the fallback it used.
+    assert resolve_region_box(w, h, [0.8, 0.2, 0.2, 0.6])[0::2] == pytest.approx([0.2, 0.8], abs=0.005)
 
 
 def test_dry_run_named_regions_and_full_img2img(rendered: tuple[TestClient, str]) -> None:
