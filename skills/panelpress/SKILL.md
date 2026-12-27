@@ -59,14 +59,15 @@ Use when you (a vision-capable frontier or local agent) act directly as writer, 
    - Keep `scene_header` clean without redundant `PAGE N -- Scene N:` prefixes.
    - For RTL manga (`reading_direction="rtl"`), put opening beats in top-right (`s2`) ahead of top-left (`s1`).
    - Run `lint_script(slug, auto_clean=true, strict=false)` before batch rendering to catch and normalize formatting/prompt issues.
-5. **Async Jobs (`render_slot`, `inpaint_slot`, `render_cast_sheet`, `render_location_sheet`):**
+5. **Async Jobs (`render_slot`, `inpaint_slot`, `render_cast_sheet`, `render_location_sheet`, `run_page_critic`):**
    - Pass `page_number` whenever using `'s1'` etc.
    - For slow single-device NPU / character-locked operations (e.g., 5–6 min `Qwen-Image-2.1` or `CharacterDesignSheet` on Tiiny, which temporarily swaps co-resident chat models and restores them afterward), set `async_mode=true` on `render_slot`, `inpaint_slot`, `render_cast_sheet`, or `render_location_sheet`.
+   - `run_page_critic` also supports `async_mode=true` (recommended whenever `use_vlm=true`, since the online VLM call is slow): it returns a `job_id` immediately, and the completed job's `result` is the full critic report.
    - Poll `get_job_status(job_id)` until `status` is `"completed"`, `"failed"`, `"approval_needed"`, or `"cancelled"`.
    - Cancel any running job immediately via `cancel_job(job_id)` (REST: `DELETE /api/jobs/{job_id}`), and use `switch_take` anytime to roll back a panel render cleanly.
 6. **Composite, Granular QA & Visual Inspection (Never Skip):**
    - Run per-slot QA and fixes when needed: `run_slot_qa`, `autofix_slot`, `crop_slot` (re-center `512×512` audit crop), and `lock_slot` (approve/freeze finished cells against accidental re-renders).
-   - Call `composite_page(slug, page_number)` and `run_page_critic(slug, page_number)`.
+   - Call `composite_page(slug, page_number)` and `run_page_critic(slug, page_number)` (pass `async_mode=true` with `use_vlm=true`, then poll `get_job_status`).
    - Call **`inspect_image`** on `pages/page_00N.png` (and individual panels if diagnosing small details). Look directly at every cell for character/hair/wardrobe drift, extra limbs/accessories, baked-in AI text typos, RTL reading bugs, or balloon-over-face overlaps.
    - Fix localized flaws with `inpaint_slot` (supplying a valid `>=64x64` PNG mask with `>=100` white `>127` pixels; supports `async_mode=true`) or redraft copy/balloons with `update_page_slots`, then re-composite and re-inspect until publication quality.
 7. **Publish:** Call `export_issue` for `pdf` (`1280×1816` RGB print canvas tagged at `300 DPI`), `cbz` (`ComicInfo.xml`), and/or `webtoon` (`800px` scroll strips).

@@ -616,7 +616,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "get_job_status",
-        "Poll an asynchronous render_slot, inpaint_slot, render_cast_sheet, or render_location_sheet job created with async_mode=true.",
+        "Poll an asynchronous render_slot, inpaint_slot, render_cast_sheet, render_location_sheet, or run_page_critic job created with async_mode=true.",
         {
             "job_id": {"type": "string", "description": "Job ID returned by an async_mode=true job."},
         },
@@ -628,7 +628,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "cancel_job",
-        "Cancel an active asynchronous render, inpaint, cast-sheet, or location-sheet job.",
+        "Cancel an active asynchronous render, inpaint, cast-sheet, location-sheet, or page-critic (run_page_critic) job.",
         {
             "job_id": {"type": "string", "description": "Job ID returned by an async_mode=true job."},
         },
@@ -697,11 +697,15 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "run_page_critic",
-        "Run Page Critic checks (balloon/face overlap, tail bounds, reading order, SFX spelling, cross-panel consistency) on a composited page.",
+        "Run Page Critic checks (balloon/face overlap, tail bounds, reading order, SFX spelling, cross-panel consistency) on a composited page. Set async_mode=true (recommended whenever use_vlm=true) to get a job_id immediately and poll get_job_status; the completed job's result is the full critic report.",
         {
             "slug": {"type": "string", "description": "Target project slug."},
             "page_number": {"type": "integer", "description": "1-based page number."},
             "use_vlm": {"type": "boolean", "description": "Include online VLM spread inspection when available (default true)."},
+            "async_mode": {
+                "type": "boolean",
+                "description": "Queue the critic in background and immediately return job_id for get_job_status polling (default false; recommended when use_vlm=true to avoid client timeouts).",
+            },
         },
         required=["slug", "page_number"],
         read_only=False,
@@ -1834,7 +1838,10 @@ class PanelPressMCPServer:
 
         if name == "run_page_critic":
             page_num = _clamp_int(args.get("page_number"), default=1, lo=1, hi=128, name="page_number")
-            payload = {"use_vlm": bool(args.get("use_vlm", True))}
+            payload = {
+                "use_vlm": bool(args.get("use_vlm", True)),
+                "async_mode": bool(args.get("async_mode", False)),
+            }
             _, data, is_err = await self._request_json(
                 client, "POST", f"/api/projects/{slug}/pages/{page_num}/critic", json_body=payload
             )
