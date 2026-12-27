@@ -445,6 +445,12 @@ def run_page_critic_endpoint(
             else {}
         )
 
+    # Bind app-state dependencies eagerly so the async worker never touches the
+    # Request object after the response has been sent.
+    config_manager = getattr(request.app.state, "config_manager", None)
+    engine_registry = getattr(request.app.state, "engine_registry", None)
+    use_vlm = req.use_vlm
+
     def _run_audit() -> Any:
         # Run critic (including any online VLM call) OUTSIDE store.get_lock(clean_slug)
         return audit_composited_page(
@@ -454,9 +460,9 @@ def run_page_critic_endpoint(
             adjacent_page=adj_snap,
             project=proj_snap,
             project_dir=pdir,
-            config_manager=getattr(request.app.state, "config_manager", None),
-            engine_registry=getattr(request.app.state, "engine_registry", None),
-            use_vlm=req.use_vlm,
+            config_manager=config_manager,
+            engine_registry=engine_registry,
+            use_vlm=use_vlm,
         )
 
     if req.async_mode:
