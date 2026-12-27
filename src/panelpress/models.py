@@ -195,6 +195,15 @@ class Balloon(BaseModel):
             return None
         return _validate_norm_point(v)
 
+    @model_validator(mode="after")
+    def _pin_when_coords_supplied(self) -> Balloon:
+        # The compositor only honors coords when lock_coords is truthy. Supplying coords
+        # without saying anything about lock_coords means "put it here": auto-pin. An explicit
+        # lock_coords (True or False), including persisted JSON, is left untouched.
+        if self.coords is not None and "lock_coords" not in self.model_fields_set:
+            self.lock_coords = True
+        return self
+
 
 class Caption(BaseModel):
     id: str = Field(default_factory=lambda: f"cap_{uuid4().hex[:8]}", min_length=1)
@@ -209,6 +218,12 @@ class Caption(BaseModel):
         if v is None:
             return None
         return _validate_norm_rect(v)
+
+    @model_validator(mode="after")
+    def _pin_when_coords_supplied(self) -> Caption:
+        if self.coords is not None and "lock_coords" not in self.model_fields_set:
+            self.lock_coords = True
+        return self
 
 
 class SfxItem(BaseModel):

@@ -56,7 +56,10 @@ SERVER_INSTRUCTIONS = (
     "render_slot / inpaint_slot -> composite_page -> run_page_critic -> inspect_image -> "
     "export_issue). Always inspect rendered images visually with inspect_image (or eyeball a "
     "whole page's panels in one call with inspect_page_panels) and check "
-    "Page Critic reports before considering a comic publication-ready. Protected GPU/cloud "
+    "Page Critic reports before considering a comic publication-ready. Fix lettering surgically "
+    "with nudge_lettering (move/resize one balloon/caption/sfx or set a tail; coords are "
+    "normalized 0..1 within the panel) and reorder panels with swap_slots, then re-run "
+    "composite_page. Protected GPU/cloud "
     "engines require human-only UI approval: when a render returns status='approval_needed', "
     "ask the user to click Approve in the PanelPress Engines drawer and wait rather than "
     "attempting to bypass approval."
@@ -782,7 +785,14 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "position ('auto'|'top_left'|'top_right'|'bottom_left'|'bottom_right'|'top_center'|'bottom_center'), "
             "coords: [x0,y0,x1,y1], tail_target: [x,y]}], "
             "captions=[{text, position ('auto'|'top'|'bottom'|'top_left'|'top_right'|'bottom_left'|'bottom_right'), coords: [x0,y0,x1,y1]}], "
-            "sfx=[{text, position, coords: [x,y], color: '#fd79a8', outline_color: '#10131a'}]."
+            "sfx=[{text, position, coords: [x,y], color: '#fd79a8', outline_color: '#10131a'}]. "
+            "COORDS: all lettering coords are normalized 0..1 WITHIN THE PANEL (0,0 = top-left of the slot, "
+            "1,1 = bottom-right); balloon/caption coords are a rect [x0,y0,x1,y1], sfx coords are the center point [x,y], "
+            "tail_target is the [x,y] point the balloon tail points at. Supplying coords PINS the item there (lock_coords is "
+            "set to true automatically unless you pass lock_coords explicitly; an existing object resent with lock_coords=false "
+            "keeps its coords ignored, so omit that field or set it true); coords=null returns the item to automatic placement. "
+            "Each slot's balloons/captions/sfx lists REPLACE the stored lists; to move or resize a single item without "
+            "resending the lists use nudge_lettering. Re-run composite_page afterwards to see changes."
         ),
         {
             "slug": {"type": "string", "description": "Target project slug."},
@@ -807,6 +817,86 @@ MCP_TOOLS: list[dict[str, Any]] = [
         read_only=False,
         destructive=False,
         idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "nudge_lettering",
+        (
+            "Move/resize ONE balloon, caption, or sfx (or set a balloon's tail_target) without resending the slot's "
+            "lettering lists. Select the item with item_id (the id shown in get_project / update_page_slots slot "
+            "summaries) or a 0-based index within its kind list. Coordinates are normalized 0..1 within the panel: "
+            "balloon/caption rect [x0,y0,x1,y1], sfx center [x,y]. Use ONE of: dx/dy (relative shift, e.g. 0.05 = 5% of "
+            "the panel width/height; size is kept and the result is clamped inside the panel), coords (absolute), or "
+            "unpin=true (clear coords so the item returns to automatic placement); tail_target [x,y] may accompany any "
+            "of them (balloons only). Moving pins the item (lock_coords=true). A relative nudge of an item that has no "
+            "stored coords uses its resolved position from the last composite_page; if none is available (never "
+            "composited, server restarted) it fails with a clear error - call composite_page first or pass absolute "
+            "coords. Allowed on locked slots (lettering is independent of the art lock). Re-run composite_page to see "
+            "the result."
+        ),
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "page_number": {"type": "integer", "description": "1-based page number."},
+            "slot_id": {"type": "string", "description": "Slot ID ('s1') or panel ID ('p1_s1')."},
+            "kind": {
+                "type": "string",
+                "enum": ["balloon", "caption", "sfx"],
+                "description": "Which lettering list the item lives in.",
+            },
+            "item_id": {"type": "string", "description": "Item id (Balloon/Caption/SfxItem id). Preferred over index."},
+            "index": {"type": "integer", "description": "0-based index within the kind's list (fallback when item_id is unknown)."},
+            "dx": {"type": "number", "description": "Relative horizontal shift in panel widths (-1..1); positive moves right."},
+            "dy": {"type": "number", "description": "Relative vertical shift in panel heights (-1..1); positive moves down."},
+            "coords": {
+                "type": "array",
+                "items": {"type": "number"},
+                "minItems": 2,
+                "maxItems": 4,
+                "description": "Absolute normalized position: [x0,y0,x1,y1] for balloon/caption, [x,y] center for sfx.",
+            },
+            "tail_target": {
+                "type": "array",
+                "items": {"type": "number"},
+                "minItems": 2,
+                "maxItems": 2,
+                "description": "Balloons only: normalized [x,y] point in the panel the tail should point at.",
+            },
+            "unpin": {
+                "type": "boolean",
+                "description": "Clear coords so the item returns to automatic placement (cannot combine with dx/dy/coords).",
+            },
+        },
+        required=["slug", "page_number", "slot_id", "kind"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=False,
+    ),
+    _tool_spec(
+        "swap_slots",
+        (
+            "Swap the CONTENT of two slots on the same page (e.g. 'p2_s1' <-> 'p2_s2') without re-rendering: renders, "
+            "active take, prompts/chunks, cast refs, balloons/captions/sfx, crop_center, lock/approval state - everything "
+            "except slot_id and panel_id (which belong to the template position; image files stay where they are). "
+            "Lettering coords are normalized so they travel with the content. Refuses locked/approved slots unless "
+            "allow_locked=true. Takes a page snapshot first (undoable), and clears the page's composite and critic report "
+            "as stale - call composite_page afterwards. The response includes aspect_warnings when an image's aspect now "
+            "differs >25% from its new slot box (fix with crop_slot crop_center or re-render)."
+        ),
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "page_number": {"type": "integer", "description": "1-based page number."},
+            "slot_a": {"type": "string", "description": "First slot ID ('s1') or panel ID ('p2_s1')."},
+            "slot_b": {"type": "string", "description": "Second slot ID ('s2') or panel ID ('p2_s2'); must differ from slot_a."},
+            "allow_locked": {
+                "type": "boolean",
+                "description": "Swap even if either slot is locked/approved (lock state travels with the content). Default false.",
+            },
+        },
+        required=["slug", "page_number", "slot_a", "slot_b"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
         open_world=False,
     ),
     _tool_spec(
@@ -2034,6 +2124,46 @@ class PanelPressMCPServer:
                     "template_id": pg.get("template_id"),
                     "scene_header": pg.get("scene_header"),
                     "slots": {sid: _compact_slot(s) for sid, s in (pg.get("slots") or {}).items()},
+                }
+            return _text_result(data, is_error=is_err)
+
+        if name == "nudge_lettering":
+            page_num = _clamp_int(args.get("page_number"), default=1, lo=1, hi=128, name="page_number")
+            slot_id = _validate_identifier(args.get("slot_id"), name="slot_id")
+            kind = str(args.get("kind") or "").strip().lower()
+            if kind not in {"balloon", "caption", "sfx"}:
+                raise ValueError("kind must be one of 'balloon', 'caption', 'sfx'")
+            payload = {
+                k: v
+                for k, v in args.items()
+                if k not in {"slug", "page_number", "slot_id", "kind"} and v is not None
+            }
+            payload["kind"] = kind
+            _, data, is_err = await self._request_json(
+                client,
+                "POST",
+                f"/api/projects/{slug}/pages/{page_num}/slots/{slot_id}/lettering/nudge",
+                json_body=payload,
+            )
+            if not is_err:
+                data = _strip_project_blob(data)
+            return _text_result(data, is_error=is_err)
+
+        if name == "swap_slots":
+            page_num = _clamp_int(args.get("page_number"), default=1, lo=1, hi=128, name="page_number")
+            slot_a = _validate_identifier(args.get("slot_a"), name="slot_a")
+            slot_b = _validate_identifier(args.get("slot_b"), name="slot_b")
+            payload = {"slot_a": slot_a, "slot_b": slot_b, "allow_locked": bool(args.get("allow_locked", False))}
+            _, data, is_err = await self._request_json(
+                client,
+                "POST",
+                f"/api/projects/{slug}/pages/{page_num}/slots/swap",
+                json_body=payload,
+            )
+            if not is_err and isinstance(data, dict) and isinstance(data.get("slots"), dict):
+                data = {
+                    **{k: v for k, v in data.items() if k not in {"project", "slots"}},
+                    "slots": {sid: _compact_slot(s) for sid, s in data["slots"].items()},
                 }
             return _text_result(data, is_error=is_err)
 

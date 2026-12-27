@@ -6,13 +6,13 @@ import copy
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 from PIL import UnidentifiedImageError
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from panelpress.adapters.blueprint import BlueprintAdapter, register_blueprint_adapter
 from panelpress.adapters.cloud_image import RenderCancelledError
@@ -24,9 +24,11 @@ from panelpress.api.responses import (
     ExportContinuityResponse,
     ExportPdfResponse,
     ExportWebtoonResponse,
+    LetteringNudgeResponse,
     PageCompositeResponse,
     PageCriticResponse,
     SlotCropResponse,
+    SlotsSwapResponse,
 )
 from panelpress.compositor.export import (
     build_comic_info_xml,
@@ -38,6 +40,14 @@ from panelpress.compositor.export import (
 )
 from panelpress.compositor.koma import render_koma_page
 from panelpress.jobs import get_job_manager
+from panelpress.lettering_edit import (
+    LetteringBaseUnavailableError,
+    LetteringEditError,
+    LetteringItemNotFoundError,
+    aspect_warning_for,
+    nudge_lettering_item,
+    swap_slot_contents,
+)
 from panelpress.models import (
     CoverMeta,
     CropRequest,
@@ -606,6 +616,171 @@ def recrop_slot_audit(
         "crop_512_path": rel_crop,
         "crop_url": crop_url,
         "slot": updated_slot.model_dump(mode="json"),
+    }
+
+
+class LetteringNudgeBody(BaseModel):
+    kind: Literal["balloon", "caption", "sfx"]
+    item_id: str | None = None
+    index: int | None = Field(default=None, ge=0)
+    dx: float | None = Field(default=None, ge=-1.0, le=1.0, allow_inf_nan=False)
+    dy: float | None = Field(default=None, ge=-1.0, le=1.0, allow_inf_nan=False)
+    coords: list[float] | None = None
+    tail_target: list[float] | None = None
+    unpin: bool = False
+
+
+class SlotsSwapBody(BaseModel):
+    slot_a: str
+    slot_b: str
+    allow_locked: bool = False
+
+
+@router.post(
+    "/api/projects/{slug}/pages/{n}/slots/{slot_id}/lettering/nudge",
+    response_model=LetteringNudgeResponse,
+    response_model_by_alias=False,
+)
+def nudge_slot_lettering(
+    request: Request,
+    slug: str,
+    n: int,
+    slot_id: str,
+    body: LetteringNudgeBody,
+) -> dict[str, Any]:
+    """Move/resize ONE balloon/caption/sfx (or set a balloon tail) without resending the lists."""
+    store = request.app.state.project_store
+    try:
+        clean_slug = validate_slug(slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    with store.get_lock(clean_slug):
+        project = store.get_project(clean_slug)
+        page, slot = store.resolve_slot(project, slot_id, page_number=n)
+
+        panel_entry: dict[str, Any] | None = None
+        meta_cache = getattr(request.app.state, "page_composite_meta", None)
+        if isinstance(meta_cache, dict):
+            cached = meta_cache.get((clean_slug, n)) or {}
+            for entry in cached.get("panel_lettering") or []:
+                if isinstance(entry, dict) and entry.get("slot_id") == slot.slot_id:
+                    panel_entry = entry
+                    break
+
+        try:
+            result = nudge_lettering_item(
+                page,
+                slot,
+                kind=body.kind,
+                item_id=body.item_id,
+                index=body.index,
+                dx=body.dx,
+                dy=body.dy,
+                coords=body.coords,
+                tail_target=body.tail_target,
+                unpin=body.unpin,
+                panel_entry=panel_entry,
+            )
+        except LetteringItemNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except LetteringBaseUnavailableError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except LetteringEditError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+            ) from exc
+
+        store.save_project(project)
+
+    return {
+        "ok": True,
+        "page_number": page.page_number,
+        "slot_id": slot.slot_id,
+        "panel_id": slot.panel_id,
+        **result,
+        "hint": "Lettering saved. Call composite_page to re-render the page and see the result.",
+    }
+
+
+@router.post(
+    "/api/projects/{slug}/pages/{n}/slots/swap",
+    response_model=SlotsSwapResponse,
+    response_model_by_alias=False,
+)
+def swap_page_slots(
+    request: Request,
+    slug: str,
+    n: int,
+    body: SlotsSwapBody,
+) -> dict[str, Any]:
+    """Swap the content (art, prompts, lettering) of two slots on one page without re-rendering."""
+    store = request.app.state.project_store
+    try:
+        clean_slug = validate_slug(slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    with store.get_lock(clean_slug):
+        project = store.get_project(clean_slug)
+        page, slot_a = store.resolve_slot(project, body.slot_a, page_number=n)
+        _, slot_b = store.resolve_slot(project, body.slot_b, page_number=n)
+        if slot_a.slot_id == slot_b.slot_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="slot_a and slot_b must be two different slots",
+            )
+        if not body.allow_locked:
+            locked_ids = [
+                s.slot_id
+                for s in (slot_a, slot_b)
+                if s.locked or s.approval_state == "approved"
+            ]
+            if locked_ids:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"Slot(s) {', '.join(locked_ids)} on page {n} are locked/approved; "
+                        "pass allow_locked=true to swap them anyway (lock state travels with "
+                        "the content)."
+                    ),
+                )
+
+        snap = store._record_page_snapshot_unlocked(project, page.page_number, reason="slot_batch_edit")
+        swap_slot_contents(slot_a, slot_b)
+        # Composite and critic both describe the pre-swap arrangement.
+        page.composite_path = None
+        page.critic_report = None
+        saved = store.save_project(project)
+
+        meta_cache = getattr(request.app.state, "page_composite_meta", None)
+        if isinstance(meta_cache, dict):
+            meta_cache.pop((clean_slug, n), None)
+
+        saved_page = saved.pages[page.page_number - 1]
+        new_a = saved_page.slots[slot_a.slot_id]
+        new_b = saved_page.slots[slot_b.slot_id]
+        warnings = [
+            w
+            for w in (aspect_warning_for(saved_page, new_a), aspect_warning_for(saved_page, new_b))
+            if w is not None
+        ]
+
+    return {
+        "ok": True,
+        "page_number": saved_page.page_number,
+        "swapped": [new_a.slot_id, new_b.slot_id],
+        "slots": {
+            new_a.slot_id: new_a.model_dump(mode="json"),
+            new_b.slot_id: new_b.model_dump(mode="json"),
+        },
+        "aspect_warnings": warnings,
+        "composite_stale": True,
+        "snapshot_id": snap.snapshot_id,
+        "hint": (
+            "Slot contents swapped (renders were not regenerated). The page composite and "
+            "critic report were cleared as stale: call composite_page to rebuild the page."
+        ),
     }
 
 
