@@ -614,6 +614,7 @@ def _coerce_balloon_dict(item: Balloon | Caption | dict[str, Any] | str, default
         return {"speaker": default_speaker, "text": item, "position": "auto"}
     if isinstance(item, Caption):
         return {
+            "id": item.id,
             "speaker": "caption",
             "text": item.text,
             "position": item.position,
@@ -2245,6 +2246,8 @@ def render_panel_lettering(
             )
             resolved_balloons.append(
                 {
+                    "id": bubble.get("id"),
+                    "kind": "caption" if is_caption else "balloon",
                     "speaker": speaker,
                     "style": bstyle,
                     "requested_position": pos,
@@ -2454,6 +2457,7 @@ def render_panel_lettering(
             )
             resolved_sfx.append(
                 {
+                    "id": sfx_item.get("id"),
                     "text": clean_sfx,
                     "requested_position": s_pos,
                     "resolved_position": chosen_pos,
@@ -2469,6 +2473,8 @@ def render_panel_lettering(
             "detected_all_face_bboxes": face_info.get("all_face_bboxes", []),
             "detected_all_eye_band_bboxes": face_info.get("all_eye_band_bboxes", []),
             "face_detection_method": face_info["method"],
+            "panel_size_px": [int(pw), int(ph)],
+            "panel_origin_px": [int(x0), int(y0)],
             "resolved_balloons": resolved_balloons,
             "resolved_sfx": resolved_sfx,
         }

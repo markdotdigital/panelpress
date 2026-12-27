@@ -655,6 +655,29 @@ class SlotCropResponse(BaseModel):
     slot: Slot
 
 
+class LetteringNudgeResponse(BaseModel):
+    ok: bool = True
+    page_number: int
+    slot_id: str
+    panel_id: str
+    kind: Literal["balloon", "caption", "sfx"]
+    item: dict[str, Any]
+    previous_coords: list[float] | None = None
+    base_source: str
+    hint: str
+
+
+class SlotsSwapResponse(BaseModel):
+    ok: bool = True
+    page_number: int
+    swapped: list[str]
+    slots: dict[str, Slot]
+    aspect_warnings: list[dict[str, Any]] = Field(default_factory=list)
+    composite_stale: bool = True
+    snapshot_id: str | None = None
+    hint: str
+
+
 class ExportPdfResponse(BaseModel):
     ok: bool = True
     slug: str
