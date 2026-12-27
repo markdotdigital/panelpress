@@ -1,6 +1,6 @@
 ---
 name: panelpress
-description: Drive PanelPress Studio officially via MCP (`panelpress mcp` or `POST /mcp`, 50 tools) to create/update/delete projects, manage Cast Bibles & turnaround character sheets, orchestrate the Longform Chapter Engine (Location Bible, outlines, continuity, chapter runner, sequel cloning), coordinate with the built-in Director (`director_chat` / `director_turn` / `cancel_director_turn`), run async renders & masked inpaints (`async_mode=true` + `get_job_status` / `cancel_job`), audit/autofix/lock/crop slots, synthesize Audio Drama playback, visually QA every cell via `inspect_image`, run Page Critic, and export 300 DPI Tankobon PDFs, CBZs, and Webtoons.
+description: Drive PanelPress Studio officially via MCP (`panelpress mcp` or `POST /mcp`, 53 tools) to create/update/delete projects, manage Cast Bibles & turnaround character sheets, orchestrate the Longform Chapter Engine (Location Bible, outlines, continuity, chapter runner, sequel cloning), coordinate with the built-in Director (`director_chat` / `director_turn` / `cancel_director_turn`), run async renders & masked inpaints (`async_mode=true` + `get_job_status` / `cancel_job`), audit/autofix/lock/crop slots, synthesize Audio Drama playback, visually QA every cell via `inspect_image` / `inspect_page_panels`, run Page Critic, and export 300 DPI Tankobon PDFs, CBZs, and Webtoons.
 ---
 
 # PanelPress Studio Agent Skill
@@ -67,7 +67,7 @@ Use when you (a vision-capable frontier or local agent) act directly as writer, 
 6. **Composite, Granular QA & Visual Inspection (Never Skip):**
    - Run per-slot QA and fixes when needed: `run_slot_qa`, `autofix_slot`, `crop_slot` (re-center `512×512` audit crop), and `lock_slot` (approve/freeze finished cells against accidental re-renders).
    - Call `composite_page(slug, page_number)` and `run_page_critic(slug, page_number)`.
-   - Call **`inspect_image`** on `pages/page_00N.png` (and individual panels if diagnosing small details). Look directly at every cell for character/hair/wardrobe drift, extra limbs/accessories, baked-in AI text typos, RTL reading bugs, or balloon-over-face overlaps.
+   - Call **`inspect_page_panels(slug, page_number)`** first for a one-call contact sheet of every panel's current take (labelled by `slot_id`; unrendered slots show a grey "no take" tile), then **`inspect_image`** on `pages/page_00N.png` and on individual panel `rel_path`s from the sheet's tile list when diagnosing small details. `inspect_image` returns compact JPEG by default (capped by `max_bytes`, default 400000, so MCP clients with tool-result size limits still see the image); pass `format="png"` for lossless pixel-peeping. Look directly at every cell for character/hair/wardrobe drift, extra limbs/accessories, baked-in AI text typos, RTL reading bugs, or balloon-over-face overlaps.
    - Fix localized flaws with `inpaint_slot` (supplying a valid `>=64x64` PNG mask with `>=100` white `>127` pixels; supports `async_mode=true`) or redraft copy/balloons with `update_page_slots`, then re-composite and re-inspect until publication quality.
 7. **Publish:** Call `export_issue` for `pdf` (`1280×1816` RGB print canvas tagged at `300 DPI`), `cbz` (`ComicInfo.xml`), and/or `webtoon` (`800px` scroll strips).
 
