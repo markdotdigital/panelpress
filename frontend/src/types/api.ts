@@ -177,6 +177,8 @@ export interface PanelRender {
   compiled_negative_prompt?: string;
   used_reference_labels?: string[];
   cast_wardrobe_override_mode?: Record<string, string>;
+  derived_from?: string | null;
+  postprocess?: string | null;
   created_at: string;
 }
 

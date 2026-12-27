@@ -56,7 +56,13 @@ SERVER_INSTRUCTIONS = (
     "render_slot / inpaint_slot -> composite_page -> run_page_critic -> inspect_image -> "
     "export_issue). Always inspect rendered images visually with inspect_image (or eyeball a "
     "whole page's panels in one call with inspect_page_panels) and check "
-    "Page Critic reports before considering a comic publication-ready. Protected GPU/cloud "
+    "Page Critic reports before considering a comic publication-ready. If Page Critic reports "
+    "cross_panel_consistency_drift (one panel of the same character/scene is brighter or off-color), "
+    "do NOT reroll clean art: call match_scene_tones(dry_run=true), then match_scene_tones for real "
+    "(non-destructive new takes; undo with switch_take), then composite_page + run_page_critic. "
+    "Slot reference_images (project-relative cast/location sheet paths set via update_page_slots) "
+    "lock identity/props on multi-reference models; a take's reference_images_used shows what was passed. "
+    "Protected GPU/cloud "
     "engines require human-only UI approval: when a render returns status='approval_needed', "
     "ask the user to click Approve in the PanelPress Engines drawer and wait rather than "
     "attempting to bypass approval."
@@ -799,7 +805,15 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "shot_scale ('wide_shot'|'medium_shot'|'medium_close_up'|'close_up'|'extreme_close_up'), "
                     "character_profile_ids (list[str]), character_states (object mapping profile_id -> state_id), "
                     "balloons (list[object]), captions (list[object]), "
-                    "sfx (list[object]), crop_center ([x, y] in 0..1), model (str)."
+                    "sfx (list[object]), crop_center ([x, y] in 0..1), model (str), "
+                    "reference_images (list[str] of project-relative image paths, e.g. a cast member's "
+                    "sheet_paths entry from get_project or a location sheet render). "
+                    "reference_images are always passed to the engine for that slot (even environment panels), "
+                    "ahead of auto-resolved cast/location sheets and up to the model's reference cap; they lock "
+                    "identity/props/setting on multi-reference-capable models (e.g. flux_3_klein, qwen_image_2.1) "
+                    "and are ignored by models without reference support. To see what a take actually used, read "
+                    "that PanelRender's reference_images_used / used_reference_labels (render_slot result, or "
+                    "get_project with full=true)."
                 ),
             },
         },
@@ -811,7 +825,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "render_slot",
-        "Render artwork for a single panel slot (pass page_number when slot_id is 's1' etc.). Set async_mode=true for slow local/Tiiny NPU renders (e.g. 5-6 min Qwen-Image-2.1) to receive a job_id immediately and poll via get_job_status. Returns take info or status='approval_needed' if human UI approval is required.",
+        "Render artwork for a single panel slot (pass page_number when slot_id is 's1' etc.). Set async_mode=true for slow local/Tiiny NPU renders (e.g. 5-6 min Qwen-Image-2.1) to receive a job_id immediately and poll via get_job_status. Returns take info or status='approval_needed' if human UI approval is required. Identity/prop/setting locks: the slot's `reference_images` (project-relative paths set via update_page_slots, e.g. a cast sheet or location sheet) are always passed first, then auto-resolved cast/location sheets, capped by the model's reference limit; multi-reference-capable models honor them, others ignore them. The resulting take lists what was passed in its `reference_images_used` / `used_reference_labels`. If the take comes out tonally off versus sibling panels, prefer match_scene_tones over rerolling.",
         {
             "slug": {"type": "string", "description": "Target project slug."},
             "slot_id": {"type": "string", "description": "Slot ID ('s1') or panel ID ('p1_s1')."},
@@ -899,6 +913,64 @@ MCP_TOOLS: list[dict[str, Any]] = [
         read_only=False,
         destructive=False,
         idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "match_scene_tones",
+        (
+            "Fix Page Critic `cross_panel_consistency_drift` (same character, same scene, one panel brighter/darker/"
+            "off-color) WITHOUT rerolling art: grades drifting character panels toward the scene's reference or median "
+            "tone (Reinhard mean/std transfer in CIELAB measured on the same face/torso patch the critic uses, applied "
+            "to the whole panel; luma-only for bw_manga so grayscale is preserved; image size never changes). Each "
+            "graded panel is written as a NEW take (derived_from=<old render_id>, postprocess='tone_match') and made "
+            "active; the previous take is kept, so undo any slot with switch_take(old_render_id). Select panels with "
+            "`panels` (e.g. ['p1_s1','p1_s2']) or `page_number` (+ `include_adjacent`, default true, the same "
+            "neighbour page the critic compares). Optionally pin `reference_panel` (that panel is left untouched and "
+            "its tone is the target); otherwise the target is the group's median. Recommended: call with dry_run=true "
+            "first to read per-group before/after metrics (the SAME luma_spread/rgb_spread/hue metrics and `diverged` "
+            "predicate the critic uses; nothing is written), then call again with dry_run=false, then composite_page "
+            "(pages that already had a composite are re-composited automatically) and run_page_critic to confirm. "
+            "Locked/approved slots are skipped unless include_locked=true; blueprint-grid placeholder renders are "
+            "skipped. Per-slot results report {panel, old_render_id, new_render_id, skipped_reason}. Note: the "
+            "compositor still applies its gentle page-level tone harmonizer on top of the matched takes; this only "
+            "moves panels toward the page median and does not undo the match."
+        ),
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "panels": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Panel refs to match as one set per (character, scene), e.g. ['p1_s1','p1_s2']. Provide this OR page_number.",
+            },
+            "page_number": {
+                "type": "integer",
+                "description": "1-based page: auto-select the character panels the critic would group on this page (+ adjacent page). Provide this OR panels.",
+            },
+            "include_adjacent": {
+                "type": "boolean",
+                "description": "With page_number: also group with the adjacent page like the critic does (default true).",
+            },
+            "reference_panel": {
+                "type": "string",
+                "description": "Optional panel ref (e.g. 'p1_s1') whose tone is the target and which is left unchanged. Default: median of the group.",
+            },
+            "strength": {
+                "type": "number",
+                "description": "Blend 0..1 between original (0) and fully graded (1). Default 0.85.",
+            },
+            "dry_run": {
+                "type": "boolean",
+                "description": "Compute and report before/after drift metrics without writing files or changing the project (default false).",
+            },
+            "include_locked": {
+                "type": "boolean",
+                "description": "Also grade locked/approved slots (default false: they are skipped and reported).",
+            },
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
         open_world=False,
     ),
     _tool_spec(
@@ -2081,6 +2153,17 @@ class PanelPressMCPServer:
             )
             if not is_err and isinstance(data, dict) and isinstance(data.get("project"), dict):
                 data = {k: v for k, v in data.items() if k != "project"}
+            return _text_result(data, is_error=is_err)
+
+        if name == "match_scene_tones":
+            payload = {k: v for k, v in args.items() if k != "slug" and v is not None}
+            if "page_number" in payload:
+                payload["page_number"] = _clamp_int(
+                    payload["page_number"], default=1, lo=1, hi=128, name="page_number"
+                )
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/tone-match", json_body=payload
+            )
             return _text_result(data, is_error=is_err)
 
         if name == "composite_page":

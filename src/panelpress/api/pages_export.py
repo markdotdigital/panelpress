@@ -12,7 +12,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 from PIL import UnidentifiedImageError
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from panelpress.adapters.blueprint import BlueprintAdapter, register_blueprint_adapter
 from panelpress.adapters.cloud_image import RenderCancelledError
@@ -26,6 +26,7 @@ from panelpress.api.responses import (
     ExportWebtoonResponse,
     PageCompositeResponse,
     PageCriticResponse,
+    SceneToneMatchResponse,
     SlotCropResponse,
 )
 from panelpress.compositor.export import (
@@ -48,10 +49,12 @@ from panelpress.models import (
 )
 from panelpress.page_critic import audit_composited_page
 from panelpress.project_store import (
+    ProjectNotFoundError,
     SlotNotFoundError,
     resolve_safe_repo_path,
     validate_slug,
 )
+from panelpress.scene_tone_service import match_scene_tones
 from panelpress.sse import SSE_EVENT_TYPES
 from panelpress.telemetry import log_studio_event
 from panelpress.templates_meta import KOMA_TEMPLATES, PAGE_H, PAGE_W, resolve_template_id
@@ -74,6 +77,16 @@ class ActiveRenderBody(BaseModel):
     render_id: str
     page_number: int | None = None
     override_locked: bool = False
+
+
+class SceneToneMatchBody(BaseModel):
+    panels: list[str] | None = Field(default=None, max_length=64)
+    page_number: int | None = Field(default=None, ge=1)
+    include_adjacent: bool = True
+    reference_panel: str | None = None
+    strength: float = Field(default=0.85, ge=0.0, le=1.0)
+    dry_run: bool = False
+    include_locked: bool = False
 
 
 class ExportPdfBody(BaseModel):
@@ -1034,6 +1047,49 @@ def export_continuity(
         "continuity_sheet_url": sheet_url,
         "project": saved.model_dump(mode="json"),
     }
+
+
+@router.post(
+    "/api/projects/{slug}/tone-match",
+    response_model=SceneToneMatchResponse,
+    response_model_by_alias=False,
+)
+def match_scene_tones_endpoint(
+    request: Request,
+    slug: str,
+    body: SceneToneMatchBody,
+) -> dict[str, Any]:
+    """Grade drifting character panels toward their scene's tone as new, revertible takes."""
+    store = request.app.state.project_store
+    sse_bus = request.app.state.sse_bus
+    from panelpress.api.slots_render import get_render_service
+
+    try:
+        clean_slug = validate_slug(slug)
+        return match_scene_tones(
+            store,
+            sse_bus,
+            clean_slug,
+            panels=body.panels,
+            page_number=body.page_number,
+            include_adjacent=body.include_adjacent,
+            reference_panel=body.reference_panel,
+            strength=body.strength,
+            dry_run=body.dry_run,
+            include_locked=body.include_locked,
+            refresh_composite=(
+                None if body.dry_run else get_render_service(request)._refresh_existing_page_composite
+            ),
+        )
+    except (ProjectNotFoundError, SlotNotFoundError):
+        raise
+    except (UnidentifiedImageError, OSError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Corrupt or unreadable panel image during tone match: {exc}",
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
 @router.post(

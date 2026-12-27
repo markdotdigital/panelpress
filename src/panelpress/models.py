@@ -432,6 +432,8 @@ class PanelRender(BaseModel):
     compiled_negative_prompt: str = ""
     used_reference_labels: list[str] = Field(default_factory=list)
     cast_wardrobe_override_mode: dict[str, str] = Field(default_factory=dict)
+    derived_from: str | None = None
+    postprocess: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
 
     @field_validator("render_id")

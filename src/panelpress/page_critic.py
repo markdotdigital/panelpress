@@ -207,6 +207,73 @@ def _lighting_scene_bucket(slot: Slot, project: ProjectState | None) -> str:
     return f"loc:{loc_id}"
 
 
+_DEFAULT_PATCH_NORM: tuple[float, float, float, float] = (0.22, 0.12, 0.78, 0.72)
+
+
+def character_patch_norm(slot: Slot) -> tuple[float, float, float, float]:
+    """Normalized (x0, y0, x1, y1) face/upper-torso patch for ``slot``'s active render.
+
+    Uses ``qa_report.face_bbox`` (or the first detected face) when known, otherwise the
+    centered portrait zone.
+    """
+    patch_norm = _DEFAULT_PATCH_NORM
+    active = None
+    if slot.active_render_id:
+        active = next(
+            (r for r in slot.renders if r.render_id == slot.active_render_id),
+            None,
+        )
+    if active is None and slot.renders:
+        active = slot.renders[-1]
+    if active is not None and active.qa_report is not None:
+        fb = active.qa_report.face_bbox or (
+            active.qa_report.all_face_bboxes[0]
+            if active.qa_report.all_face_bboxes
+            else None
+        )
+        if fb is not None:
+            patch_norm = (
+                max(0.0, float(fb[0]) - 0.10),
+                max(0.0, float(fb[1]) - 0.06),
+                min(1.0, float(fb[2]) + 0.10),
+                min(1.0, float(fb[3]) + 0.45),
+            )
+    return patch_norm
+
+
+def patch_pixel_box(
+    size: tuple[int, int],
+    patch_norm: tuple[float, float, float, float],
+) -> tuple[int, int, int, int]:
+    """Pixel crop box for a normalized patch on an image of ``size`` (w, h)."""
+    w, h = size
+    px0 = max(0, min(w - 4, int(round(patch_norm[0] * w))))
+    py0 = max(0, min(h - 4, int(round(patch_norm[1] * h))))
+    px1 = max(px0 + 4, min(w, int(round(patch_norm[2] * w))))
+    py1 = max(py0 + 4, min(h, int(round(patch_norm[3] * h))))
+    return (px0, py0, px1, py1)
+
+
+def patch_stats_from_rgb(
+    rgb: Image.Image,
+    patch_norm: tuple[float, float, float, float],
+) -> dict[str, Any] | None:
+    """Critic patch stats (mean_rgb / mean_luma / mean_sat / hue_angle) for an in-memory RGB image."""
+    try:
+        w, h = rgb.size
+        if w < 16 or h < 16:
+            return None
+        crop = rgb.crop(patch_pixel_box((w, h), patch_norm))
+        try:
+            arr = np.asarray(crop, dtype=np.float32)
+            hsv = np.asarray(crop.convert("HSV"), dtype=np.float32)
+        finally:
+            crop.close()
+    except Exception:
+        return None
+    return _stats_from_patch_arrays(arr, hsv)
+
+
 def _extract_character_patch_stats(
     img_path: Path,
     slot: Slot,
@@ -214,47 +281,12 @@ def _extract_character_patch_stats(
     try:
         with Image.open(img_path) as raw_im:
             rgb = raw_im.convert("RGB")
-            w, h = rgb.size
-            if w < 16 or h < 16:
-                return None
-
-            # Focus on face/upper-torso patch when face_bbox is known; otherwise center portrait zone
-            patch_norm = (0.22, 0.12, 0.78, 0.72)
-            active = None
-            if slot.active_render_id:
-                active = next(
-                    (r for r in slot.renders if r.render_id == slot.active_render_id),
-                    None,
-                )
-            if active is None and slot.renders:
-                active = slot.renders[-1]
-            if active is not None and active.qa_report is not None:
-                fb = active.qa_report.face_bbox or (
-                    active.qa_report.all_face_bboxes[0]
-                    if active.qa_report.all_face_bboxes
-                    else None
-                )
-                if fb is not None:
-                    patch_norm = (
-                        max(0.0, float(fb[0]) - 0.10),
-                        max(0.0, float(fb[1]) - 0.06),
-                        min(1.0, float(fb[2]) + 0.10),
-                        min(1.0, float(fb[3]) + 0.45),
-                    )
-
-            px0 = max(0, min(w - 4, int(round(patch_norm[0] * w))))
-            py0 = max(0, min(h - 4, int(round(patch_norm[1] * h))))
-            px1 = max(px0 + 4, min(w, int(round(patch_norm[2] * w))))
-            py1 = max(py0 + 4, min(h, int(round(patch_norm[3] * h))))
-            crop = rgb.crop((px0, py0, px1, py1))
-            try:
-                arr = np.asarray(crop, dtype=np.float32)
-                hsv = np.asarray(crop.convert("HSV"), dtype=np.float32)
-            finally:
-                crop.close()
+            return patch_stats_from_rgb(rgb, character_patch_norm(slot))
     except Exception:
         return None
 
+
+def _stats_from_patch_arrays(arr: Any, hsv: Any) -> dict[str, Any]:
     mean_rgb = arr.mean(axis=(0, 1))
     luma = 0.299 * mean_rgb[0] + 0.587 * mean_rgb[1] + 0.114 * mean_rgb[2]
     sat = hsv[:, :, 1] / 255.0
@@ -277,6 +309,96 @@ def _circular_hue_diff_deg(a_rad: float, b_rad: float) -> float:
     if diff > math.pi:
         diff = 2.0 * math.pi - diff
     return math.degrees(diff)
+
+
+def scene_drift_metrics(
+    stats_list: list[dict[str, Any]],
+    is_bw_manga: bool,
+) -> dict[str, Any]:
+    """Cross-panel tone drift metrics + the critic's ``diverged`` predicate for one scene group.
+
+    ``stats_list`` holds ``_extract_character_patch_stats`` dicts. Groups with fewer than two
+    members cannot diverge. This is the single source of truth shared by
+    ``audit_composited_page`` and the scene tone matcher.
+    """
+    if len(stats_list) < 2:
+        return {"luma_spread": 0.0, "rgb_spread": 0.0, "max_hue_diff": 0.0, "diverged": False}
+    lumas = [s["mean_luma"] for s in stats_list]
+    rgbs = [s["mean_rgb"] for s in stats_list]
+    sats = [s["mean_sat"] for s in stats_list]
+    hues = [s["hue_angle"] for s in stats_list]
+
+    luma_spread = max(lumas) - min(lumas)
+    rgb_spread = max(
+        max(rgb[ch] for rgb in rgbs) - min(rgb[ch] for rgb in rgbs)
+        for ch in range(3)
+    )
+    max_hue_diff = 0.0
+    for i_h in range(len(hues)):
+        for j_h in range(i_h + 1, len(hues)):
+            max_hue_diff = max(max_hue_diff, _circular_hue_diff_deg(hues[i_h], hues[j_h]))
+
+    diverged = (
+        (luma_spread > 95.0)
+        if is_bw_manga
+        else (
+            luma_spread > 90.0
+            or rgb_spread > 85.0
+            or (min(sats) > 0.20 and max_hue_diff > 95.0 and rgb_spread > 55.0)
+        )
+    )
+    return {
+        "luma_spread": luma_spread,
+        "rgb_spread": rgb_spread,
+        "max_hue_diff": max_hue_diff,
+        "diverged": bool(diverged),
+    }
+
+
+def collect_scene_groups(
+    spread_pages: list[Page],
+    project: ProjectState | None,
+    project_dir: Path | None,
+) -> list[dict[str, Any]]:
+    """Group character panels the way the cross-panel critic does.
+
+    Returns ``[{"character_id", "bucket", "items": [(page_number, slot, img_path, stats)]}]`` in
+    critic order (character, then scene bucket); only groups with >= 2 measurable members.
+    Blueprint-grid renders, environment panels and cast-less panels are skipped exactly as the
+    critic skips them.
+    """
+    char_entries: dict[str, list[tuple[int, Slot, Path]]] = {}
+    for spg in spread_pages:
+        for slot_obj in spg.slots.values():
+            if slot_obj.panel_type == "environment" or not slot_obj.character_profile_ids:
+                continue
+            active_ren = _get_active_render(slot_obj)
+            if active_ren is None or active_ren.model == "blueprint-grid-v1":
+                continue
+            img_path = _resolve_active_render_path(slot_obj, project_dir)
+            if img_path is None:
+                continue
+            for cid in slot_obj.character_profile_ids:
+                clean_cid = str(cid or "").strip()
+                if clean_cid:
+                    char_entries.setdefault(clean_cid, []).append((spg.page_number, slot_obj, img_path))
+
+    groups: list[dict[str, Any]] = []
+    for cid, entries in char_entries.items():
+        if len(entries) < 2:
+            continue
+        by_scene: dict[str, list[tuple[int, Slot, Path, dict[str, Any]]]] = {}
+        for pnum, slot_obj, img_path in entries:
+            stats = _extract_character_patch_stats(img_path, slot_obj)
+            if stats is None:
+                continue
+            bucket = _lighting_scene_bucket(slot_obj, project)
+            by_scene.setdefault(bucket, []).append((pnum, slot_obj, img_path, stats))
+        for bucket, scene_items in by_scene.items():
+            if len(scene_items) < 2:
+                continue
+            groups.append({"character_id": cid, "bucket": bucket, "items": scene_items})
+    return groups
 
 
 def _run_vlm_spread_critic(
@@ -752,92 +874,46 @@ def audit_composited_page(
             )
 
     spread_pages = [page] + ([adjacent_page] if adjacent_page is not None else [])
-    char_entries: dict[str, list[tuple[int, Slot, Path]]] = {}
-    for spg in spread_pages:
-        for slot_obj in spg.slots.values():
-            if slot_obj.panel_type == "environment" or not slot_obj.character_profile_ids:
-                continue
-            active_ren = _get_active_render(slot_obj)
-            if active_ren is None or active_ren.model == "blueprint-grid-v1":
-                continue
-            img_path = _resolve_active_render_path(slot_obj, project_dir)
-            if img_path is None:
-                continue
-            for cid in slot_obj.character_profile_ids:
-                clean_cid = str(cid or "").strip()
-                if clean_cid:
-                    char_entries.setdefault(clean_cid, []).append((spg.page_number, slot_obj, img_path))
-
-    for cid, entries in char_entries.items():
-        if len(entries) < 2:
-            continue
-        by_scene: dict[str, list[tuple[int, Slot, dict[str, Any]]]] = {}
-        for pnum, slot_obj, img_path in entries:
-            stats = _extract_character_patch_stats(img_path, slot_obj)
-            if stats is None:
-                continue
-            bucket = _lighting_scene_bucket(slot_obj, project)
-            by_scene.setdefault(bucket, []).append((pnum, slot_obj, stats))
-
-        for bucket, scene_items in by_scene.items():
-            if len(scene_items) < 2:
-                continue
-            lumas = [item[2]["mean_luma"] for item in scene_items]
-            rgbs = [item[2]["mean_rgb"] for item in scene_items]
-            sats = [item[2]["mean_sat"] for item in scene_items]
-            hues = [item[2]["hue_angle"] for item in scene_items]
-
-            luma_spread = max(lumas) - min(lumas)
-            rgb_spread = max(
-                max(rgb[ch] for rgb in rgbs) - min(rgb[ch] for rgb in rgbs)
-                for ch in range(3)
+    for group in collect_scene_groups(spread_pages, project, project_dir):
+        cid = group["character_id"]
+        bucket = group["bucket"]
+        scene_items = [(pnum, sl, stats) for pnum, sl, _img, stats in group["items"]]
+        metrics = scene_drift_metrics([item[2] for item in scene_items], is_bw_manga)
+        luma_spread = metrics["luma_spread"]
+        rgb_spread = metrics["rgb_spread"]
+        max_hue_diff = metrics["max_hue_diff"]
+        if metrics["diverged"]:
+            cross_panel_consistency_ok = False
+            slot_refs = [f"p{pnum}_{sl.slot_id}" for pnum, sl, _ in scene_items]
+            display_refs = ", ".join(
+                f"P{pnum} {sl.slot_id.upper()}" for pnum, sl, _ in scene_items
             )
-            max_hue_diff = 0.0
-            for i_h in range(len(hues)):
-                for j_h in range(i_h + 1, len(hues)):
-                    max_hue_diff = max(max_hue_diff, _circular_hue_diff_deg(hues[i_h], hues[j_h]))
-
-            diverged = (
-                (luma_spread > 95.0)
-                if is_bw_manga
-                else (
-                    luma_spread > 90.0
-                    or rgb_spread > 85.0
-                    or (min(sats) > 0.20 and max_hue_diff > 95.0 and rgb_spread > 55.0)
+            cast_member = (project.cast or {}).get(cid) if project is not None else None
+            display_name = cast_member.name if cast_member is not None and cast_member.name else cid
+            scene_suffix = (
+                f" in {bucket.replace('_', ' ')}"
+                if bucket and bucket != "__default_scene__"
+                else ""
+            )
+            issues.append(
+                PageCriticIssue(
+                    code="cross_panel_consistency_drift",
+                    severity="warning",
+                    slot_id=scene_items[0][1].slot_id,
+                    message=(
+                        f"{display_name} looks noticeably brighter, darker, or differently colored across "
+                        f"panels {display_refs}{scene_suffix}."
+                    ),
+                    details={
+                        "character_id": cid,
+                        "scene_bucket": bucket,
+                        "slots": slot_refs,
+                        "luma_spread": round(luma_spread, 2),
+                        "rgb_spread": round(rgb_spread, 2),
+                        "max_hue_diff_deg": round(max_hue_diff, 1),
+                    },
                 )
             )
-            if diverged:
-                cross_panel_consistency_ok = False
-                slot_refs = [f"p{pnum}_{sl.slot_id}" for pnum, sl, _ in scene_items]
-                display_refs = ", ".join(
-                    f"P{pnum} {sl.slot_id.upper()}" for pnum, sl, _ in scene_items
-                )
-                cast_member = (project.cast or {}).get(cid) if project is not None else None
-                display_name = cast_member.name if cast_member is not None and cast_member.name else cid
-                scene_suffix = (
-                    f" in {bucket.replace('_', ' ')}"
-                    if bucket and bucket != "__default_scene__"
-                    else ""
-                )
-                issues.append(
-                    PageCriticIssue(
-                        code="cross_panel_consistency_drift",
-                        severity="warning",
-                        slot_id=scene_items[0][1].slot_id,
-                        message=(
-                            f"{display_name} looks noticeably brighter, darker, or differently colored across "
-                            f"panels {display_refs}{scene_suffix}."
-                        ),
-                        details={
-                            "character_id": cid,
-                            "scene_bucket": bucket,
-                            "slots": slot_refs,
-                            "luma_spread": round(luma_spread, 2),
-                            "rgb_spread": round(rgb_spread, 2),
-                            "max_hue_diff_deg": round(max_hue_diff, 1),
-                        },
-                    )
-                )
 
     mode = "deterministic_local"
     vlm_model: str | None = None
