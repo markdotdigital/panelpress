@@ -131,6 +131,7 @@ def create_app(
         "panelpress.api.audio",
         "panelpress.api.chapters",
         "panelpress.api.craft",
+        "panelpress.api.vlm_ask",
         "panelpress.api.mcp",
     ):
         if importlib.util.find_spec(optional_mod) is not None:

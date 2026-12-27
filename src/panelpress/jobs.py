@@ -17,6 +17,7 @@ JobKind = Literal[
     "render_cast_sheet",
     "render_location_sheet",
     "page_critic",
+    "vlm_ask",
 ]
 JobStatus = Literal["running", "completed", "failed", "approval_needed", "cancelled"]
 
