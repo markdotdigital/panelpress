@@ -7345,6 +7345,8 @@ def _run_showrunner_finalizer_lint(project: ProjectState) -> ScriptLintReport:
         blocking_count=blocking_count,
         warning_count=warning_count,
         issues=new_issues,
+        waived_issues=report.waived_issues,
+        waived_count=report.waived_count,
     )
 
 

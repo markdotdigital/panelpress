@@ -238,6 +238,14 @@ class ConfigManager:
                 server["projects_dir"] = str(Path(data_dir) / "projects")
             if self._projects_dir_override is not None:
                 server["projects_dir"] = self._projects_dir_override
+            raw_vlm_limit = (os.environ.get("PANELPRESS_VLM_ASK_HOURLY_LIMIT") or "").strip()
+            if raw_vlm_limit:
+                try:
+                    parsed_limit = int(raw_vlm_limit)
+                except ValueError:
+                    parsed_limit = -1  # malformed env value: ignore, keep the configured limit
+                if parsed_limit >= 0:
+                    server["vlm_ask_hourly_limit"] = parsed_limit
 
             # Zero-config Tiiny runtime registration (never written to studio.local.yaml)
             tiiny_url = _normalize_tiiny_endpoint_from_env()

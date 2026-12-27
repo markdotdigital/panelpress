@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 import inspect
 import mimetypes
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from panelpress.adapters.writer import strip_llm_thinking
 from panelpress.api.errors import (
@@ -49,6 +49,9 @@ from panelpress.api.responses import (
     ShowrunnerTurnResponse,
     SlotLockResponse,
     StylePresetsResponse,
+    WaiverDeleteResponse,
+    WaiverListResponse,
+    WaiverResponse,
     WorldbookPreviewResponse,
 )
 from panelpress.jobs import get_job_manager
@@ -74,6 +77,7 @@ from panelpress.models import (
     ProjectPatchRequest,
     ShowrunnerTurnRequest,
     SlotLockRequest,
+    Waiver,
     WorldbookPreviewRequest,
 )
 from panelpress.onboarding import create_or_load_sample_project
@@ -101,6 +105,7 @@ from panelpress.showrunner import (
     swipe_showrunner_turn,
 )
 from panelpress.style_presets import list_style_presets
+from panelpress.waivers import validate_waiver
 
 router = APIRouter(tags=["projects"])
 
@@ -419,6 +424,12 @@ def patch_page(
         raise
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    # Slot lettering / template edits invalidate the cached last-composite layout (the
+    # nudge path also fingerprint-checks, this just frees the stale entry eagerly).
+    meta_cache = getattr(request.app.state, "page_composite_meta", None)
+    if isinstance(meta_cache, dict):
+        meta_cache.pop((slug, n), None)
 
     return {
         "ok": True,
@@ -1752,6 +1763,89 @@ def lint_project_script_endpoint(
         "report": report.model_dump(mode="json"),
         "project": project.model_dump(mode="json"),
     }
+
+
+class WaiverCreateRequest(BaseModel):
+    scope: Literal["critic", "lint"]
+    code: str
+    reason: str
+    page_number: int | None = None
+    slot_id: str | None = None
+    match: str | None = None
+
+
+@router.get(
+    "/api/projects/{slug}/waivers",
+    response_model=WaiverListResponse,
+    response_model_by_alias=False,
+)
+def list_waivers_endpoint(
+    request: Request,
+    slug: str,
+    scope: Literal["critic", "lint"] | None = Query(default=None),
+) -> dict[str, Any]:
+    store = request.app.state.project_store
+    try:
+        clean_slug = validate_slug(slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    project = store.get_project(clean_slug)
+    rows = [w for w in project.waivers if scope is None or w.scope == scope]
+    return {"ok": True, "waivers": [w.model_dump(mode="json") for w in rows]}
+
+
+@router.post(
+    "/api/projects/{slug}/waivers",
+    status_code=status.HTTP_201_CREATED,
+    response_model=WaiverResponse,
+    response_model_by_alias=False,
+)
+def create_waiver_endpoint(
+    request: Request,
+    slug: str,
+    body: WaiverCreateRequest,
+) -> dict[str, Any]:
+    """Record an intentional-finding waiver (critic or lint). ``non_ascii_leak`` is refused."""
+    store = request.app.state.project_store
+    try:
+        clean_slug = validate_slug(slug)
+        waiver = Waiver(**body.model_dump())
+        validate_waiver(waiver)
+    except (ValueError, ValidationError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    with store.get_lock(clean_slug):
+        project = store.get_project(clean_slug)
+        project.waivers.append(waiver)
+        store.save_project(project)
+    return {"ok": True, "waiver": waiver.model_dump(mode="json")}
+
+
+@router.delete(
+    "/api/projects/{slug}/waivers/{waiver_id}",
+    response_model=WaiverDeleteResponse,
+    response_model_by_alias=False,
+)
+def delete_waiver_endpoint(
+    request: Request,
+    slug: str,
+    waiver_id: str,
+) -> dict[str, Any]:
+    store = request.app.state.project_store
+    try:
+        clean_slug = validate_slug(slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    with store.get_lock(clean_slug):
+        project = store.get_project(clean_slug)
+        target = next((w for w in project.waivers if w.id == waiver_id), None)
+        if target is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Waiver {waiver_id!r} not found",
+            )
+        project.waivers = [w for w in project.waivers if w.id != waiver_id]
+        store.save_project(project)
+    return {"ok": True, "removed": target.model_dump(mode="json")}
 
 
 @router.post(

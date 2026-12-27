@@ -30,6 +30,7 @@ import httpx
 from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
 
 from panelpress import __version__
+from panelpress.models import validate_region_box
 from panelpress.project_store import validate_slug
 from panelpress.templates_meta import KOMA_TEMPLATES
 
@@ -56,7 +57,23 @@ SERVER_INSTRUCTIONS = (
     "render_slot / inpaint_slot -> composite_page -> run_page_critic -> inspect_image -> "
     "export_issue). Always inspect rendered images visually with inspect_image (or eyeball a "
     "whole page's panels in one call with inspect_page_panels) and check "
-    "Page Critic reports before considering a comic publication-ready. Protected GPU/cloud "
+    "Page Critic reports before considering a comic publication-ready. Fix lettering surgically "
+    "with nudge_lettering (move/resize one balloon/caption/sfx or set a tail; coords are "
+    "normalized 0..1 within the panel) and reorder panels with swap_slots, then re-run "
+    "composite_page. "
+    "If Page Critic reports "
+    "cross_panel_consistency_drift (one panel of the same character/scene is brighter or off-color), "
+    "do NOT reroll clean art: call match_scene_tones(dry_run=true), then match_scene_tones for real "
+    "(non-destructive new takes; undo with switch_take), then composite_page + run_page_critic. "
+    "Only diverged groups are graded by default (only_diverged=true); check each group's resolved/hint and "
+    "unresolved_groups: a hue/lighting clash needs a reference_panel, a re-render, or manage_waivers, not more grading; "
+    "skipped_reason would_worsen means grading would have made the group worse. "
+    "Slot reference_images (project-relative cast/location sheet paths set via update_page_slots) "
+    "lock identity/props on multi-reference models; a take's reference_images_used shows what was passed. "
+    "If your client shows "
+    "no image for those tools, pass image_block='resource' (embedded resource) or ask the "
+    "server's vision model a focused question with ask_vlm_about_image (may incur per-call "
+    "cost on paid engines; use crop_box to zoom). Protected GPU/cloud "
     "engines require human-only UI approval: when a render returns status='approval_needed', "
     "ask the user to click Approve in the PanelPress Engines drawer and wait rather than "
     "attempting to bypass approval."
@@ -227,6 +244,8 @@ def _extract_error_detail(resp: httpx.Response) -> Any:
     try:
         data = resp.json()
         if isinstance(data, dict):
+            if "detail" not in data and "retry_after_s" in data:
+                return data  # structured rate-limit body ({error, limit, window_s, retry_after_s})
             return data.get("detail") or data.get("error") or data
         return data
     except Exception:
@@ -426,7 +445,30 @@ def _image_budget_args(args: dict[str, Any]) -> tuple[str, int]:
     return fmt, max_bytes
 
 
-def _image_result(meta: dict[str, Any], enc: dict[str, Any]) -> dict[str, Any]:
+IMAGE_BLOCK_MODES: tuple[str, ...] = ("image", "resource", "both")
+MAX_VLM_QUESTION_CHARS = 1000
+_IMAGE_BLOCK_PROP: dict[str, Any] = {
+    "type": "string",
+    "enum": list(IMAGE_BLOCK_MODES),
+    "description": "How the image is returned (default 'image' = native MCP image block). If your client shows no image, use 'resource' (MCP embedded resource with a base64 blob and a panelpress:// URI) or call ask_vlm_about_image. 'both' returns the image block AND the resource, doubling the payload size.",
+}
+
+
+def _image_block_arg(args: dict[str, Any]) -> str:
+    mode = str(args.get("image_block") if args.get("image_block") is not None else "image")
+    mode = mode.strip().lower() or "image"
+    if mode not in IMAGE_BLOCK_MODES:
+        raise ValueError(f"image_block must be one of {', '.join(IMAGE_BLOCK_MODES)}")
+    return mode
+
+
+def _image_result(
+    meta: dict[str, Any],
+    enc: dict[str, Any],
+    *,
+    image_block: str = "image",
+    resource_uri: str | None = None,
+) -> dict[str, Any]:
     meta.update(
         {
             "format": enc["format"],
@@ -441,13 +483,46 @@ def _image_result(meta: dict[str, Any], enc: dict[str, Any]) -> dict[str, Any]:
     if not enc["within_budget"]:
         meta["within_budget"] = False
     b64 = base64.b64encode(enc["data"]).decode("ascii")
-    return {
-        "content": [
-            {"type": "text", "text": json.dumps(meta)},
-            {"type": "image", "data": b64, "mimeType": enc["mime_type"]},
-        ],
-        "isError": False,
-    }
+    content: list[dict[str, Any]] = [{"type": "text", "text": json.dumps(meta)}]
+    if image_block in {"image", "both"}:
+        content.append({"type": "image", "data": b64, "mimeType": enc["mime_type"]})
+    if image_block in {"resource", "both"}:
+        # MCP EmbeddedResource: some clients drop ImageContent but surface embedded blobs.
+        content.append(
+            {
+                "type": "resource",
+                "resource": {"uri": resource_uri, "mimeType": enc["mime_type"], "blob": b64},
+            }
+        )
+    return {"content": content, "isError": False}
+
+
+def _validate_region_box(raw: Any) -> list[float]:
+    """Validate a normalized [x0, y0, x1, y1] box (0 <= x0 < x1 <= 1, 0 <= y0 < y1 <= 1)."""
+    return validate_region_box(raw, label="region_box")
+
+
+INPAINT_REGION_NAMES: tuple[str, ...] = ("face", "hands", "upper_half", "lower_half", "full_img2img")
+_MASK_OVERLAY_ALPHA = 115  # ~45% red tint
+
+
+def _overlay_mask_on_render(render: Image.Image, mask_png: bytes) -> Image.Image:
+    """Tint ``render`` red (45%) where the mask is > 127 and outline the mask bounding box."""
+    base = _flatten_to_rgb(render)
+    with Image.open(io.BytesIO(mask_png)) as opened:
+        mask = opened.convert("L")
+    if mask.size != base.size:
+        mask = mask.resize(base.size, Image.Resampling.NEAREST)
+    alpha = mask.point([0] * 128 + [_MASK_OVERLAY_ALPHA] * 128)
+    base.paste(Image.new("RGB", base.size, (255, 0, 0)), mask=alpha)
+    bbox = mask.point([0] * 128 + [255] * 128).getbbox()
+    if bbox is not None:
+        ImageDraw.Draw(base).rectangle(
+            [bbox[0], bbox[1], max(bbox[0], bbox[2] - 1), max(bbox[1], bbox[3] - 1)],
+            outline=(255, 235, 0),
+            width=max(2, min(base.size) // 256),
+        )
+    return base
 
 
 def _tool_spec(
@@ -675,6 +750,34 @@ MCP_TOOLS: list[dict[str, Any]] = [
         open_world=True,
     ),
     _tool_spec(
+        "manage_waivers",
+        "Add, list, or remove project waivers for INTENTIONAL Page Critic (scope='critic') or script-lint (scope='lint') findings. A waiver matches an issue when `code` is equal and every optional constraint set (page_number, slot_id, match = case-insensitive substring of the issue message/details/original text, e.g. 'HSSSS-THUNK!') also matches. Waived findings are moved to waived_issues (annotated with the waiver id) instead of being hidden, and are excluded from pass/fail, score, and blocking/warning counts; a lint waiver on non_canonical_sfx also stops auto_clean from rewriting the matched SFX text. `reason` is required. non_ascii_leak lint findings can never be waived (they guard against model token leaks).",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "action": {
+                "type": "string",
+                "enum": ["add", "list", "remove"],
+                "description": "Operation to perform on project waivers.",
+            },
+            "scope": {
+                "type": "string",
+                "enum": ["critic", "lint"],
+                "description": "Required for add; optional filter for list.",
+            },
+            "code": {"type": "string", "description": "Required for add: exact issue code to waive (e.g. 'awkward_or_misspelled_sfx', 'non_canonical_sfx', 'sfx_per_page_cap')."},
+            "page_number": {"type": "integer", "description": "Optional: restrict the waiver to this 1-based page."},
+            "slot_id": {"type": "string", "description": "Optional: restrict the waiver to this slot ('s1' or 'p1_s1')."},
+            "match": {"type": "string", "description": "Optional case-insensitive substring that must appear in the issue message/details/original text (e.g. 'HSSSS-THUNK!')."},
+            "reason": {"type": "string", "description": "Required for add: why this finding is intentional."},
+            "waiver_id": {"type": "string", "description": "Required for remove."},
+        },
+        required=["slug", "action"],
+        read_only=False,
+        destructive=True,  # action='remove' permanently deletes a waiver record
+        idempotent=False,
+        open_world=False,
+    ),
+    _tool_spec(
         "upsert_cast",
         "Create or update a Cast Bible character profile in a project without overwriting existing characters or reference sheets.",
         {
@@ -803,7 +906,14 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "position ('auto'|'top_left'|'top_right'|'bottom_left'|'bottom_right'|'top_center'|'bottom_center'), "
             "coords: [x0,y0,x1,y1], tail_target: [x,y]}], "
             "captions=[{text, position ('auto'|'top'|'bottom'|'top_left'|'top_right'|'bottom_left'|'bottom_right'), coords: [x0,y0,x1,y1]}], "
-            "sfx=[{text, position, coords: [x,y], color: '#fd79a8', outline_color: '#10131a'}]."
+            "sfx=[{text, position, coords: [x,y], color: '#fd79a8', outline_color: '#10131a'}]. "
+            "COORDS: all lettering coords are normalized 0..1 WITHIN THE PANEL (0,0 = top-left of the slot, "
+            "1,1 = bottom-right); balloon/caption coords are a rect [x0,y0,x1,y1], sfx coords are the center point [x,y], "
+            "tail_target is the [x,y] point the balloon tail points at. Supplying coords PINS the item there (lock_coords is "
+            "set to true automatically unless you pass lock_coords explicitly; an existing object resent with lock_coords=false "
+            "keeps its coords ignored, so omit that field or set it true); coords=null returns the item to automatic placement. "
+            "Each slot's balloons/captions/sfx lists REPLACE the stored lists; to move or resize a single item without "
+            "resending the lists use nudge_lettering. Re-run composite_page afterwards to see changes."
         ),
         {
             "slug": {"type": "string", "description": "Target project slug."},
@@ -820,7 +930,15 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "shot_scale ('wide_shot'|'medium_shot'|'medium_close_up'|'close_up'|'extreme_close_up'), "
                     "character_profile_ids (list[str]), character_states (object mapping profile_id -> state_id), "
                     "balloons (list[object]), captions (list[object]), "
-                    "sfx (list[object]), crop_center ([x, y] in 0..1), model (str)."
+                    "sfx (list[object]), crop_center ([x, y] in 0..1), model (str), "
+                    "reference_images (list[str] of project-relative image paths, e.g. a cast member's "
+                    "sheet_paths entry from get_project or a location sheet render). "
+                    "reference_images are always passed to the engine for that slot (even environment panels), "
+                    "ahead of auto-resolved cast/location sheets and up to the model's reference cap; they lock "
+                    "identity/props/setting on multi-reference-capable models (e.g. flux_3_klein, qwen_image_2.1) "
+                    "and are ignored by models without reference support. To see what a take actually used, read "
+                    "that PanelRender's reference_images_used / used_reference_labels (render_slot result, or "
+                    "get_project with full=true)."
                 ),
             },
         },
@@ -831,8 +949,88 @@ MCP_TOOLS: list[dict[str, Any]] = [
         open_world=False,
     ),
     _tool_spec(
+        "nudge_lettering",
+        (
+            "Move/resize ONE balloon, caption, or sfx (or set a balloon's tail_target) without resending the slot's "
+            "lettering lists. Select the item with item_id (the id shown in get_project / update_page_slots slot "
+            "summaries) or a 0-based index within its kind list. Coordinates are normalized 0..1 within the panel: "
+            "balloon/caption rect [x0,y0,x1,y1], sfx center [x,y]. Use ONE of: dx/dy (relative shift, e.g. 0.05 = 5% of "
+            "the panel width/height; size is kept and the result is clamped inside the panel), coords (absolute), or "
+            "unpin=true (clear coords so the item returns to automatic placement); tail_target [x,y] may accompany any "
+            "of them (balloons only). Moving pins the item (lock_coords=true). A relative nudge of an item that has no "
+            "stored coords uses its resolved position from the last composite_page; if none is available (never "
+            "composited, server restarted) it fails with a clear error - call composite_page first or pass absolute "
+            "coords. Allowed on locked slots (lettering is independent of the art lock). Re-run composite_page to see "
+            "the result."
+        ),
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "page_number": {"type": "integer", "description": "1-based page number."},
+            "slot_id": {"type": "string", "description": "Slot ID ('s1') or panel ID ('p1_s1')."},
+            "kind": {
+                "type": "string",
+                "enum": ["balloon", "caption", "sfx"],
+                "description": "Which lettering list the item lives in.",
+            },
+            "item_id": {"type": "string", "description": "Item id (Balloon/Caption/SfxItem id). Preferred over index."},
+            "index": {"type": "integer", "description": "0-based index within the kind's list (fallback when item_id is unknown)."},
+            "dx": {"type": "number", "description": "Relative horizontal shift in panel widths (-1..1); positive moves right."},
+            "dy": {"type": "number", "description": "Relative vertical shift in panel heights (-1..1); positive moves down."},
+            "coords": {
+                "type": "array",
+                "items": {"type": "number"},
+                "minItems": 2,
+                "maxItems": 4,
+                "description": "Absolute normalized position: [x0,y0,x1,y1] for balloon/caption, [x,y] center for sfx.",
+            },
+            "tail_target": {
+                "type": "array",
+                "items": {"type": "number"},
+                "minItems": 2,
+                "maxItems": 2,
+                "description": "Balloons only: normalized [x,y] point in the panel the tail should point at.",
+            },
+            "unpin": {
+                "type": "boolean",
+                "description": "Clear coords so the item returns to automatic placement (cannot combine with dx/dy/coords).",
+            },
+        },
+        required=["slug", "page_number", "slot_id", "kind"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=False,
+    ),
+    _tool_spec(
+        "swap_slots",
+        (
+            "Swap the CONTENT of two slots on the same page (e.g. 'p2_s1' <-> 'p2_s2') without re-rendering: renders, "
+            "active take, prompts/chunks, cast refs, balloons/captions/sfx, crop_center, lock/approval state - everything "
+            "except slot_id and panel_id (which belong to the template position; image files stay where they are). "
+            "Lettering coords are normalized so they travel with the content. Refuses locked/approved slots unless "
+            "allow_locked=true. Takes a page snapshot first (undoable), and clears the page's composite and critic report "
+            "as stale - call composite_page afterwards. The response includes aspect_warnings when an image's aspect now "
+            "differs >25% from its new slot box (fix with crop_slot crop_center or re-render)."
+        ),
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "page_number": {"type": "integer", "description": "1-based page number."},
+            "slot_a": {"type": "string", "description": "First slot ID ('s1') or panel ID ('p2_s1')."},
+            "slot_b": {"type": "string", "description": "Second slot ID ('s2') or panel ID ('p2_s2'); must differ from slot_a."},
+            "allow_locked": {
+                "type": "boolean",
+                "description": "Swap even if either slot is locked/approved (lock state travels with the content). Default false.",
+            },
+        },
+        required=["slug", "page_number", "slot_a", "slot_b"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=False,
+    ),
+    _tool_spec(
         "render_slot",
-        "Render artwork for a single panel slot (pass page_number when slot_id is 's1' etc.). Set async_mode=true for slow local/Tiiny NPU renders (e.g. 5-6 min Qwen-Image-2.1) to receive a job_id immediately and poll via get_job_status. Returns take info or status='approval_needed' if human UI approval is required.",
+        "Render artwork for a single panel slot (pass page_number when slot_id is 's1' etc.). Set async_mode=true for slow local/Tiiny NPU renders (e.g. 5-6 min Qwen-Image-2.1) to receive a job_id immediately and poll via get_job_status. Returns take info or status='approval_needed' if human UI approval is required. Identity/prop/setting locks: the slot's `reference_images` (project-relative paths set via update_page_slots, e.g. a cast sheet or location sheet) are always passed first, then auto-resolved cast/location sheets, capped by the model's reference limit; multi-reference-capable models honor them, others ignore them. The resulting take lists what was passed in its `reference_images_used` / `used_reference_labels`. If the take comes out tonally off versus sibling panels, prefer match_scene_tones over rerolling.",
         {
             "slug": {"type": "string", "description": "Target project slug."},
             "slot_id": {"type": "string", "description": "Slot ID ('s1') or panel ID ('p1_s1')."},
@@ -857,7 +1055,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "get_job_status",
-        "Poll an asynchronous render_slot, inpaint_slot, render_cast_sheet, render_location_sheet, or run_page_critic job created with async_mode=true.",
+        "Poll an asynchronous render_slot, inpaint_slot, render_cast_sheet, render_location_sheet, run_page_critic, or ask_vlm_about_image job created with async_mode=true.",
         {
             "job_id": {"type": "string", "description": "Job ID returned by an async_mode=true job."},
         },
@@ -869,7 +1067,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "cancel_job",
-        "Cancel an active asynchronous render, inpaint, cast-sheet, location-sheet, or page-critic (run_page_critic) job.",
+        "Cancel an active asynchronous render, inpaint, cast-sheet, location-sheet, page-critic (run_page_critic), or ask_vlm_about_image job.",
         {
             "job_id": {"type": "string", "description": "Job ID returned by an async_mode=true job."},
         },
@@ -881,13 +1079,32 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "inpaint_slot",
-        "Perform localized Directive-5 masked inpainting on a panel's active render. Requires valid >=64x64 mask with >=100 active pixels (>127 alpha/luma) via mask_b64 (or mask_path).",
+        "Perform localized Directive-5 masked inpainting on a panel's active render. Requires a valid >=64x64 mask with >=100 active pixels (>127 alpha/luma); supply it via mask_b64 / mask_path, or let the server build a feathered mask from `region` (named area) or `region_box` ([x0,y0,x1,y1] normalized 0..1 within the active render). "
+        "Mask precedence: mask_b64 > mask_path > region_box/region (a given region is ignored when an explicit mask is present; pass only one of region / region_box). region='full_img2img' runs an unmasked whole-panel img2img denoise pass instead of a localized edit. "
+        "RECOMMENDED for small fixes (garbled glyph, door gap, stray hand): first call with region_box + dry_run=true to get the active render with the mask tinted red plus {mask_active_pixels, mask_bbox_px, aligned_size, would_pass_directive5, region_resolved} - nothing is rendered or queued - adjust the box until it hugs the defect, then repeat WITHOUT dry_run using strength ~0.35-0.55 and async_mode=true (poll get_job_status). Tiny boxes can fail Directive 5 (<100 active pixels); dry_run tells you before you commit.",
         {
             "slug": {"type": "string", "description": "Target project slug."},
             "slot_id": {"type": "string", "description": "Slot ID ('s1') or panel ID ('p1_s1')."},
             "page_number": {"type": "integer", "description": "1-based page number."},
-            "mask_b64": {"type": "string", "description": "Base64-encoded PNG alpha/luma mask (white > 127 = edit area)."},
-            "mask_path": {"type": "string", "description": "Project-relative mask image path (alternative to mask_b64)."},
+            "region": {
+                "type": "string",
+                "enum": ["face", "hands", "upper_half", "lower_half", "full_img2img"],
+                "description": "Named server-built mask area ('face' uses face detection; 'full_img2img' = unmasked whole-panel denoise). For a custom area use region_box instead. Ignored when mask_b64/mask_path is given; do not combine with region_box.",
+            },
+            "region_box": {
+                "type": "array",
+                "items": {"type": "number"},
+                "minItems": 4,
+                "maxItems": 4,
+                "description": "Custom edit box [x0, y0, x1, y1], normalized 0..1 of the panel's active render (origin top-left, 0 <= x0 < x1 <= 1, 0 <= y0 < y1 <= 1). Feathered and 64px-aligned by the server. Ignored when mask_b64/mask_path is given; do not combine with region.",
+            },
+            "dry_run": {
+                "type": "boolean",
+                "default": False,
+                "description": "When true, render and queue NOTHING: return the active render (JPEG image block) with the resulting mask overlaid in red (45% tint) plus JSON meta {mask_active_pixels, mask_bbox_px, aligned_size, would_pass_directive5, region_resolved, region_requested, mask_source}. Uses the same mask builder and Directive 5 validator as the real call and never touches the Protected Node approval gate.",
+            },
+            "mask_b64": {"type": "string", "description": "Base64-encoded PNG alpha/luma mask (white > 127 = edit area). Takes precedence over mask_path and region/region_box."},
+            "mask_path": {"type": "string", "description": "Project-relative mask image path (alternative to mask_b64; takes precedence over region/region_box)."},
             "prompt": {"type": "string", "description": "Localized replacement/edit prompt."},
             "negative_prompt": {"type": "string", "description": "Optional negative prompt."},
             "strength": {"type": "number", "description": "Denoise strength (0.01..1.0, default 0.42)."},
@@ -923,6 +1140,77 @@ MCP_TOOLS: list[dict[str, Any]] = [
         open_world=False,
     ),
     _tool_spec(
+        "match_scene_tones",
+        (
+            "Fix Page Critic `cross_panel_consistency_drift` (same character, same scene, one panel brighter/darker/"
+            "off-color) WITHOUT rerolling art: grades drifting character panels toward the scene's reference or median "
+            "tone (Reinhard mean/std transfer in CIELAB measured on the same face/torso patch the critic uses, applied "
+            "to the whole panel; luma-only for bw_manga so grayscale is preserved; image size never changes). Each "
+            "graded panel is written as a NEW take (derived_from=<old render_id>, postprocess='tone_match') and made "
+            "active; the previous take is kept, so undo any slot with switch_take(old_render_id). Select panels with "
+            "`panels` (e.g. ['p1_s1','p1_s2']) or `page_number` (+ `include_adjacent`, default true, the same "
+            "neighbour page the critic compares). Optionally pin `reference_panel` (that panel is left untouched and "
+            "its tone is the target); otherwise the target is the group's median. Recommended: call with dry_run=true "
+            "first to read per-group before/after metrics (the SAME luma_spread/rgb_spread/hue metrics and `diverged` "
+            "predicate the critic uses; nothing is written), then call again with dry_run=false, then composite_page "
+            "(pages that already had a composite are re-composited automatically) and run_page_critic to confirm. "
+            "Locked/approved slots are skipped unless include_locked=true; blueprint-grid placeholder renders are "
+            "skipped. By default (only_diverged=true, also for explicit `panels`) only groups the critic would flag "
+            "(before.diverged=true) are graded; the rest report skipped_reason='group_not_diverged' and create no takes "
+            "(pass only_diverged=false to force). Each group reports graded and resolved (null if not graded; false = "
+            "still diverged after grading) plus, when unresolved, a `hint` naming the metric(s) still tripping "
+            "(luma/rgb/hue); the response carries unresolved_groups. Mean/std transfer cannot fix a hue/lighting clash "
+            "(e.g. cyan vs amber light): then pick a reference_panel with the intended lighting, re-render that panel "
+            "with reference_images or an adjusted lighting prompt, or waive via manage_waivers if intentional. If grading "
+            "would make a group worse on luma_spread, rgb_spread and max_hue_diff alike, it is not applied "
+            "(skipped_reason='would_worsen', graded=false). "
+            "Per-slot results report {panel, old_render_id, new_render_id, skipped_reason}. Note: the "
+            "compositor still applies its gentle page-level tone harmonizer on top of the matched takes; this only "
+            "moves panels toward the page median and does not undo the match."
+        ),
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "panels": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Panel refs to match as one set per (character, scene), e.g. ['p1_s1','p1_s2']. Provide this OR page_number.",
+            },
+            "page_number": {
+                "type": "integer",
+                "description": "1-based page: auto-select the character panels the critic would group on this page (+ adjacent page). Provide this OR panels.",
+            },
+            "include_adjacent": {
+                "type": "boolean",
+                "description": "With page_number: also group with the adjacent page like the critic does (default true).",
+            },
+            "reference_panel": {
+                "type": "string",
+                "description": "Optional panel ref (e.g. 'p1_s1') whose tone is the target and which is left unchanged. Default: median of the group.",
+            },
+            "strength": {
+                "type": "number",
+                "description": "Blend 0..1 between original (0) and fully graded (1). Default 0.85.",
+            },
+            "dry_run": {
+                "type": "boolean",
+                "description": "Compute and report before/after drift metrics without writing files or changing the project (default false).",
+            },
+            "include_locked": {
+                "type": "boolean",
+                "description": "Also grade locked/approved slots (default false: they are skipped and reported).",
+            },
+            "only_diverged": {
+                "type": "boolean",
+                "description": "Default true: only grade (character, scene) groups the critic would flag (before.diverged=true); other groups' panels are skipped with skipped_reason='group_not_diverged' and no takes are created. Applies to explicit `panels` too. Pass false to force grading of non-diverged groups.",
+            },
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=False,
+    ),
+    _tool_spec(
         "composite_page",
         "Composite a page's Koma-Wari panels, lettering balloons, captions, SFX, and masthead/dossier chrome into a 1280x1816 print-ready page PNG.",
         {
@@ -938,7 +1226,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "run_page_critic",
-        "Run Page Critic checks (balloon/face overlap, tail bounds, reading order, SFX spelling, cross-panel consistency) on a composited page. Set async_mode=true (recommended whenever use_vlm=true) to get a job_id immediately and poll get_job_status; the completed job's result is the critic_report plus a small page pointer (page_number, template_id, composite_path); use get_project for full page state.",
+        "Run Page Critic checks (balloon/face overlap, tail bounds, reading order, SFX spelling, cross-panel consistency) on a composited page. Set async_mode=true (recommended whenever use_vlm=true) to get a job_id immediately and poll get_job_status; the completed job's result is the critic_report plus a small page pointer (page_number, template_id, composite_path); use get_project for full page state. Findings that are intentional (e.g. a deliberate 'HSSSS-THUNK!' SFX) can be exempted with manage_waivers (scope='critic'); waived findings move to the report's waived_issues / waived_count and no longer affect passed, score, or the per-category booleans.",
         {
             "slug": {"type": "string", "description": "Target project slug."},
             "page_number": {"type": "integer", "description": "1-based page number."},
@@ -958,7 +1246,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "inspect_image",
         "Fetch a rendered panel, cast sheet, audit crop, or composited page from a project and return it as a native image block so you can visually inspect it for defects. "
         "Defaults are tuned for MCP clients with tool-result size limits: format='auto' returns JPEG (q85) and max_bytes (default 400000, clamped 50000..3000000) caps the encoded payload by stepping down quality and then dimensions (meta reports downscaled_for_transport). "
-        "Pass format='png' (lossless, larger) when you need to pixel-peep small details, and raise max_bytes if you need more fidelity.",
+        "Pass format='png' (lossless, larger) when you need to pixel-peep small details, and raise max_bytes if you need more fidelity. "
+        "If your client displays no image, pass image_block='resource' (embedded resource) or use ask_vlm_about_image.",
         {
             "slug": {"type": "string", "description": "Target project slug."},
             "rel_path": {
@@ -978,6 +1267,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "type": "integer",
                 "description": "Max encoded image bytes (50000..3000000, default 400000). Larger images are re-encoded at lower quality, then downscaled (floor 256px).",
             },
+            "image_block": _IMAGE_BLOCK_PROP,
         },
         required=["slug", "rel_path"],
         read_only=True,
@@ -988,7 +1278,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     _tool_spec(
         "inspect_page_panels",
         "Contact sheet: the fast way to eyeball every panel on a page in ONE call. Tiles each slot's current (active) take for the given page into a labelled grid (slot_id + short take id; unrendered slots show a grey 'no take' tile) and returns one image block plus JSON listing tiles [{slot_id, rel_path, take_id, tile_index}]. "
-        "Then call inspect_image with a tile's rel_path for detail. Same transport defaults as inspect_image (format/max_bytes). Set include_composite=true to append the composited page as an extra tile.",
+        "Then call inspect_image with a tile's rel_path for detail. Same transport defaults as inspect_image (format/max_bytes/image_block). Set include_composite=true to append the composited page as an extra tile.",
         {
             "slug": {"type": "string", "description": "Target project slug."},
             "page_number": {"type": "integer", "description": "1-based page number."},
@@ -1009,12 +1299,56 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "type": "boolean",
                 "description": "Append the composited page (when it exists) as an extra final tile (default false).",
             },
+            "image_block": _IMAGE_BLOCK_PROP,
         },
         required=["slug", "page_number"],
         read_only=True,
         destructive=False,
         idempotent=True,
         open_world=False,
+    ),
+    _tool_spec(
+        "ask_vlm_about_image",
+        "Ask the server's own vision model a specific question about a project image and get a text answer, for clients that cannot see image blocks (text-only or image-dropping MCP clients). "
+        "Target the image with rel_path (e.g. 'pages/page_001.png' or a take path like 'panels/p1_s1_ren_abc.png') OR page_number + slot_id (that slot's active take). "
+        "Uses the server's configured vision model (the same engine resolution as run_page_critic with use_vlm=true) and may incur per-call cost on paid engines; prefer ONE focused question per call. "
+        "Use crop_box [x0,y0,x1,y1] (normalized 0..1) to zoom in on hands, glyphs/lettering, door gaps, or other small details before the image is sent. "
+        "Returns {answer, observations[], confidence ('low'|'medium'|'high'), issues[{kind, location_hint, severity}], vlm_model, image_size_sent, crop_box, elapsed_s}; plain-text model replies fall back to answer with parse_fallback=true. "
+        "Read-only: nothing is saved to the project. Fails with a clear error naming the config to set when no vision engine is enabled and online. "
+        "Cost guard: rate-limited per project to 30 calls per rolling 60 minutes by default (server.vlm_ask_hourly_limit in studio config or PANELPRESS_VLM_ASK_HOURLY_LIMIT; 0 = unlimited); the 31st call returns an error {error:'vlm_ask_rate_limited', limit, window_s, retry_after_s} - wait retry_after_s rather than retrying, and batch your questions. Invalid requests and 'no vision engine' errors do not count. "
+        "Set async_mode=true to get a job_id and poll get_job_status (recommended for slow local models).",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "rel_path": {
+                "type": "string",
+                "description": "Project-relative image path (e.g. 'pages/page_001.png', 'panels/p1_s1_ren_abc.png'). Omit when using page_number + slot_id.",
+            },
+            "page_number": {
+                "type": "integer",
+                "description": "1-based page number (with slot_id: inspect that slot's active take).",
+            },
+            "slot_id": {"type": "string", "description": "Slot id on page_number (e.g. 's1'); uses its active take."},
+            "question": {
+                "type": "string",
+                "description": "One focused question about the image (max 1000 chars), e.g. 'How many fingers are on the left hand?'.",
+            },
+            "crop_box": {
+                "type": "array",
+                "items": {"type": "number"},
+                "minItems": 4,
+                "maxItems": 4,
+                "description": "Optional [x0, y0, x1, y1] normalized 0..1 region to crop and zoom before asking (x0<x1, y0<y1).",
+            },
+            "async_mode": {
+                "type": "boolean",
+                "description": "Queue in background and immediately return job_id for get_job_status polling (default false).",
+            },
+        },
+        required=["slug", "question"],
+        read_only=True,
+        destructive=False,
+        idempotent=False,
+        open_world=True,
     ),
     _tool_spec(
         "export_issue",
@@ -1182,7 +1516,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "lint_script",
-        "Lint project panel scripts, balloons, captions, and character/location references; optionally auto-clean non-blocking hygiene issues.",
+        "Lint project panel scripts, balloons, captions, and character/location references; optionally auto-clean non-blocking hygiene issues. Intentional findings (e.g. a stylised SFX that non_canonical_sfx would auto-rewrite) can be waived with manage_waivers (scope='lint', code + match): waived findings are reported in waived_issues, do not count toward blocking/warning totals, and their text is NOT auto-cleaned. non_ascii_leak can never be waived.",
         {
             "slug": {"type": "string", "description": "Target project slug."},
             "auto_clean": {"type": "boolean", "description": "Automatically clean fixable script issues (default true)."},
@@ -2060,6 +2394,46 @@ class PanelPressMCPServer:
                 }
             return _text_result(data, is_error=is_err)
 
+        if name == "nudge_lettering":
+            page_num = _clamp_int(args.get("page_number"), default=1, lo=1, hi=128, name="page_number")
+            slot_id = _validate_identifier(args.get("slot_id"), name="slot_id")
+            kind = str(args.get("kind") or "").strip().lower()
+            if kind not in {"balloon", "caption", "sfx"}:
+                raise ValueError("kind must be one of 'balloon', 'caption', 'sfx'")
+            payload = {
+                k: v
+                for k, v in args.items()
+                if k not in {"slug", "page_number", "slot_id", "kind"} and v is not None
+            }
+            payload["kind"] = kind
+            _, data, is_err = await self._request_json(
+                client,
+                "POST",
+                f"/api/projects/{slug}/pages/{page_num}/slots/{slot_id}/lettering/nudge",
+                json_body=payload,
+            )
+            if not is_err:
+                data = _strip_project_blob(data)
+            return _text_result(data, is_error=is_err)
+
+        if name == "swap_slots":
+            page_num = _clamp_int(args.get("page_number"), default=1, lo=1, hi=128, name="page_number")
+            slot_a = _validate_identifier(args.get("slot_a"), name="slot_a")
+            slot_b = _validate_identifier(args.get("slot_b"), name="slot_b")
+            payload = {"slot_a": slot_a, "slot_b": slot_b, "allow_locked": bool(args.get("allow_locked", False))}
+            _, data, is_err = await self._request_json(
+                client,
+                "POST",
+                f"/api/projects/{slug}/pages/{page_num}/slots/swap",
+                json_body=payload,
+            )
+            if not is_err and isinstance(data, dict) and isinstance(data.get("slots"), dict):
+                data = {
+                    **{k: v for k, v in data.items() if k not in {"project", "slots"}},
+                    "slots": {sid: _compact_slot(s) for sid, s in data["slots"].items()},
+                }
+            return _text_result(data, is_error=is_err)
+
         if name == "render_slot":
             slot_id = str(args.get("slot_id") or "").strip()
             if not slot_id:
@@ -2080,13 +2454,94 @@ class PanelPressMCPServer:
                 "prompt_override": "prompt",
                 "denoise_strength": "strength",
             }
+            dry_run = bool(args.get("dry_run", False))
+            region_name = args.get("region")
+            region_box = args.get("region_box")
+            if region_name is not None and region_box is not None:
+                raise ValueError("Pass only one of region (named area) or region_box ([x0,y0,x1,y1])")
+            if region_box is not None:
+                payload["region"] = _validate_region_box(region_box)
+            elif region_name is not None:
+                cleaned_region = str(region_name).strip().lower()
+                if cleaned_region not in INPAINT_REGION_NAMES:
+                    raise ValueError(
+                        f"region must be one of {', '.join(INPAINT_REGION_NAMES)} "
+                        "(use region_box for a custom [x0,y0,x1,y1] area)"
+                    )
+                payload["region"] = cleaned_region
             for k, v in args.items():
-                if k in {"slug", "slot_id"} or v is None:
+                if k in {"slug", "slot_id", "region", "region_box", "dry_run"} or v is None:
                     continue
                 target_k = aliases.get(k, k)
                 payload.setdefault(target_k, v)
+            if dry_run:
+                # Read-only preview: never renders, queues, or consults the approval gate.
+                payload.pop("async_mode", None)
+                _, prev, prev_err = await self._request_json(
+                    client,
+                    "POST",
+                    f"/api/projects/{slug}/slots/{slot_id}/inpaint/preview",
+                    json_body=payload,
+                )
+                if prev_err or not isinstance(prev, dict):
+                    return _text_result(prev, is_error=True)
+                mask_b64_png = prev.get("mask_png_b64")
+                meta = {
+                    k: v for k, v in prev.items() if k not in {"mask_png_b64", "ok"}
+                }
+                meta = {"ok": True, "slug": slug, **meta}
+                image_rel = _validate_rel_path(str(prev.get("image_path") or ""))
+                resp = await client.get(f"/api/projects/{slug}/files/{image_rel}", headers=AGENT_HEADERS)
+                if resp.status_code >= 400:
+                    meta["image_error"] = _extract_error_detail(resp)
+                    return _text_result(meta, is_error=True)
+                with Image.open(io.BytesIO(resp.content)) as render_im:
+                    render_im.load()
+                    if mask_b64_png:
+                        shown = _overlay_mask_on_render(render_im, base64.b64decode(mask_b64_png))
+                    else:
+                        shown = _flatten_to_rgb(render_im)
+                    enc = encode_image_for_transport(
+                        shown, fmt="jpeg", max_dim=1024, max_bytes=DEFAULT_IMAGE_MAX_BYTES
+                    )
+                return _image_result(meta, enc)
             _, data, is_err = await self._request_json(
                 client, "POST", f"/api/projects/{slug}/slots/{slot_id}/inpaint", json_body=payload
+            )
+            return _text_result(data, is_error=is_err)
+
+        if name == "manage_waivers":
+            action = str(args.get("action") or "").strip().lower()
+            if action not in {"add", "list", "remove"}:
+                raise ValueError("action must be one of: add, list, remove")
+            scope = args.get("scope")
+            if scope is not None and str(scope).strip().lower() not in {"critic", "lint"}:
+                raise ValueError("scope must be 'critic' or 'lint'")
+            if action == "list":
+                params = {"scope": str(scope).strip().lower()} if scope else None
+                _, data, is_err = await self._request_json(
+                    client, "GET", f"/api/projects/{slug}/waivers", params=params
+                )
+                return _text_result(data, is_error=is_err)
+            if action == "remove":
+                waiver_id = str(args.get("waiver_id") or "").strip()
+                if not waiver_id:
+                    raise ValueError("waiver_id is required for remove")
+                waiver_id = _validate_identifier(waiver_id, name="waiver_id")
+                _, data, is_err = await self._request_json(
+                    client, "DELETE", f"/api/projects/{slug}/waivers/{waiver_id}"
+                )
+                return _text_result(data, is_error=is_err)
+            code = str(args.get("code") or "").strip()
+            reason = str(args.get("reason") or "").strip()
+            if not scope or not code or not reason:
+                raise ValueError("scope, code, and a non-empty reason are required for add")
+            body = {"scope": str(scope).strip().lower(), "code": code, "reason": reason}
+            for key in ("page_number", "slot_id", "match"):
+                if args.get(key) is not None:
+                    body[key] = args[key]
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/waivers", json_body=body
             )
             return _text_result(data, is_error=is_err)
 
@@ -2104,6 +2559,17 @@ class PanelPressMCPServer:
             )
             if not is_err and isinstance(data, dict) and isinstance(data.get("project"), dict):
                 data = {k: v for k, v in data.items() if k != "project"}
+            return _text_result(data, is_error=is_err)
+
+        if name == "match_scene_tones":
+            payload = {k: v for k, v in args.items() if k != "slug" and v is not None}
+            if "page_number" in payload:
+                payload["page_number"] = _clamp_int(
+                    payload["page_number"], default=1, lo=1, hi=128, name="page_number"
+                )
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/tone-match", json_body=payload
+            )
             return _text_result(data, is_error=is_err)
 
         if name == "composite_page":
@@ -2138,6 +2604,7 @@ class PanelPressMCPServer:
             rel_path = _validate_rel_path(str(args.get("rel_path") or ""))
             max_dim = _clamp_int(args.get("max_dim"), default=1024, lo=128, hi=2048, name="max_dim")
             fmt, max_bytes = _image_budget_args(args)
+            image_block = _image_block_arg(args)
             resp = await client.get(f"/api/projects/{slug}/files/{rel_path}", headers=AGENT_HEADERS)
             if resp.status_code >= 400:
                 return _text_result(
@@ -2160,7 +2627,14 @@ class PanelPressMCPServer:
                 "rel_path": rel_path,
                 "original_size": [orig_w, orig_h],
             }
-            return _image_result(meta, enc)
+            if image_block != "image":
+                meta["image_block"] = image_block
+            return _image_result(
+                meta,
+                enc,
+                image_block=image_block,
+                resource_uri=f"panelpress://projects/{slug}/{rel_path}",
+            )
 
         if name == "inspect_page_panels":
             raw_page = args.get("page_number")
@@ -2168,6 +2642,7 @@ class PanelPressMCPServer:
                 raise ValueError("page_number must be an integer >= 1 (1-based)")
             max_dim = _clamp_int(args.get("max_dim"), default=1024, lo=256, hi=2048, name="max_dim")
             fmt, max_bytes = _image_budget_args(args)
+            image_block = _image_block_arg(args)
             include_composite = bool(args.get("include_composite", False))
 
             _, proj_data, proj_err = await self._request_json(client, "GET", f"/api/projects/{slug}")
@@ -2256,7 +2731,48 @@ class PanelPressMCPServer:
                 "tiles": tiles_meta,
                 "hint": "Call inspect_image with a tile's rel_path to see that panel in detail.",
             }
-            return _image_result(meta, enc)
+            if image_block != "image":
+                meta["image_block"] = image_block
+            return _image_result(
+                meta,
+                enc,
+                image_block=image_block,
+                resource_uri=f"panelpress://projects/{slug}/pages/{raw_page}/contact-sheet",
+            )
+
+        if name == "ask_vlm_about_image":
+            question = str(args.get("question") or "").strip()
+            if not question:
+                raise ValueError("question is required")
+            if len(question) > MAX_VLM_QUESTION_CHARS:
+                raise ValueError(f"question must be at most {MAX_VLM_QUESTION_CHARS} characters")
+            payload = {"question": question, "async_mode": bool(args.get("async_mode", False))}
+            raw_rel = args.get("rel_path")
+            has_rel = raw_rel is not None and str(raw_rel).strip() != ""
+            if has_rel:
+                payload["rel_path"] = _validate_rel_path(str(raw_rel))
+            if args.get("page_number") is not None or args.get("slot_id") is not None:
+                raw_page = args.get("page_number")
+                if isinstance(raw_page, bool) or not isinstance(raw_page, int) or raw_page < 1:
+                    raise ValueError("page_number must be an integer >= 1 (1-based)")
+                slot_id = _validate_identifier(args.get("slot_id"), name="slot_id")
+                payload["page_number"] = raw_page
+                payload["slot_id"] = slot_id
+            if has_rel == ("slot_id" in payload):
+                raise ValueError("Provide exactly one of rel_path or (page_number + slot_id)")
+            crop = args.get("crop_box")
+            if crop is not None:
+                if (
+                    not isinstance(crop, list)
+                    or len(crop) != 4
+                    or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in crop)
+                ):
+                    raise ValueError("crop_box must be [x0, y0, x1, y1] (4 numbers, normalized 0..1)")
+                payload["crop_box"] = [float(v) for v in crop]
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/vlm/ask", json_body=payload
+            )
+            return _text_result(data, is_error=is_err)
 
         if name == "export_issue":
             fmt = str(args.get("format") or "pdf").strip().lower()

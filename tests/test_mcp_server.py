@@ -95,8 +95,9 @@ def test_llms_txt_and_mcp_discovery_lifecycle(tmp_path: Path) -> None:
     djson = disc.json()
     assert djson["ok"] is True
     assert djson["transport"] == "streamable-http"
-    assert djson["tools_count"] == 53
+    assert djson["tools_count"] == 58
     assert "inspect_image" in djson["tools"]
+    assert "manage_waivers" in djson["tools"]
     assert "inspect_page_panels" in djson["tools"]
     assert {
         "probe_engine",
@@ -714,7 +715,7 @@ def test_showrunner_turn_cancel_stops_active_turn_before_mutations(tmp_path: Pat
 def test_mcp_tool_annotations_and_protocol_version_negotiation(tmp_path: Path) -> None:
     assert PROTOCOL_VERSION == "2025-03-26"
     assert SUPPORTED_PROTOCOL_VERSIONS == ("2025-03-26", "2024-11-05")
-    assert len(MCP_TOOLS) == 53
+    assert len(MCP_TOOLS) == 58
 
     expected_annotations: dict[str, dict[str, bool]] = {
         "list_engines": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
@@ -728,11 +729,14 @@ def test_mcp_tool_annotations_and_protocol_version_negotiation(tmp_path: Path) -
         "director_turn": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
         "cancel_director_turn": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
         "manage_plan": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+        "manage_waivers": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
         "upsert_cast": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         "render_cast_sheet": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
         "add_page": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
         "update_page_slots": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         "render_slot": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+        "nudge_lettering": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+        "swap_slots": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
         "get_job_status": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         "cancel_job": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
         "inpaint_slot": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
@@ -741,6 +745,7 @@ def test_mcp_tool_annotations_and_protocol_version_negotiation(tmp_path: Path) -
         "run_page_critic": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "inspect_image": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         "inspect_page_panels": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "ask_vlm_about_image": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
         "export_issue": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         "update_project": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         "delete_project": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
@@ -770,12 +775,13 @@ def test_mcp_tool_annotations_and_protocol_version_negotiation(tmp_path: Path) -
         "auto_cast_voices": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
         "upsert_worldbook_entry": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         "update_authors_note": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "match_scene_tones": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
     }
     assert set(expected_annotations.keys()) == {t["name"] for t in MCP_TOOLS}
 
     client = _make_studio_client(tmp_path)
     listed = _rpc(client, "tools/list", req_id=101).json()["result"]["tools"]
-    assert len(listed) == 53
+    assert len(listed) == 58
     for tool in listed:
         ann = tool.get("annotations")
         assert isinstance(ann, dict), f"Missing annotations on {tool['name']}"
