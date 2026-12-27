@@ -768,7 +768,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
         },
         required=["slug", "action"],
         read_only=False,
-        destructive=False,
+        destructive=True,  # action='remove' permanently deletes a waiver record
         idempotent=False,
         open_world=False,
     ),

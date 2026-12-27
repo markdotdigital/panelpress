@@ -729,7 +729,7 @@ def test_mcp_tool_annotations_and_protocol_version_negotiation(tmp_path: Path) -
         "director_turn": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
         "cancel_director_turn": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
         "manage_plan": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
-        "manage_waivers": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+        "manage_waivers": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
         "upsert_cast": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         "render_cast_sheet": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
         "add_page": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
