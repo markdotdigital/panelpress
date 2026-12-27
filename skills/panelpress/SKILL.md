@@ -62,7 +62,7 @@ Use when you (a vision-capable frontier or local agent) act directly as writer, 
 5. **Async Jobs (`render_slot`, `inpaint_slot`, `render_cast_sheet`, `render_location_sheet`, `run_page_critic`):**
    - Pass `page_number` whenever using `'s1'` etc.
    - For slow single-device NPU / character-locked operations (e.g., 5–6 min `Qwen-Image-2.1` or `CharacterDesignSheet` on Tiiny, which temporarily swaps co-resident chat models and restores them afterward), set `async_mode=true` on `render_slot`, `inpaint_slot`, `render_cast_sheet`, or `render_location_sheet`.
-   - `run_page_critic` also supports `async_mode=true` (recommended whenever `use_vlm=true`, since the online VLM call is slow): it returns a `job_id` immediately, and the completed job's `result` is the full critic report.
+   - `run_page_critic` also supports `async_mode=true` (recommended whenever `use_vlm=true`, since the online VLM call is slow): it returns a `job_id` immediately, and the completed job's `result` is the critic report plus a small page pointer (MCP strips the full page to keep polls small; use `get_project` for full state).
    - Poll `get_job_status(job_id)` until `status` is `"completed"`, `"failed"`, `"approval_needed"`, or `"cancelled"`.
    - Cancel any running job immediately via `cancel_job(job_id)` (REST: `DELETE /api/jobs/{job_id}`), and use `switch_take` anytime to roll back a panel render cleanly.
 6. **Composite, Granular QA & Visual Inspection (Never Skip):**

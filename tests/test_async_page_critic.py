@@ -324,3 +324,46 @@ def test_mcp_run_page_critic_schema_and_passthrough(
     body = json.loads(result["content"][0]["text"])
     assert "job_id" not in body
     assert body["critic_report"]["mode"] == "deterministic_local"
+
+
+def test_mcp_critic_payloads_are_compact(tmp_path: Path) -> None:
+    """MCP critic results must not embed the full page (slots/renders/snapshots)."""
+    client = _make_client(tmp_path)
+    _make_composited_project(client)
+
+    # REST keeps the full page for the web UI.
+    rest = client.post(f"/api/projects/{SLUG}/pages/1/critic", json={"use_vlm": False}).json()
+    assert "slots" in rest["page"]
+
+    allowed_page_keys = {"page_number", "template_id", "composite_path"}
+
+    sync = json.loads(
+        _mcp_call(client, "run_page_critic", {"slug": SLUG, "page_number": 1, "use_vlm": False})[
+            "content"
+        ][0]["text"]
+    )
+    assert set(sync["page"]) == allowed_page_keys
+    assert sync["page"]["page_number"] == 1
+    assert "project" not in sync
+    assert sync["critic_report"]["mode"] == "deterministic_local"
+
+    queued = json.loads(
+        _mcp_call(
+            client,
+            "run_page_critic",
+            {"slug": SLUG, "page_number": 1, "use_vlm": False, "async_mode": True},
+        )["content"][0]["text"]
+    )
+    deadline = time.monotonic() + 10
+    status: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        status = json.loads(
+            _mcp_call(client, "get_job_status", {"job_id": queued["job_id"]})["content"][0]["text"]
+        )
+        if status["status"] != "running":
+            break
+        time.sleep(0.02)
+    assert status["status"] == "completed"
+    assert set(status["result"]["page"]) == allowed_page_keys
+    assert "critic_report" in status["result"]
+    assert len(json.dumps(status)) < len(json.dumps(rest))

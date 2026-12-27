@@ -63,6 +63,27 @@ SERVER_INSTRUCTIONS = (
 )
 
 
+def _compact_critic_payload(data: Any) -> Any:
+    """Strip the full page/project objects from a Page Critic result for MCP transport.
+
+    The REST critic response embeds the whole saved page (slots, every render take,
+    snapshots), which can exceed 1 MB and get truncated by MCP clients. Agents only
+    need the critic report plus a small page pointer; get_project remains available
+    for the full page state.
+    """
+    if not isinstance(data, dict):
+        return data
+    out = {k: v for k, v in data.items() if k not in ("project", "page")}
+    page = data.get("page")
+    if isinstance(page, dict):
+        out["page"] = {
+            "page_number": page.get("page_number"),
+            "template_id": page.get("template_id"),
+            "composite_path": page.get("composite_path"),
+        }
+    return out
+
+
 def _compact_slot(slot: dict[str, Any]) -> dict[str, Any]:
     active_id = slot.get("active_render_id")
     renders = slot.get("renders") or []
@@ -917,7 +938,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "run_page_critic",
-        "Run Page Critic checks (balloon/face overlap, tail bounds, reading order, SFX spelling, cross-panel consistency) on a composited page. Set async_mode=true (recommended whenever use_vlm=true) to get a job_id immediately and poll get_job_status; the completed job's result is the full critic report.",
+        "Run Page Critic checks (balloon/face overlap, tail bounds, reading order, SFX spelling, cross-panel consistency) on a composited page. Set async_mode=true (recommended whenever use_vlm=true) to get a job_id immediately and poll get_job_status; the completed job's result is the critic_report plus a small page pointer (page_number, template_id, composite_path); use get_project for full page state.",
         {
             "slug": {"type": "string", "description": "Target project slug."},
             "page_number": {"type": "integer", "description": "1-based page number."},
@@ -1768,6 +1789,8 @@ class PanelPressMCPServer:
             if not job_id or "/" in job_id or "\\" in job_id or ".." in job_id or "\x00" in job_id:
                 raise ValueError("job_id is required and must be a safe identifier")
             _, data, is_err = await self._request_json(client, "GET", f"/api/jobs/{job_id}")
+            if not is_err and isinstance(data, dict) and data.get("kind") == "page_critic":
+                data = {**data, "result": _compact_critic_payload(data.get("result"))}
             return _text_result(data, is_error=is_err)
 
         if name == "cancel_job":
@@ -2107,8 +2130,8 @@ class PanelPressMCPServer:
             _, data, is_err = await self._request_json(
                 client, "POST", f"/api/projects/{slug}/pages/{page_num}/critic", json_body=payload
             )
-            if not is_err and isinstance(data, dict) and "project" in data:
-                data = {k: v for k, v in data.items() if k != "project"}
+            if not is_err and isinstance(data, dict) and "critic_report" in data:
+                data = _compact_critic_payload(data)
             return _text_result(data, is_error=is_err)
 
         if name == "inspect_image":

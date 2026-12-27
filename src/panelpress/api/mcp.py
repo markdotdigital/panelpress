@@ -192,7 +192,7 @@ def build_llms_txt() -> str:
         "and synthesize cached dialogue/SFX/ambient stems via synthesize_playback.\n"
         "\n"
         "## Async Jobs & Cancellation\n"
-        "- Pass `async_mode=true` to `render_slot`, `inpaint_slot`, `render_cast_sheet`, `render_location_sheet`, or `run_page_critic` (recommended with `use_vlm=true`) to receive HTTP 202 / `job_id` immediately; a completed `run_page_critic` job's `result` is the full critic report.\n"
+        "- Pass `async_mode=true` to `render_slot`, `inpaint_slot`, `render_cast_sheet`, `render_location_sheet`, or `run_page_critic` (recommended with `use_vlm=true`) to receive HTTP 202 / `job_id` immediately; a completed `run_page_critic` job's `result` is the critic report plus a small page pointer (MCP polls omit the full page).\n"
         "- Poll job progress via `get_job_status(job_id)` (REST: `GET /api/jobs/{job_id}`).\n"
         "- Abort running jobs via `cancel_job(job_id)` (REST: `DELETE /api/jobs/{job_id}`) or abort active Showrunner turns via `cancel_director_turn(slug, turn_id?)`.\n"
         "\n"
