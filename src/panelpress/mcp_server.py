@@ -56,7 +56,10 @@ SERVER_INSTRUCTIONS = (
     "render_slot / inpaint_slot -> composite_page -> run_page_critic -> inspect_image -> "
     "export_issue). Always inspect rendered images visually with inspect_image (or eyeball a "
     "whole page's panels in one call with inspect_page_panels) and check "
-    "Page Critic reports before considering a comic publication-ready. Protected GPU/cloud "
+    "Page Critic reports before considering a comic publication-ready. If your client shows "
+    "no image for those tools, pass image_block='resource' (embedded resource) or ask the "
+    "server's vision model a focused question with ask_vlm_about_image (may incur per-call "
+    "cost on paid engines; use crop_box to zoom). Protected GPU/cloud "
     "engines require human-only UI approval: when a render returns status='approval_needed', "
     "ask the user to click Approve in the PanelPress Engines drawer and wait rather than "
     "attempting to bypass approval."
@@ -426,7 +429,30 @@ def _image_budget_args(args: dict[str, Any]) -> tuple[str, int]:
     return fmt, max_bytes
 
 
-def _image_result(meta: dict[str, Any], enc: dict[str, Any]) -> dict[str, Any]:
+IMAGE_BLOCK_MODES: tuple[str, ...] = ("image", "resource", "both")
+MAX_VLM_QUESTION_CHARS = 1000
+_IMAGE_BLOCK_PROP: dict[str, Any] = {
+    "type": "string",
+    "enum": list(IMAGE_BLOCK_MODES),
+    "description": "How the image is returned (default 'image' = native MCP image block). If your client shows no image, use 'resource' (MCP embedded resource with a base64 blob and a panelpress:// URI) or call ask_vlm_about_image. 'both' returns the image block AND the resource, doubling the payload size.",
+}
+
+
+def _image_block_arg(args: dict[str, Any]) -> str:
+    mode = str(args.get("image_block") if args.get("image_block") is not None else "image")
+    mode = mode.strip().lower() or "image"
+    if mode not in IMAGE_BLOCK_MODES:
+        raise ValueError(f"image_block must be one of {', '.join(IMAGE_BLOCK_MODES)}")
+    return mode
+
+
+def _image_result(
+    meta: dict[str, Any],
+    enc: dict[str, Any],
+    *,
+    image_block: str = "image",
+    resource_uri: str | None = None,
+) -> dict[str, Any]:
     meta.update(
         {
             "format": enc["format"],
@@ -441,13 +467,18 @@ def _image_result(meta: dict[str, Any], enc: dict[str, Any]) -> dict[str, Any]:
     if not enc["within_budget"]:
         meta["within_budget"] = False
     b64 = base64.b64encode(enc["data"]).decode("ascii")
-    return {
-        "content": [
-            {"type": "text", "text": json.dumps(meta)},
-            {"type": "image", "data": b64, "mimeType": enc["mime_type"]},
-        ],
-        "isError": False,
-    }
+    content: list[dict[str, Any]] = [{"type": "text", "text": json.dumps(meta)}]
+    if image_block in {"image", "both"}:
+        content.append({"type": "image", "data": b64, "mimeType": enc["mime_type"]})
+    if image_block in {"resource", "both"}:
+        # MCP EmbeddedResource: some clients drop ImageContent but surface embedded blobs.
+        content.append(
+            {
+                "type": "resource",
+                "resource": {"uri": resource_uri, "mimeType": enc["mime_type"], "blob": b64},
+            }
+        )
+    return {"content": content, "isError": False}
 
 
 def _tool_spec(
@@ -857,7 +888,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "get_job_status",
-        "Poll an asynchronous render_slot, inpaint_slot, render_cast_sheet, render_location_sheet, or run_page_critic job created with async_mode=true.",
+        "Poll an asynchronous render_slot, inpaint_slot, render_cast_sheet, render_location_sheet, run_page_critic, or ask_vlm_about_image job created with async_mode=true.",
         {
             "job_id": {"type": "string", "description": "Job ID returned by an async_mode=true job."},
         },
@@ -869,7 +900,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "cancel_job",
-        "Cancel an active asynchronous render, inpaint, cast-sheet, location-sheet, or page-critic (run_page_critic) job.",
+        "Cancel an active asynchronous render, inpaint, cast-sheet, location-sheet, page-critic (run_page_critic), or ask_vlm_about_image job.",
         {
             "job_id": {"type": "string", "description": "Job ID returned by an async_mode=true job."},
         },
@@ -958,7 +989,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "inspect_image",
         "Fetch a rendered panel, cast sheet, audit crop, or composited page from a project and return it as a native image block so you can visually inspect it for defects. "
         "Defaults are tuned for MCP clients with tool-result size limits: format='auto' returns JPEG (q85) and max_bytes (default 400000, clamped 50000..3000000) caps the encoded payload by stepping down quality and then dimensions (meta reports downscaled_for_transport). "
-        "Pass format='png' (lossless, larger) when you need to pixel-peep small details, and raise max_bytes if you need more fidelity.",
+        "Pass format='png' (lossless, larger) when you need to pixel-peep small details, and raise max_bytes if you need more fidelity. "
+        "If your client displays no image, pass image_block='resource' (embedded resource) or use ask_vlm_about_image.",
         {
             "slug": {"type": "string", "description": "Target project slug."},
             "rel_path": {
@@ -978,6 +1010,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "type": "integer",
                 "description": "Max encoded image bytes (50000..3000000, default 400000). Larger images are re-encoded at lower quality, then downscaled (floor 256px).",
             },
+            "image_block": _IMAGE_BLOCK_PROP,
         },
         required=["slug", "rel_path"],
         read_only=True,
@@ -988,7 +1021,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     _tool_spec(
         "inspect_page_panels",
         "Contact sheet: the fast way to eyeball every panel on a page in ONE call. Tiles each slot's current (active) take for the given page into a labelled grid (slot_id + short take id; unrendered slots show a grey 'no take' tile) and returns one image block plus JSON listing tiles [{slot_id, rel_path, take_id, tile_index}]. "
-        "Then call inspect_image with a tile's rel_path for detail. Same transport defaults as inspect_image (format/max_bytes). Set include_composite=true to append the composited page as an extra tile.",
+        "Then call inspect_image with a tile's rel_path for detail. Same transport defaults as inspect_image (format/max_bytes/image_block). Set include_composite=true to append the composited page as an extra tile.",
         {
             "slug": {"type": "string", "description": "Target project slug."},
             "page_number": {"type": "integer", "description": "1-based page number."},
@@ -1009,12 +1042,55 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "type": "boolean",
                 "description": "Append the composited page (when it exists) as an extra final tile (default false).",
             },
+            "image_block": _IMAGE_BLOCK_PROP,
         },
         required=["slug", "page_number"],
         read_only=True,
         destructive=False,
         idempotent=True,
         open_world=False,
+    ),
+    _tool_spec(
+        "ask_vlm_about_image",
+        "Ask the server's own vision model a specific question about a project image and get a text answer, for clients that cannot see image blocks (text-only or image-dropping MCP clients). "
+        "Target the image with rel_path (e.g. 'pages/page_001.png' or a take path like 'panels/p1_s1_ren_abc.png') OR page_number + slot_id (that slot's active take). "
+        "Uses the server's configured vision model (the same engine resolution as run_page_critic with use_vlm=true) and may incur per-call cost on paid engines; prefer ONE focused question per call. "
+        "Use crop_box [x0,y0,x1,y1] (normalized 0..1) to zoom in on hands, glyphs/lettering, door gaps, or other small details before the image is sent. "
+        "Returns {answer, observations[], confidence ('low'|'medium'|'high'), issues[{kind, location_hint, severity}], vlm_model, image_size_sent, crop_box, elapsed_s}; plain-text model replies fall back to answer with parse_fallback=true. "
+        "Read-only: nothing is saved to the project. Fails with a clear error naming the config to set when no vision engine is enabled and online. "
+        "Set async_mode=true to get a job_id and poll get_job_status (recommended for slow local models).",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "rel_path": {
+                "type": "string",
+                "description": "Project-relative image path (e.g. 'pages/page_001.png', 'panels/p1_s1_ren_abc.png'). Omit when using page_number + slot_id.",
+            },
+            "page_number": {
+                "type": "integer",
+                "description": "1-based page number (with slot_id: inspect that slot's active take).",
+            },
+            "slot_id": {"type": "string", "description": "Slot id on page_number (e.g. 's1'); uses its active take."},
+            "question": {
+                "type": "string",
+                "description": "One focused question about the image (max 1000 chars), e.g. 'How many fingers are on the left hand?'.",
+            },
+            "crop_box": {
+                "type": "array",
+                "items": {"type": "number"},
+                "minItems": 4,
+                "maxItems": 4,
+                "description": "Optional [x0, y0, x1, y1] normalized 0..1 region to crop and zoom before asking (x0<x1, y0<y1).",
+            },
+            "async_mode": {
+                "type": "boolean",
+                "description": "Queue in background and immediately return job_id for get_job_status polling (default false).",
+            },
+        },
+        required=["slug", "question"],
+        read_only=True,
+        destructive=False,
+        idempotent=False,
+        open_world=True,
     ),
     _tool_spec(
         "export_issue",
@@ -2138,6 +2214,7 @@ class PanelPressMCPServer:
             rel_path = _validate_rel_path(str(args.get("rel_path") or ""))
             max_dim = _clamp_int(args.get("max_dim"), default=1024, lo=128, hi=2048, name="max_dim")
             fmt, max_bytes = _image_budget_args(args)
+            image_block = _image_block_arg(args)
             resp = await client.get(f"/api/projects/{slug}/files/{rel_path}", headers=AGENT_HEADERS)
             if resp.status_code >= 400:
                 return _text_result(
@@ -2160,7 +2237,14 @@ class PanelPressMCPServer:
                 "rel_path": rel_path,
                 "original_size": [orig_w, orig_h],
             }
-            return _image_result(meta, enc)
+            if image_block != "image":
+                meta["image_block"] = image_block
+            return _image_result(
+                meta,
+                enc,
+                image_block=image_block,
+                resource_uri=f"panelpress://projects/{slug}/{rel_path}",
+            )
 
         if name == "inspect_page_panels":
             raw_page = args.get("page_number")
@@ -2168,6 +2252,7 @@ class PanelPressMCPServer:
                 raise ValueError("page_number must be an integer >= 1 (1-based)")
             max_dim = _clamp_int(args.get("max_dim"), default=1024, lo=256, hi=2048, name="max_dim")
             fmt, max_bytes = _image_budget_args(args)
+            image_block = _image_block_arg(args)
             include_composite = bool(args.get("include_composite", False))
 
             _, proj_data, proj_err = await self._request_json(client, "GET", f"/api/projects/{slug}")
@@ -2256,7 +2341,48 @@ class PanelPressMCPServer:
                 "tiles": tiles_meta,
                 "hint": "Call inspect_image with a tile's rel_path to see that panel in detail.",
             }
-            return _image_result(meta, enc)
+            if image_block != "image":
+                meta["image_block"] = image_block
+            return _image_result(
+                meta,
+                enc,
+                image_block=image_block,
+                resource_uri=f"panelpress://projects/{slug}/pages/{raw_page}/contact-sheet",
+            )
+
+        if name == "ask_vlm_about_image":
+            question = str(args.get("question") or "").strip()
+            if not question:
+                raise ValueError("question is required")
+            if len(question) > MAX_VLM_QUESTION_CHARS:
+                raise ValueError(f"question must be at most {MAX_VLM_QUESTION_CHARS} characters")
+            payload = {"question": question, "async_mode": bool(args.get("async_mode", False))}
+            raw_rel = args.get("rel_path")
+            has_rel = raw_rel is not None and str(raw_rel).strip() != ""
+            if has_rel:
+                payload["rel_path"] = _validate_rel_path(str(raw_rel))
+            if args.get("page_number") is not None or args.get("slot_id") is not None:
+                raw_page = args.get("page_number")
+                if isinstance(raw_page, bool) or not isinstance(raw_page, int) or raw_page < 1:
+                    raise ValueError("page_number must be an integer >= 1 (1-based)")
+                slot_id = _validate_identifier(args.get("slot_id"), name="slot_id")
+                payload["page_number"] = raw_page
+                payload["slot_id"] = slot_id
+            if has_rel == ("slot_id" in payload):
+                raise ValueError("Provide exactly one of rel_path or (page_number + slot_id)")
+            crop = args.get("crop_box")
+            if crop is not None:
+                if (
+                    not isinstance(crop, list)
+                    or len(crop) != 4
+                    or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in crop)
+                ):
+                    raise ValueError("crop_box must be [x0, y0, x1, y1] (4 numbers, normalized 0..1)")
+                payload["crop_box"] = [float(v) for v in crop]
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/vlm/ask", json_body=payload
+            )
+            return _text_result(data, is_error=is_err)
 
         if name == "export_issue":
             fmt = str(args.get("format") or "pdf").strip().lower()

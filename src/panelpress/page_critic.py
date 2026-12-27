@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -332,8 +333,41 @@ def _run_vlm_spread_critic(
         {"role": "user", "content": user_content},
     ]
 
+    return run_vlm_chat_over_candidates(
+        candidates,
+        engine_registry,
+        messages,
+        parse=extract_json_object,
+        max_tokens=768,
+        max_tokens_qwen4_tiiny=1024,
+    )
+
+
+def run_vlm_chat_over_candidates(
+    candidates: list[tuple[Any, str]],
+    engine_registry: Any,
+    messages: list[dict[str, Any]],
+    *,
+    parse: Callable[[str], Any],
+    max_tokens: int,
+    max_tokens_qwen4_tiiny: int,
+    temperature: float = 0.1,
+    errors: list[str] | None = None,
+) -> tuple[Any | None, str | None]:
+    """Chat with the first VLM candidate that answers and whose reply ``parse`` accepts.
+
+    Shared by the Page Critic spread check and ``ask_vlm_about_image``. Candidates come from
+    ``qa_service._discover_vlm_candidates`` (enabled, online, vision-capable writer engines), so
+    engine selection, adapter lookup, ``json_mode`` and Tiiny art-mode handling are identical
+    for every caller. ``parse`` runs inside the per-candidate ``try`` so a reply it rejects falls
+    through to the next candidate. Returns ``(parsed, used_model)`` or ``(None, None)`` when no
+    candidate produced a usable reply; ``errors`` (optional) collects ``engine_id: ErrorType``
+    breadcrumbs (never exception text) for callers that surface a diagnostic.
+    """
     for eng, model_id in candidates:
         if eng.adapter == "tiiny_ai" and is_tiiny_art_mode_active():
+            if errors is not None:
+                errors.append(f"{eng.id}: tiiny_art_mode_busy")
             continue
         adapter = engine_registry.get_writer_adapter(eng.adapter)
         if adapter is None:
@@ -342,8 +376,8 @@ def _run_vlm_spread_critic(
             qwen4_tiiny = eng.adapter == "tiiny_ai" and is_qwen4_model_id(model_id)
             chat_kwargs: dict[str, Any] = {
                 "model": model_id,
-                "temperature": 0.1,
-                "max_tokens": 1024 if qwen4_tiiny else 768,
+                "temperature": temperature,
+                "max_tokens": max_tokens_qwen4_tiiny if qwen4_tiiny else max_tokens,
                 "priority": "interactive",
                 "json_mode": (eng.adapter in {"ollama", "openai_compat", "openrouter", "mlx_local"}),
             }
@@ -353,12 +387,16 @@ def _run_vlm_spread_critic(
                 chat_kwargs["enable_thinking"] = False
             reply = adapter.chat(eng, messages, **chat_kwargs)
             raw_text = str(reply.get("content") or reply.get("raw_content") or "")
-            parsed = extract_json_object(raw_text)
+            parsed = parse(raw_text)
             used_model = str(reply.get("model") or model_id)
             return parsed, used_model
         except TiinyBusyError:
+            if errors is not None:
+                errors.append(f"{eng.id}: TiinyBusyError")
             continue
-        except Exception:
+        except Exception as exc:
+            if errors is not None:
+                errors.append(f"{eng.id}: {type(exc).__name__}")
             continue
     return None, None
 
