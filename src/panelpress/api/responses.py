@@ -738,6 +738,9 @@ class JobStatusResponse(BaseModel):
     location_id: str | None = None
     engine_id: str | None = None
     elapsed_s: float = 0.0
+    progress_pct: float = 0.0
+    stage: str = "queued"
+    detail: str = ""
     approval_needed: bool = False
     result: FlexibleModel | None = None
     error: str | None = None
@@ -984,12 +987,46 @@ class ExportMotionComicResponse(BaseModel):
     size_bytes: int
     aspect_ratio: str
     burn_subtitles: bool = False
+    include_title_card: bool = False
+    title_card_sec: float = 0.0
     beat_count: int
     spoken_count: int
     sfx_count: int
     stereo: bool = True
     reverb_amount: float = 0.18
     warnings: list[str] = Field(default_factory=list)
+
+
+class SlotShootoutResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    slug: str
+    page_number: int
+    slot_id: str
+    panel_id: str
+    shared_seed: int
+    candidate_count: int
+    succeeded_count: int
+    recommended_winner_render_id: str | None = None
+    candidates: list[FlexibleModel] = Field(default_factory=list)
+    slot: Slot
+    project: ProjectState
+
+
+class SlotShootoutPromoteResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    slug: str
+    page_number: int
+    slot_id: str
+    render: PanelRender
+    applied_style_preset: str | None = None
+    pinned_model: str | None = None
+    composite_url: str
+    slot: Slot
+    project: ProjectState
 
 
 # ---------------------------------------------------------------------------

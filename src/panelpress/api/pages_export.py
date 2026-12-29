@@ -6,8 +6,10 @@ import copy
 import time
 from pathlib import Path
 from typing import Any, Literal
+from uuid import uuid4
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
+from fastapi.responses import JSONResponse
 from PIL import UnidentifiedImageError
 from pydantic import BaseModel, Field, ValidationError
 
@@ -15,6 +17,7 @@ from panelpress.adapters.blueprint import BlueprintAdapter, register_blueprint_a
 from panelpress.adapters.registry import EngineRegistry
 from panelpress.api.responses import (
     ActiveRenderResponse,
+    AsyncJobOrApprovalResponse,
     ExportCbzResponse,
     ExportContinuityResponse,
     ExportMotionComicResponse,
@@ -37,10 +40,13 @@ from panelpress.compositor.koma import render_koma_page
 from panelpress.compositor.video_export import (
     MotionComicExportError,
     export_motion_comic_video,
+    resolve_ffmpeg_binary,
 )
+from panelpress.jobs import get_job_manager
 from panelpress.models import (
     CoverMeta,
     CropRequest,
+    InpaintRequest,
     Page,
     PageSnapshot,
     ProjectState,
@@ -49,6 +55,7 @@ from panelpress.models import (
 from panelpress.page_critic import (
     audit_composited_page,
     auto_polish_page_state,
+    build_ocr_erase_mask_png,
     classify_polish_issue,
 )
 from panelpress.project_store import (
@@ -76,6 +83,9 @@ class PageCriticBody(BaseModel):
 class PageAutoPolishBody(BaseModel):
     use_vlm: bool = False
     save_snapshot: bool = True
+    heal_ocr_baked_text: bool = False
+    ocr_heal_engine_id: str | None = None
+    override_locked: bool = False
 
 
 class ActiveRenderBody(BaseModel):
@@ -113,6 +123,8 @@ class ExportMotionComicBody(BaseModel):
     spotlight_dim: float = Field(default=0.34, ge=0.0, le=0.7)
     ken_burns_zoom: float = Field(default=0.06, ge=0.0, le=0.18)
     sfx_shake: bool = True
+    include_title_card: bool = False
+    title_card_sec: float = Field(default=2.4, ge=0.0, le=6.0)
     voice_mode: Literal["cast", "single"] = "cast"
     include_sfx: bool = True
     include_ambient: bool = True
@@ -124,6 +136,7 @@ class ExportMotionComicBody(BaseModel):
     engine_id: str | None = None
     stereo: bool = True
     reverb_amount: float = Field(default=0.18, ge=0.0, le=0.6)
+    async_mode: bool = False
 
 
 def register_adapters(registry: EngineRegistry) -> BlueprintAdapter:
@@ -489,6 +502,181 @@ def auto_polish_page_endpoint(
         ) from exc
 
     ts_ms = int(time.time() * 1000)
+    ocr_fixes_applied: list[dict[str, Any]] = []
+    pre_heal_snapshot_id: str | None = None
+
+    if req.heal_ocr_baked_text:
+        from panelpress.api.slots_render import get_render_service
+        from panelpress.models import SlotQaRequest
+        from panelpress.qa_service import _run_panel_ocr_audit, autofix_slot_from_qa, run_slot_qa
+
+        cfg_mgr = getattr(request.app.state, "config_manager", None)
+        eng_reg = getattr(request.app.state, "engine_registry", None)
+        r_svc = get_render_service(request)
+
+        with store.get_lock(clean_slug):
+            init_proj = store.get_project(clean_slug)
+            if n < 1 or n > len(init_proj.pages):
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Page {n} not found in project {clean_slug!r}",
+                )
+            init_page = init_proj.pages[n - 1]
+            pdir_ocr = store.project_dir(clean_slug)
+            slot_targets: list[tuple[str, Slot, Path, Any]] = []
+            for sid_k, sl_obj in sorted(init_page.slots.items()):
+                act_r = next(
+                    (r for r in sl_obj.renders if r.render_id == sl_obj.active_render_id),
+                    sl_obj.renders[-1] if sl_obj.renders else None,
+                )
+                if act_r is None or act_r.model == "blueprint-grid-v1":
+                    continue
+                img_p = resolve_safe_repo_path(act_r.image_path, pdir_ocr)
+                if img_p is not None and img_p.is_file():
+                    slot_targets.append((sid_k, sl_obj.model_copy(deep=True), img_p, act_r.model_copy(deep=True)))
+
+        for sid_k, sl_snap, img_p, act_r in slot_targets:
+            if (sl_snap.locked or sl_snap.approval_state == "approved") and not req.override_locked:
+                continue
+            qa_r = act_r.qa_report
+            has_baked = bool(
+                qa_r is not None
+                and (
+                    getattr(qa_r, "ocr_baked_text_detected", False)
+                    or "baked_subtitle_ocr" in (qa_r.defects or [])
+                    or "baked_text_ocr" in (qa_r.defects or [])
+                )
+            )
+            ocr_boxes: list[Any] = list(getattr(qa_r, "ocr_boxes", None) or []) if qa_r else []
+            ocr_texts: list[str] = list(getattr(qa_r, "ocr_detected_texts", None) or []) if qa_r else []
+
+            if (qa_r is None or getattr(qa_r, "ocr_model", None) is None) and cfg_mgr and eng_reg:
+                try:
+                    ocr_scan = _run_panel_ocr_audit(
+                        image_path=img_p,
+                        slot=sl_snap,
+                        config_manager=cfg_mgr,
+                        engine_registry=eng_reg,
+                    )
+                    if ocr_scan.get("ran") and (
+                        ocr_scan.get("has_bottom_subtitle") or ocr_scan.get("has_baked_text")
+                    ):
+                        has_baked = True
+                        ocr_boxes = list(ocr_scan.get("boxes") or [])
+                        ocr_texts = list(ocr_scan.get("detected_texts") or [])
+                except Exception:
+                    pass
+
+            if not has_baked:
+                continue
+
+            if req.save_snapshot and pre_heal_snapshot_id is None:
+                with store.get_lock(clean_slug):
+                    sp_proj = store.get_project(clean_slug)
+                    sp_page = sp_proj.pages[n - 1]
+                    pre_snap = PageSnapshot(
+                        reason="auto_polish",
+                        template_id=sp_page.template_id,
+                        scene_header=sp_page.scene_header,
+                        cover_meta=copy.deepcopy(sp_page.cover_meta),
+                        slots=copy.deepcopy(sp_page.slots),
+                    )
+                    sp_page.snapshots = (sp_page.snapshots + [pre_snap])[-20:]
+                    store.save_project(sp_proj)
+                    pre_heal_snapshot_id = pre_snap.snapshot_id
+
+            healed_via_inpaint = False
+            if ocr_boxes:
+                try:
+                    mask_rel = f"masks/ocr_erase_{sid_k}_{ts_ms}.png"
+                    mask_out = pdir_ocr / mask_rel
+                    mask_meta = build_ocr_erase_mask_png(img_p, ocr_boxes, mask_out)
+                    if mask_meta.get("inpaint_viable"):
+                        inp_req = InpaintRequest(
+                            page_number=n,
+                            mask_path=mask_rel,
+                            prompt=(
+                                "Seamless clean comic illustration restoration matching surrounding artwork, "
+                                "lighting, colors, and brushwork; completely text-free with zero subtitles or lettering."
+                            ),
+                            negative_prompt=(
+                                "subtitles, anime subtitles, english text, japanese text, bottom caption, "
+                                "garbled text, speech bubble, watermark, signature, letters"
+                            ),
+                            denoise_strength=0.82,
+                            engine_id=req.ocr_heal_engine_id,
+                            override_locked=req.override_locked,
+                            auto_align=True,
+                            async_mode=False,
+                        )
+                        inp_res = r_svc.inpaint_slot(clean_slug, sid_k, inp_req)
+                        new_rid = str((inp_res.get("render") or {}).get("render_id") or "")
+                        still_baked = False
+                        if new_rid and cfg_mgr and eng_reg:
+                            qa_after = run_slot_qa(
+                                slug=clean_slug,
+                                slot_id_or_panel_id=sid_k,
+                                req=SlotQaRequest(
+                                    page_number=n,
+                                    render_id=new_rid,
+                                    use_vlm=False,
+                                    auto_reroll=False,
+                                ),
+                                config_manager=cfg_mgr,
+                                project_store=store,
+                                engine_registry=eng_reg,
+                                render_service=r_svc,
+                            )
+                            still_baked = bool(
+                                (qa_after.get("qa_report") or {}).get("ocr_baked_text_detected", False)
+                            )
+                        if not still_baked and new_rid:
+                            healed_via_inpaint = True
+                            ocr_fixes_applied.append(
+                                {
+                                    "slot_id": sid_k,
+                                    "action": "heal_baked_text_inpaint",
+                                    "before": {"render_id": act_r.render_id, "ocr_texts": ocr_texts[:4]},
+                                    "after": {
+                                        "render_id": new_rid,
+                                        "mask_path": mask_rel,
+                                        "coverage_ratio": mask_meta["coverage_ratio"],
+                                    },
+                                    "reason": "Erased OCR-detected baked text/subtitles via targeted Directive-5 inpaint mask.",
+                                }
+                            )
+                except Exception:
+                    healed_via_inpaint = False
+
+            if not healed_via_inpaint and cfg_mgr and eng_reg:
+                try:
+                    af_res = autofix_slot_from_qa(
+                        slug=clean_slug,
+                        slot_id_or_panel_id=sid_k,
+                        page_number=n,
+                        engine_id=req.ocr_heal_engine_id,
+                        override_locked=req.override_locked,
+                        config_manager=cfg_mgr,
+                        project_store=store,
+                        engine_registry=eng_reg,
+                        render_service=r_svc,
+                    )
+                    if af_res.get("kept"):
+                        ocr_fixes_applied.append(
+                            {
+                                "slot_id": sid_k,
+                                "action": "heal_baked_text_reroll",
+                                "before": {"render_id": act_r.render_id, "ocr_texts": ocr_texts[:4]},
+                                "after": {
+                                    "render_id": (af_res.get("after_render") or {}).get("render_id"),
+                                    "applied": list(af_res.get("applied") or []),
+                                },
+                                "reason": "Re-rolled panel with anti-subtitle prompt guards after OCR detected baked text.",
+                            }
+                        )
+                except Exception:
+                    pass
+
     with store.get_lock(clean_slug):
         project = store.get_project(clean_slug)
         if n < 1 or n > len(project.pages):
@@ -557,7 +745,7 @@ def auto_polish_page_endpoint(
             else before_report.score
         )
 
-        snapshot_id: str | None = None
+        snapshot_id: str | None = pre_heal_snapshot_id
         snap_candidate = PageSnapshot(
             reason="auto_polish",
             template_id=target_page.template_id,
@@ -565,8 +753,9 @@ def auto_polish_page_endpoint(
             cover_meta=copy.deepcopy(target_page.cover_meta),
             slots=copy.deepcopy(target_page.slots),
         )
-        fixes_applied = auto_polish_page_state(target_page, seed_report)
-        if fixes_applied and req.save_snapshot:
+        lettering_fixes = auto_polish_page_state(target_page, seed_report)
+        fixes_applied = ocr_fixes_applied + lettering_fixes
+        if lettering_fixes and req.save_snapshot and snapshot_id is None:
             target_page.snapshots = (target_page.snapshots + [snap_candidate])[-20:]
             snapshot_id = snap_candidate.snapshot_id
 
@@ -1267,15 +1456,17 @@ def export_continuity(
     "/api/projects/{slug}/export/video",
     response_model=ExportMotionComicResponse,
     response_model_by_alias=False,
+    responses={202: {"model": AsyncJobOrApprovalResponse}},
 )
 def export_motion_comic(
     request: Request,
     slug: str,
     body: ExportMotionComicBody | None = Body(default=None),
-) -> dict[str, Any]:
+) -> Any:
     store = request.app.state.project_store
     config_manager = request.app.state.config_manager
     engine_registry = request.app.state.engine_registry
+    sse_bus = request.app.state.sse_bus
     req = body or ExportMotionComicBody()
 
     try:
@@ -1284,6 +1475,100 @@ def export_motion_comic(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
+
+    if req.async_mode:
+        try:
+            store.get_project(clean_slug)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        if not resolve_ffmpeg_binary():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="No working ffmpeg binary found on PATH or via imageio-ffmpeg; install ffmpeg to export Motion Comic MP4 video.",
+            )
+        job_id = f"vjob_{uuid4().hex[:10]}"
+        mgr = get_job_manager(request)
+
+        def _run_video_job(cancel_event: Any) -> dict[str, Any]:
+            def _on_progress(prog: dict[str, Any]) -> None:
+                mgr.update_progress(
+                    job_id,
+                    progress_pct=prog.get("progress_pct"),
+                    stage=prog.get("stage"),
+                    detail=prog.get("detail"),
+                    extra={
+                        "frames_rendered": prog.get("frames_rendered", 0),
+                        "total_frames": prog.get("total_frames", 0),
+                    },
+                )
+                sse_bus.publish(
+                    clean_slug,
+                    "video.export.progress",
+                    {"job_id": job_id, "slug": clean_slug, **prog},
+                )
+
+            res = export_motion_comic_video(
+                slug=clean_slug,
+                project_store=store,
+                config_manager=config_manager,
+                engine_registry=engine_registry,
+                aspect_ratio=req.aspect_ratio,
+                fps=req.fps,
+                burn_subtitles=req.burn_subtitles,
+                spotlight_dim=req.spotlight_dim,
+                ken_burns_zoom=req.ken_burns_zoom,
+                sfx_shake=req.sfx_shake,
+                include_title_card=req.include_title_card,
+                title_card_sec=req.title_card_sec,
+                voice_mode=req.voice_mode,
+                include_sfx=req.include_sfx,
+                include_ambient=req.include_ambient,
+                voice_gain=req.voice_gain,
+                sfx_gain=req.sfx_gain,
+                ambient_gain=req.ambient_gain,
+                beat_gap_sec=req.beat_gap_sec,
+                synthesize_missing=req.synthesize_missing,
+                requested_engine_id=req.engine_id,
+                stereo=req.stereo,
+                reverb_amount=req.reverb_amount,
+                cancel_event=cancel_event,
+                progress_cb=_on_progress,
+            )
+            sse_bus.publish(
+                clean_slug,
+                "video.export.completed",
+                {
+                    "job_id": job_id,
+                    "slug": clean_slug,
+                    "video_url": res.get("video_url"),
+                    "poster_url": res.get("poster_url"),
+                    "duration_sec": res.get("duration_sec"),
+                    "size_bytes": res.get("size_bytes"),
+                },
+            )
+            return res
+
+        mgr.submit(
+            job_id,
+            meta={
+                "kind": "export_video",
+                "slug": clean_slug,
+                "stage": "queued",
+                "detail": f"Queued {req.aspect_ratio} Motion Comic MP4 export",
+            },
+            fn=_run_video_job,
+            thread_name=f"panelpress-video-{job_id}",
+        )
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content={
+                "ok": True,
+                "status": "running",
+                "job_id": job_id,
+                "slug": clean_slug,
+                "poll_url": f"/api/jobs/{job_id}",
+            },
+        )
 
     try:
         return export_motion_comic_video(
@@ -1297,6 +1582,8 @@ def export_motion_comic(
             spotlight_dim=req.spotlight_dim,
             ken_burns_zoom=req.ken_burns_zoom,
             sfx_shake=req.sfx_shake,
+            include_title_card=req.include_title_card,
+            title_card_sec=req.title_card_sec,
             voice_mode=req.voice_mode,
             include_sfx=req.include_sfx,
             include_ambient=req.include_ambient,

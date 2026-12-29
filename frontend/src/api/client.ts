@@ -27,6 +27,12 @@ import type {
   ExportAudioDramaResponse,
   ExportMotionComicRequest,
   ExportMotionComicResponse,
+  AsyncJobQueuedResponse,
+  StudioJobStatusResponse,
+  SlotShootoutRequest,
+  SlotShootoutResponse,
+  SlotShootoutPromoteRequest,
+  SlotShootoutPromoteResponse,
   FontsResponse,
   GuardPolicy,
   HealthResponse,
@@ -1358,16 +1364,23 @@ export async function previewVoice(
     text: string;
     instruct?: string;
     cast_id?: string | null;
+    voice?: string | null;
     voice_id?: string | null;
     speed?: number;
     engine_id?: string | null;
+    exaggeration?: number | null;
+    cfg_weight?: number | null;
   }
 ): Promise<SynthesizeBeatResult> {
+  const reqBody = {
+    ...payload,
+    voice: payload.voice ?? payload.voice_id ?? undefined,
+  };
   const { data } = await requestJson<SynthesizeBeatResult>(
     `/api/projects/${encodeURIComponent(slug)}/playback/voice-preview`,
     {
       method: "POST",
-      body: JSON.stringify(payload),
+      body: JSON.stringify(reqBody),
     }
   );
   return data;
@@ -1390,9 +1403,60 @@ export async function exportAudioDrama(
 export async function exportMotionComicVideo(
   slug: string,
   payload: ExportMotionComicRequest = {}
-): Promise<ExportMotionComicResponse> {
-  const { data } = await requestJson<ExportMotionComicResponse>(
+): Promise<ExportMotionComicResponse & Partial<AsyncJobQueuedResponse>> {
+  const { data } = await requestJson<ExportMotionComicResponse & Partial<AsyncJobQueuedResponse>>(
     `/api/projects/${encodeURIComponent(slug)}/export/video`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+  return data;
+}
+
+export async function fetchJobStatus<TResult = Record<string, unknown>>(
+  jobId: string
+): Promise<StudioJobStatusResponse<TResult>> {
+  const { data } = await requestJson<StudioJobStatusResponse<TResult>>(
+    `/api/jobs/${encodeURIComponent(jobId)}`
+  );
+  return data;
+}
+
+export async function cancelBackgroundJob(
+  jobId: string
+): Promise<{ ok: boolean; job_id: string; status?: string | null; cancelled: boolean }> {
+  const { data } = await requestJson<{
+    ok: boolean;
+    job_id: string;
+    status?: string | null;
+    cancelled: boolean;
+  }>(`/api/jobs/${encodeURIComponent(jobId)}`, { method: "DELETE" });
+  return data;
+}
+
+export async function runSlotShootout(
+  slug: string,
+  slotId: string,
+  payload: SlotShootoutRequest
+): Promise<SlotShootoutResponse & Partial<AsyncJobQueuedResponse>> {
+  const { data } = await requestJson<SlotShootoutResponse & Partial<AsyncJobQueuedResponse>>(
+    `/api/projects/${encodeURIComponent(slug)}/slots/${encodeURIComponent(slotId)}/shootout`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+  return data;
+}
+
+export async function promoteShootoutWinner(
+  slug: string,
+  slotId: string,
+  payload: SlotShootoutPromoteRequest
+): Promise<SlotShootoutPromoteResponse> {
+  const { data } = await requestJson<SlotShootoutPromoteResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/slots/${encodeURIComponent(slotId)}/shootout/promote`,
     {
       method: "POST",
       body: JSON.stringify(payload),

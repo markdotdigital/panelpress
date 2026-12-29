@@ -18,6 +18,8 @@ from panelpress.api.responses import (
     SlotInpaintResponse,
     SlotQaResponse,
     SlotRenderResponse,
+    SlotShootoutPromoteResponse,
+    SlotShootoutResponse,
 )
 from panelpress.jobs import get_job_manager
 from panelpress.models import InpaintRequest, RenderRequest, SlotQaRequest
@@ -31,6 +33,12 @@ from panelpress.render_service import (
     SlotLockedError,
     is_video_model_name,
     prepare_inpaint_mask_image,
+)
+from panelpress.shootout_service import (
+    SlotShootoutPromoteRequest,
+    SlotShootoutRequest,
+    promote_shootout_winner,
+    run_slot_shootout,
 )
 
 router = APIRouter(prefix="/api", tags=["render"])
@@ -469,3 +477,145 @@ def autofix_page_slot_endpoint(
     body: SlotAutofixRequest = Body(default_factory=SlotAutofixRequest),
 ) -> Any:
     return _handle_slot_autofix(slug, slot_id, request, page_number, body)
+
+
+@router.post(
+    "/projects/{slug}/slots/{slot_id}/shootout",
+    response_model=SlotShootoutResponse,
+    response_model_by_alias=False,
+    responses={202: {"model": AsyncJobOrApprovalResponse}},
+)
+def slot_shootout_endpoint(
+    slug: str,
+    slot_id: str,
+    request: Request,
+    page_number: int | None = Query(default=None, ge=1),
+    body: SlotShootoutRequest = Body(...),
+) -> Any:
+    try:
+        clean_slug = validate_slug(slug)
+        resolved_req = body
+        if resolved_req.page_number is None and page_number is not None:
+            resolved_req = resolved_req.model_copy(update={"page_number": page_number})
+        svc = get_render_service(request)
+        if not resolved_req.async_mode:
+            return run_slot_shootout(
+                slug=clean_slug,
+                slot_id_or_panel_id=slot_id,
+                req=resolved_req,
+                render_service=svc,
+            )
+
+        # Preflight slot & lock validation before submitting background shootout job
+        project = svc.project_store.get_project(clean_slug)
+        page, slot = svc.project_store.resolve_slot(
+            project, slot_id, page_number=resolved_req.page_number
+        )
+        if (slot.locked or slot.approval_state == "approved") and not resolved_req.override_locked:
+            raise SlotLockedError(
+                f"Slot {slot.panel_id} is locked/approved; pass override_locked=True to run A/B shootout."
+            )
+        job_id = f"sjob_{uuid4().hex[:10]}"
+        mgr = get_job_manager(request)
+        sync_req = resolved_req.model_copy(
+            update={"async_mode": False, "page_number": page.page_number}
+        )
+
+        def _run_shootout(cancel_event: Any) -> dict[str, Any]:
+            def _on_prog(prog: dict[str, Any]) -> None:
+                mgr.update_progress(
+                    job_id,
+                    progress_pct=prog.get("progress_pct"),
+                    stage=prog.get("stage"),
+                    detail=prog.get("detail"),
+                    extra={
+                        "candidates_done": prog.get("candidates_done", 0),
+                        "candidates_total": prog.get("candidates_total", len(sync_req.candidates)),
+                    },
+                )
+
+            return run_slot_shootout(
+                slug=clean_slug,
+                slot_id_or_panel_id=slot.slot_id,
+                req=sync_req,
+                render_service=svc,
+                cancel_event=cancel_event,
+                progress_cb=_on_prog,
+            )
+
+        mgr.submit(
+            job_id,
+            meta={
+                "kind": "ab_shootout",
+                "slug": clean_slug,
+                "slot_id": slot.slot_id,
+                "panel_id": slot.panel_id,
+                "page_number": page.page_number,
+                "stage": "queued",
+                "detail": f"Queued {len(sync_req.candidates)}-candidate A/B shootout",
+            },
+            fn=_run_shootout,
+            thread_name=f"panelpress-shootout-{job_id}",
+        )
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content={
+                "ok": True,
+                "status": "running",
+                "job_id": job_id,
+                "slug": clean_slug,
+                "slot_id": slot.slot_id,
+                "page_number": page.page_number,
+                "poll_url": f"/api/jobs/{job_id}",
+            },
+        )
+    except EngineUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except CENTRALIZED_ALL_SUBCLASSES:
+        raise
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except (RuntimeError, OSError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"A/B shootout failed: {exc}",
+        ) from exc
+
+
+@router.post(
+    "/projects/{slug}/slots/{slot_id}/shootout/promote",
+    response_model=SlotShootoutPromoteResponse,
+    response_model_by_alias=False,
+)
+def promote_slot_shootout_endpoint(
+    slug: str,
+    slot_id: str,
+    request: Request,
+    page_number: int | None = Query(default=None, ge=1),
+    body: SlotShootoutPromoteRequest = Body(...),
+) -> Any:
+    try:
+        clean_slug = validate_slug(slug)
+        resolved_req = body
+        if resolved_req.page_number is None and page_number is not None:
+            resolved_req = resolved_req.model_copy(update={"page_number": page_number})
+        svc = get_render_service(request)
+        return promote_shootout_winner(
+            slug=clean_slug,
+            slot_id_or_panel_id=slot_id,
+            req=resolved_req,
+            render_service=svc,
+        )
+    except CENTRALIZED_ALL_SUBCLASSES:
+        raise
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc

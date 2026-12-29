@@ -2527,3 +2527,265 @@ models:
     rank_score: 34
     recommended_for: "High-detail painterly comic & anime illustration boost (SDXL)"
     drawthings_version: sdxl_base_v0.9
+
+  - id: dreamshaper_xl_v2_1_turbo
+    display_name: "DreamShaper XL v2.1 Turbo"
+    family: sdxl
+    arch_group: sdxl_general
+    asset_kind: checkpoint
+    aliases:
+      - "dreamshaper_xl_v2.1_turbo_q6p_q8p.ckpt"
+      - "dreamshaper_xl_v2.1_turbo_f16.ckpt"
+    patterns:
+      - "dreamshaper_xl_v2.1_turbo"
+      - "dreamshaper_xl_turbo"
+      - "dreamshaper_xl"
+    min_vram_gb: 6.0
+    footprint_gb: 3.6
+    max_refs: 1
+    lora_format: sdxl
+    prompt_syntax: hybrid_sdxl
+    sampler_defaults:
+      sampler: "DPM++ SDE Karras"
+      comfy_sampler: "dpmpp_sde"
+      comfy_scheduler: "karras"
+      steps: 8
+      cfg_scale: 2.0
+      clip_skip: 2
+      shift: 1.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: true
+    recommended_genres:
+      stained_glass_gothic: 96
+      claymation_stopmotion: 95
+      woodcut_linocut_noir: 92
+      gouache_impasto_epic: 94
+      whimsical_fantasy: 94
+      horror_occult: 92
+      vintage_pulp_halftone: 91
+      blueprint_cyber_manual: 88
+      papercut_diorama: 92
+      cyberpunk_hyperreal: 88
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["graphic_novel", "photoreal", "cyberpunk", "fast_turbo"]
+    style_tags: ["graphic_novel", "photoreal", "cyberpunk", "fast_turbo"]
+    rank_score: 43
+    recommended_for: "Fast 8-step Western comic, stained-glass, fantasy & claymation SDXL Turbo"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: hyper_sdxl_8_step
+    display_name: "Hyper SDXL 8-Step LoRA"
+    family: sdxl
+    arch_group: sdxl
+    asset_kind: lora
+    aliases:
+      - "hyper_sdxl_8_step_lora_f16.ckpt"
+    patterns:
+      - "hyper_sdxl_8_step"
+      - "hyper_sdxl"
+    min_vram_gb: 0.0
+    footprint_gb: 0.39
+    max_refs: 0
+    lora_format: sdxl
+    prompt_syntax: hybrid_sdxl
+    recommended_genres:
+      color_shonen: 90
+      stained_glass_gothic: 90
+      woodcut_linocut_noir: 90
+      claymation_stopmotion: 90
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["fast_turbo", "utility"]
+    style_tags: ["fast_turbo", "utility"]
+    rank_score: 44
+    recommended_for: "High-coherence 8-step SDXL acceleration LoRA"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: smiling_slider
+    display_name: "Smiling Slider LoRA (SDXL)"
+    family: sdxl
+    arch_group: sdxl
+    asset_kind: lora
+    aliases:
+      - "smiling_slider_lora_f16.ckpt"
+    patterns:
+      - "smiling_slider"
+    min_vram_gb: 0.0
+    footprint_gb: 0.01
+    max_refs: 0
+    lora_format: sdxl
+    prompt_syntax: hybrid_sdxl
+    recommended_genres:
+      slice_of_life_indie: 90
+      whimsical_fantasy: 88
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["utility", "anime", "graphic_novel"]
+    style_tags: ["utility", "anime", "graphic_novel"]
+    rank_score: 62
+    recommended_for: "Fine facial smile/expression slider for SDXL characters"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: surprised_look_slider
+    display_name: "Surprised Look Slider LoRA (SDXL)"
+    family: sdxl
+    arch_group: sdxl
+    asset_kind: lora
+    aliases:
+      - "surprised_look_slider_lora_f16.ckpt"
+    patterns:
+      - "surprised_look_slider"
+    min_vram_gb: 0.0
+    footprint_gb: 0.01
+    max_refs: 0
+    lora_format: sdxl
+    prompt_syntax: hybrid_sdxl
+    recommended_genres:
+      color_shonen: 90
+      horror_occult: 88
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["utility", "anime", "graphic_novel"]
+    style_tags: ["utility", "anime", "graphic_novel"]
+    rank_score: 63
+    recommended_for: "Expressive shock/surprise facial slider for SDXL characters"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: age_slider
+    display_name: "Age Slider LoRA (SDXL)"
+    family: sdxl
+    arch_group: sdxl
+    asset_kind: lora
+    aliases:
+      - "age_slider_lora_f16.ckpt"
+    patterns:
+      - "age_slider"
+    min_vram_gb: 0.0
+    footprint_gb: 0.01
+    max_refs: 0
+    lora_format: sdxl
+    prompt_syntax: hybrid_sdxl
+    recommended_genres:
+      bw_noir_manga: 88
+      slice_of_life_indie: 88
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["utility", "anime", "graphic_novel"]
+    style_tags: ["utility", "anime", "graphic_novel"]
+    rank_score: 64
+    recommended_for: "Character age variation slider for SDXL"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: playground_v2_5
+    display_name: "Playground v2.5 1024px Aesthetic"
+    family: sdxl
+    arch_group: sdxl_general
+    asset_kind: checkpoint
+    aliases:
+      - "playgroundai/playground-v2.5-1024px-aesthetic"
+      - "playground-v2.5-1024px-aesthetic.fp16.safetensors"
+      - "playground_v2.5_q6p_q8p.ckpt"
+    patterns:
+      - "playground-v2.5"
+      - "playground_v2.5"
+      - "playground_v2_5"
+    min_vram_gb: 10.0
+    footprint_gb: 6.5
+    max_refs: 0
+    lora_format: sdxl
+    prompt_syntax: hybrid_sdxl
+    sampler_defaults:
+      sampler: "EDM DPM++ 2M Karras"
+      comfy_sampler: "dpmpp_2m"
+      comfy_scheduler: "karras"
+      steps: 28
+      cfg_scale: 3.0
+      clip_skip: 1
+      shift: 1.0
+      hires_fix: false
+      resolution_dependent_shift: false
+      negative_prompt_supported: true
+    recommended_genres:
+      stained_glass_gothic: 98
+      woodcut_linocut_noir: 98
+      claymation_stopmotion: 97
+      blueprint_cyber_manual: 96
+      gouache_impasto_epic: 95
+      art_nouveau_mucha: 95
+      whimsical_fantasy: 94
+      horror_occult: 93
+      papercut_diorama: 95
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - comfyui
+      - runpod_serverless
+      - draw_things_grpc
+    comfyui_workflow_template: sdxl_illustrious_lora_ipa.json
+    purpose_tags: ["graphic_novel", "photoreal", "cyberpunk"]
+    style_tags: ["graphic_novel", "photoreal", "cyberpunk"]
+    rank_score: 41
+    recommended_for: "Museum-grade aesthetic EDM SDXL — excels on stained glass, woodcut, claymation & blueprints"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: pixart_sigma_1024
+    display_name: "PixArt-Sigma XL-2 1024-MS (DiT)"
+    family: pixart
+    arch_group: pixart_sigma
+    asset_kind: checkpoint
+    aliases:
+      - "PixArt-alpha/PixArt-Sigma-XL-2-1024-MS"
+      - "pixart_sigma_xl_2_1024_ms_q8p.ckpt"
+    patterns:
+      - "pixart-sigma"
+      - "pixart_sigma"
+    min_vram_gb: 12.0
+    footprint_gb: 5.8
+    max_refs: 0
+    lora_format: none
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "DPM++ 2M Karras"
+      comfy_sampler: "dpmpp_2m"
+      comfy_scheduler: "karras"
+      steps: 20
+      cfg_scale: 4.5
+      clip_skip: 1
+      shift: 1.0
+      hires_fix: false
+      resolution_dependent_shift: false
+      negative_prompt_supported: true
+    recommended_genres:
+      stained_glass_gothic: 97
+      blueprint_cyber_manual: 98
+      claymation_stopmotion: 97
+      woodcut_linocut_noir: 93
+      papercut_diorama: 94
+      risograph_zine: 92
+      ligne_claire_euro: 91
+    supports_inpaint: false
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - comfyui
+      - runpod_serverless
+      - draw_things_grpc
+    purpose_tags: ["graphic_novel", "fast_turbo"]
+    style_tags: ["graphic_novel", "fast_turbo"]
+    rank_score: 42
+    recommended_for: "Ultra-fast T5-XXL Apache-2.0 DiT (~4s/img on A40) — crisp blueprints, cathedral glass & tactile claymation"
+    drawthings_version: pixart

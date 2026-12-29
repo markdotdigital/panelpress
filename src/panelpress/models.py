@@ -47,6 +47,8 @@ KomaTemplateId = Literal[
     "spotlight_center_5panel",
     "manga_action_slash_4panel",
     "character_spotlight_3panel",
+    "dramatic_reveal_triptych_3panel",
+    "kinetic_shatter_6panel",
 ]
 
 PanelType = Literal["character", "environment"]
@@ -457,6 +459,8 @@ class PanelRender(BaseModel):
     compiled_negative_prompt: str = ""
     used_reference_labels: list[str] = Field(default_factory=list)
     cast_wardrobe_override_mode: dict[str, str] = Field(default_factory=dict)
+    style_preset: str | None = None
+    shootout_label: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
 
     @field_validator("render_id")
@@ -701,6 +705,9 @@ class CastMember(BaseModel):
     voice_description: str = ""
     voice_id: str | None = None
     voice_speed: float = Field(default=1.0, ge=0.7, le=1.4)
+    voice_engine_id: str | None = None
+    voice_exaggeration: float = Field(default=0.5, ge=0.25, le=2.0)
+    voice_cfg_weight: float = Field(default=0.5, ge=0.0, le=1.0)
     voice_ref_audio_path: str | None = None
     voice_ref_text: str = ""
     archetype: str = ""
@@ -761,6 +768,9 @@ class CastMemberUpsertRequest(BaseModel):
     voice_description: str | None = None
     voice_id: str | None = None
     voice_speed: float | None = Field(default=None, ge=0.7, le=1.4)
+    voice_engine_id: str | None = None
+    voice_exaggeration: float | None = Field(default=None, ge=0.25, le=2.0)
+    voice_cfg_weight: float | None = Field(default=None, ge=0.0, le=1.0)
     voice_ref_audio_path: str | None = None
     voice_ref_text: str | None = None
     archetype: str | None = None
@@ -881,6 +891,8 @@ PageChromeBorderStyle = Literal[
     "shadowbox_cut",
     "stained_glass_lead",
     "cyanotype_grid",
+    "woodcut_carved",
+    "clay_diorama",
 ]
 
 PrintFinishMode = Literal[
@@ -896,6 +908,8 @@ PrintFinishMode = Literal[
     "pixel_crisp",
     "cathedral_glow",
     "cyanotype_print",
+    "woodcut_relief",
+    "miniature_tiltshift",
 ]
 
 

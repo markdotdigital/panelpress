@@ -11,7 +11,14 @@ from panelpress.adapters.cloud_image import RenderCancelledError
 from panelpress.approval_gate import ApprovalRequiredError
 from panelpress.json_utils import sanitize_for_json
 
-JobKind = Literal["render_slot", "inpaint_slot", "render_cast_sheet", "render_location_sheet"]
+JobKind = Literal[
+    "render_slot",
+    "inpaint_slot",
+    "render_cast_sheet",
+    "render_location_sheet",
+    "export_video",
+    "ab_shootout",
+]
 JobStatus = Literal["running", "completed", "failed", "approval_needed", "cancelled"]
 
 _MAX_JOBS = 200
@@ -53,6 +60,9 @@ class JobManager:
             "location_id": meta.get("location_id"),
             "engine_id": meta.get("engine_id"),
             "elapsed_s": 0.0,
+            "progress_pct": 0.0,
+            "stage": str(meta.get("stage") or "queued"),
+            "detail": str(meta.get("detail") or ""),
             "approval_needed": False,
             "result": None,
             "error": None,
@@ -86,6 +96,8 @@ class JobManager:
                                 rec["error"] = "Cancelled by user"
                         else:
                             rec["status"] = "completed"
+                            rec["progress_pct"] = 100.0
+                            rec["stage"] = "completed"
                             rec["result"] = res
             except RenderCancelledError as exc:
                 elapsed = round(time.monotonic() - started_mono, 2)
@@ -129,6 +141,34 @@ class JobManager:
             daemon=True,
         ).start()
         return self.get_status(job_id) or {"job_id": job_id, "status": "running"}
+
+    def update_progress(
+        self,
+        job_id: str,
+        *,
+        progress_pct: float | None = None,
+        stage: str | None = None,
+        detail: str | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            if rec is None:
+                return None
+            if progress_pct is not None:
+                rec["progress_pct"] = round(max(0.0, min(100.0, float(progress_pct))), 1)
+            if stage is not None:
+                rec["stage"] = str(stage)
+            if detail is not None:
+                rec["detail"] = str(detail)
+            if isinstance(extra, dict):
+                for k, v in extra.items():
+                    if not str(k).startswith("_") and k not in {"job_id", "status", "result", "error"}:
+                        rec[k] = v
+            if "_started_mono" in rec:
+                rec["elapsed_s"] = round(time.monotonic() - float(rec["_started_mono"]), 2)
+            payload = {k: v for k, v in rec.items() if not str(k).startswith("_")}
+        return sanitize_for_json(payload)
 
     def get_status(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:

@@ -233,6 +233,11 @@ _RECOMMENDED_CHECKPOINT_SPECS: dict[str, tuple[int, tuple[str, ...], str]] = {
         ("anime", "bw_manga", "graphic_novel"),
         "Top-scoring SDXL checkpoint for Ligne Claire, Ukiyo-e, Retro OVA & Sumi-e",
     ),
+    "dreamshaper_xl_v2.1_turbo_q6p_q8p.ckpt": (
+        43,
+        ("graphic_novel", "photoreal", "cyberpunk", "fast_turbo"),
+        "Fast 8-step Western comic, stained-glass, fantasy & claymation SDXL Turbo",
+    ),
 }
 
 # Curated recommended LoRAs: (rank_score, style_tags, recommended_for)
@@ -331,6 +336,26 @@ _RECOMMENDED_LORA_SPECS: dict[str, tuple[int, tuple[str, ...], str]] = {
         34,
         ("anime", "graphic_novel"),
         "High-detail painterly comic & anime linework boost (SDXL)",
+    ),
+    "hyper_sdxl_8_step_lora_f16.ckpt": (
+        44,
+        ("fast_turbo", "utility"),
+        "High-coherence 8-step SDXL acceleration LoRA",
+    ),
+    "smiling_slider_lora_f16.ckpt": (
+        62,
+        ("utility", "anime", "graphic_novel"),
+        "Fine facial smile/expression slider for SDXL characters",
+    ),
+    "surprised_look_slider_lora_f16.ckpt": (
+        63,
+        ("utility", "anime", "graphic_novel"),
+        "Expressive shock/surprise facial slider for SDXL characters",
+    ),
+    "age_slider_lora_f16.ckpt": (
+        64,
+        ("utility", "anime", "graphic_novel"),
+        "Character age variation slider for SDXL",
     ),
 }
 

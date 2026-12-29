@@ -806,7 +806,7 @@ def normalize_drawthings_knobs(
     is_anima_turbo = is_anima and "turbo" in m_low
 
     has_lightning = any(
-        "lightning" in str((lora.get("file") if isinstance(lora, dict) else "") or "").lower()
+        any(tok in str((lora.get("file") if isinstance(lora, dict) else "") or "").lower() for tok in ("lightning", "hyper_sdxl"))
         for lora in (loras or [])
     )
     has_dmd2 = any(
@@ -816,6 +816,26 @@ def normalize_drawthings_knobs(
     has_turbo_lora = any(
         "turbo" in str((lora.get("file") if isinstance(lora, dict) else "") or "").lower()
         for lora in (loras or [])
+    )
+    is_sdxl_turbo = (
+        not is_qwen21
+        and not is_zimage_any
+        and not is_flux3_klein
+        and not is_ideogram46
+        and not is_ideogram4
+        and not is_krea2
+        and not is_flux2_klein
+        and not is_flux2_dev
+        and not is_minimax_h3
+        and not is_ernie_image
+        and not is_hidream
+        and not is_anima
+        and (
+            ("dreamshaper" in m_low and "turbo" in m_low)
+            or "sd_xl_turbo" in m_low
+            or "sdxl_turbo" in m_low
+            or ("juggernaut_xl" in m_low and "lightning" in m_low)
+        )
     )
     is_vpred_sdxl = (
         not is_qwen21
@@ -839,6 +859,8 @@ def normalize_drawthings_knobs(
         default_sampler = "DDIM Trailing"
     elif has_dmd2:
         default_sampler = "LCM"
+    elif is_sdxl_turbo:
+        default_sampler = "DPM++ SDE Karras"
     elif (
         is_zimage_any
         or is_krea2
@@ -856,6 +878,8 @@ def normalize_drawthings_knobs(
 
     if has_dmd2:
         default_steps = 4
+    elif is_sdxl_turbo:
+        default_steps = 8
     elif is_flux3_distilled:
         default_steps = 16
     elif is_flux3_base:
@@ -929,6 +953,8 @@ def normalize_drawthings_knobs(
         default_cfg = 3.5
     elif has_lightning:
         default_cfg = 1.5
+    elif is_sdxl_turbo:
+        default_cfg = 2.0
     else:
         default_cfg = 5.5
 
@@ -959,6 +985,7 @@ def normalize_drawthings_knobs(
         has_dmd2
         or has_lightning
         or has_turbo_lora
+        or is_sdxl_turbo
         or is_vpred_sdxl
         or is_flux3_base
         or is_ideogram4_instant
@@ -1228,6 +1255,14 @@ def normalize_drawthings_knobs(
             eff_cfg = min(eff_cfg, 1.5)
             if eff_sampler in ("DPM++ 2M AYS", "DPM++ 2M Karras", "DDIM Trailing", ""):
                 eff_sampler = "Euler A Trailing"
+        elif is_sdxl_turbo:
+            if eff_steps > 12 or eff_steps < 4:
+                eff_steps = 8
+            if eff_cfg > 3.5 or eff_cfg < 1.2:
+                eff_cfg = 2.0
+            if eff_sampler in ("DPM++ 2M AYS", "DDIM Trailing", ""):
+                eff_sampler = "DPM++ SDE Karras"
+            eff_shift = 1.0
         elif is_vpred_sdxl:
             if eff_sampler in ("DDIM Trailing", "DPM++ 2M AYS", "DPM++ 2M Karras", ""):
                 eff_sampler = "Euler A Trailing"

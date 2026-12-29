@@ -86,6 +86,8 @@ def get_health(
             "audio_drama_dsp": True,
             "motion_comic_video": True,
             "npu_ocr_qa": True,
+            "ocr_auto_heal": True,
+            "ab_shootout_lab": True,
             "series_clone": True,
         },
     }

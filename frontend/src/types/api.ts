@@ -24,7 +24,9 @@ export type KomaTemplateId =
   | "dual_parallel_split_6panel"
   | "spotlight_center_5panel"
   | "manga_action_slash_4panel"
-  | "character_spotlight_3panel";
+  | "character_spotlight_3panel"
+  | "dramatic_reveal_triptych_3panel"
+  | "kinetic_shatter_6panel";
 
 export type PanelType = "character" | "environment";
 export type ShotScale =
@@ -202,6 +204,8 @@ export interface PanelRender {
   compiled_negative_prompt?: string;
   used_reference_labels?: string[];
   cast_wardrobe_override_mode?: Record<string, string>;
+  style_preset?: string | null;
+  shootout_label?: string | null;
   created_at: string;
 }
 
@@ -344,6 +348,9 @@ export interface CastMember {
   voice_description?: string;
   voice_id?: string | null;
   voice_speed?: number;
+  voice_engine_id?: string | null;
+  voice_exaggeration?: number;
+  voice_cfg_weight?: number;
   voice_ref_audio_path?: string | null;
   voice_ref_text?: string;
   archetype?: string;
@@ -565,7 +572,9 @@ export type PageChromeBorderStyle =
   | "pixel_bevel"
   | "shadowbox_cut"
   | "stained_glass_lead"
-  | "cyanotype_grid";
+  | "cyanotype_grid"
+  | "woodcut_carved"
+  | "clay_diorama";
 
 export type PrintFinishMode =
   | "none"
@@ -579,7 +588,9 @@ export type PrintFinishMode =
   | "gouache_canvas"
   | "pixel_crisp"
   | "cathedral_glow"
-  | "cyanotype_print";
+  | "cyanotype_print"
+  | "woodcut_relief"
+  | "miniature_tiltshift";
 
 export interface PageChromeConfig {
   header_accent_color: string;
@@ -1556,6 +1567,8 @@ export interface ExportMotionComicRequest {
   spotlight_dim?: number;
   ken_burns_zoom?: number;
   sfx_shake?: boolean;
+  include_title_card?: boolean;
+  title_card_sec?: number;
   voice_mode?: PlaybackVoiceMode;
   include_sfx?: boolean;
   include_ambient?: boolean;
@@ -1567,6 +1580,7 @@ export interface ExportMotionComicRequest {
   stereo?: boolean;
   reverb_amount?: number;
   engine_id?: string | null;
+  async_mode?: boolean;
 }
 
 export interface ExportMotionComicResponse {
@@ -1586,12 +1600,121 @@ export interface ExportMotionComicResponse {
   size_bytes: number;
   aspect_ratio: MotionAspectRatio | string;
   burn_subtitles?: boolean;
+  include_title_card?: boolean;
+  title_card_sec?: number;
   beat_count: number;
   spoken_count: number;
   sfx_count: number;
   stereo?: boolean;
   reverb_amount?: number;
   warnings?: string[];
+}
+
+export interface AsyncJobQueuedResponse {
+  ok: boolean;
+  status: "running";
+  job_id: string;
+  slug: string;
+  slot_id?: string;
+  page_number?: number;
+  poll_url: string;
+}
+
+export interface StudioJobStatusResponse<TResult = Record<string, unknown>> {
+  ok: boolean;
+  job_id: string;
+  kind: string;
+  status: "running" | "completed" | "failed" | "approval_needed" | "cancelled";
+  slug?: string;
+  slot_id?: string | null;
+  page_number?: number | null;
+  elapsed_s?: number;
+  progress_pct?: number;
+  stage?: string;
+  detail?: string;
+  frames_rendered?: number;
+  total_frames?: number;
+  candidates_done?: number;
+  candidates_total?: number;
+  approval_needed?: boolean;
+  result?: TResult | null;
+  error?: string | null;
+}
+
+export interface ShootoutCandidateSpec {
+  label?: string;
+  style_preset?: string | null;
+  model?: string | null;
+  engine_id?: string | null;
+  steps?: number | null;
+  cfg_scale?: number | null;
+  seed?: number | null;
+}
+
+export interface ShootoutCandidateResult {
+  index: number;
+  label: string;
+  ok: boolean;
+  error?: string;
+  render_id?: string;
+  image_path?: string;
+  image_url?: string | null;
+  style_preset?: string | null;
+  model?: string;
+  engine_id?: string;
+  seed?: number;
+  width?: number;
+  height?: number;
+  latency_s: number;
+  qa_score?: number | null;
+  qa_passed?: boolean | null;
+  ocr_baked_text_detected?: boolean;
+  defects?: string[];
+}
+
+export interface SlotShootoutRequest {
+  page_number?: number;
+  candidates: ShootoutCandidateSpec[];
+  shared_seed?: number | null;
+  run_qa?: boolean;
+  override_locked?: boolean;
+  async_mode?: boolean;
+}
+
+export interface SlotShootoutResponse {
+  ok: boolean;
+  slug: string;
+  page_number: number;
+  slot_id: string;
+  panel_id: string;
+  shared_seed: number;
+  candidate_count: number;
+  succeeded_count: number;
+  recommended_winner_render_id: string | null;
+  candidates: ShootoutCandidateResult[];
+  slot: Slot;
+  project: ProjectState;
+}
+
+export interface SlotShootoutPromoteRequest {
+  render_id: string;
+  page_number?: number;
+  apply_style_to_project?: boolean;
+  pin_model_to_slot?: boolean;
+  override_locked?: boolean;
+}
+
+export interface SlotShootoutPromoteResponse {
+  ok: boolean;
+  slug: string;
+  page_number: number;
+  slot_id: string;
+  render: PanelRender;
+  applied_style_preset?: string | null;
+  pinned_model?: string | null;
+  composite_url: string;
+  slot: Slot;
+  project: ProjectState;
 }
 
 export interface McpDiscoveryResponse {

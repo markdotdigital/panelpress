@@ -1,6 +1,6 @@
 ---
 name: panelpress
-description: Drive PanelPress Studio officially via MCP (`panelpress mcp` or `POST /mcp`, 62 tools + Resources + Prompts) to discover 25 comic styles (with 10 Print Finishes & Auto-LoRA binding), 26 Koma-Wari templates, and craft recipes, create/update/delete projects, manage Cast Bibles & turnaround character sheets, orchestrate the Longform Chapter Engine, coordinate with the built-in Director, run async renders/batch pages & masked inpaints, audit/autofix/auto-polish/lock/crop slots (with Tiiny NPU PP-OCRv6 baked-text QA), synthesize distinct-voice spatial stereo Audio Dramas & export mastered WAV mixes and synced Motion Comic MP4 videos, visually QA every cell via `inspect_image`, and export 300 DPI Tankobon PDFs, CBZs, and Webtoons.
+description: Drive PanelPress Studio officially via MCP (`panelpress mcp` or `POST /mcp`, 64 tools + Resources + Prompts) to discover 27 comic styles (with 12 Print Finishes & Auto-LoRA binding), 28 Koma-Wari templates, and craft recipes, create/update/delete projects, manage Cast Bibles & turnaround character sheets, orchestrate the Longform Chapter Engine, coordinate with the built-in Director, run async renders/batch pages/A-B style-model shootouts & masked inpaints, audit/autofix/auto-polish/lock/crop slots (with Tiiny NPU PP-OCRv6 baked-text QA & self-healing), synthesize distinct-voice spatial stereo Audio Dramas (including per-character Chatterbox/Kokoro routing) & export mastered WAV mixes and synced Motion Comic MP4 videos with animated title cards, visually QA every cell via `inspect_image`, and export 300 DPI Tankobon PDFs, CBZs, and Webtoons.
 ---
 
 # PanelPress Studio Agent Skill
@@ -96,15 +96,16 @@ Turn any scripted comic issue into an interactive voice-acted audio drama:
 
 ---
 
-## 5. Discovery Tools, Resources & Prompts (62 Tools Total)
+## 5. Discovery Tools, Resources & Prompts (64 Tools Total)
 
-- **Catalog, Polish & Diagnostics Tools:**
-  - `list_styles()` (REST: `GET /api/styles` or `GET /api/style-presets`) — inspect all 25 comic style presets, 18 border chromes, 10 print finishes, Auto-LoRA bindings, SFX defaults, and paper tint hints.
+- **Catalog, Polish, Shootout & Diagnostics Tools:**
+  - `list_styles()` (REST: `GET /api/styles` or `GET /api/style-presets`) — inspect all 27 comic style presets, 20 border chromes, 12 print finishes, Auto-LoRA bindings, SFX defaults, and paper tint hints.
   - `get_craft_recipes(style_preset?)` — read camera, lighting, and shot-framing recipes.
   - `list_engine_models(engine_id, style_preset?)` — inspect installed models and style-matched recommendations on an engine.
   - `apply_style_preset(slug, style_preset)` — apply a preset's palette, chrome border, print finish, fonts, and SFX defaults across a project.
   - `render_page(slug, page_number, ...)` — render all unrendered/unlocked slots on a page and composite.
-  - `auto_polish_page(slug, page_number, ...)` — snapshot and deterministically auto-repair Page Critic lettering/SFX/bounds/reading-order defects, re-composite, and return before/after critic scores.
+  - `run_slot_shootout(slug, slot_id, candidates, ...)` & `promote_shootout_winner(slug, slot_id, render_id, ...)` — compare 2–4 styles or checkpoints side-by-side on a slot with shared seed and 1-click promote the winning take/style.
+  - `auto_polish_page(slug, page_number, heal_ocr_baked_text=...)` — snapshot, optionally auto-erase Tiiny OCR baked subtitles via targeted inpaint/reroll, deterministically repair Page Critic lettering/SFX/bounds/reading-order defects, re-composite, and return before/after critic scores.
   - `get_project_diagnostics(slug)` — summarize slot render coverage, lock state, QA warnings, cast voice assignments, and export readiness.
 - **MCP Resources (`resources/list`, `resources/read`):**
   - `panelpress://catalog/styles`, `panelpress://catalog/templates`, `panelpress://catalog/craft`, `panelpress://projects`, and template `panelpress://projects/{slug}`.

@@ -361,8 +361,8 @@ def test_tiiny_pp_ocr_flags_bottom_subtitles_and_respects_intentional_signage(
 
 
 def test_new_styles_finishes_borders_and_templates_render_cleanly(tmp_path: Path) -> None:
-    assert len(GENRE_STYLE_PRESETS) == 25
-    assert len(KOMA_TEMPLATES) == 26
+    assert len(GENRE_STYLE_PRESETS) == 27
+    assert len(KOMA_TEMPLATES) == 28
 
     sg = resolve_style_preset("stained_glass")
     bp = resolve_style_preset("cyanotype")
@@ -455,7 +455,7 @@ def test_motion_comic_video_export_e2e_and_error_paths(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert len(MCP_TOOLS) == 62
+    assert len(MCP_TOOLS) == 64
     assert any(t["name"] == "export_motion_comic_video" for t in MCP_TOOLS)
     assert ease_in_out_cubic(0.0) == 0.0
     assert ease_in_out_cubic(1.0) == 1.0

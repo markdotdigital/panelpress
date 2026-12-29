@@ -397,6 +397,37 @@ def apply_style_print_finish(
         out = np.clip(mapped + grain, 0.0, 255.0)
         return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
 
+    if mode == "woodcut_relief":
+        # High-contrast carved linocut relief ink on warm cream rag paper with fine horizontal gouge grain
+        gray = np.asarray(src.convert("L"), dtype=np.float32)
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        gouge = np.sin(yy * 0.95 + np.sin(xx * 0.05) * 2.2) * 14.0
+        pushed = np.clip((gray + gouge - 126.0) * 1.65 + 126.0, 0.0, 255.0) / 255.0
+        ink_rgb = np.array([20.0, 17.0, 15.0], dtype=np.float32)
+        paper_rgb = np.array([242.0, 232.0, 214.0], dtype=np.float32)
+        fiber = rng.normal(0.0, 2.6, size=(h, w, 1)).astype(np.float32)
+        out = np.clip(ink_rgb + (paper_rgb - ink_rgb) * pushed[:, :, None] + fiber, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
+    if mode == "miniature_tiltshift":
+        # Warm stop-motion miniature tilt-shift shallow-DOF + soft matte plasticine highlight rolloff
+        blurred_im = src.filter(ImageFilter.GaussianBlur(radius=3.2))
+        try:
+            blur_arr = np.asarray(blurred_im, dtype=np.float32)
+        finally:
+            blurred_im.close()
+        yy_norm = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+        # Keep center focus band (0.28..0.72) sharp, gently soften extreme top/bottom foreground planes
+        blur_weight = np.clip((np.abs(yy_norm - 0.50) - 0.22) / 0.28, 0.0, 1.0) ** 1.5 * 0.65
+        blended = arr * (1.0 - blur_weight[:, :, None]) + blur_arr * blur_weight[:, :, None]
+        # Warm tungsten studio tint + gentle saturation lift + matte specular shoulder
+        luma = (0.299 * blended[:, :, 0] + 0.587 * blended[:, :, 1] + 0.114 * blended[:, :, 2])[:, :, None]
+        warm = luma + (blended - luma) * 1.12
+        warm = warm * np.array([1.03, 1.00, 0.96], dtype=np.float32)
+        warm = np.where(warm > 234.0, 234.0 + (warm - 234.0) * 0.50, warm)
+        out = np.clip(warm, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
     return src
 
 
@@ -426,6 +457,8 @@ _BORDER_STYLE_AUTO_FINISH: dict[str, str] = {
     "brush_raw": "sumie_ink_wash",
     "stained_glass_lead": "cathedral_glow",
     "cyanotype_grid": "cyanotype_print",
+    "woodcut_carved": "woodcut_relief",
+    "clay_diorama": "miniature_tiltshift",
 }
 
 
@@ -677,6 +710,18 @@ def _draw_panel_border_chrome(
         for px, py in expand_polygon(poly, 2):
             draw.line([(px - 7, py), (px + 7, py)], fill=accent, width=1)
             draw.line([(px, py - 7), (px, py + 7)], fill=accent, width=1)
+    elif bstyle == "woodcut_carved":
+        # Raw expressionist hand-carved relief block border with jagged gouge offsets
+        draw.polygon(poly, outline=bcolor, width=max(5, bwidth + 2))
+        draw.polygon(expand_polygon(poly, -4), outline=accent, width=1)
+        draw.polygon([(x + 2, y - 2) for x, y in poly], outline=bcolor, width=2)
+        for px, py in expand_polygon(poly, -2):
+            draw.polygon([(px - 6, py - 2), (px + 6, py + 2), (px + 2, py + 6), (px - 2, py - 6)], fill=bcolor)
+    elif bstyle == "clay_diorama":
+        # Sculpted miniature stop-motion diorama stage bevel with warm terracotta highlight trim
+        draw.polygon(expand_polygon(poly, 2), outline=bcolor, width=max(4, bwidth + 1))
+        draw.polygon(poly, outline=accent, width=2)
+        draw.polygon(expand_polygon(poly, -4), outline=bcolor, width=2)
     else:
         draw.polygon(poly, outline=bcolor, width=bwidth)
 

@@ -63,6 +63,8 @@ class VoicePreviewRequest(BaseModel):
     style: Literal["speech", "thought", "shout", "whisper"] = "speech"
     voice: str | None = None
     speaker: str = ""
+    exaggeration: float | None = Field(default=None, ge=0.25, le=2.0)
+    cfg_weight: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class AutoCastRequest(BaseModel):
@@ -229,6 +231,15 @@ def synthesize_playback_beats(
         eff_speed = float(cast_member.voice_speed if cast_member is not None else 1.0) * float(
             beat.get("prosody_speed_mult") or 1.0
         )
+        beat_eng_id = (
+            body.engine_id
+            or (
+                str(cast_member.voice_engine_id or "").strip() or None
+                if (body.voice_mode == "cast" and cast_member is not None)
+                else None
+            )
+            or project.default_tts_engine_id
+        )
         synth = synthesize_text_cached(
             project_slug=project.slug,
             project_dir=pdir,
@@ -236,11 +247,13 @@ def synthesize_playback_beats(
             instruct=beat["voice_instruct"],
             config_manager=config_manager,
             engine_registry=engine_registry,
-            requested_engine_id=eff_engine_id,
+            requested_engine_id=beat_eng_id,
             style=str(beat.get("style") or "speech"),
             speaker=str(beat.get("speaker") or ""),
             voice=cast_member.voice_id if (cast_member is not None and cast_member.voice_id) else None,
             speed=eff_speed,
+            exaggeration=float(cast_member.voice_exaggeration) if cast_member is not None else 0.5,
+            cfg_weight=float(cast_member.voice_cfg_weight) if cast_member is not None else 0.5,
             ref_audio=ref_audio_path,
             ref_text=ref_text,
             force=body.force,
@@ -297,6 +310,9 @@ def preview_character_voice(
     ref_text = ""
     eff_voice = body.voice
     eff_speed = 1.0
+    eff_exg = body.exaggeration
+    eff_cfg = body.cfg_weight
+    member_eng_id: str | None = None
     if body.cast_id and body.cast_id in project.cast:
         member = project.cast[body.cast_id]
         if not instruct:
@@ -306,6 +322,11 @@ def preview_character_voice(
         if not eff_voice and member.voice_id:
             eff_voice = member.voice_id
         eff_speed = member.voice_speed
+        if eff_exg is None:
+            eff_exg = member.voice_exaggeration
+        if eff_cfg is None:
+            eff_cfg = member.voice_cfg_weight
+        member_eng_id = str(member.voice_engine_id or "").strip() or None
         if member.voice_ref_audio_path:
             ref_audio_path = _resolve_safe_voice_ref_audio(member.voice_ref_audio_path, pdir)
             ref_text = member.voice_ref_text or ""
@@ -320,11 +341,13 @@ def preview_character_voice(
             instruct=instruct,
             config_manager=config_manager,
             engine_registry=engine_registry,
-            requested_engine_id=body.engine_id or project.default_tts_engine_id,
+            requested_engine_id=body.engine_id or member_eng_id or project.default_tts_engine_id,
             style=eff_style,
             speaker=speaker,
             voice=eff_voice,
             speed=eff_speed * prosody_mult,
+            exaggeration=eff_exg,
+            cfg_weight=eff_cfg,
             ref_audio=ref_audio_path,
             ref_text=ref_text,
         )

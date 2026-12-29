@@ -134,8 +134,8 @@ function makeMinimalProject(): ProjectState {
 }
 
 describe("Wave 7 UI/UX components", () => {
-  it("renders all 25 style presets in StylePresetGallery keeping #F4F5F8 gutter invariant", () => {
-    expect(DEFAULT_STYLE_PRESETS).toHaveLength(25);
+  it("renders all 27 style presets in StylePresetGallery keeping #F4F5F8 gutter invariant", () => {
+    expect(DEFAULT_STYLE_PRESETS).toHaveLength(27);
     for (const preset of DEFAULT_STYLE_PRESETS) {
       expect(preset.page_chrome.gutter_color.toUpperCase()).toBe("#F4F5F8");
     }

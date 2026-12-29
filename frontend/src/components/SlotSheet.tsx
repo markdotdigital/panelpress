@@ -21,6 +21,7 @@ import {
   ShieldCheck,
   Shirt,
   Sparkles,
+  Swords,
   Trash2,
   Users,
   X,
@@ -56,6 +57,7 @@ import {
   shortModelLabel,
 } from "../utils/slice3";
 import { DirectorChatPane, type DirectorChatPaneProps } from "./DirectorChatPane";
+import { StyleShootoutModal } from "./StyleShootoutModal";
 
 interface SlotSheetProps {
   slug: string;
@@ -121,6 +123,7 @@ interface SlotSheetProps {
       engineId?: string | null;
     }
   ) => Promise<void>;
+  onProjectUpdated?: (project: ProjectState) => void;
 }
 
 const CHUNK_LABELS = [
@@ -158,7 +161,9 @@ export function SlotSheet({
   onSelectTake,
   onRunSlotQa,
   onAutofixSlot,
+  onProjectUpdated,
 }: SlotSheetProps) {
+  const [shootoutOpen, setShootoutOpen] = useState(false);
   const [switchingTakeId, setSwitchingTakeId] = useState<string | null>(null);
   const [internalTab, setInternalTab] = useState<"inspect" | "director">(
     controlledTab ?? "inspect"
@@ -1111,6 +1116,32 @@ export function SlotSheet({
             <span>{saving ? "..." : "Save"}</span>
           </button>
         </div>
+
+        {/* Interactive A/B Style & Model Shootout Lab */}
+        <button
+          type="button"
+          data-testid="slot-open-shootout-btn"
+          onClick={() => setShootoutOpen(true)}
+          className="w-full min-h-[34px] px-3 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-[#00CEC9]/35 text-[11px] font-medium text-[#E6E8EC] flex items-center justify-center gap-1.5 cursor-pointer"
+        >
+          <Swords className="w-3.5 h-3.5 text-[#00CEC9]" aria-hidden="true" />
+          <span>A/B Style &amp; Model Shootout Lab</span>
+        </button>
+
+        {shootoutOpen && (
+          <StyleShootoutModal
+            open={shootoutOpen}
+            onClose={() => setShootoutOpen(false)}
+            slug={slug}
+            pageNumber={pageNumber}
+            slot={draft}
+            installedModels={installedModels}
+            defaultEngineId={draft.engine_id || defaultImageEngineId}
+            onPromoted={(updatedProj) => {
+              onProjectUpdated?.(updatedProj);
+            }}
+          />
+        )}
 
         {/* Collapsible Last Render Receipt (Wave 1) */}
         {activeRender && (

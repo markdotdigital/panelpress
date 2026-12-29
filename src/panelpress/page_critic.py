@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from panelpress.adapters.tiiny import TiinyBusyError, is_qwen4_model_id, is_tiiny_art_mode_active
 from panelpress.adapters.writer import _encode_image_to_b64_and_data_url, extract_json_object
@@ -776,6 +776,33 @@ def audit_composited_page(
                 )
             )
 
+        qa_defects_set = set(qa_rep.defects or [])
+        if getattr(qa_rep, "ocr_baked_text_detected", False) or (
+            "baked_subtitle_ocr" in qa_defects_set or "baked_text_ocr" in qa_defects_set
+        ):
+            is_sub = "baked_subtitle_ocr" in qa_defects_set
+            ocr_code = "baked_subtitle_ocr" if is_sub else "baked_text_ocr"
+            ocr_texts = list(getattr(qa_rep, "ocr_detected_texts", None) or [])
+            ocr_boxes = [list(b) for b in (getattr(qa_rep, "ocr_boxes", None) or [])]
+            sample = ", ".join(repr(t) for t in ocr_texts[:3]) if ocr_texts else "unwanted panel text"
+            issues.append(
+                PageCriticIssue(
+                    code=ocr_code,
+                    severity="warning",
+                    slot_id=slot_obj.slot_id,
+                    message=(
+                        f"Panel {slot_obj.slot_id} contains OCR-detected baked "
+                        f"{'subtitle' if is_sub else 'text'} artifacts ({sample})."
+                    ),
+                    details={
+                        "source": "tiiny_ocr",
+                        "ocr_model": getattr(qa_rep, "ocr_model", None),
+                        "ocr_detected_texts": ocr_texts,
+                        "ocr_boxes": ocr_boxes,
+                    },
+                )
+            )
+
     spread_pages = [page] + ([adjacent_page] if adjacent_page is not None else [])
     char_entries: dict[str, list[tuple[int, Slot, Path]]] = {}
     for spg in spread_pages:
@@ -966,9 +993,11 @@ def audit_composited_page(
 
 
 def classify_polish_issue(iss: PageCriticIssue) -> str:
-    """Classify a PageCriticIssue into 'sfx_spell', 'sfx_bounds', 'balloon', 'caption', or 'visual'."""
+    """Classify a PageCriticIssue into 'baked_text_ocr', 'sfx_spell', 'sfx_bounds', 'balloon', 'caption', or 'visual'."""
     code_low = str(iss.code or "").strip().lower()
     msg_low = str(iss.message or "").strip().lower()
+    if "baked_subtitle" in code_low or "baked_text_ocr" in code_low:
+        return "baked_text_ocr"
     if "sfx" in code_low and ("spell" in code_low or "awkward" in code_low or "mood" in msg_low):
         return "sfx_spell"
     if (
@@ -1001,6 +1030,82 @@ def classify_polish_issue(iss: PageCriticIssue) -> str:
     if "caption" in code_low:
         return "caption"
     return "visual"
+
+
+def build_ocr_erase_mask_png(
+    image_path: Path,
+    ocr_boxes: list[tuple[float, float, float, float] | list[float]],
+    out_path: Path,
+    *,
+    pad_norm: float = 0.032,
+    min_pad_px: int = 16,
+    max_inpaint_coverage: float = 0.38,
+) -> dict[str, Any]:
+    """
+    Create a Directive-5-compliant 64px-aligned binary inpaint mask covering normalized OCR text boxes.
+    Returns mask metadata including `active_pixels`, `coverage_ratio`, and `inpaint_viable`.
+    """
+    if not image_path.is_file():
+        raise FileNotFoundError(f"Panel image not found for OCR erase mask: {image_path}")
+    if not ocr_boxes:
+        raise ValueError("Cannot build OCR erase mask from empty ocr_boxes")
+
+    with Image.open(image_path) as im:
+        raw_w, raw_h = im.size
+    w = max(64, (int(raw_w) // 64) * 64)
+    h = max(64, (int(raw_h) // 64) * 64)
+    mask = Image.new("L", (w, h), 0)
+    try:
+        draw = ImageDraw.Draw(mask)
+        px_pad_x = max(int(min_pad_px), int(round(w * pad_norm)))
+        px_pad_y = max(int(min_pad_px), int(round(h * pad_norm)))
+        drawn = 0
+        for box in ocr_boxes:
+            if not isinstance(box, (list, tuple)) or len(box) != 4:
+                continue
+            try:
+                nx0, ny0, nx1, ny1 = (float(box[0]), float(box[1]), float(box[2]), float(box[3]))
+            except (TypeError, ValueError):
+                continue
+            if not all(math.isfinite(v) for v in (nx0, ny0, nx1, ny1)) or nx0 >= nx1 or ny0 >= ny1:
+                continue
+            x0 = max(0, int(math.floor(nx0 * w)) - px_pad_x)
+            y0 = max(0, int(math.floor(ny0 * h)) - px_pad_y)
+            x1 = min(w - 1, int(math.ceil(nx1 * w)) + px_pad_x)
+            y1 = min(h - 1, int(math.ceil(ny1 * h)) + px_pad_y)
+            # Guarantee at least a 20x20 patch (>= 400 active pixels > Directive 5 >= 100 floor)
+            if (x1 - x0 + 1) < 20:
+                cx = (x0 + x1) // 2
+                x0 = max(0, cx - 10)
+                x1 = min(w - 1, x0 + 20)
+            if (y1 - y0 + 1) < 20:
+                cy = (y0 + y1) // 2
+                y0 = max(0, cy - 10)
+                y1 = min(h - 1, y0 + 20)
+            draw.rectangle([x0, y0, x1, y1], fill=255)
+            drawn += 1
+
+        if drawn == 0:
+            raise ValueError("No valid normalized OCR boxes provided for erase mask")
+
+        arr = np.asarray(mask, dtype=np.uint8)
+        active_pixels = int(np.count_nonzero(arr > 127))
+        if active_pixels < 100:
+            raise ValueError(f"OCR erase mask has fewer than 100 active pixels ({active_pixels})")
+        coverage_ratio = active_pixels / float(max(1, w * h))
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        mask.save(out_path, format="PNG")
+    finally:
+        mask.close()
+
+    return {
+        "mask_path": str(out_path),
+        "width": w,
+        "height": h,
+        "active_pixels": active_pixels,
+        "coverage_ratio": round(coverage_ratio, 4),
+        "inpaint_viable": bool(0.0 < coverage_ratio <= float(max_inpaint_coverage)),
+    }
 
 
 def _pick_face_avoiding_balloon_position(slot: Slot) -> str:

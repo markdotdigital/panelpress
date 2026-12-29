@@ -296,6 +296,47 @@ def is_kokoro_compat_engine(engine: EngineConfig | None, model: str | None = Non
     return "kokoro" in tokens
 
 
+def is_chatterbox_compat_engine(engine: EngineConfig | None, model: str | None = None) -> bool:
+    """Return True when an OpenAI-compatible TTS engine targets Chatterbox expressive synthesis."""
+    if engine is None:
+        return False
+    extra = engine.extra or {}
+    tokens = " ".join(
+        str(v or "")
+        for v in (
+            model,
+            engine.default_model,
+            engine.id,
+            extra.get("voice_preset"),
+        )
+    ).lower()
+    return "chatterbox" in tokens
+
+
+def compute_chatterbox_expressive_params(
+    style: str = "speech",
+    *,
+    base_exaggeration: float | None = None,
+    base_cfg_weight: float | None = None,
+) -> tuple[float, float]:
+    """Map comic balloon style + character baseline to Chatterbox (exaggeration, cfg_weight)."""
+    exg = float(base_exaggeration if base_exaggeration is not None else 0.5)
+    cfg = float(base_cfg_weight if base_cfg_weight is not None else 0.5)
+    norm_style = str(style or "speech").strip().lower()
+    if norm_style == "shout":
+        exg += 0.45
+        cfg -= 0.10
+    elif norm_style == "whisper":
+        exg -= 0.18
+        cfg += 0.12
+    elif norm_style == "thought":
+        exg -= 0.12
+        cfg += 0.08
+    exg = round(max(0.25, min(2.0, exg)), 2)
+    cfg = round(max(0.0, min(1.0, cfg)), 2)
+    return exg, cfg
+
+
 def _select_kokoro_compat_voice(
     instruct: str,
     *,
@@ -633,6 +674,9 @@ class OpenAITTSAdapter:
         speaker: str = "",
         voice: str | None = None,
         speed: float = 1.0,
+        style: str = "speech",
+        exaggeration: float | None = None,
+        cfg_weight: float | None = None,
         ref_audio: Any = None,  # noqa: ARG002
         ref_text: str = "",  # noqa: ARG002
         response_format: str = "wav",
@@ -666,6 +710,18 @@ class OpenAITTSAdapter:
             "speed": round(eff_speed, 2),
             "response_format": response_format or "wav",
         }
+        chatterbox_mode = not native_openai and is_chatterbox_compat_engine(engine, chosen_model)
+        eff_exaggeration: float | None = None
+        eff_cfg_weight: float | None = None
+        if chatterbox_mode:
+            eff_style = style if style in {"speech", "whisper", "shout", "thought"} else _infer_style_from_instruct(instruct)
+            eff_exaggeration, eff_cfg_weight = compute_chatterbox_expressive_params(
+                eff_style,
+                base_exaggeration=exaggeration,
+                base_cfg_weight=cfg_weight,
+            )
+            payload["exaggeration"] = eff_exaggeration
+            payload["cfg_weight"] = eff_cfg_weight
         clean_instruct = str(instruct or "").strip()
         low_model = chosen_model.lower()
         send_instructions = (
@@ -705,7 +761,7 @@ class OpenAITTSAdapter:
             samples = np.frombuffer(usable, dtype="<i2").astype(np.float32) / 32768.0
             wav_bytes, dur = encode_pcm16_wav(samples, OPENAI_TTS_SAMPLE_RATE)
 
-        return {
+        out_meta: dict[str, Any] = {
             "audio_bytes": wav_bytes,
             "content_type": "audio/wav",
             "duration_sec": dur,
@@ -713,6 +769,11 @@ class OpenAITTSAdapter:
             "voice": chosen_voice,
             "mode": "openai_tts_cloud" if native_openai else "openai_tts_compat",
         }
+        if eff_exaggeration is not None:
+            out_meta["exaggeration"] = eff_exaggeration
+        if eff_cfg_weight is not None:
+            out_meta["cfg_weight"] = eff_cfg_weight
+        return out_meta
 
 
 class ElevenLabsTTSAdapter:
@@ -783,6 +844,7 @@ class ElevenLabsTTSAdapter:
         model: str | None = None,
         instruct: str = "",
         voice: str | None = None,
+        exaggeration: float | None = None,
         ref_audio: Any = None,  # noqa: ARG002
         ref_text: str = "",  # noqa: ARG002
         response_format: str = "wav",  # noqa: ARG002
@@ -799,10 +861,14 @@ class ElevenLabsTTSAdapter:
         chosen_model = (model or engine.default_model or ELEVENLABS_TTS_DEFAULT_MODEL).strip()
         voice_id = select_elevenlabs_voice(instruct, voice_override=voice)
         eff_style = _infer_style_from_instruct(instruct)
+        v_settings = dict(_elevenlabs_voice_settings(eff_style, instruct))
+        if exaggeration is not None and abs(float(exaggeration) - 0.5) >= 0.01:
+            scale = max(0.35, min(2.0, float(exaggeration) / 0.5))
+            v_settings["style"] = round(max(0.0, min(1.0, v_settings["style"] * scale)), 2)
         payload = {
             "text": clean_text,
             "model_id": chosen_model,
-            "voice_settings": _elevenlabs_voice_settings(eff_style, instruct),
+            "voice_settings": v_settings,
         }
         url = f"{base}/text-to-speech/{urllib.parse.quote(voice_id, safe='')}?output_format=pcm_24000"
         req = urllib.request.Request(

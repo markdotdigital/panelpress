@@ -56,6 +56,8 @@ const BORDER_STYLE_OPTIONS: Array<{ value: PageChromeBorderStyle; label: string 
   { value: "shadowbox_cut", label: "Shadowbox Cut" },
   { value: "stained_glass_lead", label: "Stained Glass Lead" },
   { value: "cyanotype_grid", label: "Cyanotype Grid" },
+  { value: "woodcut_carved", label: "Woodcut Carved" },
+  { value: "clay_diorama", label: "Clay Diorama" },
 ];
 
 const PRINT_FINISH_OPTIONS: Array<{ value: PrintFinishMode; label: string }> = [
@@ -70,6 +72,8 @@ const PRINT_FINISH_OPTIONS: Array<{ value: PrintFinishMode; label: string }> = [
   { value: "pixel_crisp", label: "16-Bit Pixel Crisp" },
   { value: "cathedral_glow", label: "Cathedral Stained Glow" },
   { value: "cyanotype_print", label: "Cyanotype Blueprint" },
+  { value: "woodcut_relief", label: "Woodcut Relief Print" },
+  { value: "miniature_tiltshift", label: "Miniature Tilt-Shift" },
   { value: "bw_screentone", label: "B&W Manga Screentone" },
 ];
 
@@ -951,6 +955,60 @@ export const DEFAULT_STYLE_PRESETS: StylePresetInfo[] = [
     "paper_tint_hint": "#EAF5FF",
     "negative_style_guard": "photorealistic, warm orange sunset, painterly oil brush, muddy brown, blurry photograph",
     "visual_dna": "Prussian-blue cyanotype technical blueprint illustration, razor-sharp crisp white and ice-cyan architectural and mecha drafting ink linework on deep cobalt drafting paper, clean isometric precision crosshatching, NOT photorealistic"
+  },
+  {
+    "id": "woodcut_linocut_noir",
+    "label": "Linocut Woodblock Noir",
+    "description": "Stark German Expressionist carved linocut relief comic panels with raw gouge borders and high-contrast Woodcut Relief print finish.",
+    "keywords": ["woodcut", "linocut", "relief print", "block print", "expressionist", "carved", "engraving", "scratchboard"],
+    "dialogue_font": "walter_turncoat",
+    "sfx_font": "creepster",
+    "title_font": "creepster",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#D97706",
+      "header_bg_color": "#14110E",
+      "border_color": "#171310",
+      "gutter_color": "#F4F5F8",
+      "border_width": 5,
+      "border_style": "woodcut_carved",
+      "print_finish": "woodcut_relief"
+    },
+    "cover_accent_color": "#D97706",
+    "sfx_color": "#F59E0B",
+    "sfx_outline_color": "#14110E",
+    "default_sfx_style": "noir_ink",
+    "paper_tint_hint": "#F4EDE0",
+    "negative_style_guard": "photorealistic, smooth 3d render, neon cyber glow, airbrushed gradient, blurry photograph",
+    "visual_dna": "stark carved linocut woodblock relief print graphic novel illustration, bold angular gouge chisel marks, high-contrast solid jet-black ink masses on warm cream cotton rag paper, dramatic German Expressionist chiaroscuro, NOT photorealistic"
+  },
+  {
+    "id": "claymation_stopmotion",
+    "label": "Stop-Motion Claymation",
+    "description": "Tactile hand-sculpted plasticine stop-motion miniature comic panels with sculpted diorama borders and Miniature Tilt-Shift finish.",
+    "keywords": ["claymation", "stop motion", "stop-motion", "plasticine", "miniature", "clay", "aardman", "laika", "puppet"],
+    "dialogue_font": "bubblegum_sans",
+    "sfx_font": "luckiest_guy",
+    "title_font": "luckiest_guy",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#F97316",
+      "header_bg_color": "#1F1A18",
+      "border_color": "#382C26",
+      "gutter_color": "#F4F5F8",
+      "border_width": 4,
+      "border_style": "clay_diorama",
+      "print_finish": "miniature_tiltshift"
+    },
+    "cover_accent_color": "#F97316",
+    "sfx_color": "#FDBA74",
+    "sfx_outline_color": "#1F1A18",
+    "default_sfx_style": "impact_burst",
+    "paper_tint_hint": "#F7F1E8",
+    "negative_style_guard": "flat 2d anime, cel shading, crisp vector lineart, harsh monochrome ink",
+    "visual_dna": "hand-sculpted plasticine stop-motion claymation diorama still, subtle thumbprint clay surface texture, miniature handcrafted felt and balsa-wood set props, warm tungsten studio practical lighting, shallow macro miniature depth of field"
   }
 ];
 

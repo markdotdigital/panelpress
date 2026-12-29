@@ -374,12 +374,18 @@ def audio_cache_key(
     style: str = "speech",
     *,
     speed: float = 1.0,
+    exaggeration: float | None = None,
+    cfg_weight: float | None = None,
 ) -> str:
     norm_style = str(style or "speech").strip().lower() or "speech"
     norm_speed = round(max(0.5, min(2.0, float(speed or 1.0))), 2)
     payload = f"{model_id.strip()}|{instruct.strip()}|{text.strip()}|{norm_style}"
     if abs(norm_speed - 1.0) >= 0.005:
         payload = f"{payload}|spd={norm_speed:.2f}"
+    if exaggeration is not None and abs(float(exaggeration) - 0.5) >= 0.005:
+        payload = f"{payload}|exg={round(max(0.25, min(2.0, float(exaggeration))), 2):.2f}"
+    if cfg_weight is not None and abs(float(cfg_weight) - 0.5) >= 0.005:
+        payload = f"{payload}|cfg={round(max(0.0, min(1.0, float(cfg_weight))), 2):.2f}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
@@ -1422,51 +1428,101 @@ def build_playback_script(
                     render_mode=project.render_mode,
                     narrator_voice_description=narrator_base,
                 )
-            if use_kokoro_keys:
+
+            # Allow per-character TTS engine pinning (e.g., tower-chatterbox for expressive leads)
+            char_eng_id = (
+                str(member.voice_engine_id or "").strip() or None
+                if (voice_mode == "cast" and member is not None)
+                else None
+            )
+            beat_tier = tier
+            beat_eng = active_tts_eng
+            beat_adapter = active_tts_adapter
+            beat_model = resolved_tts_model
+            beat_use_kokoro = use_kokoro_keys
+            if (
+                char_eng_id
+                and config_manager is not None
+                and engine_registry is not None
+                and (not requested_engine_id or requested_engine_id == project.default_tts_engine_id)
+                and (active_tts_eng is None or char_eng_id != active_tts_eng.id)
+            ):
+                c_tier, c_eng, c_adapter, _, _ = _resolve_tts_routing(
+                    config_manager,
+                    engine_registry,
+                    requested_engine_id=char_eng_id,
+                )
+                if c_eng is not None and c_adapter is not None:
+                    beat_tier = c_tier
+                    beat_eng = c_eng
+                    beat_adapter = c_adapter
+                    beat_use_kokoro = c_tier == "kokoro_tts"
+                    if c_tier == "kokoro_tts":
+                        beat_model = KOKORO_DEFAULT_MODEL
+                    elif c_tier == "openai_tts":
+                        beat_model = c_eng.default_model or OPENAI_TTS_DEFAULT_MODEL
+                    elif c_tier == "elevenlabs_tts":
+                        beat_model = c_eng.default_model or ELEVENLABS_TTS_DEFAULT_MODEL
+                    elif c_tier == "qwen3_tts":
+                        beat_model = c_eng.default_model or QWEN3_TTS_DEFAULT_VOICEDESIGN_MODEL
+                    else:
+                        beat_model = TIINY_TTS_VOICEDESIGN_MODEL
+
+            if beat_use_kokoro:
                 voice_id: str | None = (
                     member.voice_id.strip()
                     if (member is not None and member.voice_id and member.voice_id.strip())
-                    else _resolve_kokoro_voice(active_tts_adapter, instruct, speaker=speaker)
+                    else _resolve_kokoro_voice(beat_adapter, instruct, speaker=speaker)
                 )
                 cache_model = (
                     tts_model_id
-                    if tts_model_id and ":" in tts_model_id
+                    if (tts_model_id and ":" in tts_model_id and beat_eng == active_tts_eng)
                     else f"{KOKORO_DEFAULT_MODEL}:{voice_id}"
                 )
-            elif tier == "openai_tts":
-                probed_vs = _get_engine_probed_voices(active_tts_eng, engine_registry)
+            elif beat_tier == "openai_tts":
+                probed_vs = _get_engine_probed_voices(beat_eng, engine_registry)
                 voice_id = (
                     member.voice_id.strip()
                     if (member is not None and member.voice_id and member.voice_id.strip())
                     else select_openai_compat_voice(
-                        active_tts_eng,
+                        beat_eng,
                         instruct,
                         speaker=speaker,
-                        model=resolved_tts_model,
+                        model=beat_model,
                         available_voices=probed_vs or None,
                     )
                 )
-                cache_model = f"{resolved_tts_model}:{voice_id}"
-            elif tier == "elevenlabs_tts":
+                cache_model = f"{beat_model}:{voice_id}"
+            elif beat_tier == "elevenlabs_tts":
                 voice_id = (
                     member.voice_id.strip()
                     if (member is not None and member.voice_id and member.voice_id.strip())
                     else select_elevenlabs_voice(instruct, speaker=speaker)
                 )
-                cache_model = f"{resolved_tts_model}:{voice_id}"
-            elif tier == "qwen3_tts":
+                cache_model = f"{beat_model}:{voice_id}"
+            elif beat_tier == "qwen3_tts":
                 voice_id = None
                 safe_ref = (
                     resolve_safe_repo_path(member.voice_ref_audio_path, project_dir)
                     if (member is not None and member.voice_ref_audio_path)
                     else None
                 )
-                _, cache_model = _qwen3_cache_model_id(resolved_tts_model, safe_ref)
+                _, cache_model = _qwen3_cache_model_id(beat_model, safe_ref)
             else:
                 voice_id = None
-                cache_model = resolved_tts_model
+                cache_model = beat_model
             raw_speed = float(member.voice_speed if member is not None else 1.0) * float(prosody_mult)
-            key = audio_cache_key(cache_model, instruct, spoken_txt, style=norm_style, speed=raw_speed)
+            char_exg = float(member.voice_exaggeration) if member is not None else 0.5
+            char_cfg = float(member.voice_cfg_weight) if member is not None else 0.5
+            key = audio_cache_key(
+                cache_model,
+                instruct,
+                spoken_txt,
+                style=norm_style,
+                speed=raw_speed,
+                exaggeration=char_exg,
+                cfg_weight=char_cfg,
+            )
             wav_path = audio_dir / f"{key}.wav"
             is_cached = wav_path.is_file() and wav_path.stat().st_size >= 44
             dur = wav_duration_sec(wav_path) if is_cached else 0.0
@@ -1490,6 +1546,9 @@ def build_playback_script(
                     "prosody_speed_mult": prosody_mult,
                     "voice_instruct": instruct,
                     "voice": voice_id,
+                    "voice_engine_id": beat_eng.id if beat_eng is not None else None,
+                    "voice_exaggeration": char_exg,
+                    "voice_cfg_weight": char_cfg,
                     "cache_key": key,
                     "cached": is_cached,
                     "audio_url": f"/api/projects/{project.slug}/files/audio/{key}.wav" if is_cached else None,
@@ -1920,6 +1979,8 @@ def synthesize_text_cached(
     speaker: str = "",
     voice: str | None = None,
     speed: float = 1.0,
+    exaggeration: float | None = None,
+    cfg_weight: float | None = None,
     ref_audio: str | Path | None = None,
     ref_text: str = "",
     force: bool = False,
@@ -1988,7 +2049,15 @@ def synthesize_text_cached(
         cache_model_id = TIINY_TTS_VOICEDESIGN_MODEL
         display_model = TIINY_TTS_VOICEDESIGN_MODEL
 
-    key = audio_cache_key(cache_model_id, clean_instruct, clean_text, style=norm_style, speed=speed)
+    key = audio_cache_key(
+        cache_model_id,
+        clean_instruct,
+        clean_text,
+        style=norm_style,
+        speed=speed,
+        exaggeration=exaggeration,
+        cfg_weight=cfg_weight,
+    )
     audio_dir = project_dir / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
     target_path = audio_dir / f"{key}.wav"
@@ -2045,6 +2114,9 @@ def synthesize_text_cached(
                 speaker=speaker,
                 voice=voice_id,
                 speed=eff_speed,
+                style=norm_style,
+                exaggeration=exaggeration,
+                cfg_weight=cfg_weight,
                 response_format="wav",
             )
             eff_voice = str(res.get("voice") or voice_id or "") or None
@@ -2055,6 +2127,7 @@ def synthesize_text_cached(
                 model=display_model,
                 instruct=clean_instruct,
                 voice=voice_id,
+                exaggeration=exaggeration,
                 response_format="wav",
             )
             eff_voice = str(res.get("voice") or voice_id or "") or None
@@ -2471,6 +2544,15 @@ def export_audio_drama_mix(
             eff_speed = float(member.voice_speed if member else 1.0) * float(
                 beat.get("prosody_speed_mult") or 1.0
             )
+            beat_eng_id = (
+                requested_engine_id
+                or (
+                    str(member.voice_engine_id or "").strip() or None
+                    if (voice_mode == "cast" and member is not None)
+                    else None
+                )
+                or project.default_tts_engine_id
+            )
             synth = synthesize_text_cached(
                 project_slug=project.slug,
                 project_dir=pdir,
@@ -2478,11 +2560,13 @@ def export_audio_drama_mix(
                 instruct=str(beat.get("voice_instruct") or ""),
                 config_manager=config_manager,
                 engine_registry=engine_registry,
-                requested_engine_id=eff_eng_id,
+                requested_engine_id=beat_eng_id,
                 style=beat_style,
                 speaker=str(beat.get("speaker") or ""),
                 voice=member.voice_id if (member and member.voice_id) else None,
                 speed=eff_speed,
+                exaggeration=float(member.voice_exaggeration) if member is not None else 0.5,
+                cfg_weight=float(member.voice_cfg_weight) if member is not None else 0.5,
                 ref_audio=ref_path,
                 ref_text=member.voice_ref_text if member else "",
             )

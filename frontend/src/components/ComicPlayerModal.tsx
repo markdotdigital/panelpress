@@ -27,6 +27,7 @@ import {
 } from "lucide-react";
 import type {
   EngineEntry,
+  ExportMotionComicResponse,
   MotionAspectRatio,
   NormRect,
   Page,
@@ -37,8 +38,10 @@ import type {
 } from "../types/api";
 import {
   autoCastVoices,
+  cancelBackgroundJob,
   exportAudioDrama,
   exportMotionComicVideo,
+  fetchJobStatus,
   getPlaybackScript,
   projectFileUrl,
   synthesizePlaybackBeats,
@@ -369,7 +372,11 @@ export function ComicPlayerModal({
   const [exportMixError, setExportMixError] = useState<string | null>(null);
   const [videoAspect, setVideoAspect] = useState<MotionAspectRatio>("landscape");
   const [videoSubtitles, setVideoSubtitles] = useState(false);
+  const [videoTitleCard, setVideoTitleCard] = useState(true);
   const [exportingVideo, setExportingVideo] = useState(false);
+  const [exportVideoJobId, setExportVideoJobId] = useState<string | null>(null);
+  const [exportVideoProgressPct, setExportVideoProgressPct] = useState<number | null>(null);
+  const [exportVideoStageText, setExportVideoStageText] = useState<string>("");
   const [exportVideoUrl, setExportVideoUrl] = useState<string | null>(null);
   const [exportVideoPoster, setExportVideoPoster] = useState<string | null>(null);
   const [exportVideoAspect, setExportVideoAspect] = useState<MotionAspectRatio>("landscape");
@@ -381,6 +388,9 @@ export function ComicPlayerModal({
     setExportMixUrl(null);
     setExportMixMeta(null);
     setExportMixError(null);
+    setExportVideoJobId(null);
+    setExportVideoProgressPct(null);
+    setExportVideoStageText("");
     setExportVideoUrl(null);
     setExportVideoPoster(null);
     setExportVideoMeta(null);
@@ -2005,61 +2015,132 @@ export function ComicPlayerModal({
                 className="h-3.5 w-3.5 accent-[#00CEC9] cursor-pointer"
               />
             </label>
-            <button
-              type="button"
-              data-testid="export-motion-comic-btn"
-              disabled={exportingVideo}
-              onClick={async () => {
-                setExportingVideo(true);
-                setExportVideoError(null);
-                try {
-                  const res = await exportMotionComicVideo(project.slug, {
-                    aspect_ratio: videoAspect,
-                    burn_subtitles: videoSubtitles,
-                    voice_mode: voiceMode,
-                    include_sfx: includeSfx,
-                    include_ambient: ambientEnabled,
-                    voice_gain: voiceGain,
-                    sfx_gain: sfxGain,
-                    ambient_gain: ambientGain,
-                    stereo: spatialStereo,
-                    reverb_amount: reverbAmount,
-                    engine_id: selectedTtsEngineId || null,
-                  });
-                  const bust = Date.now();
-                  const rawVideo = res.video_url || projectFileUrl(project.slug, res.video_path, bust);
-                  const vUrl = rawVideo.includes("?") ? `${rawVideo}&t=${bust}` : `${rawVideo}?t=${bust}`;
-                  const rawPoster = res.poster_url ?? null;
-                  const pUrl = rawPoster
-                    ? rawPoster.includes("?")
-                      ? `${rawPoster}&t=${bust}`
-                      : `${rawPoster}?t=${bust}`
-                    : null;
-                  setExportVideoUrl(vUrl);
-                  setExportVideoPoster(pUrl);
-                  const effAr =
-                    res.aspect_ratio === "portrait" || res.aspect_ratio === "square"
-                      ? res.aspect_ratio
-                      : "landscape";
-                  setExportVideoAspect(effAr);
-                  setExportVideoDims({ w: res.width || 1280, h: res.height || 720 });
-                  const mb = (res.size_bytes / (1024 * 1024)).toFixed(1);
-                  setExportVideoMeta(
-                    `${res.width}x${res.height} · ${res.duration_sec.toFixed(1)}s · ${mb}MB`
-                  );
-                } catch (err) {
-                  setExportVideoError(
-                    err instanceof Error ? err.message : "Motion Comic MP4 export failed"
-                  );
-                } finally {
-                  setExportingVideo(false);
-                }
-              }}
-              className="w-full min-h-[36px] px-2.5 rounded-lg bg-[#00CEC9]/20 hover:bg-[#00CEC9]/30 border border-[#00CEC9]/50 text-[11px] font-medium text-[#E6E8EC] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-            >
-              <Film className="w-3.5 h-3.5 text-[#00CEC9]" />
-              <span>{exportingVideo ? "Encoding MP4..." : "Export Motion Comic (.mp4)"}</span>
-            </button>
+            <label className="flex items-center justify-between gap-2 text-[11px] text-[#A6ADBC] cursor-pointer">
+              <span>Animated title-card intro</span>
+              <input
+                type="checkbox"
+                data-testid="video-title-card"
+                checked={videoTitleCard}
+                onChange={(e) => setVideoTitleCard(e.target.checked)}
+                className="h-3.5 w-3.5 accent-[#00CEC9] cursor-pointer"
+              />
+            </label>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="export-motion-comic-btn"
+                disabled={exportingVideo}
+                onClick={async () => {
+                  setExportingVideo(true);
+                  setExportVideoError(null);
+                  setExportVideoProgressPct(0);
+                  setExportVideoStageText("Starting Motion Comic render...");
+                  const applyResult = (res: ExportMotionComicResponse) => {
+                    const bust = Date.now();
+                    const rawVideo = res.video_url || projectFileUrl(project.slug, res.video_path, bust);
+                    const vUrl = rawVideo.includes("?") ? `${rawVideo}&t=${bust}` : `${rawVideo}?t=${bust}`;
+                    const rawPoster = res.poster_url ?? null;
+                    const pUrl = rawPoster
+                      ? rawPoster.includes("?")
+                        ? `${rawPoster}&t=${bust}`
+                        : `${rawPoster}?t=${bust}`
+                      : null;
+                    setExportVideoUrl(vUrl);
+                    setExportVideoPoster(pUrl);
+                    const effAr =
+                      res.aspect_ratio === "portrait" || res.aspect_ratio === "square"
+                        ? res.aspect_ratio
+                        : "landscape";
+                    setExportVideoAspect(effAr);
+                    setExportVideoDims({ w: res.width || 1280, h: res.height || 720 });
+                    const mb = (res.size_bytes / (1024 * 1024)).toFixed(1);
+                    setExportVideoMeta(
+                      `${res.width}x${res.height} · ${res.duration_sec.toFixed(1)}s · ${mb}MB`
+                    );
+                  };
+                  try {
+                    const initial = await exportMotionComicVideo(project.slug, {
+                      aspect_ratio: videoAspect,
+                      burn_subtitles: videoSubtitles,
+                      include_title_card: videoTitleCard,
+                      voice_mode: voiceMode,
+                      include_sfx: includeSfx,
+                      include_ambient: ambientEnabled,
+                      voice_gain: voiceGain,
+                      sfx_gain: sfxGain,
+                      ambient_gain: ambientGain,
+                      stereo: spatialStereo,
+                      reverb_amount: reverbAmount,
+                      engine_id: selectedTtsEngineId || null,
+                      async_mode: true,
+                    });
+                    if (initial.video_path || initial.video_url) {
+                      applyResult(initial as ExportMotionComicResponse);
+                    } else if (initial.job_id) {
+                      const jid = initial.job_id;
+                      setExportVideoJobId(jid);
+                      for (;;) {
+                        const st = await fetchJobStatus<ExportMotionComicResponse>(jid);
+                        if (typeof st.progress_pct === "number") {
+                          setExportVideoProgressPct(st.progress_pct);
+                        }
+                        setExportVideoStageText(st.detail || st.stage || "Encoding MP4...");
+                        if (st.status === "completed" && st.result) {
+                          setExportVideoProgressPct(100);
+                          applyResult(st.result);
+                          break;
+                        }
+                        if (st.status === "cancelled") {
+                          setExportVideoError("Motion Comic export cancelled.");
+                          break;
+                        }
+                        if (st.status === "failed") {
+                          throw new Error(st.error || "Motion Comic MP4 export failed");
+                        }
+                        await new Promise((r) => window.setTimeout(r, 450));
+                      }
+                    }
+                  } catch (err) {
+                    setExportVideoError(
+                      err instanceof Error ? err.message : "Motion Comic MP4 export failed"
+                    );
+                  } finally {
+                    setExportingVideo(false);
+                    setExportVideoJobId(null);
+                  }
+                }}
+                className="flex-1 min-h-[36px] px-2.5 rounded-lg bg-[#00CEC9]/20 hover:bg-[#00CEC9]/30 border border-[#00CEC9]/50 text-[11px] font-medium text-[#E6E8EC] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Film className="w-3.5 h-3.5 text-[#00CEC9]" />
+                <span>{exportingVideo ? "Encoding MP4..." : "Export Motion Comic (.mp4)"}</span>
+              </button>
+              {exportingVideo && exportVideoJobId && (
+                <button
+                  type="button"
+                  data-testid="cancel-motion-comic-btn"
+                  onClick={() => void cancelBackgroundJob(exportVideoJobId)}
+                  className="min-h-[36px] px-2.5 rounded-lg bg-[#E5484D]/20 hover:bg-[#E5484D]/35 border border-[#E5484D]/50 text-[11px] font-medium text-[#E6E8EC] cursor-pointer"
+                >
+                  Cancel
+                </button>
+              )}
+            </div>
+            {exportingVideo && (
+              <div className="space-y-1" role="status" aria-live="polite" data-testid="motion-comic-progress">
+                <progress
+                  className="studio-progress w-full h-2"
+                  aria-label="Motion Comic MP4 export progress"
+                  max={100}
+                  value={exportVideoProgressPct !== null && exportVideoProgressPct > 0 ? exportVideoProgressPct : undefined}
+                />
+                <div className="flex items-center justify-between text-[10px] text-[#A6ADBC]">
+                  <span className="truncate">{exportVideoStageText || "Encoding..."}</span>
+                  {exportVideoProgressPct !== null && (
+                    <span className="font-mono shrink-0">{Math.round(exportVideoProgressPct)}%</span>
+                  )}
+                </div>
+              </div>
+            )}
             {exportVideoUrl && (
               <div className="space-y-1.5">
                 <video

@@ -711,12 +711,14 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "auto_polish_page",
-        "Self-healing page polish: snapshots the page, automatically fixes Page Critic lettering/SFX/bounds/reading-order defects, re-composites, and returns before/after critic scores.",
+        "Self-healing page polish: snapshots the page, optionally heals OCR-detected baked subtitles via targeted inpaint/reroll, automatically fixes Page Critic lettering/SFX/bounds/reading-order defects, re-composites, and returns before/after critic scores.",
         {
             "slug": {"type": "string", "description": "Target project slug."},
             "page_number": {"type": "integer", "description": "1-based page number."},
             "use_vlm": {"type": "boolean", "description": "Run VLM critic verification after polishing (default false for fast deterministic polish)."},
             "save_snapshot": {"type": "boolean", "description": "Save a reversible snapshot before applying fixes (default true)."},
+            "heal_ocr_baked_text": {"type": "boolean", "description": "Scan slots with Tiiny PP-OCRv6 and auto-erase baked subtitles via targeted inpaint or clean reroll (default false)."},
+            "ocr_heal_engine_id": {"type": "string", "description": "Optional image engine ID override for OCR self-healing."},
         },
         required=["slug", "page_number"],
         read_only=False,
@@ -1321,6 +1323,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "spotlight_dim": {"type": "number", "description": "Neighboring panel dimming 0.0-0.7 (default 0.34)."},
             "ken_burns_zoom": {"type": "number", "description": "Gentle push-in zoom per beat 0.0-0.18 (default 0.06)."},
             "sfx_shake": {"type": "boolean", "description": "Apply damped micro-camera shake on SFX beats (default true)."},
+            "include_title_card": {"type": "boolean", "description": "Prepend an animated cinema title-card intro styled with the issue's fonts and chrome accent (default false)."},
+            "title_card_sec": {"type": "number", "description": "Title card duration in seconds 1.0-6.0 (default 2.4)."},
             "voice_mode": {"type": "string", "enum": ["cast", "single"], "description": "Use cast voices or a single narrator."},
             "include_sfx": {"type": "boolean", "description": "Include foley SFX cues (default true)."},
             "include_ambient": {"type": "boolean", "description": "Include crossfaded sidechain-ducked ambient beds (default true)."},
@@ -1333,6 +1337,48 @@ MCP_TOOLS: list[dict[str, Any]] = [
         destructive=False,
         idempotent=True,
         open_world=True,
+    ),
+    _tool_spec(
+        "run_slot_shootout",
+        "Run a non-destructive A/B Style & Model Shootout on a single slot: renders 2-4 style/model candidates with a shared seed, scores each via local QA + Tiiny OCR, and recommends the winner.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "slot_id": {"type": "string", "description": "Target slot ID (e.g. 's1') or panel_id (e.g. 'p1_s1')."},
+            "page_number": {"type": "integer", "description": "1-based page number (default 1)."},
+            "candidates": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 4,
+                "description": "2 to 4 candidate specs: {label?, style_preset?, model?, engine_id?, steps?, cfg_scale?, seed?}.",
+                "items": {"type": "object"},
+            },
+            "shared_seed": {"type": "integer", "description": "Optional shared seed for apples-to-apples comparison across candidates."},
+            "run_qa": {"type": "boolean", "description": "Run local CV + OCR QA on every candidate take (default true)."},
+            "override_locked": {"type": "boolean", "description": "Allow shootout on locked/approved slots (default false)."},
+        },
+        required=["slug", "slot_id", "candidates"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=True,
+    ),
+    _tool_spec(
+        "promote_shootout_winner",
+        "Promote a winning A/B Shootout render to active_render_id on the slot, optionally applying its style preset to the project or pinning its model, and re-compositing the page.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "slot_id": {"type": "string", "description": "Target slot ID or panel_id."},
+            "render_id": {"type": "string", "description": "Winning candidate render_id returned by run_slot_shootout."},
+            "page_number": {"type": "integer", "description": "Optional 1-based page number."},
+            "apply_style_to_project": {"type": "boolean", "description": "Apply the winning candidate's style_preset across the whole project (default false)."},
+            "pin_model_to_slot": {"type": "boolean", "description": "Pin the winning candidate's checkpoint model onto the slot (default false)."},
+            "override_locked": {"type": "boolean", "description": "Allow promotion on locked/approved slots (default false)."},
+        },
+        required=["slug", "slot_id", "render_id"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
     ),
     _tool_spec(
         "get_project_diagnostics",
@@ -2135,10 +2181,13 @@ class PanelPressMCPServer:
 
         if name == "auto_polish_page":
             page_num = _clamp_int(args.get("page_number"), default=1, lo=1, hi=128, name="page_number")
-            payload = {
+            payload: dict[str, Any] = {
                 "use_vlm": bool(args.get("use_vlm", False)),
                 "save_snapshot": bool(args.get("save_snapshot", True)),
+                "heal_ocr_baked_text": bool(args.get("heal_ocr_baked_text", False)),
             }
+            if args.get("ocr_heal_engine_id"):
+                payload["ocr_heal_engine_id"] = str(args["ocr_heal_engine_id"]).strip()
             _, data, is_err = await self._request_json(
                 client, "POST", f"/api/projects/{slug}/pages/{page_num}/auto-polish", json_body=payload
             )
@@ -2503,6 +2552,31 @@ class PanelPressMCPServer:
             _, data, is_err = await self._request_json(
                 client, "POST", f"/api/projects/{slug}/export/video", json_body=payload
             )
+            return _text_result(data, is_error=is_err)
+
+        if name == "run_slot_shootout":
+            slot_id = str(args.get("slot_id") or "").strip()
+            if not slot_id:
+                raise ValueError("slot_id is required")
+            payload = {k: v for k, v in args.items() if k not in {"slug", "slot_id"} and v is not None}
+            payload["async_mode"] = False
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/slots/{slot_id}/shootout", json_body=payload
+            )
+            if not is_err and isinstance(data, dict) and "project" in data:
+                data = {k: v for k, v in data.items() if k != "project"}
+            return _text_result(data, is_error=is_err)
+
+        if name == "promote_shootout_winner":
+            slot_id = str(args.get("slot_id") or "").strip()
+            if not slot_id:
+                raise ValueError("slot_id is required")
+            payload = {k: v for k, v in args.items() if k not in {"slug", "slot_id"} and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/slots/{slot_id}/shootout/promote", json_body=payload
+            )
+            if not is_err and isinstance(data, dict) and "project" in data:
+                data = {k: v for k, v in data.items() if k != "project"}
             return _text_result(data, is_error=is_err)
 
         if name == "get_project_diagnostics":

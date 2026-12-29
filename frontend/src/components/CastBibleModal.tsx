@@ -1679,8 +1679,12 @@ export function CastBibleModal({
                                 text: sampleLine,
                                 instruct: (member.voice_description ?? "").trim(),
                                 cast_id: member.id,
+                                voice: (member.voice_id ?? "").trim() || null,
                                 voice_id: (member.voice_id ?? "").trim() || null,
                                 speed: member.voice_speed ?? 1.0,
+                                engine_id: (member.voice_engine_id ?? "").trim() || null,
+                                exaggeration: member.voice_exaggeration ?? 0.5,
+                                cfg_weight: member.voice_cfg_weight ?? 0.5,
                               });
                               if (res.audio_url && typeof Audio !== "undefined") {
                                 const audio = new Audio(`${res.audio_url}?cb=${Date.now()}`);
@@ -1777,6 +1781,88 @@ export function CastBibleModal({
                             onChange={(e) =>
                               updateMemberField(member.id, {
                                 voice_speed: Number(e.target.value),
+                              })
+                            }
+                            className="w-full h-8 accent-[#00CEC9] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00CEC9]"
+                          />
+                        </div>
+                        <div className="sm:col-span-2">
+                          <label
+                            htmlFor={`cast-voice-engine-${member.id}`}
+                            className="block text-[10px] text-[#8C93A3] mb-0.5"
+                          >
+                            Character TTS Engine (Chatterbox / Kokoro / VoiceDesign)
+                          </label>
+                          <select
+                            id={`cast-voice-engine-${member.id}`}
+                            data-testid={`cast-voice-engine-${member.id}`}
+                            value={member.voice_engine_id ?? ""}
+                            onChange={(e) =>
+                              updateMemberField(member.id, {
+                                voice_engine_id: e.target.value.trim() ? e.target.value : null,
+                              })
+                            }
+                            className="w-full min-h-[32px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                          >
+                            <option value="">Issue Default TTS Engine</option>
+                            {(engines ?? [])
+                              .filter((eng) => eng.enabled && (eng.role === "tts" || eng.role === "both"))
+                              .map((eng) => (
+                                <option key={eng.id} value={eng.id}>
+                                  {eng.name} ({eng.id})
+                                </option>
+                              ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label
+                            htmlFor={`cast-voice-exag-${member.id}`}
+                            className="flex items-center justify-between text-[10px] text-[#8C93A3] mb-0.5"
+                          >
+                            <span>Expressiveness (Exaggeration)</span>
+                            <span className="font-mono text-[#E6E8EC]">
+                              {(member.voice_exaggeration ?? 0.5).toFixed(2)}
+                            </span>
+                          </label>
+                          <input
+                            id={`cast-voice-exag-${member.id}`}
+                            type="range"
+                            data-testid={`cast-voice-exaggeration-${member.id}`}
+                            aria-valuetext={`${(member.voice_exaggeration ?? 0.5).toFixed(2)} expressiveness`}
+                            min={0.25}
+                            max={2.0}
+                            step={0.05}
+                            value={member.voice_exaggeration ?? 0.5}
+                            onChange={(e) =>
+                              updateMemberField(member.id, {
+                                voice_exaggeration: Number(e.target.value),
+                              })
+                            }
+                            className="w-full h-8 accent-[#00CEC9] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00CEC9]"
+                          />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor={`cast-voice-cfg-${member.id}`}
+                            className="flex items-center justify-between text-[10px] text-[#8C93A3] mb-0.5"
+                          >
+                            <span>Pace Adherence (CFG)</span>
+                            <span className="font-mono text-[#E6E8EC]">
+                              {(member.voice_cfg_weight ?? 0.5).toFixed(2)}
+                            </span>
+                          </label>
+                          <input
+                            id={`cast-voice-cfg-${member.id}`}
+                            type="range"
+                            data-testid={`cast-voice-cfg-${member.id}`}
+                            aria-valuetext={`${(member.voice_cfg_weight ?? 0.5).toFixed(2)} pace adherence`}
+                            min={0.0}
+                            max={1.0}
+                            step={0.05}
+                            value={member.voice_cfg_weight ?? 0.5}
+                            onChange={(e) =>
+                              updateMemberField(member.id, {
+                                voice_cfg_weight: Number(e.target.value),
                               })
                             }
                             className="w-full h-8 accent-[#00CEC9] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00CEC9]"

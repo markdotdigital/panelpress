@@ -2904,6 +2904,10 @@ export function App() {
               onSelectTake={handleSelectSlotTake}
               onRunSlotQa={handleRunSlotQa}
               onAutofixSlot={handleAutofixSlot}
+              onProjectUpdated={(nextProj) => {
+                setProject(nextProj);
+                setCacheBust(Date.now());
+              }}
             />
           )}
 
@@ -2964,6 +2968,10 @@ export function App() {
               onSelectTake={handleSelectSlotTake}
               onRunSlotQa={handleRunSlotQa}
               onAutofixSlot={handleAutofixSlot}
+              onProjectUpdated={(nextProj) => {
+                setProject(nextProj);
+                setCacheBust(Date.now());
+              }}
             />
           )}
         </div>

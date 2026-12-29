@@ -7,6 +7,9 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
+import wave
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -305,6 +308,207 @@ def _ensure_page_composite_image(
         return im.convert("RGB")
 
 
+def _hex_to_rgb(hex_color: str | None, fallback: tuple[int, int, int]) -> tuple[int, int, int]:
+    s = str(hex_color or "").strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(ch * 2 for ch in s)
+    if len(s) != 6:
+        return fallback
+    try:
+        return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+    except ValueError:
+        return fallback
+
+
+def _build_title_card_backdrop(
+    first_page_stage: Image.Image,
+    out_size: tuple[int, int],
+) -> Image.Image:
+    """Build a darkened, softly blurred cinematic hero backdrop from Page 1 for the title card."""
+    out_w, out_h = out_size
+    pw, ph = first_page_stage.size
+    target_ar = out_w / float(out_h)
+    src_ar = pw / float(max(1, ph))
+    if src_ar > target_ar:
+        crop_w = int(round(ph * target_ar))
+        cx0 = max(0, (pw - crop_w) // 2)
+        cropped = first_page_stage.crop((cx0, 0, cx0 + crop_w, ph))
+    else:
+        crop_h = int(round(pw / target_ar))
+        cy0 = max(0, (ph - crop_h) // 3)
+        cropped = first_page_stage.crop((0, cy0, pw, min(ph, cy0 + crop_h)))
+    try:
+        resized = cropped.resize((out_w, out_h), Image.Resampling.BILINEAR)
+    finally:
+        cropped.close()
+    try:
+        blurred = resized.filter(ImageFilter.GaussianBlur(radius=14))
+    finally:
+        resized.close()
+    try:
+        arr = np.asarray(blurred, dtype=np.float32) * 0.28 + np.array(_THEATER_BG_RGB, dtype=np.float32) * 0.72
+        return Image.fromarray(np.clip(np.rint(arr), 0, 255).astype(np.uint8), mode="RGB")
+    finally:
+        blurred.close()
+
+
+def _render_title_card_frame(
+    backdrop: Image.Image,
+    *,
+    title: str,
+    subtitle: str,
+    issue_badge: str,
+    accent_hex: str,
+    title_font_id: str | None,
+    dialogue_font_id: str | None,
+    progress: float,
+) -> Image.Image:
+    """Render one animated frame (`progress` in [0, 1]) of the opening cinema title card."""
+    w, h = backdrop.size
+    p = max(0.0, min(1.0, float(progress)))
+    zoom = 1.0 + 0.055 * ease_in_out_cubic(p)
+    frame = _sample_camera_frame(
+        backdrop,
+        (w * 0.5, h * 0.5, float(w), float(h)),
+        (w, h),
+        zoom_factor=zoom,
+    )
+    accent = _hex_to_rgb(accent_hex, (245, 197, 66))
+    if p < 0.28:
+        alpha_f = ease_in_out_cubic(p / 0.28)
+    elif p > 0.78:
+        alpha_f = ease_in_out_cubic(max(0.0, (1.0 - p) / 0.22))
+    else:
+        alpha_f = 1.0
+    a_full = int(round(255 * alpha_f))
+    a_soft = int(round(210 * alpha_f))
+    a_pill = int(round(195 * alpha_f))
+
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    try:
+        draw = ImageDraw.Draw(overlay)
+        margin = max(24, int(min(w, h) * 0.055))
+        draw.rectangle(
+            [margin, margin, w - margin, h - margin],
+            outline=(accent[0], accent[1], accent[2], int(round(165 * alpha_f))),
+            width=3,
+        )
+        draw.rectangle(
+            [margin + 8, margin + 8, w - margin - 8, h - margin - 8],
+            outline=(248, 250, 252, int(round(65 * alpha_f))),
+            width=1,
+        )
+
+        badge_txt = sanitize_comic_text(issue_badge or "ISSUE #01").strip().upper()
+        badge_font = get_comic_font(max(16, int(min(w, h) * 0.026)), bold=True, font_id=dialogue_font_id)
+        title_size = max(32, int(min(w, h) * 0.075))
+        title_font = get_comic_font(title_size, bold=True, font_id=title_font_id)
+        sub_size = max(18, int(min(w, h) * 0.032))
+        sub_font = get_comic_font(sub_size, bold=False, font_id=dialogue_font_id)
+
+        clean_title = sanitize_comic_text(title or "PANELPRESS ISSUE").strip().upper()
+        max_tw = int(w * 0.78)
+        words = clean_title.split()
+        t_lines: list[str] = []
+        cur: list[str] = []
+        for wd in words:
+            cand = " ".join(cur + [wd])
+            if measure_text_width(title_font, cand) <= max_tw or not cur:
+                cur.append(wd)
+            else:
+                t_lines.append(" ".join(cur))
+                cur = [wd]
+        if cur:
+            t_lines.append(" ".join(cur))
+        t_lines = t_lines[:2]
+
+        clean_sub = sanitize_comic_text(subtitle or "").strip()
+        center_y = int(h * 0.46) - int((1.0 - alpha_f) * 14)
+
+        bw = int(measure_text_width(badge_font, badge_txt)) + 34
+        bh = int(max(26, min(w, h) * 0.045))
+        bx0 = (w - bw) // 2
+        by0 = max(margin + 24, center_y - int(title_size * 1.45) - bh)
+        draw.rounded_rectangle(
+            [bx0, by0, bx0 + bw, by0 + bh],
+            radius=bh // 2,
+            fill=(accent[0], accent[1], accent[2], a_pill),
+        )
+        draw.text(
+            (bx0 + 17, by0 + max(3, (bh - int(min(w, h) * 0.026)) // 2 - 2)),
+            badge_txt,
+            font=badge_font,
+            fill=(11, 13, 20, a_full),
+        )
+
+        ty = by0 + bh + 22
+        for ln in t_lines:
+            tw = measure_text_width(title_font, ln)
+            tx = max(margin + 18, int((w - tw) * 0.5))
+            draw.text((tx + 3, ty + 4), ln, font=title_font, fill=(0, 0, 0, a_soft))
+            draw.text((tx, ty), ln, font=title_font, fill=(248, 250, 252, a_full))
+            ty += int(title_size * 1.18)
+
+        bar_w = int(min(w * 0.28, 220) * (0.45 + 0.55 * alpha_f))
+        bar_y = ty + 8
+        draw.rectangle(
+            [(w - bar_w) // 2, bar_y, (w + bar_w) // 2, bar_y + 4],
+            fill=(accent[0], accent[1], accent[2], a_full),
+        )
+
+        if clean_sub:
+            sw = measure_text_width(sub_font, clean_sub)
+            sx = max(margin + 18, int((w - sw) * 0.5))
+            draw.text((sx, bar_y + 20), clean_sub, font=sub_font, fill=(216, 224, 238, a_soft))
+
+        composited = Image.alpha_composite(frame.convert("RGBA"), overlay).convert("RGB")
+        frame.close()
+        return composited
+    finally:
+        overlay.close()
+
+
+def _prepend_title_card_audio_wav(
+    source_wav: Path,
+    lead_sec: float,
+    out_wav: Path,
+) -> Path:
+    """Prepend a warm cinema opening swell (`lead_sec`) ahead of `source_wav` preserving channels & rate."""
+    with wave.open(str(source_wav), "rb") as wf:
+        nch = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        sr = wf.getframerate()
+        raw_frames = wf.readframes(wf.getnframes())
+    if sampwidth != 2 or sr <= 0:
+        shutil.copy2(source_wav, out_wav)
+        return out_wav
+
+    lead_samples = max(1, int(round(lead_sec * sr)))
+    t = np.arange(lead_samples, dtype=np.float64) / float(sr)
+    env = np.sin(np.pi * np.clip(t / max(1e-4, lead_sec), 0.0, 1.0)) ** 1.4
+    chord = (
+        0.50 * np.sin(2.0 * math.pi * 146.83 * t)
+        + 0.30 * np.sin(2.0 * math.pi * 220.00 * t)
+        + 0.20 * np.sin(2.0 * math.pi * 369.99 * t)
+    ) * env * 0.14
+    lead_i16 = np.clip(np.rint(chord * 32767.0), -32768, 32767).astype("<i2")
+    if nch == 2:
+        lead_interleaved = np.empty(lead_samples * 2, dtype="<i2")
+        lead_interleaved[0::2] = lead_i16
+        lead_interleaved[1::2] = lead_i16
+        lead_bytes = lead_interleaved.tobytes()
+    else:
+        lead_bytes = lead_i16.tobytes()
+
+    with wave.open(str(out_wav), "wb") as out_wf:
+        out_wf.setnchannels(nch)
+        out_wf.setsampwidth(2)
+        out_wf.setframerate(sr)
+        out_wf.writeframes(lead_bytes)
+        out_wf.writeframes(raw_frames)
+    return out_wav
+
+
 def export_motion_comic_video(
     *,
     slug: str,
@@ -317,6 +521,8 @@ def export_motion_comic_video(
     spotlight_dim: float = 0.34,
     ken_burns_zoom: float = 0.06,
     sfx_shake: bool = True,
+    include_title_card: bool = False,
+    title_card_sec: float = 2.4,
     voice_mode: Literal["cast", "single"] = "cast",
     include_sfx: bool = True,
     include_ambient: bool = True,
@@ -328,6 +534,8 @@ def export_motion_comic_video(
     requested_engine_id: str | None = None,
     stereo: bool = True,
     reverb_amount: float = 0.18,
+    cancel_event: threading.Event | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """
     Render a broadcast-ready H.264/AAC Motion Comic MP4 video synchronized sample-accurately
@@ -347,7 +555,43 @@ def export_motion_comic_video(
     eff_fps = max(12, min(30, int(fps or 24)))
     eff_dim = max(0.0, min(0.7, float(spotlight_dim)))
     eff_zoom = max(0.0, min(0.18, float(ken_burns_zoom)))
+    eff_title_sec = (
+        round(max(1.0, min(6.0, float(title_card_sec or 2.4))), 2)
+        if include_title_card
+        else 0.0
+    )
 
+    def _emit_progress(
+        stage: str,
+        pct: float,
+        detail: str,
+        *,
+        frames_rendered: int = 0,
+        frames_total: int = 0,
+    ) -> None:
+        if progress_cb is not None:
+            try:
+                progress_cb(
+                    {
+                        "stage": stage,
+                        "progress_pct": round(max(0.0, min(100.0, pct)), 1),
+                        "detail": detail,
+                        "frames_rendered": frames_rendered,
+                        "total_frames": frames_total,
+                    }
+                )
+            except Exception:
+                pass
+
+    def _raise_if_cancelled(reason: str) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            from panelpress.adapters.cloud_image import RenderCancelledError
+
+            raise RenderCancelledError(reason)
+
+    _raise_if_cancelled("Motion Comic export cancelled before start")
+
+    _emit_progress("audio_mix", 5.0, "Mastering spatial stereo audio drama mix")
     project = project_store.get_project(slug)
     pdir = project_store.project_dir(slug)
     exports_dir = pdir / "exports"
@@ -373,11 +617,13 @@ def export_motion_comic_video(
         stereo=stereo,
         reverb_amount=reverb_amount,
     )
+    _raise_if_cancelled("Motion Comic export cancelled after audio mix")
     wav_path = pdir / str(audio_meta["audio_path"])
     if not wav_path.is_file():
         raise MotionComicExportError(f"Mastered audio track missing at {wav_path}")
 
-    total_dur = max(0.5, float(audio_meta.get("duration_sec") or 0.5))
+    audio_dur = max(0.5, float(audio_meta.get("duration_sec") or 0.5))
+    total_dur = audio_dur + eff_title_sec
     timings: list[dict[str, Any]] = list(audio_meta.get("beat_timings") or [])
     if not timings:
         # Fallback: hold page 1 for the audio duration
@@ -396,18 +642,20 @@ def export_motion_comic_video(
                 "pan": 0.0,
                 "ambient_mood": "noir_interior",
                 "start_sec": 0.0,
-                "end_sec": total_dur,
-                "speech_end_sec": total_dur,
-                "duration_sec": total_dur,
+                "end_sec": audio_dur,
+                "speech_end_sec": audio_dur,
+                "duration_sec": audio_dur,
             }
         ]
 
     # Extend last beat cleanly to exact total audio duration (covers reverb tail)
-    if float(timings[-1]["end_sec"]) < total_dur:
+    if float(timings[-1]["end_sec"]) < audio_dur:
         timings[-1] = dict(timings[-1])
-        timings[-1]["end_sec"] = total_dur
+        timings[-1]["end_sec"] = audio_dur
 
-    total_frames = max(1, int(math.ceil(total_dur * eff_fps)))
+    title_frames = int(round(eff_title_sec * eff_fps)) if eff_title_sec > 0.0 else 0
+    comic_frames = max(1, int(math.ceil(audio_dur * eff_fps)))
+    total_frames = title_frames + comic_frames
     out_rel = f"exports/{project.slug}_motion_comic_{preset}.mp4"
     out_path = pdir / out_rel
     poster_rel = f"exports/{project.slug}_motion_comic_{preset}_poster.jpg"
@@ -474,6 +722,13 @@ def export_motion_comic_video(
     tmp_fd, tmp_name = tempfile.mkstemp(prefix=".motion_", suffix=".mp4", dir=str(exports_dir))
     os.close(tmp_fd)
     tmp_mp4 = Path(tmp_name)
+    tmp_mux_wav: Path | None = None
+    mux_wav_path = wav_path
+    if title_frames > 0 and eff_title_sec > 0.0:
+        wfd, wname = tempfile.mkstemp(prefix=".motion_intro_", suffix=".wav", dir=str(exports_dir))
+        os.close(wfd)
+        tmp_mux_wav = Path(wname)
+        mux_wav_path = _prepend_title_card_audio_wav(wav_path, eff_title_sec, tmp_mux_wav)
 
     cmd = [
         ffmpeg_bin,
@@ -493,7 +748,7 @@ def export_motion_comic_video(
         "-i",
         "pipe:0",
         "-i",
-        str(wav_path),
+        str(mux_wav_path),
         "-map",
         "0:v:0",
         "-map",
@@ -516,13 +771,16 @@ def export_motion_comic_video(
         str(tmp_mp4),
     ]
 
-    fade_in_dur = min(0.35, total_dur * 0.20)
-    fade_out_dur = min(0.45, total_dur * 0.25)
+    fade_in_dur = min(0.35, audio_dur * 0.20)
+    fade_out_dur = min(0.45, audio_dur * 0.25)
     poster_saved = False
     beat_idx = 0
     proc: subprocess.Popen[bytes] | None = None
     stderr_file = tempfile.TemporaryFile()
     stderr_out = b""
+    title_backdrop: Image.Image | None = None
+    last_progress_frame = -999
+    progress_step = max(6, total_frames // 25)
     try:
         proc = subprocess.Popen(
             cmd,
@@ -533,7 +791,52 @@ def export_motion_comic_video(
         if proc.stdin is None:
             raise MotionComicExportError("ffmpeg stdin pipe unavailable")
 
-        for frame_i in range(total_frames):
+        if title_frames > 0:
+            _emit_progress(
+                "title_card",
+                14.0,
+                f"Rendering animated title card ({eff_title_sec:.1f}s)",
+                frames_rendered=0,
+                frames_total=total_frames,
+            )
+            first_page_num = int(timings[0]["page_number"]) if timings else 1
+            first_base, _ = _get_page_stages(first_page_num)
+            title_backdrop = _build_title_card_backdrop(first_base, (out_w, out_h))
+            accent_hex = (
+                getattr(project.page_chrome, "header_accent_color", None)
+                or "#F5C542"
+            )
+            for tf_i in range(title_frames):
+                _raise_if_cancelled("Motion Comic export cancelled during title card")
+                tc_im = _render_title_card_frame(
+                    title_backdrop,
+                    title=project.title,
+                    subtitle=project.subtitle or "",
+                    issue_badge=project.issue_badge or "ISSUE #01",
+                    accent_hex=str(accent_hex),
+                    title_font_id=project.title_font,
+                    dialogue_font_id=project.dialogue_font,
+                    progress=tf_i / float(max(1, title_frames - 1)),
+                )
+                try:
+                    proc.stdin.write(tc_im.tobytes())
+                except BrokenPipeError:
+                    break
+                finally:
+                    tc_im.close()
+                if tf_i - last_progress_frame >= progress_step:
+                    last_progress_frame = tf_i
+                    pct = 14.0 + 78.0 * (tf_i / float(max(1, total_frames)))
+                    _emit_progress(
+                        "title_card",
+                        pct,
+                        f"Title card frame {tf_i + 1}/{title_frames}",
+                        frames_rendered=tf_i + 1,
+                        frames_total=total_frames,
+                    )
+
+        for frame_i in range(comic_frames):
+            _raise_if_cancelled("Motion Comic export cancelled during frame encoding")
             t_sec = frame_i / float(eff_fps)
             while beat_idx + 1 < len(timings) and t_sec >= float(timings[beat_idx]["end_sec"]):
                 beat_idx += 1
@@ -557,7 +860,6 @@ def export_motion_comic_video(
             is_same_page_glide = prev_beat is not None and prev_pn == cur_pn and local_t < trans_dur
             if is_same_page_glide:
                 u = ease_in_out_cubic(local_t / max(1e-4, trans_dur))
-                # Ease smoothly from the previous beat's end zoom into 1.0 (no snap-out jump)
                 zoom_now = (1.0 + eff_zoom) * (1.0 - u) + 1.0 * u
             else:
                 hold_start = trans_dur if (prev_beat is not None and prev_pn == cur_pn) else 0.0
@@ -574,7 +876,6 @@ def export_motion_comic_video(
                 )
 
             if prev_beat is not None and prev_pn != cur_pn and local_t < trans_dur:
-                # Cross-dissolve between pages (pin prev page/key so eviction never closes prev_stage)
                 alpha = ease_in_out_cubic(local_t / max(1e-4, trans_dur))
                 prev_stage, prev_sp_key = _get_spotlight_for_beat(
                     prev_pn, list(prev_beat.get("panel_bbox") or [0.0, 0.0, 1.0, 1.0])
@@ -590,7 +891,6 @@ def export_motion_comic_video(
                     f_prev.close()
                     f_cur.close()
             else:
-                # Smooth cubic camera glide between panels on the same page
                 if is_same_page_glide:
                     u = ease_in_out_cubic(local_t / max(1e-4, trans_dur))
                     interp_vp = (
@@ -623,30 +923,47 @@ def export_motion_comic_video(
                         frame_im.close()
                         frame_im = subbed
 
-                # Gentle opening fade-in & closing fade-out (clamped safely on short clips)
                 fade = 1.0
                 if fade_in_dur > 1e-4 and t_sec < fade_in_dur:
                     fade = min(fade, max(0.0, t_sec / fade_in_dur))
-                if fade_out_dur > 1e-4 and (total_dur - t_sec) < fade_out_dur:
-                    fade = min(fade, max(0.0, (total_dur - t_sec) / fade_out_dur))
+                if fade_out_dur > 1e-4 and (audio_dur - t_sec) < fade_out_dur:
+                    fade = min(fade, max(0.0, (audio_dur - t_sec) / fade_out_dur))
                 if fade < 0.995:
                     arr = np.asarray(frame_im, dtype=np.float32) * fade
                     faded_im = Image.fromarray(np.clip(np.rint(arr), 0, 255).astype(np.uint8), mode="RGB")
                     frame_im.close()
                     frame_im = faded_im
 
-                if not poster_saved and t_sec >= min(0.45, total_dur * 0.25):
+                if not poster_saved and t_sec >= min(0.45, audio_dur * 0.25):
                     frame_im.save(poster_path, format="JPEG", quality=86)
                     poster_saved = True
 
                 try:
                     proc.stdin.write(frame_im.tobytes())
                 except BrokenPipeError:
-                    # ffmpeg may close pipe early if -shortest reached audio EOF or if encoding errored
                     break
             finally:
                 frame_im.close()
 
+            abs_frame = title_frames + frame_i + 1
+            if abs_frame - last_progress_frame >= progress_step or abs_frame == total_frames:
+                last_progress_frame = abs_frame
+                pct = 14.0 + 80.0 * (abs_frame / float(max(1, total_frames)))
+                _emit_progress(
+                    "encoding_frames",
+                    pct,
+                    f"Encoding frame {abs_frame}/{total_frames} (Page {cur_pn} {cur_beat.get('slot_id', '')})",
+                    frames_rendered=abs_frame,
+                    frames_total=total_frames,
+                )
+
+        _emit_progress(
+            "finalizing",
+            96.0,
+            "Finalizing H.264/AAC MP4 container",
+            frames_rendered=total_frames,
+            frames_total=total_frames,
+        )
         try:
             proc.stdin.close()
         except BrokenPipeError:
@@ -670,6 +987,10 @@ def export_motion_comic_video(
         raise
     finally:
         stderr_file.close()
+        if title_backdrop is not None:
+            title_backdrop.close()
+        if tmp_mux_wav is not None and tmp_mux_wav.exists():
+            tmp_mux_wav.unlink(missing_ok=True)
         owned_ids: set[int] = set()
         for base_st, dim_st in page_stage_cache.values():
             owned_ids.add(id(base_st))
@@ -685,6 +1006,13 @@ def export_motion_comic_video(
             dim_st.close()
 
     size_bytes = out_path.stat().st_size
+    _emit_progress(
+        "completed",
+        100.0,
+        f"Exported Motion Comic MP4 ({size_bytes / (1024 * 1024):.1f} MB)",
+        frames_rendered=total_frames,
+        frames_total=total_frames,
+    )
     return {
         "ok": True,
         "slug": project.slug,
@@ -706,6 +1034,8 @@ def export_motion_comic_video(
         "size_bytes": size_bytes,
         "aspect_ratio": preset,
         "burn_subtitles": bool(burn_subtitles),
+        "include_title_card": bool(include_title_card),
+        "title_card_sec": float(eff_title_sec),
         "beat_count": int(audio_meta.get("beat_count") or len(timings)),
         "spoken_count": int(audio_meta.get("spoken_count") or 0),
         "sfx_count": int(audio_meta.get("sfx_count") or 0),

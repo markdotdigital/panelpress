@@ -1137,6 +1137,98 @@ KOMA_TEMPLATES: dict[str, dict[str, Any]] = {
             },
         ],
     },
+    "dramatic_reveal_triptych_3panel": {
+        "description": "High-impact editorial reveal spread: narrow vertical tension column alongside a towering 2/3-width hero reveal above a wide epilogue strip.",
+        "is_cover": False,
+        "cover_role": None,
+        "inset_slots": [],
+        "slot_count": 3,
+        "slot_ids": ["s1", "s2", "s3"],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "left_tension_lead",
+                "bbox": (32, 68, 412, 1304),
+                "polygon": [(32, 68), (412, 68), (412, 1304), (32, 1304)],
+                "is_inset": False,
+                "native_size": (512, 1280),
+            },
+            {
+                "slot_id": "s2",
+                "role": "right_monumental_reveal",
+                "bbox": (432, 68, 1248, 1304),
+                "polygon": [(432, 68), (1248, 68), (1248, 1304), (432, 1304)],
+                "is_inset": False,
+                "native_size": (832, 1216),
+            },
+            {
+                "slot_id": "s3",
+                "role": "bottom_epilogue_strip",
+                "bbox": (32, 1324, 1248, 1784),
+                "polygon": [(32, 1324), (1248, 1324), (1248, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (1280, 512),
+            },
+        ],
+    },
+    "kinetic_shatter_6panel": {
+        "description": "Explosive 6-panel diagonal-shard action spread with twin slanted openers, central diamond shockwave clash, and fractured fallout panels.",
+        "is_cover": False,
+        "cover_role": None,
+        "inset_slots": [],
+        "slot_count": 6,
+        "slot_ids": ["s1", "s2", "s3", "s4", "s5", "s6"],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "top_left_shard",
+                "bbox": (32, 68, 668, 620),
+                "polygon": [(32, 68), (668, 68), (588, 568), (32, 620)],
+                "is_inset": False,
+                "native_size": (896, 832),
+            },
+            {
+                "slot_id": "s2",
+                "role": "top_right_shard",
+                "bbox": (612, 68, 1248, 620),
+                "polygon": [(688, 68), (1248, 68), (1248, 620), (612, 568)],
+                "is_inset": False,
+                "native_size": (896, 832),
+            },
+            {
+                "slot_id": "s3",
+                "role": "mid_left_impact",
+                "bbox": (32, 596, 560, 1228),
+                "polygon": [(32, 644), (560, 596), (492, 1188), (32, 1228)],
+                "is_inset": False,
+                "native_size": (768, 896),
+            },
+            {
+                "slot_id": "s4",
+                "role": "mid_right_clash",
+                "bbox": (516, 596, 1248, 1228),
+                "polygon": [(584, 596), (1248, 644), (1248, 1228), (516, 1188)],
+                "is_inset": False,
+                "native_size": (960, 832),
+            },
+            {
+                "slot_id": "s5",
+                "role": "bottom_left_fallout",
+                "bbox": (32, 1212, 740, 1784),
+                "polygon": [(32, 1252), (740, 1212), (684, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (960, 768),
+            },
+            {
+                "slot_id": "s6",
+                "role": "bottom_right_aftershock",
+                "bbox": (708, 1212, 1248, 1784),
+                "polygon": [(764, 1212), (1248, 1252), (1248, 1784), (708, 1784)],
+                "is_inset": False,
+                "native_size": (768, 832),
+            },
+        ],
+    },
 }
 
 KOMA_TEMPLATE_META = KOMA_TEMPLATES
@@ -1197,6 +1289,12 @@ TEMPLATE_ALIASES: dict[str, str] = {
     "manga_slash": "manga_action_slash_4panel",
     "character_spotlight": "character_spotlight_3panel",
     "hero_spotlight_3panel": "character_spotlight_3panel",
+    "reveal_triptych": "dramatic_reveal_triptych_3panel",
+    "dramatic_triptych": "dramatic_reveal_triptych_3panel",
+    "triptych_3panel": "dramatic_reveal_triptych_3panel",
+    "kinetic_shatter": "kinetic_shatter_6panel",
+    "shatter_6panel": "kinetic_shatter_6panel",
+    "action_shatter": "kinetic_shatter_6panel",
 }
 
 
@@ -1258,6 +1356,8 @@ STORY_TEMPLATE_GUIDE: dict[str, str] = {
     "spotlight_center_5panel": "4 corner quadrant panels converged on a bold center floating spotlight inset (5 panels)",
     "manga_action_slash_4panel": "diagonal kinetic action opener + slanted dominant climax strike + floating bottom-left impact inset (4 panels)",
     "character_spotlight_3panel": "towering full-height left character portrait spotlight + 2 slanted right expression/detail beats (3 panels)",
+    "dramatic_reveal_triptych_3panel": "narrow vertical tension lead-in beside a massive 2/3-width monumental reveal + wide epilogue strip (3 panels)",
+    "kinetic_shatter_6panel": "explosive 6-panel diagonal-shard action spread for climactic shockwaves and fractured fights (6 panels)",
     "front_cover_hero": "Tankobon front cover only (2 panels, cover)",
     "back_cover_dossier": "Tankobon back cover & synopsis dossier only (2 panels, cover)",
 }
@@ -1393,6 +1493,10 @@ def recommend_template_for_beat(
         candidates.extend(["diagonal_shonen_clash_5panel", "manga_action_slash_4panel", "climax_resolution_spread"])
     if any(tok in text for tok in ("character spotlight", "hero intro", "portrait spread", "grand entrance")):
         candidates.extend(["character_spotlight_3panel", "chapter_cover_splash"])
+    if any(tok in text for tok in ("triptych", "monumental reveal", "cathedral", "grand reveal")):
+        candidates.extend(["dramatic_reveal_triptych_3panel", "character_spotlight_3panel"])
+    if any(tok in text for tok in ("shatter", "fracture", "shockwave", "6-panel action")):
+        candidates.extend(["kinetic_shatter_6panel", "diagonal_shonen_clash_5panel"])
     if any(tok in text for tok in ("panorama", "horizon beats", "three beats")):
         candidates.extend(["panorama_and_beats_5panel", "widescreen_3tier_cinema"])
     if any(tok in text for tok in ("l-shape", "tall anchor", "right tower")):
