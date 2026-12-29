@@ -18,12 +18,15 @@ from panelpress.models import Balloon, Caption, SfxItem, Slot
 from panelpress.templates_meta import INK_BORDER_COLOR
 
 _SFX_PAREN_QUALIFIER_RE = re.compile(r"\s*\([^)]{1,40}\)")
-_STAGE_CUE_RE = re.compile(
-    r"(?:^|\s)\((whispering|whispers|softly|quietly|hushed|mutters?|muttering|"
+_STAGE_CUE_KEYWORDS = (
+    r"whispering|whispers|softly|quietly|hushed|mutters?|muttering|"
     r"shouting|shouts|yelling|yells|screaming|screams|roars?|"
     r"thinking|inner\s+voice|to\s+(?:self|himself|herself|themselves)|"
     r"panting|breathless|urgently|rushing|gasps?|gasping|laughs?|laughing|"
-    r"chuckles?|sighs?|sighing|slowly|sarcastically|dryly|trembling|nervously)\)\s*",
+    r"chuckles?|sighs?|sighing|slowly|sarcastically|dryly|trembling|nervously"
+)
+_STAGE_CUE_RE = re.compile(
+    rf"(?:^|\s)(?:\(({_STAGE_CUE_KEYWORDS})\)|\[({_STAGE_CUE_KEYWORDS})\])\s*",
     re.IGNORECASE,
 )
 
@@ -33,9 +36,9 @@ def parse_dialogue_stage_cues(
     explicit_style: str = "speech",
 ) -> tuple[str, str, float]:
     """
-    Extract parenthetical stage directions from dialogue so neither comic balloons nor TTS
-    render/speak them verbatim, infer expressive delivery style when the balloon style is
-    default `speech`, and compute an expressive prosody speed multiplier.
+    Extract parenthetical or bracketed stage directions from dialogue so neither comic
+    balloons nor TTS render/speak them verbatim, infer expressive delivery style when the
+    balloon style is default `speech`, and compute an expressive prosody speed multiplier.
     Returns `(clean_text, effective_style, prosody_speed_mult)`.
     """
     raw = str(text or "").strip()
@@ -45,7 +48,10 @@ def parse_dialogue_stage_cues(
     if not raw:
         return "", norm_style, 1.0
 
-    cues: list[str] = [m.group(1).strip().lower() for m in _STAGE_CUE_RE.finditer(raw)]
+    cues: list[str] = [
+        (m.group(1) or m.group(2) or "").strip().lower()
+        for m in _STAGE_CUE_RE.finditer(raw)
+    ]
     cleaned = _STAGE_CUE_RE.sub(" ", raw)
     cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
     if not cleaned:

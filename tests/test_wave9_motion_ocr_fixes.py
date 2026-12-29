@@ -445,6 +445,20 @@ def test_parse_dialogue_stage_cues_strips_directions_and_routes_style() -> None:
     assert txt4 == "Never mind!"
     assert style4 == "shout"
 
+    # Square-bracket stage cues (common in LLM scripts) also strip cleanly and route style
+    txt5, style5, _ = parse_dialogue_stage_cues("[whispering] The seals are waking.", "speech")
+    assert txt5 == "The seals are waking."
+    assert style5 == "whisper"
+
+    txt6, style6, _ = parse_dialogue_stage_cues("[shouting] Behold the dawn rose!", "speech")
+    assert txt6 == "Behold the dawn rose!"
+    assert style6 == "shout"
+
+    # Mismatched delimiters are NOT stripped
+    txt7, style7, _ = parse_dialogue_stage_cues("(whispering] keep literal", "speech")
+    assert txt7 == "(whispering] keep literal"
+    assert style7 == "speech"
+
 
 # ---------------------------------------------------------------------------
 # 6. Native Motion Comic MP4 Export (Real ffmpeg E2E + Edge Cases + MCP #62)
