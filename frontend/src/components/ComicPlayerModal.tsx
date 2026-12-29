@@ -1791,10 +1791,10 @@ export function ComicPlayerModal({
                   ambient_gain: ambientGain,
                   engine_id: selectedTtsEngineId || null,
                 });
-                const dlUrl = res.download_url || projectFileUrl(project.slug, res.output_path, Date.now());
+                const dlUrl = res.audio_url || projectFileUrl(project.slug, res.audio_path, Date.now());
                 setExportMixUrl(dlUrl);
                 setExportMixMeta(
-                  `${res.duration_sec.toFixed(1)}s · ${(res.bytes / 1024).toFixed(0)} KB · ${res.beat_count} beats`
+                  `${res.duration_sec.toFixed(1)}s · ${res.spoken_count}v/${res.sfx_count}sfx · ${res.beat_count} beats`
                 );
               } catch (err) {
                 setExportMixError(err instanceof Error ? err.message : "Audio Drama export failed");

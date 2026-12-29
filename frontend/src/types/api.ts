@@ -1477,14 +1477,14 @@ export interface ExportAudioDramaRequest {
 export interface ExportAudioDramaResponse {
   ok: boolean;
   slug: string;
-  output_path: string;
-  download_url?: string;
+  audio_path: string;
+  audio_url: string;
   sample_rate: number;
   duration_sec: number;
   beat_count: number;
-  bytes: number;
-  rms?: number;
-  peak?: number;
+  spoken_count: number;
+  sfx_count: number;
+  warnings?: string[];
 }
 
 export interface McpDiscoveryResponse {
