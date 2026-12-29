@@ -5,11 +5,11 @@ from __future__ import annotations
 import copy
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from PIL import UnidentifiedImageError
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from panelpress.adapters.blueprint import BlueprintAdapter, register_blueprint_adapter
 from panelpress.adapters.registry import EngineRegistry
@@ -17,6 +17,7 @@ from panelpress.api.responses import (
     ActiveRenderResponse,
     ExportCbzResponse,
     ExportContinuityResponse,
+    ExportMotionComicResponse,
     ExportPdfResponse,
     ExportWebtoonResponse,
     PageAutoPolishResponse,
@@ -33,6 +34,10 @@ from panelpress.compositor.export import (
     extract_512_audit_crop,
 )
 from panelpress.compositor.koma import render_koma_page
+from panelpress.compositor.video_export import (
+    MotionComicExportError,
+    export_motion_comic_video,
+)
 from panelpress.models import (
     CoverMeta,
     CropRequest,
@@ -99,6 +104,26 @@ class ExportWebtoonBody(BaseModel):
     background: str = "#FFFFFF"
     mode: str = "panels"
     include_covers: bool = True
+
+
+class ExportMotionComicBody(BaseModel):
+    aspect_ratio: Literal["landscape", "portrait", "square"] = "landscape"
+    fps: int = Field(default=24, ge=12, le=30)
+    burn_subtitles: bool = False
+    spotlight_dim: float = Field(default=0.34, ge=0.0, le=0.7)
+    ken_burns_zoom: float = Field(default=0.06, ge=0.0, le=0.18)
+    sfx_shake: bool = True
+    voice_mode: Literal["cast", "single"] = "cast"
+    include_sfx: bool = True
+    include_ambient: bool = True
+    voice_gain: float = Field(default=1.0, ge=0.0, le=2.0)
+    sfx_gain: float = Field(default=0.78, ge=0.0, le=2.0)
+    ambient_gain: float = Field(default=0.24, ge=0.0, le=1.0)
+    beat_gap_sec: float = Field(default=0.34, ge=0.05, le=2.0)
+    synthesize_missing: bool = True
+    engine_id: str | None = None
+    stereo: bool = True
+    reverb_amount: float = Field(default=0.18, ge=0.0, le=0.6)
 
 
 def register_adapters(registry: EngineRegistry) -> BlueprintAdapter:
@@ -1236,6 +1261,62 @@ def export_continuity(
         "continuity_sheet_url": sheet_url,
         "project": saved.model_dump(mode="json"),
     }
+
+
+@router.post(
+    "/api/projects/{slug}/export/video",
+    response_model=ExportMotionComicResponse,
+    response_model_by_alias=False,
+)
+def export_motion_comic(
+    request: Request,
+    slug: str,
+    body: ExportMotionComicBody | None = Body(default=None),
+) -> dict[str, Any]:
+    store = request.app.state.project_store
+    config_manager = request.app.state.config_manager
+    engine_registry = request.app.state.engine_registry
+    req = body or ExportMotionComicBody()
+
+    try:
+        clean_slug = validate_slug(slug)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+
+    try:
+        return export_motion_comic_video(
+            slug=clean_slug,
+            project_store=store,
+            config_manager=config_manager,
+            engine_registry=engine_registry,
+            aspect_ratio=req.aspect_ratio,
+            fps=req.fps,
+            burn_subtitles=req.burn_subtitles,
+            spotlight_dim=req.spotlight_dim,
+            ken_burns_zoom=req.ken_burns_zoom,
+            sfx_shake=req.sfx_shake,
+            voice_mode=req.voice_mode,
+            include_sfx=req.include_sfx,
+            include_ambient=req.include_ambient,
+            voice_gain=req.voice_gain,
+            sfx_gain=req.sfx_gain,
+            ambient_gain=req.ambient_gain,
+            beat_gap_sec=req.beat_gap_sec,
+            synthesize_missing=req.synthesize_missing,
+            requested_engine_id=req.engine_id,
+            stereo=req.stereo,
+            reverb_amount=req.reverb_amount,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except MotionComicExportError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
 
 
 @router.post(

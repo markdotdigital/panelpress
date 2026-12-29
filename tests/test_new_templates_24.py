@@ -36,7 +36,7 @@ def _make_panel_img(path: Path, size: tuple[int, int] = (768, 768), rgb: tuple[i
 
 
 def test_all_24_templates_geometry_and_native_alignment() -> None:
-    assert len(KOMA_TEMPLATES) == 24
+    assert len(KOMA_TEMPLATES) == 26
     for tpl_id, meta in KOMA_TEMPLATES.items():
         slots = meta["slots"]
         assert len(slots) == meta["slot_count"] == len(meta["slot_ids"])

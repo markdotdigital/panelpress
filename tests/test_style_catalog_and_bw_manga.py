@@ -147,10 +147,12 @@ def test_ranked_drawthings_catalog_puts_recommended_ahead_of_legacy_and_checks_l
     qwen_lora = next(lr for lr in loras if lr["file"] == "qwen_edit_2509_anything2real_lora_f16.ckpt")
     sdxl_lora = next(lr for lr in loras if lr["file"] == "fix_hands_slider_lora_f16.ckpt")
     v1_lora = next(lr for lr in loras if lr["file"] == "adams_artwork_v1_lora_f16.ckpt")
-    assert qwen_lora["compatible_with_installed"] is True
+    # qwen_image v1 LoRAs are NOT compatible with qwen_image_2.1 checkpoints
+    assert qwen_lora["compatible_with_installed"] is False
     assert sdxl_lora["compatible_with_installed"] is True
     assert v1_lora["compatible_with_installed"] is False
-    # Compatible recommended LoRAs sort before incompatible v1 LoRAs
+    # Compatible & recommended LoRAs sort before incompatible legacy v1 LoRAs
+    assert loras.index(sdxl_lora) < loras.index(qwen_lora)
     assert loras.index(qwen_lora) < loras.index(v1_lora)
     assert loras.index(sdxl_lora) < loras.index(v1_lora)
 

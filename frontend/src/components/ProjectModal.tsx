@@ -54,6 +54,8 @@ const BORDER_STYLE_OPTIONS: Array<{ value: PageChromeBorderStyle; label: string 
   { value: "nouveau_gilded", label: "Nouveau Gilded" },
   { value: "pixel_bevel", label: "Pixel Bevel" },
   { value: "shadowbox_cut", label: "Shadowbox Cut" },
+  { value: "stained_glass_lead", label: "Stained Glass Lead" },
+  { value: "cyanotype_grid", label: "Cyanotype Grid" },
 ];
 
 const PRINT_FINISH_OPTIONS: Array<{ value: PrintFinishMode; label: string }> = [
@@ -66,6 +68,8 @@ const PRINT_FINISH_OPTIONS: Array<{ value: PrintFinishMode; label: string }> = [
   { value: "sumie_ink_wash", label: "Sumi-e Ink Wash (B&W)" },
   { value: "gouache_canvas", label: "Gouache Canvas Tooth" },
   { value: "pixel_crisp", label: "16-Bit Pixel Crisp" },
+  { value: "cathedral_glow", label: "Cathedral Stained Glow" },
+  { value: "cyanotype_print", label: "Cyanotype Blueprint" },
   { value: "bw_screentone", label: "B&W Manga Screentone" },
 ];
 
@@ -893,6 +897,60 @@ export const DEFAULT_STYLE_PRESETS: StylePresetInfo[] = [
     ],
     "negative_style_guard": "photorealistic photograph, flat 2d lineart, blurry, messy grunge",
     "visual_dna": "layered multi-plane papercut shadowbox diorama illustration, crisp die-cut colored cardstock layers, soft directional drop shadows between depth planes, storybook theatrical lighting, tactile matte craft paper"
+  },
+  {
+    "id": "stained_glass_gothic",
+    "label": "Gothic Stained Glass",
+    "description": "Luminous cathedral stained-glass mosaic comic panels with dark lead cames, jewel-tone backlighting, and Cathedral Glow finish.",
+    "keywords": ["stained glass", "cathedral", "mosaic", "leaded glass", "gothic glass", "rose window", "chapel", "vitrail"],
+    "dialogue_font": "mystery_quest",
+    "sfx_font": "bangers",
+    "title_font": "mystery_quest",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#F59E0B",
+      "header_bg_color": "#111018",
+      "border_color": "#16141F",
+      "gutter_color": "#F4F5F8",
+      "border_width": 5,
+      "border_style": "stained_glass_lead",
+      "print_finish": "cathedral_glow"
+    },
+    "cover_accent_color": "#F59E0B",
+    "sfx_color": "#FBBF24",
+    "sfx_outline_color": "#111018",
+    "default_sfx_style": "noir_ink",
+    "paper_tint_hint": "#1E1B26",
+    "negative_style_guard": "photorealistic, 3d render, modern plastic, blurry photograph, muted gray",
+    "visual_dna": "Gothic cathedral stained-glass mosaic comic illustration, bold dark black lead cames dividing luminous ruby sapphire emerald and amber translucent glass tesserae, dramatic sunlit backlit cathedral glow, ornate gothic filigree, NOT photorealistic"
+  },
+  {
+    "id": "blueprint_cyber_manual",
+    "label": "Cyanotype Blueprint",
+    "description": "Prussian-blue cyanotype technical drafting manual with isometric sci-fi linework, crosshair borders, and Cyanotype Print finish.",
+    "keywords": ["blueprint", "cyanotype", "schematic", "technical manual", "mecha spec", "architectural", "drafting", "cad"],
+    "dialogue_font": "comic_neue",
+    "sfx_font": "acme",
+    "title_font": "acme",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#38BDF8",
+      "header_bg_color": "#0B2247",
+      "border_color": "#0E2D5C",
+      "gutter_color": "#F4F5F8",
+      "border_width": 3,
+      "border_style": "cyanotype_grid",
+      "print_finish": "cyanotype_print"
+    },
+    "cover_accent_color": "#38BDF8",
+    "sfx_color": "#7DD3FC",
+    "sfx_outline_color": "#0B2247",
+    "default_sfx_style": "neon_glow",
+    "paper_tint_hint": "#EAF5FF",
+    "negative_style_guard": "photorealistic, warm orange sunset, painterly oil brush, muddy brown, blurry photograph",
+    "visual_dna": "Prussian-blue cyanotype technical blueprint illustration, razor-sharp crisp white and ice-cyan architectural and mecha drafting ink linework on deep cobalt drafting paper, clean isometric precision crosshatching, NOT photorealistic"
   }
 ];
 

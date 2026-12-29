@@ -26,6 +26,7 @@ const PRINT_RETRO_IDS = new Set([
   "cyberpunk_2d_comic",
   "indie_widescreen_scifi",
   "pixel_art_16bit",
+  "blueprint_cyber_manual",
 ]);
 
 const PAINTERLY_IDS = new Set([
@@ -38,6 +39,7 @@ const PAINTERLY_IDS = new Set([
   "horror_occult",
   "art_nouveau_mucha",
   "papercut_diorama",
+  "stained_glass_gothic",
 ]);
 
 function matchesCategory(preset: StylePresetInfo, cat: StyleGalleryCategory): boolean {

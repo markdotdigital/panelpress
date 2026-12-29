@@ -1247,7 +1247,7 @@ models:
   - id: qwen_image_2_1
     display_name: "Qwen Image 2.1"
     family: qwen_image
-    arch_group: qwen_image
+    arch_group: qwen_image_2.1
     asset_kind: checkpoint
     aliases:
       - "qwen_image_2.1_q8p.ckpt"
@@ -1258,7 +1258,7 @@ models:
     min_vram_gb: 12.0
     footprint_gb: 12.0
     max_refs: 2
-    lora_format: qwen_image
+    lora_format: qwen_image_2.1
     prompt_syntax: natural_prose
     sampler_defaults:
       sampler: "DDIM Trailing"
@@ -1311,7 +1311,7 @@ models:
   - id: qwen_image_2_1_turbo
     display_name: "Qwen Image 2.1 Turbo"
     family: qwen_image
-    arch_group: qwen_image
+    arch_group: qwen_image_2.1
     asset_kind: checkpoint
     aliases:
       - "qwen_image_2.1_turbo_q8p.ckpt"
@@ -1322,7 +1322,7 @@ models:
     min_vram_gb: 12.0
     footprint_gb: 12.0
     max_refs: 2
-    lora_format: qwen_image
+    lora_format: qwen_image_2.1
     prompt_syntax: natural_prose
     sampler_defaults:
       sampler: "DDIM Trailing"
@@ -1369,7 +1369,7 @@ models:
     style_tags: ["cast_adherence", "graphic_novel", "anime", "bw_manga", "photoreal", "cyberpunk", "fast_turbo"]
     rank_score: 10
     recommended_for: "Best all-around cast consistency & multi-style"
-    drawthings_version: qwen_image
+    drawthings_version: qwen_image_2.1
     drawthings_modifier: kontext
     reference_prompt_style: composite_plate
 

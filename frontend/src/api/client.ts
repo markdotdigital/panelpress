@@ -25,6 +25,8 @@ import type {
   EngineRole,
   ExportAudioDramaRequest,
   ExportAudioDramaResponse,
+  ExportMotionComicRequest,
+  ExportMotionComicResponse,
   FontsResponse,
   GuardPolicy,
   HealthResponse,
@@ -1377,6 +1379,20 @@ export async function exportAudioDrama(
 ): Promise<ExportAudioDramaResponse> {
   const { data } = await requestJson<ExportAudioDramaResponse>(
     `/api/projects/${encodeURIComponent(slug)}/playback/export-mix`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+  return data;
+}
+
+export async function exportMotionComicVideo(
+  slug: string,
+  payload: ExportMotionComicRequest = {}
+): Promise<ExportMotionComicResponse> {
+  const { data } = await requestJson<ExportMotionComicResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/export/video`,
     {
       method: "POST",
       body: JSON.stringify(payload),

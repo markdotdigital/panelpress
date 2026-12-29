@@ -29,6 +29,7 @@ LoraFormat = Literal[
     "sdxl",
     "pony_sdxl",
     "qwen_image",
+    "qwen_image_2.1",
     "z_image",
     "none",
 ]

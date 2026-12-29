@@ -47,6 +47,7 @@ TIINY_ZIMAGE_MODEL = "Tongyi-MAI/Z-Image-Turbo"
 TIINY_CHARSHEET_MODEL = "YeiYeiArt/Z-Image-Turbo-CharacterDesignSheet"
 TIINY_QWEN_IMAGE_MODEL = "abenzerps/Qwen-Image-2.1-Uncensored-Quantized"
 TIINY_TTS_VOICEDESIGN_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+TIINY_OCR_MODEL = "PaddlePaddle/PP-OCRv6-Medium"
 
 TIINY_PROTECTED_TOKENS: tuple[str, ...] = (
     "embed",
@@ -1392,6 +1393,89 @@ def synthesize_tiiny_speech(
     }
 
 
+def ocr_tiiny_image(
+    base_url: str,
+    image_path: Path | str,
+    *,
+    model: str = TIINY_OCR_MODEL,
+    priority: str = "interactive",
+    timeout: float = 25.0,
+    api_key: str | None = None,
+    caller: str | None = None,
+) -> dict[str, Any]:
+    """
+    Run PaddlePaddle/PP-OCRv6-Medium OCR via Tiiny `POST /v1/ocr` on a panel image
+    to detect unwanted baked-in subtitles, speech bubbles, or garbled text.
+    """
+    src = Path(image_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"OCR image not found: {src}")
+
+    with Image.open(src) as im:
+        rgb = im.convert("RGB")
+        try:
+            img_w, img_h = rgb.size
+            buf = io.BytesIO()
+            rgb.save(buf, format="PNG")
+            img_b64 = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+        finally:
+            rgb.close()
+
+    clean_model = (model or TIINY_OCR_MODEL).strip() or TIINY_OCR_MODEL
+    payload = {
+        "model": clean_model,
+        "image": img_b64,
+    }
+    url = tiiny_lane_url(base_url, "/v1/ocr", priority=priority, caller=caller)
+    headers = tiiny_headers(priority=priority, caller=caller, api_key=api_key, json_content=True)
+
+    raw_bytes = _http_bytes("POST", url, payload=payload, headers=headers, timeout=timeout)
+    data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    items = data.get("data") if isinstance(data, dict) else None
+    first = items[0] if isinstance(items, list) and items and isinstance(items[0], dict) else {}
+    raw_lines = first.get("lines") if isinstance(first.get("lines"), list) else []
+
+    parsed_lines: list[dict[str, Any]] = []
+    for ln in raw_lines:
+        if not isinstance(ln, dict):
+            continue
+        txt = str(ln.get("text") or "").strip()
+        if not txt:
+            continue
+        try:
+            score = float(ln.get("score") or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        box = ln.get("box")
+        norm_box: tuple[float, float, float, float] | None = None
+        if isinstance(box, (list, tuple)) and len(box) == 4 and img_w > 0 and img_h > 0:
+            try:
+                bx0 = max(0.0, min(1.0, float(box[0]) / float(img_w)))
+                by0 = max(0.0, min(1.0, float(box[1]) / float(img_h)))
+                bx1 = max(0.0, min(1.0, float(box[2]) / float(img_w)))
+                by1 = max(0.0, min(1.0, float(box[3]) / float(img_h)))
+                if bx1 > bx0 and by1 > by0:
+                    norm_box = (round(bx0, 4), round(by0, 4), round(bx1, 4), round(by1, 4))
+            except (TypeError, ValueError):
+                norm_box = None
+        parsed_lines.append(
+            {
+                "text": txt,
+                "score": round(score, 4),
+                "box": list(box) if isinstance(box, (list, tuple)) else None,
+                "norm_box": norm_box,
+            }
+        )
+
+    return {
+        "model": str(data.get("model") or clean_model) if isinstance(data, dict) else clean_model,
+        "text": str(first.get("text") or "").strip(),
+        "lines": parsed_lines,
+        "width": img_w,
+        "height": img_h,
+    }
+
+
 def _clean_booru_to_prose_clauses(chunks_or_prompt: str | list[str]) -> tuple[list[str], bool]:
     if isinstance(chunks_or_prompt, (list, tuple)):
         raw_joined = ", ".join(str(c).strip() for c in chunks_or_prompt if str(c).strip())
@@ -2603,6 +2687,54 @@ class TiinyAdapter:
             timeout=timeout,
             ensure_loaded=True,
             npu_cap=engine.npu_cap_pct,
+            api_key=api_key,
+            caller=caller,
+        )
+
+    def ocr_image(
+        self,
+        engine: EngineConfig,
+        image_path: Path | str,
+        *,
+        model: str | None = None,
+        priority: Literal["interactive", "background"] = "interactive",
+        timeout: float = 25.0,
+    ) -> dict[str, Any]:
+        """Run OCR on a panel image using a resident Tiiny PP-OCR model without evicting LLMs."""
+        urls = self._urls_for_engine(engine)
+        api_key = self._api_key_for_engine(engine)
+        caller = self._caller_for_engine(engine)
+
+        info = discover_tiiny(
+            urls=urls,
+            timeout=3.0,
+            include_catalog=False,
+            api_key=api_key,
+            npu_cap=engine.npu_cap_pct,
+            caller=caller,
+        )
+        if not info.get("up") or not info.get("url"):
+            raise RuntimeError(
+                f"Tiiny NPU unreachable for OCR: {info.get('reason') or engine.endpoint}"
+            )
+
+        base_url = str(info["url"])
+        running = list(info.get("running_models") or [])
+        target_model = str(model or "").strip()
+        if not target_model:
+            ocr_running = [
+                m for m in running if any(tok in m.lower() for tok in ("ocr", "paddle"))
+            ]
+            if not ocr_running:
+                raise RuntimeError("No resident OCR model running on Tiiny NPU.")
+            target_model = ocr_running[0]
+
+        return ocr_tiiny_image(
+            base_url,
+            image_path,
+            model=target_model,
+            priority=priority,
+            timeout=timeout,
             api_key=api_key,
             caller=caller,
         )

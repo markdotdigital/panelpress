@@ -225,6 +225,9 @@ def synthesize_playback_beats(
         if cast_member is not None and cast_member.voice_ref_audio_path:
             ref_audio_path = _resolve_safe_voice_ref_audio(cast_member.voice_ref_audio_path, pdir)
             ref_text = cast_member.voice_ref_text or ""
+        eff_speed = float(cast_member.voice_speed if cast_member is not None else 1.0) * float(
+            beat.get("prosody_speed_mult") or 1.0
+        )
         synth = synthesize_text_cached(
             project_slug=project.slug,
             project_dir=pdir,
@@ -236,7 +239,7 @@ def synthesize_playback_beats(
             style=str(beat.get("style") or "speech"),
             speaker=str(beat.get("speaker") or ""),
             voice=cast_member.voice_id if (cast_member is not None and cast_member.voice_id) else None,
-            speed=cast_member.voice_speed if cast_member is not None else 1.0,
+            speed=eff_speed,
             ref_audio=ref_audio_path,
             ref_text=ref_text,
             force=body.force,

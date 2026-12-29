@@ -351,6 +351,52 @@ def apply_style_print_finish(
         out = np.clip((out - 127.5) * 1.06 + 127.5, 0.0, 255.0)
         return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
 
+    if mode == "cathedral_glow":
+        # Backlit stained-glass jewel vibrancy + rich dark lead shadow depth + luminous highlight bloom
+        luma = (0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2])[:, :, None]
+        sat = luma + (arr - luma) * 1.24
+        # Slight jewel-glass S-curve & warm backlit highlight glow
+        hi_mask = np.clip((luma - 160.0) / 95.0, 0.0, 1.0)
+        hi_u8 = np.clip(np.rint(sat * hi_mask), 0, 255).astype(np.uint8)
+        hi_img = Image.fromarray(hi_u8, mode="RGB")
+        try:
+            bloom_img = hi_img.filter(ImageFilter.GaussianBlur(radius=5))
+            try:
+                bloom = np.asarray(bloom_img, dtype=np.float32) * np.array(
+                    [1.06, 0.99, 1.04], dtype=np.float32
+                )
+            finally:
+                bloom_img.close()
+        finally:
+            hi_img.close()
+        a_norm = np.clip(sat / 255.0, 0.0, 1.0)
+        b_norm = np.clip(bloom / 255.0, 0.0, 1.0) * 0.26
+        screened = (1.0 - (1.0 - a_norm) * (1.0 - b_norm)) * 255.0
+        # Subtle rippled glass texture
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        ripple = (np.sin(xx * 0.22 + yy * 0.07) * np.cos(yy * 0.19)) * 3.0
+        out = np.clip((screened - 124.0) * 1.07 + 124.0 + ripple[:, :, None], 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
+    if mode == "cyanotype_print":
+        # Prussian-blue photographic cyanotype blueprint tone mapping + fine drafting grid grain
+        gray = np.asarray(src.convert("L"), dtype=np.float32) / 255.0
+        # Invert-friendly contrast curve keeping bright highlights crisp cyan-white and shadows deep Prussian navy
+        curved = np.clip((gray - 0.45) * 1.28 + 0.50, 0.0, 1.0)
+        dark_rgb = np.array([11.0, 34.0, 74.0], dtype=np.float32)
+        mid_rgb = np.array([28.0, 96.0, 168.0], dtype=np.float32)
+        hi_rgb = np.array([232.0, 247.0, 255.0], dtype=np.float32)
+        low_t = np.clip(curved * 2.0, 0.0, 1.0)[:, :, None]
+        hi_t = np.clip((curved - 0.5) * 2.0, 0.0, 1.0)[:, :, None]
+        mapped = np.where(
+            curved[:, :, None] < 0.5,
+            dark_rgb + (mid_rgb - dark_rgb) * low_t,
+            mid_rgb + (hi_rgb - mid_rgb) * hi_t,
+        )
+        grain = rng.normal(0.0, 2.4, size=(h, w, 1)).astype(np.float32)
+        out = np.clip(mapped + grain, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
     return src
 
 
@@ -378,6 +424,8 @@ _BORDER_STYLE_AUTO_FINISH: dict[str, str] = {
     "gallery_matte": "gouache_canvas",
     "shadowbox_cut": "gouache_canvas",
     "brush_raw": "sumie_ink_wash",
+    "stained_glass_lead": "cathedral_glow",
+    "cyanotype_grid": "cyanotype_print",
 }
 
 
@@ -612,6 +660,23 @@ def _draw_panel_border_chrome(
         draw.polygon(poly, outline=accent, width=2)
         inner = expand_polygon(poly, -5)
         draw.polygon(inner, outline=bcolor, width=2)
+    elif bstyle == "stained_glass_lead":
+        # Heavy cathedral lead came border with stained jewel inner rule & diamond corner clasps
+        draw.polygon(poly, outline=bcolor, width=max(6, bwidth + 2))
+        inner = expand_polygon(poly, -5)
+        draw.polygon(inner, outline=accent, width=2)
+        draw.polygon(expand_polygon(poly, -8), outline=bcolor, width=2)
+        for px, py in expand_polygon(poly, -3):
+            diamond = [(px, py - 6), (px + 6, py), (px, py + 6), (px - 6, py)]
+            draw.polygon(diamond, fill=accent, outline=bcolor, width=1)
+    elif bstyle == "cyanotype_grid":
+        # Technical blueprint drafting frame with crisp corner registration crosshairs
+        draw.polygon(poly, outline=bcolor, width=max(2, min(4, bwidth)))
+        inner = expand_polygon(poly, -4)
+        draw.polygon(inner, outline=accent, width=1)
+        for px, py in expand_polygon(poly, 2):
+            draw.line([(px - 7, py), (px + 7, py)], fill=accent, width=1)
+            draw.line([(px, py - 7), (px, py + 7)], fill=accent, width=1)
     else:
         draw.polygon(poly, outline=bcolor, width=bwidth)
 

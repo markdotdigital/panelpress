@@ -1061,6 +1061,82 @@ KOMA_TEMPLATES: dict[str, dict[str, Any]] = {
             },
         ],
     },
+    "manga_action_slash_4panel": {
+        "description": "High-energy diagonal action slash page: twin top kinetic leads over a massive slanted strike panel with a floating bottom-left impact inset.",
+        "is_cover": False,
+        "cover_role": None,
+        "inset_slots": ["s4"],
+        "slot_count": 4,
+        "slot_ids": ["s1", "s2", "s3", "s4"],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "top_left_kinetic_lead",
+                "bbox": (32, 68, 748, 696),
+                "polygon": [(32, 68), (748, 68), (684, 660), (32, 696)],
+                "is_inset": False,
+                "native_size": (896, 832),
+            },
+            {
+                "slot_id": "s2",
+                "role": "top_right_speed_slash",
+                "bbox": (704, 68, 1248, 668),
+                "polygon": [(768, 68), (1248, 68), (1248, 628), (704, 668)],
+                "is_inset": False,
+                "native_size": (832, 896),
+            },
+            {
+                "slot_id": "s3",
+                "role": "lower_climax_slash",
+                "bbox": (32, 648, 1248, 1784),
+                "polygon": [(32, 716), (1248, 648), (1248, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (1024, 960),
+            },
+            {
+                "slot_id": "s4",
+                "role": "floating_impact_inset",
+                "bbox": (64, 1240, 488, 1748),
+                "polygon": [(64, 1240), (488, 1240), (488, 1748), (64, 1748)],
+                "is_inset": True,
+                "native_size": (768, 896),
+            },
+        ],
+    },
+    "character_spotlight_3panel": {
+        "description": "Asymmetric editorial hero spread: towering full-height left portrait spotlight paired with two slanted right reaction and detail panels.",
+        "is_cover": False,
+        "cover_role": None,
+        "inset_slots": [],
+        "slot_count": 3,
+        "slot_ids": ["s1", "s2", "s3"],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "left_full_hero_spotlight",
+                "bbox": (32, 68, 736, 1784),
+                "polygon": [(32, 68), (736, 68), (704, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (576, 1280),
+            },
+            {
+                "slot_id": "s2",
+                "role": "top_right_expression_beat",
+                "bbox": (744, 68, 1248, 924),
+                "polygon": [(760, 68), (1248, 68), (1248, 900), (744, 924)],
+                "is_inset": False,
+                "native_size": (704, 1088),
+            },
+            {
+                "slot_id": "s3",
+                "role": "bottom_right_detail_beat",
+                "bbox": (728, 922, 1248, 1784),
+                "polygon": [(744, 946), (1248, 922), (1248, 1784), (728, 1784)],
+                "is_inset": False,
+                "native_size": (704, 1088),
+            },
+        ],
+    },
 }
 
 KOMA_TEMPLATE_META = KOMA_TEMPLATES
@@ -1117,6 +1193,10 @@ TEMPLATE_ALIASES: dict[str, str] = {
     "panorama_beats": "panorama_and_beats_5panel",
     "parallel_split": "dual_parallel_split_6panel",
     "spotlight_center": "spotlight_center_5panel",
+    "action_slash": "manga_action_slash_4panel",
+    "manga_slash": "manga_action_slash_4panel",
+    "character_spotlight": "character_spotlight_3panel",
+    "hero_spotlight_3panel": "character_spotlight_3panel",
 }
 
 
@@ -1176,6 +1256,8 @@ STORY_TEMPLATE_GUIDE: dict[str, str] = {
     "panorama_and_beats_5panel": "wide top panorama, 3 tight middle reaction beats, wide bottom payoff strip (5 panels)",
     "dual_parallel_split_6panel": "twin 3-tier vertical columns for simultaneous timelines or rival perspectives (6 panels)",
     "spotlight_center_5panel": "4 corner quadrant panels converged on a bold center floating spotlight inset (5 panels)",
+    "manga_action_slash_4panel": "diagonal kinetic action opener + slanted dominant climax strike + floating bottom-left impact inset (4 panels)",
+    "character_spotlight_3panel": "towering full-height left character portrait spotlight + 2 slanted right expression/detail beats (3 panels)",
     "front_cover_hero": "Tankobon front cover only (2 panels, cover)",
     "back_cover_dossier": "Tankobon back cover & synopsis dossier only (2 panels, cover)",
 }
@@ -1184,6 +1266,7 @@ _INTERIOR_ROTATION_4 = (
     "turning_point_4panel",
     "silent_decompression_4panel",
     "escalation_hero_insets",
+    "manga_action_slash_4panel",
     "l_shape_anchor_4panel",
     "manga_4koma_strip",
     "chapter_cover_splash",
@@ -1304,8 +1387,12 @@ def recommend_template_for_beat(
         candidates.extend(["dual_parallel_split_6panel", "dialogue_duel_5panel"])
     if any(tok in text for tok in ("spotlight", "converge", "centerpiece", "artifact")):
         candidates.extend(["spotlight_center_5panel", "domino_contagion_insets"])
+    if any(tok in text for tok in ("sword slash", "action slash", "blade strike", "manga slash")):
+        candidates.extend(["manga_action_slash_4panel", "diagonal_shonen_clash_5panel"])
     if any(tok in text for tok in ("clash", "strike", "explosion", "diagonal", "duel clash")):
-        candidates.extend(["diagonal_shonen_clash_5panel", "climax_resolution_spread"])
+        candidates.extend(["diagonal_shonen_clash_5panel", "manga_action_slash_4panel", "climax_resolution_spread"])
+    if any(tok in text for tok in ("character spotlight", "hero intro", "portrait spread", "grand entrance")):
+        candidates.extend(["character_spotlight_3panel", "chapter_cover_splash"])
     if any(tok in text for tok in ("panorama", "horizon beats", "three beats")):
         candidates.extend(["panorama_and_beats_5panel", "widescreen_3tier_cinema"])
     if any(tok in text for tok in ("l-shape", "tall anchor", "right tower")):

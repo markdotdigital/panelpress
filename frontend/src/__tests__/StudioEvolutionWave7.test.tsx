@@ -134,8 +134,8 @@ function makeMinimalProject(): ProjectState {
 }
 
 describe("Wave 7 UI/UX components", () => {
-  it("renders all 23 style presets in StylePresetGallery keeping #F4F5F8 gutter invariant", () => {
-    expect(DEFAULT_STYLE_PRESETS).toHaveLength(23);
+  it("renders all 25 style presets in StylePresetGallery keeping #F4F5F8 gutter invariant", () => {
+    expect(DEFAULT_STYLE_PRESETS).toHaveLength(25);
     for (const preset of DEFAULT_STYLE_PRESETS) {
       expect(preset.page_chrome.gutter_color.toUpperCase()).toBe("#F4F5F8");
     }
@@ -153,6 +153,8 @@ describe("Wave 7 UI/UX components", () => {
     expect(html).toContain('data-testid="style-card-art_nouveau_mucha"');
     expect(html).toContain('data-testid="style-card-pixel_art_16bit"');
     expect(html).toContain('data-testid="style-card-papercut_diorama"');
+    expect(html).toContain('data-testid="style-card-stained_glass_gothic"');
+    expect(html).toContain('data-testid="style-card-blueprint_cyber_manual"');
     expect(html).toContain('data-testid="style-filter-bw_manga"');
     expect(html).toContain("Auto-LoRA");
     expect(html).toContain("RTL");
@@ -255,6 +257,13 @@ describe("Wave 7 UI/UX components", () => {
     expect(html).toContain('data-testid="export-audio-drama-btn"');
     expect(html).toContain('data-testid="watch-timeline-scrubber"');
     expect(html).toContain("Export Audio Drama (.wav)");
+    expect(html).toContain('data-testid="motion-comic-export-section"');
+    expect(html).toContain('data-testid="video-aspect-landscape"');
+    expect(html).toContain('data-testid="video-aspect-portrait"');
+    expect(html).toContain('data-testid="video-aspect-square"');
+    expect(html).toContain('data-testid="video-burn-subtitles"');
+    expect(html).toContain('data-testid="export-motion-comic-btn"');
+    expect(html).toContain("Export Motion Comic (.mp4)");
   });
 
   it("renders Voice ID input and Voice Speed slider in CastBibleModal", () => {

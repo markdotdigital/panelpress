@@ -965,6 +965,33 @@ class ExportAudioDramaResponse(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class ExportMotionComicResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    slug: str
+    video_path: str
+    video_url: str
+    poster_path: str | None = None
+    poster_url: str | None = None
+    audio_path: str
+    audio_url: str
+    duration_sec: float
+    width: int
+    height: int
+    fps: int
+    frame_count: int
+    size_bytes: int
+    aspect_ratio: str
+    burn_subtitles: bool = False
+    beat_count: int
+    spoken_count: int
+    sfx_count: int
+    stereo: bool = True
+    reverb_amount: float = 0.18
+    warnings: list[str] = Field(default_factory=list)
+
+
 # ---------------------------------------------------------------------------
 # MCP Discovery
 # ---------------------------------------------------------------------------

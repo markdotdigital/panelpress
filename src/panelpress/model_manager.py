@@ -435,7 +435,7 @@ CURATED_DRAWTHINGS_CATALOG: list[dict[str, Any]] = [
         "file": "qwen_image_2.1_turbo_q8p.ckpt",
         "name": "Qwen Image 2.1 Turbo (Q8p)",
         "family": "qwen",
-        "version": "qwen_image",
+        "version": "qwen_image_2.1",
         "asset_kind": "checkpoint",
         "size_gb": 10.5,
         "ram_gb": 18.0,
@@ -651,7 +651,9 @@ def _normalize_arch_group(
         if spec.arch_group in {"sdxl_anime", "sdxl_general", "sdxl"}:
             return "sdxl"
         return spec.arch_group
-    if ver in {"qwen_image", "qwen_image_2.1"} or "qwen" in fam or "qwen" in low:
+    if ver == "qwen_image_2.1" or "qwen_image_2.1" in low or "qwen-image-2.1" in low:
+        return "qwen_image_2.1"
+    if ver == "qwen_image" or "qwen" in fam or "qwen" in low:
         return "qwen_image"
     if ver in {"flux3_5b"} or "flux_3" in low or "flux-3" in low:
         return "flux3"
@@ -816,11 +818,11 @@ def annotate_model_catalog_entry(
         else:
             tier = "modern"
             if asset_kind == "lora":
-                base_rank = 210 if arch_group in {"qwen_image", "sdxl", "flux1"} else 280
+                base_rank = 210 if arch_group in {"qwen_image", "qwen_image_2.1", "sdxl", "flux1"} else 280
                 if any(tok in low_f for tok in ("lightning", "turbo", "dmd2", "hand", "inpaint")):
                     base_rank -= 25
             else:
-                if arch_group == "qwen_image":
+                if arch_group in {"qwen_image", "qwen_image_2.1"}:
                     base_rank = 200
                 elif arch_group in {"flux3", "ideogram", "krea", "minimax", "ernie"}:
                     base_rank = 210

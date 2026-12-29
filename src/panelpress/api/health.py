@@ -84,6 +84,8 @@ def get_health(
             "page_critic": True,
             "style_presets": True,
             "audio_drama_dsp": True,
+            "motion_comic_video": True,
+            "npu_ocr_qa": True,
             "series_clone": True,
         },
     }

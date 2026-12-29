@@ -45,6 +45,8 @@ KomaTemplateId = Literal[
     "panorama_and_beats_5panel",
     "dual_parallel_split_6panel",
     "spotlight_center_5panel",
+    "manga_action_slash_4panel",
+    "character_spotlight_3panel",
 ]
 
 PanelType = Literal["character", "environment"]
@@ -283,6 +285,10 @@ class VlmQaReport(BaseModel):
     face_detection_method: str | None = None
     face_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     recommended_crop_center: tuple[float, float] = (0.5, 0.35)
+    ocr_baked_text_detected: bool = False
+    ocr_detected_texts: list[str] = Field(default_factory=list)
+    ocr_boxes: list[tuple[float, float, float, float]] = Field(default_factory=list)
+    ocr_model: str | None = None
     defects: list[str] = Field(default_factory=list)
     reroll_recommended: bool = False
     notes: str = ""
@@ -295,7 +301,7 @@ class VlmQaReport(BaseModel):
             return None
         return _validate_norm_rect(v)
 
-    @field_validator("all_face_bboxes", "all_eye_band_bboxes")
+    @field_validator("all_face_bboxes", "all_eye_band_bboxes", "ocr_boxes")
     @classmethod
     def _check_rect_list(cls, v: list[Any]) -> list[tuple[float, float, float, float]]:
         return [_validate_norm_rect(item) for item in v]
@@ -873,6 +879,8 @@ PageChromeBorderStyle = Literal[
     "nouveau_gilded",
     "pixel_bevel",
     "shadowbox_cut",
+    "stained_glass_lead",
+    "cyanotype_grid",
 ]
 
 PrintFinishMode = Literal[
@@ -886,6 +894,8 @@ PrintFinishMode = Literal[
     "sumie_ink_wash",
     "gouache_canvas",
     "pixel_crisp",
+    "cathedral_glow",
+    "cyanotype_print",
 ]
 
 

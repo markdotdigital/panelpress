@@ -1311,6 +1311,30 @@ MCP_TOOLS: list[dict[str, Any]] = [
         open_world=True,
     ),
     _tool_spec(
+        "export_motion_comic_video",
+        "Render a broadcast-ready H.264/AAC Motion Comic MP4 video synchronized to the Spatial Stereo Audio Drama with Ken Burns panel pans, spotlight dimming, and SFX impact shake.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "aspect_ratio": {"type": "string", "enum": ["landscape", "portrait", "square"], "description": "Output framing: landscape (1280x720), portrait (720x1280), or square (1080x1080)."},
+            "fps": {"type": "integer", "description": "Frame rate 12-30 (default 24)."},
+            "burn_subtitles": {"type": "boolean", "description": "Burn cinema lower-third subtitles for dialogue/captions (default false)."},
+            "spotlight_dim": {"type": "number", "description": "Neighboring panel dimming 0.0-0.7 (default 0.34)."},
+            "ken_burns_zoom": {"type": "number", "description": "Gentle push-in zoom per beat 0.0-0.18 (default 0.06)."},
+            "sfx_shake": {"type": "boolean", "description": "Apply damped micro-camera shake on SFX beats (default true)."},
+            "voice_mode": {"type": "string", "enum": ["cast", "single"], "description": "Use cast voices or a single narrator."},
+            "include_sfx": {"type": "boolean", "description": "Include foley SFX cues (default true)."},
+            "include_ambient": {"type": "boolean", "description": "Include crossfaded sidechain-ducked ambient beds (default true)."},
+            "stereo": {"type": "boolean", "description": "Render spatial stereo audio track (default true)."},
+            "reverb_amount": {"type": "number", "description": "Room acoustics reverb 0.0-0.6 (default 0.18)."},
+            "engine_id": {"type": "string", "description": "Optional TTS engine override."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=True,
+    ),
+    _tool_spec(
         "get_project_diagnostics",
         "Compile a single readiness summary for a project: cast-sheet coverage, unrendered slots, Page Critic scores, audio beat cache coverage, and exports.",
         {
@@ -2471,6 +2495,13 @@ class PanelPressMCPServer:
             payload = {k: v for k, v in args.items() if k != "slug" and v is not None}
             _, data, is_err = await self._request_json(
                 client, "POST", f"/api/projects/{slug}/playback/export-mix", json_body=payload
+            )
+            return _text_result(data, is_error=is_err)
+
+        if name == "export_motion_comic_video":
+            payload = {k: v for k, v in args.items() if k != "slug" and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/export/video", json_body=payload
             )
             return _text_result(data, is_error=is_err)
 

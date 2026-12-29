@@ -52,7 +52,7 @@ def test_mcp_capabilities_resources_prompts_and_security_boundary(tmp_path: Path
 
     # Zero privileged engine CRUD or approval tools exposed
     names = {t["name"] for t in MCP_TOOLS}
-    assert len(names) == 61
+    assert len(names) == 62
     forbidden = {"approve_engine", "revoke_approval", "add_engine", "delete_engine", "patch_engine"}
     assert not (names & forbidden)
 
@@ -64,10 +64,10 @@ def test_mcp_capabilities_resources_prompts_and_security_boundary(tmp_path: Path
 
     styles_res = _rpc(client, "resources/read", {"uri": "panelpress://catalog/styles"})["result"]["contents"][0]
     styles_json = json.loads(styles_res["text"])
-    assert len(styles_json["presets"]) == 23
+    assert len(styles_json["presets"]) == 25
 
     tpl_res = _rpc(client, "resources/read", {"uri": "panelpress://catalog/templates"})["result"]["contents"][0]
-    assert len(json.loads(tpl_res["text"])["templates"]) == 24
+    assert len(json.loads(tpl_res["text"])["templates"]) == 26
 
     craft_res = _rpc(client, "resources/read", {"uri": "panelpress://catalog/craft"})["result"]["contents"][0]
     assert json.loads(craft_res["text"])["ok"] is True
@@ -96,7 +96,7 @@ def test_mcp_new_tools_end_to_end_blueprint(tmp_path: Path) -> None:
         return json.loads(res["content"][0]["text"])
 
     styles = _call("list_styles", {})
-    assert len(styles["presets"]) == 23
+    assert len(styles["presets"]) == 25
 
     craft = _call("get_craft_recipes", {"style_preset": "ukiyoe_woodblock"})
     assert craft["ok"] is True

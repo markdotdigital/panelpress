@@ -886,6 +886,8 @@ describe("Slice 3 components SSR rendering", () => {
           panorama_and_beats_5panel: TEMPLATE_META,
           dual_parallel_split_6panel: TEMPLATE_META,
           spotlight_center_5panel: TEMPLATE_META,
+          manga_action_slash_4panel: TEMPLATE_META,
+          character_spotlight_3panel: TEMPLATE_META,
         }}
         engines={withDt}
         onSelectProject={() => {}}

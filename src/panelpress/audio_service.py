@@ -101,10 +101,73 @@ _STYLE_SPEED_MULT: dict[str, float] = {
 
 _RADIO_FX_RE = re.compile(r"\b(?:radio|comms?|intercom|headset|helmet|walkie|pa\s+system|broadcast)\b", re.IGNORECASE)
 
+_STAGE_CUE_RE = re.compile(
+    r"(?:^|\s)\((whispering|whispers|softly|quietly|hushed|mutters?|muttering|"
+    r"shouting|shouts|yelling|yells|screaming|screams|roars?|"
+    r"thinking|inner\s+voice|to\s+(?:self|himself|herself|themselves)|"
+    r"panting|breathless|urgently|rushing|gasps?|gasping|laughs?|laughing|"
+    r"chuckles?|sighs?|sighing|slowly|sarcastically|dryly|trembling|nervously)\)\s*",
+    re.IGNORECASE,
+)
 
-def _compute_effective_voice_speed(base_speed: float = 1.0, style: str = "speech") -> float:
+
+def parse_dialogue_stage_cues(
+    text: str,
+    explicit_style: str = "speech",
+) -> tuple[str, str, float]:
+    """
+    Extract parenthetical stage directions from dialogue so TTS does not read them aloud,
+    infer expressive delivery style when the balloon style is default `speech`, and compute
+    an expressive prosody speed multiplier.
+    Returns `(spoken_text, effective_style, prosody_speed_mult)`.
+    """
+    raw = str(text or "").strip()
+    norm_style = str(explicit_style or "speech").strip().lower()
+    if norm_style not in {"speech", "whisper", "shout", "thought"}:
+        norm_style = "speech"
+    if not raw:
+        return "", norm_style, 1.0
+
+    cues: list[str] = [m.group(1).strip().lower() for m in _STAGE_CUE_RE.finditer(raw)]
+    cleaned = _STAGE_CUE_RE.sub(" ", raw)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    if not cleaned:
+        cleaned = raw
+
+    inferred_style = norm_style
+    speed_mult = 1.0
+    if cues:
+        cue_blob = " ".join(cues)
+        if norm_style == "speech":
+            if any(k in cue_blob for k in ("whisper", "softly", "quietly", "hushed", "mutter")):
+                inferred_style = "whisper"
+            elif any(k in cue_blob for k in ("shout", "yell", "scream", "roar")):
+                inferred_style = "shout"
+            elif any(k in cue_blob for k in ("think", "inner", "to self", "to himself", "to herself")):
+                inferred_style = "thought"
+        if any(k in cue_blob for k in ("panting", "breathless", "urgently", "rushing", "gasp")):
+            speed_mult *= 1.07
+        elif any(k in cue_blob for k in ("slowly", "sigh", "trembling")):
+            speed_mult *= 0.93
+
+    # Subtle punctuation prosody cues when no explicit speed cue already shifted tempo
+    if "?!" in cleaned or "!?" in cleaned:
+        speed_mult *= 1.04
+    elif cleaned.endswith("...") and inferred_style != "shout":
+        speed_mult *= 0.95
+
+    speed_mult = round(max(0.84, min(1.18, speed_mult)), 3)
+    return cleaned, inferred_style, speed_mult
+
+
+def _compute_effective_voice_speed(
+    base_speed: float = 1.0,
+    style: str = "speech",
+    *,
+    prosody_mult: float = 1.0,
+) -> float:
     norm_style = str(style or "speech").strip().lower()
-    mult = _STYLE_SPEED_MULT.get(norm_style, 1.0)
+    mult = _STYLE_SPEED_MULT.get(norm_style, 1.0) * float(prosody_mult or 1.0)
     return round(max(0.7, min(1.4, float(base_speed or 1.0) * mult)), 2)
 
 
@@ -1382,9 +1445,9 @@ def build_playback_script(
             clean_txt = sanitize_comic_text(text).strip()
             if not clean_txt:
                 return
-            norm_style = str(style or "speech").strip().lower()
-            if norm_style not in {"speech", "whisper", "shout", "thought"}:
-                norm_style = "speech"
+            spoken_txt, norm_style, prosody_mult = parse_dialogue_stage_cues(
+                clean_txt, explicit_style=style
+            )
             member: CastMember | None = None
             if voice_mode == "single":
                 instruct = derive_default_voice_instruct(
@@ -1446,12 +1509,12 @@ def build_playback_script(
             else:
                 voice_id = None
                 cache_model = resolved_tts_model
-            key = audio_cache_key(cache_model, instruct, clean_txt, style=norm_style)
+            key = audio_cache_key(cache_model, instruct, spoken_txt, style=norm_style)
             wav_path = audio_dir / f"{key}.wav"
             is_cached = wav_path.is_file() and wav_path.stat().st_size >= 44
             dur = wav_duration_sec(wav_path) if is_cached else 0.0
             if dur <= 0.0:
-                dur = _estimate_speech_duration(clean_txt)
+                dur = _estimate_speech_duration(spoken_txt)
             beats.append(
                 {
                     "beat_id": f"b_{len(beats) + 1:04d}",
@@ -1465,7 +1528,9 @@ def build_playback_script(
                     "speaker": speaker,
                     "cast_id": cast_id,
                     "style": norm_style,
-                    "text": clean_txt,
+                    "text": spoken_txt,
+                    "display_text": clean_txt,
+                    "prosody_speed_mult": prosody_mult,
                     "voice_instruct": instruct,
                     "voice": voice_id,
                     "cache_key": key,
@@ -2385,8 +2450,8 @@ def export_audio_drama_mix(
     warnings: list[str] = []
 
     gap_samples = max(0, int(round(max(0.05, float(beat_gap_sec)) * sr)))
-    # (samples, amb_url, is_speech, pan, ambient_mood, style)
-    timeline_chunks: list[tuple[np.ndarray, str, bool, float, str, str]] = []
+    # (samples, amb_url, is_speech, pan, ambient_mood, style, beat_meta)
+    timeline_chunks: list[tuple[np.ndarray, str, bool, float, str, str, dict[str, Any]]] = []
     spoken_count = 0
     sfx_count = 0
     spatial_panned_beats = 0
@@ -2427,12 +2492,12 @@ def export_audio_drama_mix(
             )
             arr = _load_audio_from_url(sfx_meta.get("audio_url"))
             if arr is not None:
-                timeline_chunks.append((arr * float(sfx_gain), amb_url, False, beat_pan, amb_mood, "speech"))
+                timeline_chunks.append((arr * float(sfx_gain), amb_url, False, beat_pan, amb_mood, "speech", beat))
                 sfx_count += 1
             continue
         if kind == "silent_panel" or not str(beat.get("text") or "").strip():
             sil_len = int(round(max(0.6, float(beat.get("duration_sec") or 2.0)) * sr))
-            timeline_chunks.append((np.zeros(sil_len, dtype=np.float64), amb_url, False, 0.0, amb_mood, "speech"))
+            timeline_chunks.append((np.zeros(sil_len, dtype=np.float64), amb_url, False, 0.0, amb_mood, "speech", beat))
             continue
 
         arr = _load_audio_from_url(beat.get("audio_url"))
@@ -2442,6 +2507,9 @@ def export_audio_drama_mix(
                 resolve_safe_repo_path(member.voice_ref_audio_path, pdir)
                 if (member is not None and member.voice_ref_audio_path)
                 else None
+            )
+            eff_speed = float(member.voice_speed if member else 1.0) * float(
+                beat.get("prosody_speed_mult") or 1.0
             )
             synth = synthesize_text_cached(
                 project_slug=project.slug,
@@ -2454,7 +2522,7 @@ def export_audio_drama_mix(
                 style=beat_style,
                 speaker=str(beat.get("speaker") or ""),
                 voice=member.voice_id if (member and member.voice_id) else None,
-                speed=member.voice_speed if member else 1.0,
+                speed=eff_speed,
                 ref_audio=ref_path,
                 ref_text=member.voice_ref_text if member else "",
             )
@@ -2462,12 +2530,13 @@ def export_audio_drama_mix(
             if arr is None and synth.get("warning"):
                 warnings.append(f"{beat['beat_id']}: {synth['warning']}")
         if arr is not None:
-            timeline_chunks.append((arr * float(voice_gain), amb_url, True, beat_pan, amb_mood, beat_style))
+            timeline_chunks.append((arr * float(voice_gain), amb_url, True, beat_pan, amb_mood, beat_style, beat))
             spoken_count += 1
         else:
             sil_len = int(round(max(0.5, float(beat.get("duration_sec") or 1.4)) * sr))
-            timeline_chunks.append((np.zeros(sil_len, dtype=np.float64), amb_url, False, 0.0, amb_mood, "speech"))
+            timeline_chunks.append((np.zeros(sil_len, dtype=np.float64), amb_url, False, 0.0, amb_mood, "speech", beat))
 
+    beat_timings: list[dict[str, Any]] = []
     nch = 2 if eff_stereo else 1
     if not timeline_chunks:
         n_empty = int(sr * 0.5)
@@ -2484,8 +2553,27 @@ def export_audio_drama_mix(
             amb_l = np.zeros(total_len, dtype=np.float64)
             amb_r = np.zeros(total_len, dtype=np.float64)
             cursor = 0
-            for idx, (clip, amb_url, is_speech, pan, amb_mood, b_style) in enumerate(timeline_chunks):
+            for idx, (clip, amb_url, is_speech, pan, amb_mood, b_style, b_meta) in enumerate(timeline_chunks):
                 end = cursor + clip.size
+                beat_timings.append(
+                    {
+                        "beat_id": str(b_meta.get("beat_id") or f"b_{idx + 1:04d}"),
+                        "kind": str(b_meta.get("kind") or "balloon"),
+                        "page_number": int(b_meta.get("page_number") or 1),
+                        "slot_id": str(b_meta.get("slot_id") or "s1"),
+                        "panel_id": str(b_meta.get("panel_id") or ""),
+                        "speaker": str(b_meta.get("speaker") or ""),
+                        "text": str(b_meta.get("display_text") or b_meta.get("text") or ""),
+                        "style": b_style,
+                        "panel_bbox": list(b_meta.get("panel_bbox") or [0.0, 0.0, 1.0, 1.0]),
+                        "pan": round(float(pan), 3),
+                        "ambient_mood": amb_mood,
+                        "start_sec": round(cursor / float(sr), 4),
+                        "end_sec": round((end + gap_samples) / float(sr), 4),
+                        "speech_end_sec": round(end / float(sr), 4),
+                        "duration_sec": round((clip.size + gap_samples) / float(sr), 4),
+                    }
+                )
                 # Constant-power stereo panning law
                 theta = (max(-1.0, min(1.0, pan)) + 1.0) * (math.pi * 0.25)
                 gain_l = math.cos(theta)
@@ -2568,8 +2656,27 @@ def export_audio_drama_mix(
             fg = np.zeros(total_len, dtype=np.float64)
             amb_track = np.zeros(total_len, dtype=np.float64)
             cursor = 0
-            for idx, (clip, amb_url, is_speech, _pan, amb_mood, b_style) in enumerate(timeline_chunks):
+            for idx, (clip, amb_url, is_speech, pan, amb_mood, b_style, b_meta) in enumerate(timeline_chunks):
                 end = cursor + clip.size
+                beat_timings.append(
+                    {
+                        "beat_id": str(b_meta.get("beat_id") or f"b_{idx + 1:04d}"),
+                        "kind": str(b_meta.get("kind") or "balloon"),
+                        "page_number": int(b_meta.get("page_number") or 1),
+                        "slot_id": str(b_meta.get("slot_id") or "s1"),
+                        "panel_id": str(b_meta.get("panel_id") or ""),
+                        "speaker": str(b_meta.get("speaker") or ""),
+                        "text": str(b_meta.get("display_text") or b_meta.get("text") or ""),
+                        "style": b_style,
+                        "panel_bbox": list(b_meta.get("panel_bbox") or [0.0, 0.0, 1.0, 1.0]),
+                        "pan": round(float(pan), 3),
+                        "ambient_mood": amb_mood,
+                        "start_sec": round(cursor / float(sr), 4),
+                        "end_sec": round((end + gap_samples) / float(sr), 4),
+                        "speech_end_sec": round(end / float(sr), 4),
+                        "duration_sec": round((clip.size + gap_samples) / float(sr), 4),
+                    }
+                )
                 fg[cursor:end] += clip
                 if eff_reverb > 0.001 and np.any(clip):
                     wl, wr = _apply_scene_room_reverb(
@@ -2634,5 +2741,6 @@ def export_audio_drama_mix(
         "stereo": eff_stereo,
         "reverb_amount": round(eff_reverb, 3),
         "spatial_panned_beats": spatial_panned_beats if eff_stereo else 0,
+        "beat_timings": beat_timings,
         "warnings": warnings[:20],
     }

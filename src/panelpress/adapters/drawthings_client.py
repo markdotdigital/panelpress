@@ -690,6 +690,7 @@ def _is_modern_dit_model(model_name: str | None) -> bool:
         if spec is not None:
             return spec.arch_group in {
                 "qwen_image",
+                "qwen_image_2.1",
                 "flux1",
                 "flux2",
                 "flux3",
@@ -1287,6 +1288,9 @@ def _normalize_cast_entry(entry: CastMember | dict[str, Any]) -> dict[str, Any]:
         return {
             "id": entry.id,
             "name": entry.name,
+            "role": str(getattr(entry, "role", "") or ""),
+            "notes": str(getattr(entry, "notes", "") or ""),
+            "voice_description": str(getattr(entry, "voice_description", "") or ""),
             "chunk1_identity": entry.canonical_hair_lock,
             "chunk2_wardrobe": entry.default_wardrobe,
             "chunk3_accessories": entry.accessories,
@@ -2039,37 +2043,57 @@ def compile_drawthings_prompt(
         if is_illustrious and "masterpiece" not in pos_low:
             parts.append(quality_prefix)
         non_human_re = re.compile(
-            r"\b(?:wolf|creature|monster|animal|dog|cat|fox|bear|dragon|beast|robot|mech|bird|owl|crow|horse|deer|stag|werewolf)\b"
+            r"\b(?:wolf|creature|monster|animal|dog|cat|fox|bear|dragon|beast|robot|mech|automaton|android|bird|owl|crow|horse|deer|stag|werewolf)\b"
         )
         female_re = re.compile(
-            r"\b(?:1girl|girl|woman|female|grandmother|grandma|mother|lady|daughter|sister|wife|queen|princess|maiden)\b"
+            r"\b(?:1girl|girl|woman|women|female|she|her|hers|grandmother|grandma|mother|lady|daughter|sister|wife|queen|princess|maiden|aunt|feminine|soprano|alto|gown|blouse|bikini|lingerie|breasts)\b"
         )
         male_re = re.compile(
-            r"\b(?:1boy|boy|man|male|gentleman|woodsman|woodcutter|huntsman|hunter|father|son|brother|husband|king|prince|grandfather)\b"
+            r"\b(?:1boy|boy|man|men|male|he|his|him|gentleman|guy|lad|sir|mr|woodsman|woodcutter|huntsman|hunter|father|son|brother|husband|king|prince|grandfather|grandpa|uncle|beard|bearded|mustache|moustache|goatee|stubble|baritone|bass|masculine|menswear|waistcoat|tuxedo)\b"
         )
         crowd_re = re.compile(
             r"\b(?:crowd|group|army|pack|audience|classmates|horde|villagers|soldiers|mob|many people|several people)\b"
         )
         is_turnaround_sheet = is_cast_sheet and str(sheet_layout or "").strip().lower() == "turnaround"
         if not is_multi_char:
-            subj_source = (
-                " ".join(str(pr.get("chunk1_identity") or "") for pr in matched_presets).strip().lower()
-                or pos_low
-            )
+            preset_gender_blob = " ".join(
+                " ".join(
+                    str(pr.get(k) or "")
+                    for k in (
+                        "chunk1_identity",
+                        "chunk2_wardrobe",
+                        "role",
+                        "notes",
+                        "voice_description",
+                        "visual_lock",
+                        "description",
+                        "bio",
+                    )
+                )
+                for pr in matched_presets
+            ).strip().lower()
+            subj_source = preset_gender_blob or pos_low
+            has_female = bool(female_re.search(subj_source))
+            has_male = bool(male_re.search(subj_source))
+            if preset_gender_blob and not has_female and not has_male:
+                # Cast visual lock had no explicit gender words (e.g. "silver hair, trench coat");
+                # fall back to checking the scene prompt before deciding gender tags.
+                has_female = bool(female_re.search(pos_low))
+                has_male = bool(male_re.search(pos_low))
             is_non_human = "no humans" in pos_low or bool(
-                non_human_re.search(subj_source) and not female_re.search(subj_source)
+                non_human_re.search(subj_source) and not has_female and not has_male
             )
-            is_male_only = (
-                not is_non_human
-                and bool(male_re.search(subj_source))
-                and not female_re.search(subj_source)
-            )
+            is_male_only = not is_non_human and has_male and not has_female
+            is_female_only = not is_non_human and has_female and not has_male
             if is_non_human:
                 solo_tag = "solo"
             elif is_male_only:
                 solo_tag = "1boy, solo"
-            else:
+            elif is_female_only:
                 solo_tag = "1girl, solo"
+            else:
+                # Never force `1girl` onto gender-unspecified or masked/neutral subjects.
+                solo_tag = "solo"
             if not is_turnaround_sheet and solo_tag.split(",")[0] not in pos_low and "solo" not in pos_low:
                 parts.append(solo_tag)
             if not is_turnaround_sheet:
@@ -2081,6 +2105,14 @@ def compile_drawthings_prompt(
             extra_negs.append(
                 "crowd, clones, duplicate faces, extra people, split screen, "
                 "comic strip, multiple views, character sheet, turnaround, reference sheet, collage"
+            )
+        if not is_cast_sheet and any(
+            tok in pos_low
+            for tok in ("mid-dialogue", "dialogue", "speaking", "talking", "shouting", "whispering", "yelling", "monologue")
+        ):
+            extra_negs.append(
+                "subtitles, anime subtitles, english text, japanese text, bottom caption, "
+                "speech bubble, comic text, dialogue box, watermark, signature"
             )
         if pos_text:
             parts.append(pos_text)

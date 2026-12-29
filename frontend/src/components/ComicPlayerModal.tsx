@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   ChevronRight,
   FileDown,
+  Film,
   Link2,
   Maximize,
   Maximize2,
@@ -26,6 +27,7 @@ import {
 } from "lucide-react";
 import type {
   EngineEntry,
+  MotionAspectRatio,
   NormRect,
   Page,
   PlaybackBeat,
@@ -36,6 +38,7 @@ import type {
 import {
   autoCastVoices,
   exportAudioDrama,
+  exportMotionComicVideo,
   getPlaybackScript,
   projectFileUrl,
   synthesizePlaybackBeats,
@@ -364,6 +367,14 @@ export function ComicPlayerModal({
   const [exportMixUrl, setExportMixUrl] = useState<string | null>(null);
   const [exportMixMeta, setExportMixMeta] = useState<string | null>(null);
   const [exportMixError, setExportMixError] = useState<string | null>(null);
+  const [videoAspect, setVideoAspect] = useState<MotionAspectRatio>("landscape");
+  const [videoSubtitles, setVideoSubtitles] = useState(false);
+  const [exportingVideo, setExportingVideo] = useState(false);
+  const [exportVideoUrl, setExportVideoUrl] = useState<string | null>(null);
+  const [exportVideoPoster, setExportVideoPoster] = useState<string | null>(null);
+  const [exportVideoMeta, setExportVideoMeta] = useState<string | null>(null);
+  const [exportVideoDims, setExportVideoDims] = useState<{ w: number; h: number }>({ w: 1280, h: 720 });
+  const [exportVideoError, setExportVideoError] = useState<string | null>(null);
   const [autoAdvance, setAutoAdvance] = useState(true);
   const [speed, setSpeed] = useState(1.0);
   const [muted, setMuted] = useState(false);
@@ -1947,6 +1958,110 @@ export function ComicPlayerModal({
           {exportMixError && (
             <p className="text-[10px] text-[#E5484D]">{exportMixError}</p>
           )}
+          <div className="space-y-1.5 pt-2 border-t border-white/[0.06]" data-testid="motion-comic-export-section">
+            <div className="flex items-center justify-between gap-2 text-[10px] text-[#A6ADBC]">
+              <span className="font-semibold uppercase tracking-wider text-[#8C93A3]">
+                Motion Comic MP4
+              </span>
+              <div className="inline-flex rounded-md bg-[#181B22] border border-white/[0.08] p-0.5">
+                {(["landscape", "portrait", "square"] as MotionAspectRatio[]).map((ar) => (
+                  <button
+                    key={ar}
+                    type="button"
+                    data-testid={`video-aspect-${ar}`}
+                    aria-pressed={videoAspect === ar}
+                    onClick={() => setVideoAspect(ar)}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono cursor-pointer transition-colors ${
+                      videoAspect === ar
+                        ? "bg-[#00CEC9]/25 text-[#00CEC9] font-semibold"
+                        : "text-[#8C93A3] hover:text-[#E6E8EC]"
+                    }`}
+                  >
+                    {ar === "landscape" ? "16:9" : ar === "portrait" ? "9:16" : "1:1"}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <label className="flex items-center justify-between gap-2 text-[11px] text-[#A6ADBC] cursor-pointer">
+              <span>Burn cinema subtitles</span>
+              <input
+                type="checkbox"
+                data-testid="video-burn-subtitles"
+                checked={videoSubtitles}
+                onChange={(e) => setVideoSubtitles(e.target.checked)}
+                className="h-3.5 w-3.5 accent-[#00CEC9] cursor-pointer"
+              />
+            </label>
+            <button
+              type="button"
+              data-testid="export-motion-comic-btn"
+              disabled={exportingVideo}
+              onClick={async () => {
+                setExportingVideo(true);
+                setExportVideoError(null);
+                try {
+                  const res = await exportMotionComicVideo(project.slug, {
+                    aspect_ratio: videoAspect,
+                    burn_subtitles: videoSubtitles,
+                    voice_mode: voiceMode,
+                    include_sfx: includeSfx,
+                    include_ambient: ambientEnabled,
+                    voice_gain: voiceGain,
+                    sfx_gain: sfxGain,
+                    ambient_gain: ambientGain,
+                    stereo: spatialStereo,
+                    reverb_amount: reverbAmount,
+                    engine_id: selectedTtsEngineId || null,
+                  });
+                  const vUrl = res.video_url || projectFileUrl(project.slug, res.video_path, Date.now());
+                  setExportVideoUrl(vUrl);
+                  setExportVideoPoster(res.poster_url ?? null);
+                  setExportVideoDims({ w: res.width || 1280, h: res.height || 720 });
+                  const mb = (res.size_bytes / (1024 * 1024)).toFixed(1);
+                  setExportVideoMeta(
+                    `${res.width}x${res.height} · ${res.duration_sec.toFixed(1)}s · ${mb}MB`
+                  );
+                } catch (err) {
+                  setExportVideoError(
+                    err instanceof Error ? err.message : "Motion Comic MP4 export failed"
+                  );
+                } finally {
+                  setExportingVideo(false);
+                }
+              }}
+              className="w-full min-h-[36px] px-2.5 rounded-lg bg-[#00CEC9]/20 hover:bg-[#00CEC9]/30 border border-[#00CEC9]/50 text-[11px] font-medium text-[#E6E8EC] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Film className="w-3.5 h-3.5 text-[#00CEC9]" />
+              <span>{exportingVideo ? "Encoding MP4..." : "Export Motion Comic (.mp4)"}</span>
+            </button>
+            {exportVideoUrl && (
+              <div className="space-y-1.5">
+                <video
+                  data-testid="export-motion-comic-preview"
+                  controls
+                  playsInline
+                  preload="metadata"
+                  width={exportVideoDims.w}
+                  height={exportVideoDims.h}
+                  poster={exportVideoPoster ?? undefined}
+                  src={exportVideoUrl}
+                  className="w-full max-h-44 rounded-lg bg-black border border-white/10"
+                />
+                <a
+                  data-testid="export-motion-comic-link"
+                  href={exportVideoUrl}
+                  download={`${project.slug}_motion_comic_${videoAspect}.mp4`}
+                  className="w-full min-h-[32px] px-2.5 rounded-lg bg-emerald-500/15 border border-emerald-400/40 text-[10px] text-emerald-200 flex items-center justify-between gap-2"
+                >
+                  <span className="truncate font-medium">Download Motion Comic MP4</span>
+                  <span className="font-mono shrink-0">{exportVideoMeta}</span>
+                </a>
+              </div>
+            )}
+            {exportVideoError && (
+              <p className="text-[10px] text-[#E5484D]">{exportVideoError}</p>
+            )}
+          </div>
           <button
             type="button"
             data-testid="player-copy-watch-link"

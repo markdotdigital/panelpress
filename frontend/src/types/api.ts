@@ -22,7 +22,9 @@ export type KomaTemplateId =
   | "l_shape_anchor_4panel"
   | "panorama_and_beats_5panel"
   | "dual_parallel_split_6panel"
-  | "spotlight_center_5panel";
+  | "spotlight_center_5panel"
+  | "manga_action_slash_4panel"
+  | "character_spotlight_3panel";
 
 export type PanelType = "character" | "environment";
 export type ShotScale =
@@ -139,6 +141,10 @@ export interface VlmQaReport {
   face_detection_method: string | null;
   face_confidence: number | null;
   recommended_crop_center: NormPoint;
+  ocr_baked_text_detected?: boolean;
+  ocr_detected_texts?: string[];
+  ocr_boxes?: NormRect[];
+  ocr_model?: string | null;
   defects: string[];
   reroll_recommended: boolean;
   notes: string;
@@ -557,7 +563,9 @@ export type PageChromeBorderStyle =
   | "brush_raw"
   | "nouveau_gilded"
   | "pixel_bevel"
-  | "shadowbox_cut";
+  | "shadowbox_cut"
+  | "stained_glass_lead"
+  | "cyanotype_grid";
 
 export type PrintFinishMode =
   | "none"
@@ -569,7 +577,9 @@ export type PrintFinishMode =
   | "ukiyoe_washi"
   | "sumie_ink_wash"
   | "gouache_canvas"
-  | "pixel_crisp";
+  | "pixel_crisp"
+  | "cathedral_glow"
+  | "cyanotype_print";
 
 export interface PageChromeConfig {
   header_accent_color: string;
@@ -1534,6 +1544,53 @@ export interface ExportAudioDramaResponse {
   stereo?: boolean;
   reverb_amount?: number;
   spatial_panned_beats?: number;
+  warnings?: string[];
+}
+
+export type MotionAspectRatio = "landscape" | "portrait" | "square";
+
+export interface ExportMotionComicRequest {
+  aspect_ratio?: MotionAspectRatio;
+  fps?: number;
+  burn_subtitles?: boolean;
+  spotlight_dim?: number;
+  ken_burns_zoom?: number;
+  sfx_shake?: boolean;
+  voice_mode?: PlaybackVoiceMode;
+  include_sfx?: boolean;
+  include_ambient?: boolean;
+  voice_gain?: number;
+  sfx_gain?: number;
+  ambient_gain?: number;
+  beat_gap_sec?: number;
+  synthesize_missing?: boolean;
+  stereo?: boolean;
+  reverb_amount?: number;
+  engine_id?: string | null;
+}
+
+export interface ExportMotionComicResponse {
+  ok: boolean;
+  slug: string;
+  video_path: string;
+  video_url: string;
+  poster_path?: string | null;
+  poster_url?: string | null;
+  audio_path: string;
+  audio_url: string;
+  duration_sec: number;
+  width: number;
+  height: number;
+  fps: number;
+  frame_count: number;
+  size_bytes: number;
+  aspect_ratio: MotionAspectRatio | string;
+  burn_subtitles?: boolean;
+  beat_count: number;
+  spoken_count: number;
+  sfx_count: number;
+  stereo?: boolean;
+  reverb_amount?: number;
   warnings?: string[];
 }
 

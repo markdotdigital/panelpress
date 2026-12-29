@@ -759,6 +759,118 @@ def _evaluate_extra_face_clone_gate(
     return counted_faces > expected_count, counted_faces, expected_count
 
 
+_INTENTIONAL_SIGNAGE_RE = re.compile(
+    r"\b(?:sign\s+reading|neon\s+sign|street\s+sign|marquee|plaque|billboard|"
+    r"newspaper|headline|poster|banner\s+reading|book\s+cover|nameplate|"
+    r"license\s+plate|scoreboard|storefront\s+sign|menu\s+board|clock\s+face)\b",
+    re.IGNORECASE,
+)
+
+
+def _slot_expects_diegetic_signage(slot: Slot | None) -> bool:
+    if slot is None:
+        return False
+    blob = " ".join(str(c or "") for c in (slot.chunks or []))
+    return bool(_INTENTIONAL_SIGNAGE_RE.search(blob))
+
+
+def _run_panel_ocr_audit(
+    *,
+    image_path: Path,
+    slot: Slot | None,
+    config_manager: ConfigManager | None,
+    engine_registry: EngineRegistry | None,
+    priority: Literal["interactive", "background"] = "interactive",
+) -> dict[str, Any]:
+    """Run optional resident Tiiny PP-OCRv6 baked-text/subtitle inspection on a raw panel."""
+    empty: dict[str, Any] = {
+        "ran": False,
+        "ocr_model": None,
+        "detected_texts": [],
+        "boxes": [],
+        "has_bottom_subtitle": False,
+        "has_baked_text": False,
+    }
+    if config_manager is None or engine_registry is None:
+        return empty
+    if is_tiiny_art_mode_active():
+        return empty
+
+    tiiny_engines = [
+        e for e in config_manager.load().engines if e.enabled and e.adapter == "tiiny_ai"
+    ]
+    if not tiiny_engines:
+        return empty
+
+    ocr_adapter = engine_registry.get_writer_adapter("tiiny_ai") or engine_registry.get_image_adapter("tiiny_ai")
+    if ocr_adapter is None or not hasattr(ocr_adapter, "ocr_image"):
+        return empty
+
+    res: dict[str, Any] | None = None
+    for eng in tiiny_engines:
+        try:
+            res = ocr_adapter.ocr_image(eng, image_path, priority=priority, timeout=20.0)
+            break
+        except Exception:
+            continue
+    if not isinstance(res, dict):
+        return empty
+
+    allows_signage = _slot_expects_diegetic_signage(slot)
+    detected_texts: list[str] = []
+    boxes: list[tuple[float, float, float, float]] = []
+    has_bottom_subtitle = False
+    has_baked_text = False
+
+    for line in list(res.get("lines") or []):
+        if not isinstance(line, dict):
+            continue
+        raw_txt = str(line.get("text") or "").strip()
+        alnum = re.sub(r"[^A-Za-z0-9\u3040-\u30ff\u4e00-\u9fff]+", "", raw_txt)
+        if len(alnum) < 2:
+            continue
+        try:
+            conf = float(line.get("score") or 0.0)
+        except (TypeError, ValueError):
+            conf = 0.0
+        if conf < 0.55:
+            continue
+        norm_box = line.get("norm_box")
+        valid_box: tuple[float, float, float, float] | None = None
+        if isinstance(norm_box, (list, tuple)) and len(norm_box) == 4:
+            try:
+                bx0, by0, bx1, by1 = (float(norm_box[0]), float(norm_box[1]), float(norm_box[2]), float(norm_box[3]))
+                if 0.0 <= bx0 < bx1 <= 1.0 and 0.0 <= by0 < by1 <= 1.0:
+                    valid_box = (round(bx0, 4), round(by0, 4), round(bx1, 4), round(by1, 4))
+            except (TypeError, ValueError):
+                valid_box = None
+
+        is_bottom_band = bool(
+            valid_box is not None
+            and (valid_box[1] >= 0.72 or (valid_box[3] >= 0.84 and (valid_box[2] - valid_box[0]) >= 0.14))
+        )
+        if is_bottom_band:
+            has_bottom_subtitle = True
+            has_baked_text = True
+            detected_texts.append(raw_txt)
+            if valid_box is not None:
+                boxes.append(valid_box)
+        elif not allows_signage and conf >= 0.62 and len(alnum) >= 3:
+            has_baked_text = True
+            detected_texts.append(raw_txt)
+            if valid_box is not None:
+                boxes.append(valid_box)
+
+    return {
+        "ran": True,
+        "ocr_model": str(res.get("model") or "") or None,
+        "detected_texts": detected_texts[:12],
+        "boxes": boxes[:12],
+        "has_bottom_subtitle": has_bottom_subtitle,
+        "has_baked_text": has_baked_text,
+    }
+
+
 def audit_panel_image(
     *,
     image_path: Path,
@@ -773,6 +885,7 @@ def audit_panel_image(
     vlm_engine_id: str | None = None,
     priority: Literal["interactive", "background"] = "interactive",
     defer_vlm: bool = False,
+    use_ocr: bool = True,
 ) -> VlmQaReport:
     """Run deterministic CV checks + optional 6-point multimodal VLM QA audit."""
     cv = compute_image_cv_metrics(image_path, slot)
@@ -1148,6 +1261,44 @@ def audit_panel_image(
             )
             notes = f"{notes} {clone_diag}".strip() if notes else clone_diag
 
+    ocr_baked_text_detected = False
+    ocr_detected_texts: list[str] = []
+    ocr_boxes: list[tuple[float, float, float, float]] = []
+    ocr_model: str | None = None
+
+    if use_ocr and not defer_vlm:
+        ocr_res = _run_panel_ocr_audit(
+            image_path=image_path,
+            slot=slot,
+            config_manager=config_manager,
+            engine_registry=engine_registry,
+            priority=priority,
+        )
+        if ocr_res.get("ran"):
+            ocr_model = ocr_res.get("ocr_model")
+            ocr_detected_texts = list(ocr_res.get("detected_texts") or [])
+            ocr_boxes = list(ocr_res.get("boxes") or [])
+            if ocr_res.get("has_bottom_subtitle"):
+                ocr_baked_text_detected = True
+                if "baked_subtitle_ocr" not in defects:
+                    defects.append("baked_subtitle_ocr")
+                passed = False
+                reroll_recommended = True
+                score = min(score, 58)
+                sample_txt = ", ".join(repr(t) for t in ocr_detected_texts[:3])
+                ocr_note = f"OCR ({ocr_model or 'PP-OCR'}) detected unwanted bottom subtitle text: {sample_txt}."
+                notes = f"{notes} {ocr_note}".strip() if notes else ocr_note
+            elif ocr_res.get("has_baked_text"):
+                ocr_baked_text_detected = True
+                if "baked_text_ocr" not in defects:
+                    defects.append("baked_text_ocr")
+                passed = False
+                reroll_recommended = True
+                score = min(score, 64)
+                sample_txt = ", ".join(repr(t) for t in ocr_detected_texts[:3])
+                ocr_note = f"OCR ({ocr_model or 'PP-OCR'}) detected baked-in panel text/gibberish: {sample_txt}."
+                notes = f"{notes} {ocr_note}".strip() if notes else ocr_note
+
     return VlmQaReport(
         passed=passed,
         score=score,
@@ -1173,6 +1324,10 @@ def audit_panel_image(
         face_detection_method=face_method,
         face_confidence=face_confidence,
         recommended_crop_center=recommended_crop_center,
+        ocr_baked_text_detected=ocr_baked_text_detected,
+        ocr_detected_texts=ocr_detected_texts,
+        ocr_boxes=ocr_boxes,
+        ocr_model=ocr_model,
         defects=defects,
         reroll_recommended=reroll_recommended,
         notes=notes,
@@ -2324,18 +2479,34 @@ def _build_autofix_patch_from_qa(
 
     defect_blob = " | ".join(list(report.defects or []) + [report.notes or ""]).lower()
 
-    if any(w in defect_blob for w in ("baked text", "signage", "garbled", "lettering", "text")):
-        if _add_neg(
+    if getattr(report, "ocr_baked_text_detected", False) or any(
+        w in defect_blob for w in ("baked text", "baked_text", "baked_subtitle", "subtitle", "signage", "garbled", "lettering", "text")
+    ):
+        _add_neg(
+            "subtitles",
+            "anime subtitles",
+            "english text",
+            "japanese text",
+            "bottom caption",
             "garbled text",
             "readable signage",
             "speech bubbles",
             "speech bubble",
             "comic text boxes",
-        ):
-            pass
+            "watermark",
+            "signature",
+        )
+        # Strip subtitle-inducing dialogue phrasing from action chunk on SDXL/Illustrious retries
+        if re.search(r"\bmid[- ]dialogue\b", chunks[2], flags=re.IGNORECASE):
+            chunks[2] = re.sub(
+                r"\bmid[- ]dialogue\b",
+                "expressive parted lips, silent dramatic intensity",
+                chunks[2],
+                flags=re.IGNORECASE,
+            )
         if "text-free" not in chunks[3].lower():
-            chunks[3] = f"{chunks[3].rstrip(', ')}, clean text-free blank signage".lstrip(", ")
-        applied.append("Suppressed baked signage & text artifacts")
+            chunks[3] = f"{chunks[3].rstrip(', ')}, clean text-free art with zero subtitles or captions".lstrip(", ")
+        applied.append("Suppressed baked signage, subtitles & text artifacts")
 
     if not report.finger_anatomy_ok or any(w in defect_blob for w in ("finger", "hand", "digit", "grip")):
         _add_neg("extra fingers", "fused fingers", "mutated hands", "deformed grip")

@@ -1,6 +1,6 @@
 ---
 name: panelpress
-description: Drive PanelPress Studio officially via MCP (`panelpress mcp` or `POST /mcp`, 61 tools + Resources + Prompts) to discover 23 comic styles (with Print Finish & Auto-LoRA binding), 24 Koma-Wari templates, and craft recipes, create/update/delete projects, manage Cast Bibles & turnaround character sheets, orchestrate the Longform Chapter Engine, coordinate with the built-in Director, run async renders/batch pages & masked inpaints, audit/autofix/auto-polish/lock/crop slots, synthesize distinct-voice spatial stereo Audio Dramas & export mastered WAV mixes, visually QA every cell via `inspect_image`, and export 300 DPI Tankobon PDFs, CBZs, and Webtoons.
+description: Drive PanelPress Studio officially via MCP (`panelpress mcp` or `POST /mcp`, 62 tools + Resources + Prompts) to discover 25 comic styles (with 10 Print Finishes & Auto-LoRA binding), 26 Koma-Wari templates, and craft recipes, create/update/delete projects, manage Cast Bibles & turnaround character sheets, orchestrate the Longform Chapter Engine, coordinate with the built-in Director, run async renders/batch pages & masked inpaints, audit/autofix/auto-polish/lock/crop slots (with Tiiny NPU PP-OCRv6 baked-text QA), synthesize distinct-voice spatial stereo Audio Dramas & export mastered WAV mixes and synced Motion Comic MP4 videos, visually QA every cell via `inspect_image`, and export 300 DPI Tankobon PDFs, CBZs, and Webtoons.
 ---
 
 # PanelPress Studio Agent Skill
@@ -92,14 +92,14 @@ Turn any scripted comic issue into an interactive voice-acted audio drama:
 1. **Auto-Cast Voices:** Call `auto_cast_voices(slug, overwrite=false)` to assign expressive `voice_description` profiles to cast members lacking one.
 2. **Compile Playback Script:** Call `get_playback_script(slug, voice_mode="cast", include_sfx=true, start_page=1)` to retrieve ordered dialogue, narration, SFX, and ambient mood beats.
    - Synthesize Stems: Call `synthesize_playback(slug, beat_id=... | beat_ids=[...])` to generate cached TTS dialogue, SFX stingers, and ambient beds.
-   - Preview Voices & Export Mastered Mix: Call `preview_voice(slug, voice_id=..., text=..., speed=...)` to audition voices on the active TTS engine, and `export_audio_drama(slug, bgm_gain=..., sfx_gain=..., voice_gain=...)` to render a crossfaded, sidechain-ducked WAV mix (`exports/{slug}_audio_drama.wav`).
+   - Preview Voices & Export Mastered Mix / Motion Comic: Call `preview_voice(slug, voice_id=..., text=..., speed=...)` to audition voices on the active TTS engine, `export_audio_drama(slug, stereo=true, reverb_amount=0.18, ...)` to render a spatial stereo WAV mix (`exports/{slug}_audio_drama.wav`), and `export_motion_comic_video(slug, aspect_ratio="landscape"|"portrait"|"square", ...)` to encode an H.264/AAC Motion Comic MP4 video synced to the audio drama.
 
 ---
 
-## 5. Discovery Tools, Resources & Prompts (61 Tools Total)
+## 5. Discovery Tools, Resources & Prompts (62 Tools Total)
 
 - **Catalog, Polish & Diagnostics Tools:**
-  - `list_styles()` (REST: `GET /api/styles` or `GET /api/style-presets`) — inspect all 23 comic style presets, 16 border chromes, print finishes, Auto-LoRA bindings, SFX defaults, and paper tint hints.
+  - `list_styles()` (REST: `GET /api/styles` or `GET /api/style-presets`) — inspect all 25 comic style presets, 18 border chromes, 10 print finishes, Auto-LoRA bindings, SFX defaults, and paper tint hints.
   - `get_craft_recipes(style_preset?)` — read camera, lighting, and shot-framing recipes.
   - `list_engine_models(engine_id, style_preset?)` — inspect installed models and style-matched recommendations on an engine.
   - `apply_style_preset(slug, style_preset)` — apply a preset's palette, chrome border, print finish, fonts, and SFX defaults across a project.
