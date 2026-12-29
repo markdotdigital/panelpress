@@ -16,7 +16,9 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 
 from panelpress import __version__
 from panelpress.api.responses import McpDiscoveryResponse
-from panelpress.mcp_server import MCP_TOOLS, build_mcp_server_for_app
+from panelpress.mcp_server import MCP_PROMPTS, MCP_RESOURCES, MCP_TOOLS, build_mcp_server_for_app
+from panelpress.style_presets import GENRE_STYLE_PRESETS
+from panelpress.templates_meta import KOMA_TEMPLATES
 
 router = APIRouter(tags=["mcp"])
 
@@ -196,10 +198,21 @@ def build_llms_txt() -> str:
         "put_chapter_outline and get_chapter_continuity / put_chapter_continuity, orchestrate multi-page runs with "
         "start_chapter -> get_chapter_status -> greenlight_chapter / pause_chapter / resume_chapter / cancel_chapter, and "
         "branch sequels via clone_chapter.\n"
-        "4. Audio Drama Playback: Auto-assign cast voices with auto_cast_voices, compile beat scripts via get_playback_script, "
-        "and synthesize cached dialogue/SFX/ambient stems via synthesize_playback.\n"
-        "5. Targeted fixes & intentional findings: for small localized defects call inpaint_slot with region_box=[x0,y0,x1,y1] (normalized 0..1) and dry_run=true first - it returns the active render with the mask tinted red plus {mask_active_pixels, mask_bbox_px, aligned_size, would_pass_directive5, region_resolved} and renders/queues nothing - then repeat without dry_run (strength ~0.35-0.55, async_mode=true). "
+        "4. Audio Drama & Motion Comic Video: Auto-assign distinct cast voices with auto_cast_voices, preview with preview_voice, "
+        "compile beat scripts via get_playback_script, synthesize stems via synthesize_playback, export a mastered "
+        "Spatial Stereo WAV mix with export_audio_drama, and render a synced H.264/AAC Motion Comic MP4 via export_motion_comic_video.\n"
+        f"5. Styles, Craft & Diagnostics: Discover all {len(GENRE_STYLE_PRESETS)} styles (list_styles / apply_style_preset), {len(KOMA_TEMPLATES)} Koma-Wari layouts "
+        "(list_templates), empirical cinematography recipes (get_craft_recipes), engine models (list_engine_models), "
+        "batch page renders (render_page), self-healing polish (auto_polish_page), and unified issue readiness (get_project_diagnostics).\n"
+        "6. Targeted fixes & intentional findings: for small localized defects call inpaint_slot with region_box=[x0,y0,x1,y1] (normalized 0..1) and dry_run=true first - it returns the active render with the mask tinted red plus {mask_active_pixels, mask_bbox_px, aligned_size, would_pass_directive5, region_resolved} and renders/queues nothing - then repeat without dry_run (strength ~0.35-0.55, async_mode=true). "
         "When run_page_critic or lint_script flags something deliberate (e.g. a stylised 'HSSSS-THUNK!' SFX), record it with manage_waivers (scope='critic'|'lint', code, match, reason) so it moves to waived_issues instead of failing the page or being auto-rewritten; non_ascii_leak cannot be waived.\n"
+        "\n"
+        "## MCP Resources & Prompts\n"
+        + "\n".join(f"- Resource {r['uri']}: {r['description']}" for r in MCP_RESOURCES)
+        + "\n- Resource template panelpress://projects/{slug}: Compact state summary for one project."
+        + "\n"
+        + "\n".join(f"- Prompt {p['name']}: {p['description']}" for p in MCP_PROMPTS)
+        + "\n"
         "\n"
         "## Async Jobs & Cancellation\n"
         "- Pass `async_mode=true` to `render_slot`, `inpaint_slot`, `render_cast_sheet`, `render_location_sheet`, `run_page_critic` (recommended with `use_vlm=true`), or `ask_vlm_about_image` to receive HTTP 202 / `job_id` immediately; a completed `run_page_critic` job's `result` is the critic report plus a small page pointer (MCP polls omit the full page).\n"
@@ -269,6 +282,8 @@ def mcp_discovery(request: Request) -> JSONResponse:
             "version": __version__,
             "tools_count": len(MCP_TOOLS),
             "tools": [t["name"] for t in MCP_TOOLS],
+            "resources_count": len(MCP_RESOURCES),
+            "prompts_count": len(MCP_PROMPTS),
         },
         headers=headers,
     )

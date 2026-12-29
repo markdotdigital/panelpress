@@ -8,9 +8,11 @@ import type {
   ApprovalRequiredPayload,
   ApprovalScope,
   ApprovalState,
+  AudioCatalogResponse,
   AutoCastVoicesResponse,
   AutonomyLevel,
   CastMember,
+  CastVoiceRefResponse,
   ChapterProductionJob,
   ChapterStartRequest,
   ChatThread,
@@ -23,18 +25,35 @@ import type {
   EngineModelsResponse,
   EngineProbeResult,
   EngineRole,
+  ExportAllIssueResponse,
+  ExportAudioDramaRequest,
+  ExportAudioDramaResponse,
+  ExportEpisodeReelRequest,
+  ExportEpisodeReelResponse,
+  ExportMotionComicRequest,
+  ExportMotionComicResponse,
+  IssueAutoPolishResponse,
+  AsyncJobQueuedResponse,
+  StudioJobStatusResponse,
+  SlotShootoutRequest,
+  SlotShootoutResponse,
+  SlotShootoutPromoteRequest,
+  SlotShootoutPromoteResponse,
   FontsResponse,
   GuardPolicy,
   HealthResponse,
   KomaTemplateId,
   McpDiscoveryResponse,
   ModelRecommendResponse,
+  MotionAspectRatio,
   NormPoint,
   Page,
   PageChromeConfig,
+  PageAutoPolishResponse,
   PageCriticReport,
   PlaybackScriptResponse,
   PlaybackVoiceMode,
+  ProjectDiagnosticsResponse,
   ProjectState,
   ProjectSummary,
   ReadingDirection,
@@ -47,6 +66,8 @@ import type {
   SlotAutofixResponse,
   SlotQaRequest,
   SlotQaResponse,
+  StoryboardBuildRequest,
+  StoryboardBuildResponse,
   StylePresetInfo,
   SynthesizeBeatResult,
   TelemetryRecentResponse,
@@ -474,6 +495,84 @@ export async function runPageCritic(
     method: "POST",
     body: JSON.stringify(body ?? {}),
   });
+  return data;
+}
+
+export async function autoPolishPage(
+  slug: string,
+  pageNumber: number,
+  body?: {
+    use_vlm?: boolean;
+    save_snapshot?: boolean;
+    heal_ocr_baked_text?: boolean;
+    ocr_heal_engine_id?: string | null;
+    override_locked?: boolean;
+    async_mode?: boolean;
+  }
+): Promise<PageAutoPolishResponse & Partial<AsyncJobQueuedResponse>> {
+  const { data } = await requestJson<PageAutoPolishResponse & Partial<AsyncJobQueuedResponse>>(
+    `/api/projects/${encodeURIComponent(slug)}/pages/${pageNumber}/auto-polish`,
+    {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }
+  );
+  return data;
+}
+
+export async function autoPolishIssue(
+  slug: string,
+  body?: {
+    page_numbers?: number[] | null;
+    use_vlm?: boolean;
+    save_snapshot?: boolean;
+    heal_ocr_baked_text?: boolean;
+    ocr_heal_engine_id?: string | null;
+    override_locked?: boolean;
+    async_mode?: boolean;
+  }
+): Promise<IssueAutoPolishResponse & Partial<AsyncJobQueuedResponse>> {
+  const { data } = await requestJson<IssueAutoPolishResponse & Partial<AsyncJobQueuedResponse>>(
+    `/api/projects/${encodeURIComponent(slug)}/auto-polish`,
+    {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }
+  );
+  return data;
+}
+
+export async function exportAllIssueFormats(
+  slug: string,
+  body?: {
+    page_numbers?: number[] | null;
+    series?: string | null;
+    writer?: string | null;
+    publisher?: string | null;
+    webtoon_width?: number;
+    webtoon_slice_height?: number;
+    webtoon_mode?: "panels" | "pages";
+    include_covers?: boolean;
+    include_audio_drama?: boolean;
+    include_motion_comic?: boolean;
+    motion_aspect_ratio?: MotionAspectRatio;
+    motion_fps?: number;
+    burn_subtitles?: boolean;
+    include_title_card?: boolean;
+    include_music?: boolean;
+    music_theme?: string | null;
+    tts_engine_id?: string | null;
+    stereo?: boolean;
+    async_mode?: boolean;
+  }
+): Promise<ExportAllIssueResponse & Partial<AsyncJobQueuedResponse>> {
+  const { data } = await requestJson<ExportAllIssueResponse & Partial<AsyncJobQueuedResponse>>(
+    `/api/projects/${encodeURIComponent(slug)}/export/all`,
+    {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }
+  );
   return data;
 }
 
@@ -1286,6 +1385,34 @@ export async function clearRecentTelemetry(
   return data;
 }
 
+export async function fetchProjectDiagnostics(
+  slug: string
+): Promise<ProjectDiagnosticsResponse> {
+  const { data } = await requestJson<ProjectDiagnosticsResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/diagnostics`
+  );
+  return data;
+}
+
+export async function fetchAudioCatalog(): Promise<AudioCatalogResponse> {
+  const { data } = await requestJson<AudioCatalogResponse>("/api/audio/catalog");
+  return data;
+}
+
+export async function buildStoryboard(
+  slug: string,
+  payload: StoryboardBuildRequest
+): Promise<StoryboardBuildResponse> {
+  const { data } = await requestJson<StoryboardBuildResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/storyboard`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+  return data;
+}
+
 export async function getPlaybackScript(
   slug: string,
   opts?: {
@@ -1294,6 +1421,7 @@ export async function getPlaybackScript(
     includeSfx?: boolean;
     startPage?: number;
     engineId?: string | null;
+    musicTheme?: string | null;
   }
 ): Promise<PlaybackScriptResponse> {
   const params = new URLSearchParams();
@@ -1302,6 +1430,7 @@ export async function getPlaybackScript(
   if (opts?.includeSfx !== undefined) params.set("include_sfx", String(opts.includeSfx));
   if (opts?.startPage !== undefined) params.set("start_page", String(opts.startPage));
   if (opts?.engineId) params.set("engine_id", opts.engineId);
+  if (opts?.musicTheme) params.set("music_theme", opts.musicTheme);
   const qs = params.toString();
   const { data } = await requestJson<PlaybackScriptResponse>(
     `/api/projects/${encodeURIComponent(slug)}/playback/script${qs ? `?${qs}` : ""}`
@@ -1319,6 +1448,7 @@ export async function synthesizePlaybackBeats(
     include_sfx?: boolean;
     start_page?: number;
     engine_id?: string | null;
+    music_theme?: string | null;
     force?: boolean;
   }
 ): Promise<SynthesizeBeatResult & { results?: SynthesizeBeatResult[] }> {
@@ -1334,10 +1464,157 @@ export async function synthesizePlaybackBeats(
 
 export async function previewVoice(
   slug: string,
-  payload: { text: string; instruct?: string; cast_id?: string | null; engine_id?: string | null }
+  payload: {
+    text: string;
+    instruct?: string;
+    cast_id?: string | null;
+    voice?: string | null;
+    voice_id?: string | null;
+    speed?: number;
+    engine_id?: string | null;
+    exaggeration?: number | null;
+    cfg_weight?: number | null;
+  }
 ): Promise<SynthesizeBeatResult> {
+  const reqBody = {
+    ...payload,
+    voice: payload.voice ?? payload.voice_id ?? undefined,
+  };
   const { data } = await requestJson<SynthesizeBeatResult>(
     `/api/projects/${encodeURIComponent(slug)}/playback/voice-preview`,
+    {
+      method: "POST",
+      body: JSON.stringify(reqBody),
+    }
+  );
+  return data;
+}
+
+export async function exportAudioDrama(
+  slug: string,
+  payload: ExportAudioDramaRequest = {}
+): Promise<ExportAudioDramaResponse> {
+  const { data } = await requestJson<ExportAudioDramaResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/playback/export-mix`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+  return data;
+}
+
+export async function uploadCastVoiceRef(
+  slug: string,
+  profileId: string,
+  file: File,
+  refText = ""
+): Promise<CastVoiceRefResponse> {
+  const fd = new FormData();
+  fd.append("file", file);
+  fd.append("ref_text", refText);
+  const resp = await fetch(
+    `/api/projects/${encodeURIComponent(slug)}/cast/${encodeURIComponent(profileId)}/voice-ref`,
+    {
+      method: "POST",
+      body: fd,
+    }
+  );
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(
+      typeof (data as { detail?: unknown })?.detail === "string"
+        ? (data as { detail: string }).detail
+        : `Voice reference upload failed (HTTP ${resp.status})`
+    );
+  }
+  return data as CastVoiceRefResponse;
+}
+
+export async function deleteCastVoiceRef(
+  slug: string,
+  profileId: string
+): Promise<CastVoiceRefResponse> {
+  const { data } = await requestJson<CastVoiceRefResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/cast/${encodeURIComponent(profileId)}/voice-ref`,
+    {
+      method: "DELETE",
+    }
+  );
+  return data;
+}
+
+export async function exportMotionComicVideo(
+  slug: string,
+  payload: ExportMotionComicRequest = {}
+): Promise<ExportMotionComicResponse & Partial<AsyncJobQueuedResponse>> {
+  const { data } = await requestJson<ExportMotionComicResponse & Partial<AsyncJobQueuedResponse>>(
+    `/api/projects/${encodeURIComponent(slug)}/export/video`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+  return data;
+}
+
+export async function exportEpisodeReel(
+  slug: string,
+  payload: ExportEpisodeReelRequest = {}
+): Promise<ExportEpisodeReelResponse & Partial<AsyncJobQueuedResponse>> {
+  const { data } = await requestJson<ExportEpisodeReelResponse & Partial<AsyncJobQueuedResponse>>(
+    `/api/projects/${encodeURIComponent(slug)}/export/episode-reel`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+  return data;
+}
+
+export async function fetchJobStatus<TResult = Record<string, unknown>>(
+  jobId: string
+): Promise<StudioJobStatusResponse<TResult>> {
+  const { data } = await requestJson<StudioJobStatusResponse<TResult>>(
+    `/api/jobs/${encodeURIComponent(jobId)}`
+  );
+  return data;
+}
+
+export async function cancelBackgroundJob(
+  jobId: string
+): Promise<{ ok: boolean; job_id: string; status?: string | null; cancelled: boolean }> {
+  const { data } = await requestJson<{
+    ok: boolean;
+    job_id: string;
+    status?: string | null;
+    cancelled: boolean;
+  }>(`/api/jobs/${encodeURIComponent(jobId)}`, { method: "DELETE" });
+  return data;
+}
+
+export async function runSlotShootout(
+  slug: string,
+  slotId: string,
+  payload: SlotShootoutRequest
+): Promise<SlotShootoutResponse & Partial<AsyncJobQueuedResponse>> {
+  const { data } = await requestJson<SlotShootoutResponse & Partial<AsyncJobQueuedResponse>>(
+    `/api/projects/${encodeURIComponent(slug)}/slots/${encodeURIComponent(slotId)}/shootout`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+  return data;
+}
+
+export async function promoteShootoutWinner(
+  slug: string,
+  slotId: string,
+  payload: SlotShootoutPromoteRequest
+): Promise<SlotShootoutPromoteResponse> {
+  const { data } = await requestJson<SlotShootoutPromoteResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/slots/${encodeURIComponent(slotId)}/shootout/promote`,
     {
       method: "POST",
       body: JSON.stringify(payload),

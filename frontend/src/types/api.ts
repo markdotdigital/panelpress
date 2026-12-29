@@ -14,7 +14,23 @@ export type KomaTemplateId =
   | "asymmetric_6panel_grid"
   | "vertical_drop_3panel"
   | "silent_decompression_4panel"
-  | "inset_bleed_reveal_3panel";
+  | "inset_bleed_reveal_3panel"
+  | "full_bleed_splash_1panel"
+  | "manga_4koma_strip"
+  | "diagonal_shonen_clash_5panel"
+  | "cinematic_9panel_grid"
+  | "l_shape_anchor_4panel"
+  | "panorama_and_beats_5panel"
+  | "dual_parallel_split_6panel"
+  | "spotlight_center_5panel"
+  | "manga_action_slash_4panel"
+  | "character_spotlight_3panel"
+  | "dramatic_reveal_triptych_3panel"
+  | "kinetic_shatter_6panel"
+  | "golden_spiral_5panel"
+  | "cinematic_flashback_4panel"
+  | "cinema_anamorphic_4tier"
+  | "radial_impact_5panel";
 
 export type PanelType = "character" | "environment";
 export type ShotScale =
@@ -76,6 +92,7 @@ export interface Balloon {
   coords: NormRect | null;
   lock_coords: boolean;
   tail_target: NormPoint | null;
+  linked_to?: string | null;
 }
 
 export interface Caption {
@@ -86,6 +103,15 @@ export interface Caption {
   lock_coords: boolean;
 }
 
+export type SfxStyle =
+  | "auto"
+  | "classic_burst"
+  | "impact_burst"
+  | "kinetic_slant"
+  | "neon_glow"
+  | "noir_ink"
+  | "whisper_float";
+
 export interface SfxItem {
   id: string;
   text: string;
@@ -93,6 +119,10 @@ export interface SfxItem {
   coords: NormPoint | null;
   color: string;
   outline_color: string;
+  angle?: number;
+  sfx_style?: SfxStyle;
+  scale?: number;
+  curve?: number;
 }
 
 export interface VlmQaReport {
@@ -120,6 +150,10 @@ export interface VlmQaReport {
   face_detection_method: string | null;
   face_confidence: number | null;
   recommended_crop_center: NormPoint;
+  ocr_baked_text_detected?: boolean;
+  ocr_detected_texts?: string[];
+  ocr_boxes?: NormRect[];
+  ocr_model?: string | null;
   defects: string[];
   reroll_recommended: boolean;
   notes: string;
@@ -177,6 +211,8 @@ export interface PanelRender {
   compiled_negative_prompt?: string;
   used_reference_labels?: string[];
   cast_wardrobe_override_mode?: Record<string, string>;
+  style_preset?: string | null;
+  shootout_label?: string | null;
   derived_from?: string | null;
   postprocess?: string | null;
   created_at: string;
@@ -319,6 +355,11 @@ export interface CastMember {
   default_wardrobe: string;
   accessories: string;
   voice_description?: string;
+  voice_id?: string | null;
+  voice_speed?: number;
+  voice_engine_id?: string | null;
+  voice_exaggeration?: number;
+  voice_cfg_weight?: number;
   voice_ref_audio_path?: string | null;
   voice_ref_text?: string;
   archetype?: string;
@@ -529,7 +570,44 @@ export type PageChromeBorderStyle =
   | "sleek_editorial"
   | "rough_heavy"
   | "storybook_frame"
-  | "rounded_thin";
+  | "rounded_thin"
+  | "european_clean"
+  | "woodblock_double"
+  | "riso_offset"
+  | "vintage_ink"
+  | "gallery_matte"
+  | "brush_raw"
+  | "nouveau_gilded"
+  | "pixel_bevel"
+  | "shadowbox_cut"
+  | "stained_glass_lead"
+  | "cyanotype_grid"
+  | "woodcut_carved"
+  | "clay_diorama"
+  | "art_deco_gilded"
+  | "charcoal_deckle"
+  | "vaporwave_chrome"
+  | "codex_filigree";
+
+export type PrintFinishMode =
+  | "none"
+  | "auto"
+  | "bw_screentone"
+  | "risograph_overprint"
+  | "vintage_ben_day"
+  | "retro_ova_halation"
+  | "ukiyoe_washi"
+  | "sumie_ink_wash"
+  | "gouache_canvas"
+  | "pixel_crisp"
+  | "cathedral_glow"
+  | "cyanotype_print"
+  | "woodcut_relief"
+  | "miniature_tiltshift"
+  | "gold_foil_emboss"
+  | "charcoal_vellum"
+  | "vhs_chromatic_bloom"
+  | "gilded_parchment";
 
 export interface PageChromeConfig {
   header_accent_color: string;
@@ -538,6 +616,14 @@ export interface PageChromeConfig {
   gutter_color: string;
   border_width: number;
   border_style: PageChromeBorderStyle;
+  print_finish?: PrintFinishMode;
+}
+
+export interface StylePreferredLora {
+  file: string;
+  weight: number;
+  arch_group?: string;
+  trigger?: string;
 }
 
 export interface StylePresetInfo {
@@ -552,6 +638,12 @@ export interface StylePresetInfo {
   reading_direction: ReadingDirection;
   page_chrome: PageChromeConfig;
   cover_accent_color: string;
+  sfx_color?: string;
+  sfx_outline_color?: string;
+  default_sfx_style?: SfxStyle;
+  paper_tint_hint?: string;
+  preferred_loras?: StylePreferredLora[];
+  negative_style_guard?: string;
   visual_dna: string;
 }
 
@@ -1339,6 +1431,141 @@ export interface TelemetryRecentResponse {
   count: number;
 }
 
+export interface LiveStreamEvent {
+  id: string;
+  event: string;
+  ts: string;
+  data: Record<string, unknown>;
+}
+
+export interface ProjectDiagnosticIssue {
+  severity: "error" | "warning" | "info";
+  code: string;
+  message: string;
+  page_number?: number;
+  slot_id?: string;
+  action_hint?: string;
+}
+
+export interface ProjectDiagnosticPage {
+  page_number: number;
+  template_id: string;
+  scene_header?: string;
+  rendered: string;
+  qa_passed: string;
+  slots_total: number;
+  slots_rendered: number;
+  slots_qa_passed: number;
+  slots_locked: number;
+  balloon_count: number;
+  sfx_count: number;
+  ocr_warnings: number;
+  ocr_warning_slots: Array<{ slot_id: string; texts: string[] }>;
+  composited: boolean;
+  critic_score: number | null;
+  critic_passed: boolean | null;
+}
+
+export interface ProjectDiagnosticJob {
+  job_id: string;
+  kind: string;
+  status: string;
+  slug: string;
+  slot_id?: string | null;
+  page_number?: number | null;
+  engine_id?: string | null;
+  elapsed_s?: number;
+  progress_pct?: number;
+  stage?: string;
+  detail?: string;
+  error?: string | null;
+}
+
+export interface ProjectDiagnosticsResponse {
+  ok: boolean;
+  slug: string;
+  title: string;
+  subtitle: string;
+  render_mode: string;
+  reading_direction: string;
+  style_preset: string | null;
+  autonomy_level: number;
+  telemetry_enabled: boolean;
+  readiness_score: number;
+  status: "ready" | "needs_attention" | "draft" | string;
+  cast_sheets: string;
+  location_sheets: string;
+  slots_rendered: string;
+  slots_qa_passed: string;
+  ocr_warning_count: number;
+  cast: {
+    total: number;
+    with_sheets: number;
+    missing_sheet_ids: string[];
+    items: Array<{
+      id: string;
+      name: string;
+      has_sheet: boolean;
+      sheet_count: number;
+      wardrobe_count: number;
+      voice_engine_id?: string | null;
+      voice_id?: string | null;
+      has_voice_ref: boolean;
+    }>;
+  };
+  locations: {
+    total: number;
+    with_sheets: number;
+    missing_sheet_ids: string[];
+    items: Array<{
+      id: string;
+      name: string;
+      has_sheet: boolean;
+      sheet_count: number;
+      ambient_mood?: string;
+    }>;
+  };
+  pages: ProjectDiagnosticPage[];
+  continuity: {
+    current_time_of_day: string;
+    weather: string;
+    active_location_id: string | null;
+    character_states: Record<string, string>;
+    plot_facts: string[];
+    plot_facts_count: number;
+    last_updated_page: number;
+    chapter_outline_count: number;
+  };
+  audio: {
+    spoken_count: number;
+    cached_count: number;
+    sfx_cue_count: number;
+    estimated_duration_sec: number | null;
+    ready_pct: number;
+  } | null;
+  active_jobs: ProjectDiagnosticJob[];
+  exports: {
+    pdf_path: string | null;
+    cbz_path: string | null;
+    webtoon_zip_path: string | null;
+    continuity_sheet_path: string | null;
+    audio_drama_path?: string | null;
+    video_exports: string[];
+    video_export_items?: Array<{
+      filename: string;
+      url: string;
+      srt_url: string | null;
+      vtt_url: string | null;
+      is_reel: boolean;
+      size_bytes: number;
+      mtime: number;
+    }>;
+    video_exports_count: number;
+  };
+  issues_total?: number;
+  issues: ProjectDiagnosticIssue[];
+}
+
 export type PlaybackVoiceMode = "cast" | "single";
 
 export interface AmbientBedEntry {
@@ -1373,8 +1600,11 @@ export interface PlaybackBeat {
   location_id?: string | null;
   ambient_mood?: string;
   ambient_bed_url?: string | null;
+  music_theme?: string;
+  music_bed_url?: string | null;
   panel_bbox: NormRect;
-  item_coords: NormRect | null;
+  item_coords: NormRect | NormPoint | null;
+  pan?: number;
   page_image_url: string | null;
   panel_image_url: string | null;
 }
@@ -1390,8 +1620,26 @@ export interface PlaybackScriptResponse {
   spoken_count: number;
   cached_count: number;
   estimated_duration_sec: number;
+  default_music_theme?: string | null;
   ambient_beds?: Record<string, string | AmbientBedEntry>;
+  music_beds?: Record<string, { theme: string; audio_url: string; duration_sec: number; cached: boolean }>;
   beats: PlaybackBeat[];
+}
+
+export interface MusicThemeMeta {
+  id: string;
+  label: string;
+  description: string;
+  bpm: number;
+  key: string;
+  recommended_styles: string[];
+}
+
+export interface AudioCatalogResponse {
+  ok: boolean;
+  sfx_categories: string[];
+  ambient_beds: string[];
+  music_themes: MusicThemeMeta[];
 }
 
 export interface SynthesizeBeatResult {
@@ -1429,6 +1677,375 @@ export interface SlotAutofixResponse {
   applied_fixes: string[];
   qa_report: VlmQaReport;
   slot: Slot;
+  project: ProjectState;
+}
+
+export interface PageAutoPolishResponse {
+  ok: boolean;
+  page_number: number;
+  before_score: number;
+  after_score: number;
+  fixes_applied: Array<{
+    slot_id?: string;
+    action: string;
+    reason?: string;
+    before?: unknown;
+    after?: unknown;
+  }>;
+  snapshot_id: string | null;
+  composite_path: string;
+  composite_url: string;
+  critic_report: PageCriticReport;
+  page: Page;
+}
+
+export interface ExportAudioDramaRequest {
+  voice_mode?: PlaybackVoiceMode;
+  include_sfx?: boolean;
+  include_ambient?: boolean;
+  include_music?: boolean;
+  voice_gain?: number;
+  sfx_gain?: number;
+  ambient_gain?: number;
+  music_gain?: number;
+  music_theme?: string | null;
+  beat_gap_sec?: number;
+  synthesize_missing?: boolean;
+  stereo?: boolean;
+  reverb_amount?: number;
+  engine_id?: string | null;
+}
+
+export interface ExportAudioDramaResponse {
+  ok: boolean;
+  slug: string;
+  audio_path: string;
+  audio_url: string;
+  sample_rate: number;
+  duration_sec: number;
+  beat_count: number;
+  spoken_count: number;
+  sfx_count: number;
+  channels?: number;
+  stereo?: boolean;
+  reverb_amount?: number;
+  include_music?: boolean;
+  music_gain?: number;
+  music_theme?: string | null;
+  spatial_panned_beats?: number;
+  warnings?: string[];
+}
+
+export type MotionAspectRatio = "landscape" | "portrait" | "square";
+
+export interface ExportMotionComicRequest {
+  aspect_ratio?: MotionAspectRatio;
+  fps?: number;
+  burn_subtitles?: boolean;
+  spotlight_dim?: number;
+  ken_burns_zoom?: number;
+  sfx_shake?: boolean;
+  include_title_card?: boolean;
+  title_card_sec?: number;
+  voice_mode?: PlaybackVoiceMode;
+  include_sfx?: boolean;
+  include_ambient?: boolean;
+  include_music?: boolean;
+  voice_gain?: number;
+  sfx_gain?: number;
+  ambient_gain?: number;
+  music_gain?: number;
+  music_theme?: string | null;
+  beat_gap_sec?: number;
+  synthesize_missing?: boolean;
+  stereo?: boolean;
+  reverb_amount?: number;
+  page_numbers?: number[] | null;
+  engine_id?: string | null;
+  async_mode?: boolean;
+}
+
+export interface ExportMotionComicResponse {
+  ok: boolean;
+  slug: string;
+  video_path: string;
+  video_url: string;
+  poster_path?: string | null;
+  poster_url?: string | null;
+  srt_path?: string | null;
+  srt_url?: string | null;
+  vtt_path?: string | null;
+  vtt_url?: string | null;
+  subtitle_cue_count?: number;
+  page_numbers?: number[] | null;
+  audio_path: string;
+  audio_url: string;
+  duration_sec: number;
+  width: number;
+  height: number;
+  fps: number;
+  frame_count: number;
+  size_bytes: number;
+  aspect_ratio: MotionAspectRatio | string;
+  burn_subtitles?: boolean;
+  include_title_card?: boolean;
+  title_card_sec?: number;
+  beat_count: number;
+  spoken_count: number;
+  sfx_count: number;
+  stereo?: boolean;
+  reverb_amount?: number;
+  include_music?: boolean;
+  music_gain?: number;
+  music_theme?: string | null;
+  warnings?: string[];
+}
+
+export interface ExportEpisodeReelRequest {
+  chapter_slugs?: string[] | null;
+  aspect_ratio?: MotionAspectRatio;
+  fps?: number;
+  burn_subtitles?: boolean;
+  include_chapter_bumpers?: boolean;
+  bumper_sec?: number;
+  voice_mode?: PlaybackVoiceMode;
+  include_sfx?: boolean;
+  include_ambient?: boolean;
+  include_music?: boolean;
+  voice_gain?: number;
+  sfx_gain?: number;
+  ambient_gain?: number;
+  music_gain?: number;
+  music_theme?: string | null;
+  stereo?: boolean;
+  reverb_amount?: number;
+  engine_id?: string | null;
+  async_mode?: boolean;
+}
+
+export interface ExportEpisodeReelResponse {
+  ok: boolean;
+  slug: string;
+  chapter_slugs: string[];
+  chapter_count: number;
+  chapters: Array<{
+    chapter_index: number;
+    slug: string;
+    title: string;
+    start_sec: number;
+    duration_sec: number;
+    beat_count: number;
+    video_path: string;
+  }>;
+  video_path: string;
+  video_url: string;
+  poster_path?: string | null;
+  poster_url?: string | null;
+  srt_path?: string | null;
+  srt_url?: string | null;
+  vtt_path?: string | null;
+  vtt_url?: string | null;
+  subtitle_cue_count?: number;
+  duration_sec: number;
+  width: number;
+  height: number;
+  fps: number;
+  size_bytes: number;
+  aspect_ratio: MotionAspectRatio | string;
+  include_chapter_bumpers?: boolean;
+  include_music?: boolean;
+}
+
+export interface StoryboardPreviewPage {
+  page_number: number;
+  template_id: string;
+  scene_header: string;
+  slot_count: number;
+  template_slot_capacity?: number;
+  beats?: Array<{
+    description?: string;
+    speaker?: string;
+    dialogue?: string;
+    balloons?: Array<{ speaker?: string; text?: string; style?: string }>;
+    caption?: string;
+    sfx?: string | string[];
+  }>;
+}
+
+export interface StoryboardBuildRequest {
+  scenes?: Array<Record<string, unknown>>;
+  script_text?: string;
+  style_preset?: string | null;
+  replace_existing_empty?: boolean;
+  dry_run?: boolean;
+}
+
+export interface StoryboardBuildResponse {
+  ok: boolean;
+  slug: string;
+  dry_run: boolean;
+  applied_style_preset?: string | null;
+  pages_storyboarded: number;
+  pages: StoryboardPreviewPage[];
+  project?: ProjectState | null;
+}
+
+export interface AsyncJobQueuedResponse {
+  ok: boolean;
+  status: "running";
+  job_id: string;
+  slug: string;
+  slot_id?: string;
+  page_number?: number;
+  poll_url: string;
+}
+
+export interface StudioJobStatusResponse<TResult = Record<string, unknown>> {
+  ok: boolean;
+  job_id: string;
+  kind: string;
+  status: "running" | "completed" | "failed" | "approval_needed" | "cancelled";
+  slug?: string;
+  slot_id?: string | null;
+  page_number?: number | null;
+  elapsed_s?: number;
+  progress_pct?: number;
+  stage?: string;
+  detail?: string;
+  frames_rendered?: number;
+  total_frames?: number;
+  candidates_done?: number;
+  candidates_total?: number;
+  approval_needed?: boolean;
+  result?: TResult | null;
+  error?: string | null;
+}
+
+export interface ShootoutCandidateSpec {
+  label?: string;
+  style_preset?: string | null;
+  model?: string | null;
+  engine_id?: string | null;
+  steps?: number | null;
+  cfg_scale?: number | null;
+  seed?: number | null;
+}
+
+export interface ShootoutCandidateResult {
+  index: number;
+  label: string;
+  ok: boolean;
+  error?: string;
+  render_id?: string;
+  image_path?: string;
+  image_url?: string | null;
+  style_preset?: string | null;
+  model?: string;
+  engine_id?: string;
+  seed?: number;
+  width?: number;
+  height?: number;
+  latency_s: number;
+  qa_score?: number | null;
+  qa_passed?: boolean | null;
+  ocr_baked_text_detected?: boolean;
+  defects?: string[];
+}
+
+export interface SlotShootoutRequest {
+  page_number?: number;
+  candidates: ShootoutCandidateSpec[];
+  shared_seed?: number | null;
+  run_qa?: boolean;
+  override_locked?: boolean;
+  async_mode?: boolean;
+}
+
+export interface SlotShootoutResponse {
+  ok: boolean;
+  slug: string;
+  page_number: number;
+  slot_id: string;
+  panel_id: string;
+  shared_seed: number;
+  candidate_count: number;
+  succeeded_count: number;
+  recommended_winner_render_id: string | null;
+  candidates: ShootoutCandidateResult[];
+  slot: Slot;
+  project: ProjectState;
+}
+
+export interface SlotShootoutPromoteRequest {
+  render_id: string;
+  page_number?: number;
+  apply_style_to_project?: boolean;
+  pin_model_to_slot?: boolean;
+  override_locked?: boolean;
+}
+
+export interface SlotShootoutPromoteResponse {
+  ok: boolean;
+  slug: string;
+  page_number: number;
+  slot_id: string;
+  render: PanelRender;
+  applied_style_preset?: string | null;
+  pinned_model?: string | null;
+  composite_url: string;
+  slot: Slot;
+  project: ProjectState;
+}
+
+export interface CastVoiceRefResponse {
+  ok: boolean;
+  slug: string;
+  cast_id: string;
+  voice_ref_audio_path: string | null;
+  voice_ref_audio_url: string | null;
+  voice_ref_text: string;
+  size_bytes: number;
+  content_type?: string | null;
+  project: ProjectState;
+}
+
+export interface IssueAutoPolishPageSummary {
+  page_number: number;
+  before_score: number;
+  after_score: number;
+  passed: boolean;
+  fixes_count: number;
+  ocr_fixes_count: number;
+  snapshot_id?: string | null;
+  composite_url?: string | null;
+}
+
+export interface IssueAutoPolishResponse {
+  ok: boolean;
+  slug: string;
+  pages_polished: number;
+  page_numbers: number[];
+  total_fixes: number;
+  total_ocr_fixes: number;
+  all_passed: boolean;
+  min_score: number;
+  avg_score: number;
+  pages: IssueAutoPolishPageSummary[];
+  project: ProjectState;
+}
+
+export interface ExportAllIssueResponse {
+  ok: boolean;
+  slug: string;
+  page_count: number;
+  formats_exported: string[];
+  pdf?: { path: string; url: string; page_count: number; size_bytes: number } | null;
+  cbz?: { path: string; url: string; page_count: number; comic_info_xml_valid: boolean; size_bytes: number } | null;
+  webtoon?: { path: string; url: string; slice_count: number; width: number; total_height: number; size_bytes: number } | null;
+  continuity?: { path: string; url: string; panel_count: number; rendered_panel_count: number; size_bytes: number } | null;
+  audio_drama?: { path: string; url: string; duration_sec: number; beat_count: number; spoken_count: number; sfx_count: number; stereo: boolean; size_bytes?: number } | null;
+  motion_comic?: { path: string; url: string; poster_url?: string | null; srt_url: string; vtt_url: string; subtitle_cue_count: number; duration_sec: number; width: number; height: number; size_bytes: number } | null;
+  warnings: string[];
   project: ProjectState;
 }
 

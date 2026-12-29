@@ -102,6 +102,10 @@ def build_study_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     argv_list = list(sys.argv[1:] if argv is None else argv)
+    if argv_list and argv_list[0] == "diffusers-worker":
+        from panelpress.diffusers_worker import run_diffusers_worker
+
+        return run_diffusers_worker(argv_list[1:])
     if argv_list and argv_list[0] == "mcp":
         mcp_args = build_mcp_parser().parse_args(argv_list[1:])
         from panelpress.mcp_server import run_mcp_stdio

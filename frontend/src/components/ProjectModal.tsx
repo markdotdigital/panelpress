@@ -7,6 +7,7 @@ import type {
   KomaTemplateMeta,
   PageChromeBorderStyle,
   PageChromeConfig,
+  PrintFinishMode,
   ProjectState,
   ProjectSummary,
   ReadingDirection,
@@ -20,6 +21,7 @@ import {
   type PatchProjectInput,
 } from "../api/client";
 import { DEFAULT_BUNDLED_FONTS, cssFontFamilyFor } from "../utils/fonts";
+import { StylePresetGallery } from "./StylePresetGallery";
 
 interface ProjectModalProps {
   open: boolean;
@@ -43,6 +45,44 @@ const BORDER_STYLE_OPTIONS: Array<{ value: PageChromeBorderStyle; label: string 
   { value: "rough_heavy", label: "Rough Heavy" },
   { value: "storybook_frame", label: "Storybook Frame" },
   { value: "rounded_thin", label: "Rounded Thin" },
+  { value: "european_clean", label: "European Clean" },
+  { value: "woodblock_double", label: "Woodblock Double" },
+  { value: "riso_offset", label: "Riso Offset" },
+  { value: "vintage_ink", label: "Vintage Ink" },
+  { value: "gallery_matte", label: "Gallery Matte" },
+  { value: "brush_raw", label: "Brush Raw" },
+  { value: "nouveau_gilded", label: "Nouveau Gilded" },
+  { value: "pixel_bevel", label: "Pixel Bevel" },
+  { value: "shadowbox_cut", label: "Shadowbox Cut" },
+  { value: "stained_glass_lead", label: "Stained Glass Lead" },
+  { value: "cyanotype_grid", label: "Cyanotype Grid" },
+  { value: "woodcut_carved", label: "Woodcut Carved" },
+  { value: "clay_diorama", label: "Clay Diorama" },
+  { value: "art_deco_gilded", label: "Art Deco Gilded" },
+  { value: "charcoal_deckle", label: "Charcoal Deckle" },
+  { value: "vaporwave_chrome", label: "Vaporwave Chrome" },
+  { value: "codex_filigree", label: "Codex Filigree" },
+];
+
+const PRINT_FINISH_OPTIONS: Array<{ value: PrintFinishMode; label: string }> = [
+  { value: "none", label: "None (Clean Digital)" },
+  { value: "auto", label: "Auto (Match Style)" },
+  { value: "risograph_overprint", label: "Risograph Overprint" },
+  { value: "vintage_ben_day", label: "Vintage Ben-Day Dots" },
+  { value: "retro_ova_halation", label: "Retro OVA Halation" },
+  { value: "ukiyoe_washi", label: "Ukiyo-e Washi Grain" },
+  { value: "sumie_ink_wash", label: "Sumi-e Ink Wash (B&W)" },
+  { value: "gouache_canvas", label: "Gouache Canvas Tooth" },
+  { value: "pixel_crisp", label: "16-Bit Pixel Crisp" },
+  { value: "cathedral_glow", label: "Cathedral Stained Glow" },
+  { value: "cyanotype_print", label: "Cyanotype Blueprint" },
+  { value: "woodcut_relief", label: "Woodcut Relief Print" },
+  { value: "miniature_tiltshift", label: "Miniature Tilt-Shift" },
+  { value: "gold_foil_emboss", label: "Gold Foil Emboss" },
+  { value: "charcoal_vellum", label: "Charcoal Laid Vellum" },
+  { value: "vhs_chromatic_bloom", label: "VHS Chromatic Bloom" },
+  { value: "gilded_parchment", label: "Gilded Parchment" },
+  { value: "bw_screentone", label: "B&W Manga Screentone" },
 ];
 
 export const DEFAULT_PAGE_CHROME: PageChromeConfig = {
@@ -52,156 +92,1040 @@ export const DEFAULT_PAGE_CHROME: PageChromeConfig = {
   gutter_color: "#F4F5F8",
   border_width: 4,
   border_style: "clean_ink",
+  print_finish: "none",
 };
 
 export const DEFAULT_STYLE_PRESETS: StylePresetInfo[] = [
   {
-    id: "color_shonen",
-    label: "Color Shonen Action",
-    description: "High-energy bold comic dialogue, punchy display headers, and crisp ink borders.",
-    keywords: ["shonen", "action", "battle", "adventure", "hero"],
-    dialogue_font: "comic_neue",
-    sfx_font: "luckiest_guy",
-    title_font: "bangers",
-    render_mode: "color",
-    reading_direction: "ltr",
-    page_chrome: {
-      header_accent_color: "#E5484D",
-      header_bg_color: "#10131A",
-      border_color: "#10131A",
-      gutter_color: "#F4F5F8",
-      border_width: 4,
-      border_style: "clean_ink",
+    "id": "color_shonen",
+    "label": "Color Shonen Action",
+    "description": "High-energy bold comic dialogue, punchy display headers, and crisp ink borders.",
+    "keywords": [
+      "shonen",
+      "action",
+      "battle",
+      "adventure",
+      "hero",
+      "tournament",
+      "superhero",
+      "mecha",
+      "shounen"
+    ],
+    "dialogue_font": "comic_neue",
+    "sfx_font": "luckiest_guy",
+    "title_font": "bangers",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#E5484D",
+      "header_bg_color": "#10131A",
+      "border_color": "#10131A",
+      "gutter_color": "#F4F5F8",
+      "border_width": 4,
+      "border_style": "clean_ink"
     },
-    cover_accent_color: "#E5484D",
-    visual_dna: "vibrant modern anime-inspired graphic novel, crisp ink linework, dynamic cel shading",
+    "cover_accent_color": "#E5484D",
+    "sfx_color": "#FF6B4A",
+    "sfx_outline_color": "#10131A",
+    "default_sfx_style": "impact_burst",
+    "paper_tint_hint": "#F4F5F8",
+    "visual_dna": "vibrant modern anime-inspired graphic novel, crisp ink linework, dynamic cel shading"
   },
   {
-    id: "bw_noir_manga",
-    label: "B&W Noir Manga",
-    description: "Monochrome screentone ink aesthetic with heavy noir framing and RTL reading flow.",
-    keywords: ["noir", "manga", "monochrome", "bw_manga", "detective"],
-    dialogue_font: "walter_turncoat",
-    sfx_font: "acme",
-    title_font: "patrick_hand_sc",
-    render_mode: "bw_manga",
-    reading_direction: "rtl",
-    page_chrome: {
-      header_accent_color: "#B8B8B8",
-      header_bg_color: "#141414",
-      border_color: "#141414",
-      gutter_color: "#F4F5F8",
-      border_width: 5,
-      border_style: "noir_heavy",
+    "id": "bw_noir_manga",
+    "label": "B&W Noir Manga",
+    "description": "Monochrome screentone ink aesthetic with heavy noir framing and RTL reading flow.",
+    "keywords": [
+      "noir",
+      "manga",
+      "monochrome",
+      "bw_manga",
+      "detective",
+      "seinen",
+      "screentone",
+      "black and white",
+      "shadow"
+    ],
+    "dialogue_font": "walter_turncoat",
+    "sfx_font": "acme",
+    "title_font": "patrick_hand_sc",
+    "render_mode": "bw_manga",
+    "reading_direction": "rtl",
+    "page_chrome": {
+      "header_accent_color": "#B8B8B8",
+      "header_bg_color": "#141414",
+      "border_color": "#141414",
+      "gutter_color": "#F4F5F8",
+      "border_width": 5,
+      "border_style": "noir_heavy"
     },
-    cover_accent_color: "#B8B8B8",
-    visual_dna: "monochrome black and white manga ink, high-contrast noir shadows, halftone screentone",
+    "cover_accent_color": "#B8B8B8",
+    "sfx_color": "#F2F2F2",
+    "sfx_outline_color": "#141414",
+    "default_sfx_style": "noir_ink",
+    "paper_tint_hint": "#F2F2F2",
+    "visual_dna": "monochrome black and white manga ink, high-contrast noir shadows, halftone screentone"
   },
   {
-    id: "cyberpunk_hyperreal",
-    label: "Cyberpunk Hyperreal",
-    description: "Neon-cyan tech accents, sleek angular chrome, and high-contrast sci-fi lettering.",
-    keywords: ["cyberpunk", "neon", "sci-fi", "futuristic", "hacker"],
-    dialogue_font: "comic_relief",
-    sfx_font: "bangers",
-    title_font: "acme",
-    render_mode: "color",
-    reading_direction: "ltr",
-    page_chrome: {
-      header_accent_color: "#00D2D3",
-      header_bg_color: "#0D111A",
-      border_color: "#192A3E",
-      gutter_color: "#F4F5F8",
-      border_width: 3,
-      border_style: "neon_tech",
+    "id": "cyberpunk_hyperreal",
+    "label": "Cyberpunk Hyperreal",
+    "description": "Neon-cyan tech accents, sleek angular chrome, and high-contrast sci-fi lettering.",
+    "keywords": [
+      "cyberpunk",
+      "neon",
+      "sci-fi",
+      "scifi",
+      "futuristic",
+      "android",
+      "hacker",
+      "dystopian",
+      "hyperreal",
+      "orbital"
+    ],
+    "dialogue_font": "comic_relief",
+    "sfx_font": "bangers",
+    "title_font": "acme",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#00D2D3",
+      "header_bg_color": "#0D111A",
+      "border_color": "#192A3E",
+      "gutter_color": "#F4F5F8",
+      "border_width": 3,
+      "border_style": "neon_tech"
     },
-    cover_accent_color: "#00D2D3",
-    visual_dna: "hyperreal neo-noir cyberpunk lighting, wet asphalt reflections, electric cyan and magenta",
+    "cover_accent_color": "#00D2D3",
+    "sfx_color": "#00F5D4",
+    "sfx_outline_color": "#0D111A",
+    "default_sfx_style": "neon_glow",
+    "paper_tint_hint": "#EFF2F7",
+    "visual_dna": "hyperreal neo-noir cyberpunk lighting, wet asphalt reflections, electric cyan and magenta"
   },
   {
-    id: "vice_sunset_gta",
-    label: "Vice Sunset Pulp",
-    description: "Sun-drenched retro-crime editorial chrome with warm coral-pink headers and sleek borders.",
-    keywords: ["vice", "sunset", "gta", "crime", "retro"],
-    dialogue_font: "mclaren",
-    sfx_font: "luckiest_guy",
-    title_font: "bangers",
-    render_mode: "color",
-    reading_direction: "ltr",
-    page_chrome: {
-      header_accent_color: "#FF6B81",
-      header_bg_color: "#1B1228",
-      border_color: "#2C163B",
-      gutter_color: "#F4F5F8",
-      border_width: 4,
-      border_style: "sleek_editorial",
+    "id": "vice_sunset_gta",
+    "label": "Vice Sunset Pulp",
+    "description": "Sun-drenched retro-crime editorial chrome with warm coral-pink headers and sleek borders.",
+    "keywords": [
+      "vice",
+      "sunset",
+      "gta",
+      "miami",
+      "crime",
+      "heist",
+      "retro",
+      "80s",
+      "synthwave",
+      "pulp"
+    ],
+    "dialogue_font": "mclaren",
+    "sfx_font": "luckiest_guy",
+    "title_font": "bangers",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#FF6B81",
+      "header_bg_color": "#1B1228",
+      "border_color": "#2C163B",
+      "gutter_color": "#F4F5F8",
+      "border_width": 4,
+      "border_style": "sleek_editorial"
     },
-    cover_accent_color: "#FF6B81",
-    visual_dna: "stylized retro coastal crime illustration, golden hour palm shadows, bold sunset palette",
+    "cover_accent_color": "#FF6B81",
+    "sfx_color": "#FFD166",
+    "sfx_outline_color": "#2C163B",
+    "default_sfx_style": "kinetic_slant",
+    "paper_tint_hint": "#F8F2F0",
+    "visual_dna": "stylized retro coastal crime illustration, golden hour palm shadows, bold sunset palette"
   },
   {
-    id: "horror_occult",
-    label: "Horror & Occult",
-    description: "Jagged Creepster display type, blood-crimson headers, and heavy rough-ink panel borders.",
-    keywords: ["horror", "occult", "ghost", "haunted", "gothic"],
-    dialogue_font: "patrick_hand",
-    sfx_font: "creepster",
-    title_font: "creepster",
-    render_mode: "color",
-    reading_direction: "ltr",
-    page_chrome: {
-      header_accent_color: "#C0392B",
-      header_bg_color: "#140D10",
-      border_color: "#221015",
-      gutter_color: "#F4F5F8",
-      border_width: 6,
-      border_style: "rough_heavy",
+    "id": "horror_occult",
+    "label": "Horror & Occult",
+    "description": "Jagged Creepster display type, blood-crimson headers, and heavy rough-ink panel borders.",
+    "keywords": [
+      "horror",
+      "occult",
+      "ghost",
+      "haunted",
+      "demon",
+      "vampire",
+      "curse",
+      "eldritch",
+      "thriller",
+      "gothic"
+    ],
+    "dialogue_font": "patrick_hand",
+    "sfx_font": "creepster",
+    "title_font": "creepster",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#C0392B",
+      "header_bg_color": "#140D10",
+      "border_color": "#221015",
+      "gutter_color": "#F4F5F8",
+      "border_width": 6,
+      "border_style": "rough_heavy"
     },
-    cover_accent_color: "#C0392B",
-    visual_dna: "moody gothic horror graphic novel, chiaroscuro candlelight, eerie fog and deep crimson",
+    "cover_accent_color": "#C0392B",
+    "sfx_color": "#E63946",
+    "sfx_outline_color": "#140D10",
+    "default_sfx_style": "noir_ink",
+    "paper_tint_hint": "#F1ECEC",
+    "visual_dna": "moody gothic horror graphic novel, chiaroscuro candlelight, eerie fog and deep crimson"
   },
   {
-    id: "whimsical_fantasy",
-    label: "Whimsical Fantasy",
-    description: "Storybook Mystery Quest titles, golden amber accents, and ornate double-line frames.",
-    keywords: ["fantasy", "whimsical", "fairy", "magic", "storybook"],
-    dialogue_font: "bubblegum_sans",
-    sfx_font: "mouse_memoirs",
-    title_font: "mystery_quest",
-    render_mode: "color",
-    reading_direction: "ltr",
-    page_chrome: {
-      header_accent_color: "#F59E0B",
-      header_bg_color: "#1C1A2E",
-      border_color: "#2B2645",
-      gutter_color: "#F4F5F8",
-      border_width: 4,
-      border_style: "storybook_frame",
+    "id": "whimsical_fantasy",
+    "label": "Whimsical Fantasy",
+    "description": "Storybook Mystery Quest titles, golden amber accents, and ornate double-line frames.",
+    "keywords": [
+      "fantasy",
+      "whimsical",
+      "fairy",
+      "magic",
+      "wizard",
+      "storybook",
+      "enchanted",
+      "dragon",
+      "fable",
+      "quest"
+    ],
+    "dialogue_font": "bubblegum_sans",
+    "sfx_font": "mouse_memoirs",
+    "title_font": "mystery_quest",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#F59E0B",
+      "header_bg_color": "#1C1A2E",
+      "border_color": "#2B2645",
+      "gutter_color": "#F4F5F8",
+      "border_width": 4,
+      "border_style": "storybook_frame"
     },
-    cover_accent_color: "#F59E0B",
-    visual_dna: "lush painterly storybook fantasy illustration, warm golden lantern glow, whimsical detail",
+    "cover_accent_color": "#F59E0B",
+    "sfx_color": "#FBBF24",
+    "sfx_outline_color": "#2B2645",
+    "default_sfx_style": "whisper_float",
+    "paper_tint_hint": "#F8F4EA",
+    "visual_dna": "lush painterly storybook fantasy illustration, warm golden lantern glow, whimsical detail"
   },
   {
-    id: "slice_of_life_indie",
-    label: "Slice of Life Indie",
-    description: "Warm hand-lettered Dekko dialogue, slate-blue accents, and delicate thin-line panel frames.",
-    keywords: ["slice of life", "indie", "romance", "cozy", "everyday"],
-    dialogue_font: "dekko",
-    sfx_font: "patrick_hand_sc",
-    title_font: "patrick_hand_sc",
-    render_mode: "color",
-    reading_direction: "ltr",
-    page_chrome: {
-      header_accent_color: "#3B82F6",
-      header_bg_color: "#1E293B",
-      border_color: "#334155",
-      gutter_color: "#F4F5F8",
-      border_width: 2,
-      border_style: "rounded_thin",
+    "id": "slice_of_life_indie",
+    "label": "Slice of Life Indie",
+    "description": "Warm hand-lettered Dekko dialogue, slate-blue accents, and delicate thin-line panel frames.",
+    "keywords": [
+      "slice of life",
+      "slice_of_life",
+      "indie",
+      "romance",
+      "cafe",
+      "school",
+      "cozy",
+      "drama",
+      "coming of age",
+      "everyday"
+    ],
+    "dialogue_font": "dekko",
+    "sfx_font": "patrick_hand_sc",
+    "title_font": "patrick_hand_sc",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#3B82F6",
+      "header_bg_color": "#1E293B",
+      "border_color": "#334155",
+      "gutter_color": "#F4F5F8",
+      "border_width": 2,
+      "border_style": "rounded_thin"
     },
-    cover_accent_color: "#3B82F6",
-    visual_dna: "warm sunlit indie graphic novel watercolor and ink, expressive gentle palette",
+    "cover_accent_color": "#3B82F6",
+    "sfx_color": "#60A5FA",
+    "sfx_outline_color": "#1E293B",
+    "default_sfx_style": "whisper_float",
+    "paper_tint_hint": "#F4F6F9",
+    "visual_dna": "warm sunlit indie graphic novel watercolor and ink, expressive gentle palette"
   },
+  {
+    "id": "cyberpunk_2d_comic",
+    "label": "Cyberpunk 2D Comic",
+    "description": "Hand-inked 2D sci-fi comic art with sharp cel shadows, crisp linework, and neon cyan/amber color blocks.",
+    "keywords": [
+      "cyberpunk comic",
+      "2d cyberpunk",
+      "inked cyberpunk",
+      "cel shaded sci-fi",
+      "neon comic"
+    ],
+    "dialogue_font": "comic_relief",
+    "sfx_font": "bangers",
+    "title_font": "acme",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#06B6D4",
+      "header_bg_color": "#0F172A",
+      "border_color": "#0F172A",
+      "gutter_color": "#F4F5F8",
+      "border_width": 4,
+      "border_style": "clean_ink"
+    },
+    "cover_accent_color": "#06B6D4",
+    "sfx_color": "#22D3EE",
+    "sfx_outline_color": "#0F172A",
+    "default_sfx_style": "neon_glow",
+    "paper_tint_hint": "#EFF4F8",
+    "visual_dna": "bold 2D hand-inked graphic novel comic illustration, thick crisp black ink outlines, sharp cel shading, vivid flat cyan and amber color blocks, halftone grain, NOT photorealistic"
+  },
+  {
+    "id": "modern_anime",
+    "label": "Modern Theatrical Anime",
+    "description": "Crisp theatrical cel-shaded anime frames with expressive acting and atmospheric painted backgrounds.",
+    "keywords": [
+      "modern anime",
+      "theatrical anime",
+      "cel shaded anime",
+      "anime film",
+      "sakuga"
+    ],
+    "dialogue_font": "comic_neue",
+    "sfx_font": "luckiest_guy",
+    "title_font": "bangers",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#60A5FA",
+      "header_bg_color": "#111827",
+      "border_color": "#111827",
+      "gutter_color": "#F4F5F8",
+      "border_width": 3,
+      "border_style": "clean_ink"
+    },
+    "cover_accent_color": "#60A5FA",
+    "sfx_color": "#FB7185",
+    "sfx_outline_color": "#111827",
+    "default_sfx_style": "kinetic_slant",
+    "paper_tint_hint": "#F4F6FA",
+    "visual_dna": "modern theatrical anime illustration, crisp clean lineart, expressive eye and mouth acting, rich painted atmospheric background lighting, subtle cel-shaded highlights, NOT photorealistic"
+  },
+  {
+    "id": "indie_widescreen_scifi",
+    "label": "Indie Widescreen Sci-Fi",
+    "description": "Expressive organic ink linework, warm-vs-cool painted color washes, and generous widescreen breathing room.",
+    "keywords": [
+      "widescreen scifi",
+      "space opera",
+      "literary sci-fi",
+      "indie sci-fi",
+      "orbital drama"
+    ],
+    "dialogue_font": "dekko",
+    "sfx_font": "acme",
+    "title_font": "patrick_hand_sc",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#F59E0B",
+      "header_bg_color": "#171C28",
+      "border_color": "#1E2433",
+      "gutter_color": "#F4F5F8",
+      "border_width": 3,
+      "border_style": "rounded_thin"
+    },
+    "cover_accent_color": "#F59E0B",
+    "sfx_color": "#FDBA74",
+    "sfx_outline_color": "#171C28",
+    "default_sfx_style": "kinetic_slant",
+    "paper_tint_hint": "#F5F3EE",
+    "visual_dna": "creator-owned widescreen graphic novel illustration, confident organic brush-pen linework, expressive naturalistic faces, single-hue atmospheric scene washes with warm-cool temperature contrast, clean negative space, NOT photorealistic"
+  },
+  {
+    "id": "graphic_noir_chiaroscuro",
+    "label": "Graphic Noir Chiaroscuro",
+    "description": "Stark deep-black shadow spotting, razor silhouettes, and a single surgical spot-color accent.",
+    "keywords": [
+      "chiaroscuro",
+      "hardboiled",
+      "spot color",
+      "shadow noir",
+      "crime noir"
+    ],
+    "dialogue_font": "walter_turncoat",
+    "sfx_font": "acme",
+    "title_font": "bangers",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#EF4444",
+      "header_bg_color": "#0A0A0A",
+      "border_color": "#0A0A0A",
+      "gutter_color": "#F4F5F8",
+      "border_width": 5,
+      "border_style": "noir_heavy"
+    },
+    "cover_accent_color": "#EF4444",
+    "sfx_color": "#EF4444",
+    "sfx_outline_color": "#0A0A0A",
+    "default_sfx_style": "noir_ink",
+    "paper_tint_hint": "#EFEFEF",
+    "visual_dna": "high-contrast graphic noir illustration, 50 percent deep solid ink shadows, dramatic rim-lit silhouettes, stark off-white paper highlights, single crimson or amber spot-color accent, gritty dry-brush texture"
+  },
+  {
+    "id": "kinetic_ink_action",
+    "label": "Kinetic Ink Action",
+    "description": "Aggressive diagonal framing, jagged brush-ink energy, and high-saturation pop color blocks.",
+    "keywords": [
+      "kinetic",
+      "punk action",
+      "brawl",
+      "skate",
+      "street action",
+      "heist action"
+    ],
+    "dialogue_font": "comic_neue",
+    "sfx_font": "luckiest_guy",
+    "title_font": "bangers",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#F97316",
+      "header_bg_color": "#111014",
+      "border_color": "#111014",
+      "gutter_color": "#F4F5F8",
+      "border_width": 4,
+      "border_style": "clean_ink"
+    },
+    "cover_accent_color": "#F97316",
+    "sfx_color": "#FB923C",
+    "sfx_outline_color": "#111014",
+    "default_sfx_style": "impact_burst",
+    "paper_tint_hint": "#F6F3F0",
+    "visual_dna": "kinetic modern indie action comic art, razor-sharp variable-weight black brush ink, tilted Dutch angles, bold saturated duotone color blocks, halftone speed texture, expressive exaggerated poses, NOT photorealistic"
+  },
+  {
+    "id": "watercolor_fable",
+    "label": "Watercolor Fable",
+    "description": "Hand-painted wet-on-wet watercolor blooms, delicate dip-pen lines, and airy storybook negative space.",
+    "keywords": [
+      "watercolor",
+      "fable",
+      "folklore",
+      "mythic",
+      "painted indie",
+      "lyrical"
+    ],
+    "dialogue_font": "patrick_hand",
+    "sfx_font": "mouse_memoirs",
+    "title_font": "mystery_quest",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#14B8A6",
+      "header_bg_color": "#1B2428",
+      "border_color": "#2C3B40",
+      "gutter_color": "#F4F5F8",
+      "border_width": 2,
+      "border_style": "storybook_frame"
+    },
+    "cover_accent_color": "#14B8A6",
+    "sfx_color": "#2DD4BF",
+    "sfx_outline_color": "#1B2428",
+    "default_sfx_style": "whisper_float",
+    "paper_tint_hint": "#F5F6F1",
+    "visual_dna": "hand-painted watercolor graphic novel illustration on textured cold-press paper, soft pigment blooms, delicate sepia ink contours, luminous airy negative space, muted teal and ochre earth palette"
+  },
+  {
+    "id": "ligne_claire_euro",
+    "label": "Ligne Claire (Euro)",
+    "description": "Franco-Belgian crisp uniform ink contours, sunny archival flat fills, and clean double-hairline frames.",
+    "keywords": [
+      "ligne claire",
+      "clear line",
+      "franco-belgian",
+      "bande dessinee",
+      "european comic",
+      "moebius",
+      "archival",
+      "tintin"
+    ],
+    "dialogue_font": "comic_neue",
+    "sfx_font": "acme",
+    "title_font": "acme",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#2563EB",
+      "header_bg_color": "#1E293B",
+      "border_color": "#1E293B",
+      "gutter_color": "#F4F5F8",
+      "border_width": 2,
+      "border_style": "european_clean",
+      "print_finish": "ukiyoe_washi"
+    },
+    "cover_accent_color": "#2563EB",
+    "sfx_color": "#E11D48",
+    "sfx_outline_color": "#1E293B",
+    "default_sfx_style": "kinetic_slant",
+    "paper_tint_hint": "#F7F3E9",
+    "visual_dna": "classic Franco-Belgian ligne claire comic illustration, uniform crisp black ink linework, zero heavy cross-hatching, flat matte archival colors, sunny ochre cobalt and terracotta palette, architectural precision, NOT photorealistic"
+  },
+  {
+    "id": "ukiyoe_woodblock",
+    "label": "Ukiyo-e Woodblock",
+    "description": "Mineral-pigment Japanese woodblock prints with double-ruled vermilion corner seals and RTL reading flow.",
+    "keywords": [
+      "ukiyo-e",
+      "ukiyoe",
+      "woodblock",
+      "edo",
+      "samurai",
+      "folklore japan",
+      "shrine",
+      "washi"
+    ],
+    "dialogue_font": "patrick_hand",
+    "sfx_font": "acme",
+    "title_font": "walter_turncoat",
+    "render_mode": "color",
+    "reading_direction": "rtl",
+    "page_chrome": {
+      "header_accent_color": "#C2410C",
+      "header_bg_color": "#1C2434",
+      "border_color": "#1C2434",
+      "gutter_color": "#F4F5F8",
+      "border_width": 4,
+      "border_style": "woodblock_double",
+      "print_finish": "ukiyoe_washi"
+    },
+    "cover_accent_color": "#C2410C",
+    "sfx_color": "#DC2626",
+    "sfx_outline_color": "#1C2434",
+    "default_sfx_style": "noir_ink",
+    "paper_tint_hint": "#F5EFE0",
+    "visual_dna": "traditional ukiyo-e woodblock print graphic novel illustration, carved bold sumi ink key-lines, flat mineral indigo vermilion and ochre pigments, stylized clouds and wave crests, subtle washi paper grain, NOT photorealistic"
+  },
+  {
+    "id": "retro_ova_anime",
+    "label": "Retro 90s OVA Cel",
+    "description": "Hand-painted late-80s/90s theatrical OVA cel animation with warm film halation and synth-magenta chrome.",
+    "keywords": [
+      "ova",
+      "retro anime",
+      "90s anime",
+      "80s anime",
+      "cel animation",
+      "vhs anime",
+      "city pop"
+    ],
+    "dialogue_font": "comic_relief",
+    "sfx_font": "luckiest_guy",
+    "title_font": "bangers",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#EC4899",
+      "header_bg_color": "#1A1530",
+      "border_color": "#261E47",
+      "gutter_color": "#F4F5F8",
+      "border_width": 3,
+      "border_style": "sleek_editorial",
+      "print_finish": "retro_ova_halation"
+    },
+    "cover_accent_color": "#EC4899",
+    "sfx_color": "#F472B6",
+    "sfx_outline_color": "#1A1530",
+    "default_sfx_style": "neon_glow",
+    "paper_tint_hint": "#F4F1F8",
+    "visual_dna": "late 1980s and 1990s retro OVA hand-painted cel anime still, crisp fine dark-brown ink contours, painterly gouache night-sky backgrounds, subtle warm film-grain halation, city-pop magenta amber and teal palette, NOT photorealistic"
+  },
+  {
+    "id": "risograph_zine",
+    "label": "Risograph Indie Zine",
+    "description": "Tactile 3-ink misregistered risograph print aesthetic with offset coral-and-navy panel borders.",
+    "keywords": [
+      "risograph",
+      "riso",
+      "zine",
+      "screenprint",
+      "overprint",
+      "alt comic",
+      "punk zine"
+    ],
+    "dialogue_font": "dekko",
+    "sfx_font": "mouse_memoirs",
+    "title_font": "patrick_hand_sc",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#F43F5E",
+      "header_bg_color": "#172554",
+      "border_color": "#172554",
+      "gutter_color": "#F4F5F8",
+      "border_width": 3,
+      "border_style": "riso_offset",
+      "print_finish": "risograph_overprint"
+    },
+    "cover_accent_color": "#F43F5E",
+    "sfx_color": "#0D9488",
+    "sfx_outline_color": "#172554",
+    "default_sfx_style": "kinetic_slant",
+    "paper_tint_hint": "#F6F2EB",
+    "visual_dna": "indie risograph zine comic illustration, strict three-ink fluorescent coral teal and deep navy overprint, visible stochastic halftone grain, slight playful registration offset, tactile uncoated paper feel, NOT photorealistic"
+  },
+  {
+    "id": "vintage_pulp_halftone",
+    "label": "Vintage Pulp & Silver Age",
+    "description": "Classic mid-century adventure pulp and Silver Age newsprint comics with Ben-Day dots and brass-crimson chrome.",
+    "keywords": [
+      "vintage",
+      "silver age",
+      "golden age",
+      "ben-day",
+      "halftone comic",
+      "retro comic",
+      "newsprint",
+      "adventure pulp"
+    ],
+    "dialogue_font": "comic_relief",
+    "sfx_font": "bangers",
+    "title_font": "luckiest_guy",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#D97706",
+      "header_bg_color": "#271812",
+      "border_color": "#271812",
+      "gutter_color": "#F4F5F8",
+      "border_width": 4,
+      "border_style": "vintage_ink",
+      "print_finish": "vintage_ben_day"
+    },
+    "cover_accent_color": "#D97706",
+    "sfx_color": "#FACC15",
+    "sfx_outline_color": "#7F1D1D",
+    "default_sfx_style": "impact_burst",
+    "paper_tint_hint": "#F3EBD8",
+    "visual_dna": "vintage 1960s Silver Age adventure comic book illustration, expressive brush-and-nib feathering, visible Ben-Day halftone dot shading, muted primary cyan crimson and mustard inks on warm aged paper tone, NOT photorealistic"
+  },
+  {
+    "id": "gouache_impasto_epic",
+    "label": "Gouache Impasto Epic",
+    "description": "Gallery-matte painterly epic fantasy/sci-fi illustrations with thick opaque gouache brushwork.",
+    "keywords": [
+      "gouache",
+      "impasto",
+      "oil painting",
+      "painterly",
+      "concept art",
+      "epic illustration",
+      "matte painting"
+    ],
+    "dialogue_font": "mclaren",
+    "sfx_font": "acme",
+    "title_font": "mystery_quest",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#D97706",
+      "header_bg_color": "#1E1B18",
+      "border_color": "#1E1B18",
+      "gutter_color": "#F4F5F8",
+      "border_width": 4,
+      "border_style": "gallery_matte",
+      "print_finish": "gouache_canvas"
+    },
+    "cover_accent_color": "#D97706",
+    "sfx_color": "#F59E0B",
+    "sfx_outline_color": "#1E1B18",
+    "default_sfx_style": "whisper_float",
+    "paper_tint_hint": "#F4F0E8",
+    "visual_dna": "opaque matte gouache and palette-knife graphic novel painting, visible bold sculptural brushstrokes, rich warm amber and slate shadow harmony, dramatic rim-lit silhouettes, museum print aesthetic, NOT photorealistic"
+  },
+  {
+    "id": "sumie_brush_scroll",
+    "label": "Sumi-e Ink Wash Manga",
+    "description": "Monochrome expressive wet-brush ink wash manga with raw dry-brush borders and RTL reading order.",
+    "keywords": [
+      "sumi-e",
+      "sumie",
+      "ink wash",
+      "brush ink",
+      "calligraphy",
+      "wuxia",
+      "zen manga",
+      "monochrome brush"
+    ],
+    "dialogue_font": "walter_turncoat",
+    "sfx_font": "creepster",
+    "title_font": "patrick_hand_sc",
+    "render_mode": "bw_manga",
+    "reading_direction": "rtl",
+    "page_chrome": {
+      "header_accent_color": "#9CA3AF",
+      "header_bg_color": "#111111",
+      "border_color": "#111111",
+      "gutter_color": "#F4F5F8",
+      "border_width": 5,
+      "border_style": "brush_raw",
+      "print_finish": "sumie_ink_wash"
+    },
+    "cover_accent_color": "#9CA3AF",
+    "sfx_color": "#FFFFFF",
+    "sfx_outline_color": "#111111",
+    "default_sfx_style": "noir_ink",
+    "paper_tint_hint": "#F2F0EC",
+    "visual_dna": "expressive monochrome sumi-e ink wash manga illustration, bold dry-brush flying-white slashes, soft diluted wet-on-wet charcoal washes, expansive quiet empty paper space, stark calligraphic energy"
+  },
+  {
+    "id": "art_nouveau_mucha",
+    "label": "Art Nouveau Mucha",
+    "description": "Gilded Belle Epoque ornamental illustration with sinuous ink tendrils, botanical arches, and auto-bound Mucha LoRA.",
+    "keywords": [
+      "mucha",
+      "art nouveau",
+      "nouveau",
+      "belle epoque",
+      "ornamental",
+      "gilded",
+      "tarot",
+      "stained glass"
+    ],
+    "dialogue_font": "mclaren",
+    "sfx_font": "mystery_quest",
+    "title_font": "mystery_quest",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#CA8A04",
+      "header_bg_color": "#1F1A14",
+      "border_color": "#3B2F1E",
+      "gutter_color": "#F4F5F8",
+      "border_width": 4,
+      "border_style": "nouveau_gilded",
+      "print_finish": "ukiyoe_washi"
+    },
+    "cover_accent_color": "#CA8A04",
+    "sfx_color": "#EAB308",
+    "sfx_outline_color": "#1F1A14",
+    "default_sfx_style": "whisper_float",
+    "paper_tint_hint": "#F7F1E1",
+    "preferred_loras": [
+      {
+        "file": "ccxl_mucha_art_style_lora_f16.ckpt",
+        "weight": 0.85,
+        "arch_group": "sdxl",
+        "trigger": "ccxl-mucha "
+      }
+    ],
+    "negative_style_guard": "photorealistic, 3d render, photograph, DSLR, modern neon plastic, poster text, title banner, typography, letters, caption banner, decorative border text, logo, watermark, signature",
+    "visual_dna": "Alphonse Mucha Art Nouveau decorative graphic novel illustration, intricate gold-leaf filigree motifs, sinuous botanical ink outlines, muted sage rose ochre and ivory lithograph palette, NOT photorealistic"
+  },
+  {
+    "id": "pixel_art_16bit",
+    "label": "16-Bit Pixel RPG",
+    "description": "Crisp retro 16-bit console pixel-art panels with stepped bevel borders, quantized luster, and auto-bound Pixel Art XL LoRA.",
+    "keywords": [
+      "pixel art",
+      "pixel",
+      "16-bit",
+      "16bit",
+      "8-bit",
+      "retro game",
+      "rpg",
+      "jrpg",
+      "sprite",
+      "arcade"
+    ],
+    "dialogue_font": "comic_relief",
+    "sfx_font": "bangers",
+    "title_font": "bangers",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#38BDF8",
+      "header_bg_color": "#0F172A",
+      "border_color": "#1E293B",
+      "gutter_color": "#F4F5F8",
+      "border_width": 4,
+      "border_style": "pixel_bevel",
+      "print_finish": "pixel_crisp"
+    },
+    "cover_accent_color": "#38BDF8",
+    "sfx_color": "#FDE047",
+    "sfx_outline_color": "#0F172A",
+    "default_sfx_style": "impact_burst",
+    "paper_tint_hint": "#EEF2F7",
+    "preferred_loras": [
+      {
+        "file": "pixel_art_xl_v1.1_lora_f16.ckpt",
+        "weight": 0.9,
+        "arch_group": "sdxl",
+        "trigger": ""
+      }
+    ],
+    "negative_style_guard": "photorealistic, blurry, smooth airbrush, 3d render, photograph, anti-aliased smudge",
+    "visual_dna": "crisp 16-bit SNES and arcade pixel art illustration, sharp visible square pixel clusters, limited rich dithered retro RPG palette, clear readable sprite silhouettes, NOT photorealistic"
+  },
+  {
+    "id": "papercut_diorama",
+    "label": "Layered Papercut Diorama",
+    "description": "Tactile multi-plane cut-paper shadowbox comic panels with recessed depth borders and auto-bound Papercut SDXL LoRA.",
+    "keywords": [
+      "papercut",
+      "paper cut",
+      "diorama",
+      "shadowbox",
+      "origami",
+      "cutout",
+      "craft paper",
+      "pop-up book"
+    ],
+    "dialogue_font": "bubblegum_sans",
+    "sfx_font": "mouse_memoirs",
+    "title_font": "mystery_quest",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#FB7185",
+      "header_bg_color": "#1E2430",
+      "border_color": "#2D3648",
+      "gutter_color": "#F4F5F8",
+      "border_width": 4,
+      "border_style": "shadowbox_cut",
+      "print_finish": "gouache_canvas"
+    },
+    "cover_accent_color": "#FB7185",
+    "sfx_color": "#F59E0B",
+    "sfx_outline_color": "#1E2430",
+    "default_sfx_style": "whisper_float",
+    "paper_tint_hint": "#F8F4EE",
+    "preferred_loras": [
+      {
+        "file": "papercut_sdxl_lora_f16.ckpt",
+        "weight": 0.85,
+        "arch_group": "sdxl",
+        "trigger": "papercut "
+      }
+    ],
+    "negative_style_guard": "photorealistic photograph, flat 2d lineart, blurry, messy grunge",
+    "visual_dna": "layered multi-plane papercut shadowbox diorama illustration, crisp die-cut colored cardstock layers, soft directional drop shadows between depth planes, storybook theatrical lighting, tactile matte craft paper"
+  },
+  {
+    "id": "stained_glass_gothic",
+    "label": "Gothic Stained Glass",
+    "description": "Luminous cathedral stained-glass mosaic comic panels with dark lead cames, jewel-tone backlighting, and Cathedral Glow finish.",
+    "keywords": ["stained glass", "cathedral", "mosaic", "leaded glass", "gothic glass", "rose window", "chapel", "vitrail"],
+    "dialogue_font": "mystery_quest",
+    "sfx_font": "bangers",
+    "title_font": "mystery_quest",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#F59E0B",
+      "header_bg_color": "#111018",
+      "border_color": "#16141F",
+      "gutter_color": "#F4F5F8",
+      "border_width": 5,
+      "border_style": "stained_glass_lead",
+      "print_finish": "cathedral_glow"
+    },
+    "cover_accent_color": "#F59E0B",
+    "sfx_color": "#FBBF24",
+    "sfx_outline_color": "#111018",
+    "default_sfx_style": "noir_ink",
+    "paper_tint_hint": "#1E1B26",
+    "negative_style_guard": "photorealistic, 3d render, modern plastic, blurry photograph, muted gray",
+    "visual_dna": "Gothic cathedral stained-glass mosaic comic illustration, bold dark black lead cames dividing luminous ruby sapphire emerald and amber translucent glass tesserae, dramatic sunlit backlit cathedral glow, ornate gothic filigree, NOT photorealistic"
+  },
+  {
+    "id": "blueprint_cyber_manual",
+    "label": "Cyanotype Blueprint",
+    "description": "Prussian-blue cyanotype technical drafting manual with isometric sci-fi linework, crosshair borders, and Cyanotype Print finish.",
+    "keywords": ["blueprint", "cyanotype", "schematic", "technical manual", "mecha spec", "architectural", "drafting", "cad"],
+    "dialogue_font": "comic_neue",
+    "sfx_font": "acme",
+    "title_font": "acme",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#38BDF8",
+      "header_bg_color": "#0B2247",
+      "border_color": "#0E2D5C",
+      "gutter_color": "#F4F5F8",
+      "border_width": 3,
+      "border_style": "cyanotype_grid",
+      "print_finish": "cyanotype_print"
+    },
+    "cover_accent_color": "#38BDF8",
+    "sfx_color": "#7DD3FC",
+    "sfx_outline_color": "#0B2247",
+    "default_sfx_style": "neon_glow",
+    "paper_tint_hint": "#EAF5FF",
+    "negative_style_guard": "photorealistic, warm orange sunset, painterly oil brush, muddy brown, blurry photograph",
+    "visual_dna": "Prussian-blue cyanotype technical blueprint illustration, razor-sharp crisp white and ice-cyan architectural and mecha drafting ink linework on deep cobalt drafting paper, clean isometric precision crosshatching, NOT photorealistic"
+  },
+  {
+    "id": "woodcut_linocut_noir",
+    "label": "Linocut Woodblock Noir",
+    "description": "Stark German Expressionist carved linocut relief comic panels with raw gouge borders and high-contrast Woodcut Relief print finish.",
+    "keywords": ["woodcut", "linocut", "relief print", "block print", "expressionist", "carved", "engraving", "scratchboard"],
+    "dialogue_font": "walter_turncoat",
+    "sfx_font": "creepster",
+    "title_font": "creepster",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#D97706",
+      "header_bg_color": "#14110E",
+      "border_color": "#171310",
+      "gutter_color": "#F4F5F8",
+      "border_width": 5,
+      "border_style": "woodcut_carved",
+      "print_finish": "woodcut_relief"
+    },
+    "cover_accent_color": "#D97706",
+    "sfx_color": "#F59E0B",
+    "sfx_outline_color": "#14110E",
+    "default_sfx_style": "noir_ink",
+    "paper_tint_hint": "#F4EDE0",
+    "negative_style_guard": "photorealistic, smooth 3d render, neon cyber glow, airbrushed gradient, blurry photograph",
+    "visual_dna": "stark carved linocut woodblock relief print graphic novel illustration, bold angular gouge chisel marks, high-contrast solid jet-black ink masses on warm cream cotton rag paper, dramatic German Expressionist chiaroscuro, NOT photorealistic"
+  },
+  {
+    "id": "claymation_stopmotion",
+    "label": "Stop-Motion Claymation",
+    "description": "Tactile hand-sculpted plasticine stop-motion miniature comic panels with sculpted diorama borders and Miniature Tilt-Shift finish.",
+    "keywords": ["claymation", "stop motion", "stop-motion", "plasticine", "miniature", "clay", "aardman", "laika", "puppet"],
+    "dialogue_font": "bubblegum_sans",
+    "sfx_font": "luckiest_guy",
+    "title_font": "luckiest_guy",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#F97316",
+      "header_bg_color": "#1F1A18",
+      "border_color": "#382C26",
+      "gutter_color": "#F4F5F8",
+      "border_width": 4,
+      "border_style": "clay_diorama",
+      "print_finish": "miniature_tiltshift"
+    },
+    "cover_accent_color": "#F97316",
+    "sfx_color": "#FDBA74",
+    "sfx_outline_color": "#1F1A18",
+    "default_sfx_style": "impact_burst",
+    "paper_tint_hint": "#F7F1E8",
+    "negative_style_guard": "flat 2d anime, cel shading, crisp vector lineart, harsh monochrome ink",
+    "visual_dna": "hand-sculpted plasticine stop-motion claymation diorama still, subtle thumbprint clay surface texture, miniature handcrafted felt and balsa-wood set props, warm tungsten studio practical lighting, shallow macro miniature depth of field"
+  },
+  {
+    "id": "art_deco_gilded_noir",
+    "label": "Gilded Art Deco Noir",
+    "description": "1920s Metropolis brass-and-obsidian Art Deco comic panels with stepped gold-leaf borders and Gold Foil Emboss print finish.",
+    "keywords": ["art deco", "gatsby", "metropolis", "1920s", "jazz age", "deco noir", "gilded", "gold leaf"],
+    "dialogue_font": "acme",
+    "sfx_font": "bangers",
+    "title_font": "acme",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#EAB308",
+      "header_bg_color": "#0F1116",
+      "border_color": "#181920",
+      "gutter_color": "#F4F5F8",
+      "border_width": 4,
+      "border_style": "art_deco_gilded",
+      "print_finish": "gold_foil_emboss"
+    },
+    "cover_accent_color": "#EAB308",
+    "sfx_color": "#FACC15",
+    "sfx_outline_color": "#0F1116",
+    "default_sfx_style": "kinetic_slant",
+    "paper_tint_hint": "#F4EFE2",
+    "negative_style_guard": "photorealistic, modern smartphone, sloppy sketch, neon cyber vaporwave, blurry photograph",
+    "visual_dna": "1920s Art Deco Metropolis graphic novel illustration, geometric gold-leaf and champagne brass sunburst motifs, deep obsidian shadows, dramatic architectural vertical symmetry, sleek lacquered noir glamour, NOT photorealistic"
+  },
+  {
+    "id": "chiaroscuro_charcoal_sketch",
+    "label": "Charcoal & Chalk Sketchbook",
+    "description": "Expressive raw charcoal-and-white-chalk graphic memoir panels on warm toned vellum with deckled borders and Charcoal Vellum finish.",
+    "keywords": ["charcoal", "chalk", "sketchbook", "graphite", "pencil", "vellum", "conte", "storyboard sketch"],
+    "dialogue_font": "patrick_hand",
+    "sfx_font": "walter_turncoat",
+    "title_font": "patrick_hand_sc",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#D6C5A9",
+      "header_bg_color": "#1C1917",
+      "border_color": "#292524",
+      "gutter_color": "#F4F5F8",
+      "border_width": 3,
+      "border_style": "charcoal_deckle",
+      "print_finish": "charcoal_vellum"
+    },
+    "cover_accent_color": "#D6C5A9",
+    "sfx_color": "#F5EFE6",
+    "sfx_outline_color": "#1C1917",
+    "default_sfx_style": "noir_ink",
+    "paper_tint_hint": "#EFE6D5",
+    "negative_style_guard": "photorealistic, glossy 3d render, neon plastic, saturated anime cel, digital airbrush",
+    "visual_dna": "expressive fine-art compressed charcoal and white chalk graphic novel drawing on warm toned tan cotton vellum paper, tactile crosshatching strokes, dramatic chiaroscuro rim highlights, raw hand-drawn artist sketchbook energy, NOT photorealistic"
+  },
+  {
+    "id": "vaporwave_dreamscape",
+    "label": "Vaporwave Dreamscape",
+    "description": "Retro-futurist magenta/cyan sunset horizons, chrome grids, marble vistas, and VHS Chromatic Bloom print finish.",
+    "keywords": ["vaporwave", "synthwave", "retrowave", "outrun", "dreamscape", "vhs", "80s neon"],
+    "dialogue_font": "comic_relief",
+    "sfx_font": "bangers",
+    "title_font": "bangers",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#F472B6",
+      "header_bg_color": "#160D28",
+      "border_color": "#2E1065",
+      "gutter_color": "#F4F5F8",
+      "border_width": 4,
+      "border_style": "vaporwave_chrome",
+      "print_finish": "vhs_chromatic_bloom"
+    },
+    "cover_accent_color": "#F472B6",
+    "sfx_color": "#22D3EE",
+    "sfx_outline_color": "#160D28",
+    "default_sfx_style": "neon_glow",
+    "paper_tint_hint": "#F5EFFA",
+    "negative_style_guard": "muddy sepia, monochrome charcoal, dull desaturated brown, mundane office photo",
+    "visual_dna": "retro-futurist 1980s vaporwave graphic novel illustration, luminous magenta sunset and electric cyan grid horizons, sleek chrome reflections and classical marble silhouettes, crisp stylized cel linework, nostalgic VHS dream glow, NOT photorealistic"
+  },
+  {
+    "id": "botanical_illuminated_codex",
+    "label": "Illuminated Botanical Codex",
+    "description": "Gilt-vellum medieval botanical manuscript panels with filigree gold borders and Gilded Parchment finish.",
+    "keywords": ["botanical", "illuminated", "manuscript", "codex", "herbal", "alchemy", "medieval", "parchment"],
+    "dialogue_font": "patrick_hand",
+    "sfx_font": "mystery_quest",
+    "title_font": "mystery_quest",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#D4AF37",
+      "header_bg_color": "#132219",
+      "border_color": "#1D3628",
+      "gutter_color": "#F4F5F8",
+      "border_width": 4,
+      "border_style": "codex_filigree",
+      "print_finish": "gilded_parchment"
+    },
+    "cover_accent_color": "#D4AF37",
+    "sfx_color": "#EAB308",
+    "sfx_outline_color": "#132219",
+    "default_sfx_style": "whisper_float",
+    "paper_tint_hint": "#F4ECDC",
+    "negative_style_guard": "neon cyberpunk, glossy 3d cgi, modern concrete street, harsh fluorescent plastic",
+    "visual_dna": "medieval illuminated botanical manuscript graphic novel plate, intricate hand-drawn iron-gall ink flora and fauna on warm cream calfskin vellum, burnished gold leaf accents, deep forest emerald and lapis mineral pigments, scholarly storybook artistry, NOT photorealistic"
+  }
 ];
 
 interface StyleStarterCard {
@@ -409,6 +1333,17 @@ export function ProjectModal({
       setNewImageEngine(pickDefaultImageEngineId(engines));
     }
   }, [engines, newImageEngineTouched]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (typeof document !== "undefined" && document.querySelector("dialog[open]")) return;
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -846,6 +1781,14 @@ export function ProjectModal({
                     {activeNewPresetInfo.description}
                   </p>
                 )}
+                <div className="mt-2">
+                  <StylePresetGallery
+                    presets={stylePresets}
+                    selectedId={newStylePreset}
+                    onSelect={applyPresetToNew}
+                    compact
+                  />
+                </div>
               </div>
 
               <div>
@@ -1122,6 +2065,29 @@ export function ProjectModal({
                     </select>
                   </div>
                   <div>
+                    <label htmlFor="new-chrome-print-finish" className="block text-[10px] text-[#8C93A3] mb-1">
+                      Print Finish
+                    </label>
+                    <select
+                      id="new-chrome-print-finish"
+                      data-testid="new-project-chrome-print-finish"
+                      value={newPageChrome.print_finish ?? "none"}
+                      onChange={(e) =>
+                        setNewPageChrome((prev) => ({
+                          ...prev,
+                          print_finish: e.target.value as PrintFinishMode,
+                        }))
+                      }
+                      className="w-full min-h-[36px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E5484D]"
+                    >
+                      {PRINT_FINISH_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
                     <label className="block text-[10px] text-[#8C93A3] mb-1">Border Width</label>
                     <input
                       type="number"
@@ -1353,6 +2319,14 @@ export function ProjectModal({
                       {activeEditPresetInfo.description}
                     </p>
                   )}
+                  <div className="mt-2">
+                    <StylePresetGallery
+                      presets={stylePresets}
+                      selectedId={editStylePreset}
+                      onSelect={applyPresetToEdit}
+                      compact
+                    />
+                  </div>
                 </div>
                 <div className="grid grid-cols-3 gap-2">
                   <div>
@@ -1384,6 +2358,29 @@ export function ProjectModal({
                       className="w-full min-h-[36px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
                     >
                       {BORDER_STYLE_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="edit-chrome-print-finish" className="block text-[10px] text-[#8C93A3] mb-1">
+                      Print Finish
+                    </label>
+                    <select
+                      id="edit-chrome-print-finish"
+                      data-testid="edit-project-chrome-print-finish"
+                      value={editPageChrome.print_finish ?? "none"}
+                      onChange={(e) =>
+                        setEditPageChrome((prev) => ({
+                          ...prev,
+                          print_finish: e.target.value as PrintFinishMode,
+                        }))
+                      }
+                      className="w-full min-h-[36px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E5484D]"
+                    >
+                      {PRINT_FINISH_OPTIONS.map((opt) => (
                         <option key={opt.value} value={opt.value}>
                           {opt.label}
                         </option>

@@ -1,6 +1,6 @@
 ---
 name: panelpress
-description: Drive PanelPress Studio officially via MCP (`panelpress mcp` or `POST /mcp`, 58 tools) to create/update/delete projects, manage Cast Bibles & turnaround character sheets, orchestrate the Longform Chapter Engine (Location Bible, outlines, continuity, chapter runner, sequel cloning), coordinate with the built-in Director (`director_chat` / `director_turn` / `cancel_director_turn`), run async renders & masked inpaints (`async_mode=true` + `get_job_status` / `cancel_job`), audit/autofix/lock/crop slots, synthesize Audio Drama playback, visually QA every cell via `inspect_image` / `inspect_page_panels`, run Page Critic, and export 300 DPI Tankobon PDFs, CBZs, and Webtoons.
+description: Drive PanelPress Studio officially via MCP (`panelpress mcp` or `POST /mcp`, 76 tools + Resources + Prompts) to discover 31 comic styles (with 16 Print Finishes & Auto-LoRA binding), 32 Koma-Wari templates, 10 adaptive musical scene score themes, and craft recipes, compile scripts into pages (`script_to_storyboard`), apply SDXL expression/speed sliders (`apply_slot_expression_preset`), create/update/delete projects, manage Cast Bibles & turnaround character sheets (plus zero-shot voice-clone reference clips), orchestrate the Longform Chapter Engine, coordinate with the built-in Director, run async renders/batch pages/A-B style-model shootouts & masked inpaints (with `region`/`region_box`/`dry_run` preview), audit/autofix/auto-polish/lock/crop slots (with Tiiny NPU PP-OCRv6 baked-text QA & self-healing), manage critic/lint waivers (`manage_waivers`), nudge lettering (`nudge_lettering`), swap slots (`swap_slots`), match scene tones (`match_scene_tones`), synthesize distinct-voice spatial stereo Audio Dramas (20 foley categories, 16 ambient beds, 10 adaptive musical underscores, per-character Chatterbox/Kokoro routing) & export mastered WAV mixes, synced Motion Comic MP4 videos with animated title cards & `.srt`/`.vtt` sidecars, and multi-chapter Episode Reel MP4s (`export_episode_reel`), visually QA every cell via `inspect_image` / `inspect_page_panels` / `ask_vlm_about_image`, and export 300 DPI Tankobon PDFs, CBZs, and Webtoons.
 ---
 
 # PanelPress Studio Agent Skill
@@ -98,11 +98,34 @@ Use these tools to produce multi-page chapters with persistent locations, scene 
 Turn any scripted comic issue into an interactive voice-acted audio drama:
 1. **Auto-Cast Voices:** Call `auto_cast_voices(slug, overwrite=false)` to assign expressive `voice_description` profiles to cast members lacking one.
 2. **Compile Playback Script:** Call `get_playback_script(slug, voice_mode="cast", include_sfx=true, start_page=1)` to retrieve ordered dialogue, narration, SFX, and ambient mood beats.
-3. **Synthesize Stems:** Call `synthesize_playback(slug, beat_id=... | beat_ids=[...])` to generate cached TTS dialogue, SFX stingers, and ambient beds.
+   - Synthesize Stems: Call `synthesize_playback(slug, beat_id=... | beat_ids=[...])` to generate cached TTS dialogue, SFX stingers, and ambient beds.
+   - Preview Voices & Export Mastered Mix / Motion Comic: Call `preview_voice(slug, voice_id=..., text=..., speed=...)` to audition voices on the active TTS engine, `export_audio_drama(slug, stereo=true, reverb_amount=0.18, ...)` to render a spatial stereo WAV mix (`exports/{slug}_audio_drama.wav`), and `export_motion_comic_video(slug, aspect_ratio="landscape"|"portrait"|"square", ...)` to encode an H.264/AAC Motion Comic MP4 video synced to the audio drama.
 
 ---
 
-## 5. Protected Node Human-Only Safety Boundary
+## 5. Discovery Tools, Resources & Prompts (76 Tools Total)
+
+- **Catalog, Storyboard, Expression, Polish, Shootout, Episode Reel & Diagnostics Tools:**
+  - `list_styles()` (REST: `GET /api/styles` or `GET /api/style-presets`) — inspect all 31 comic style presets, 24 border chromes, 16 print finishes, Auto-LoRA bindings, SFX defaults, and paper tint hints.
+  - `list_audio_catalog()` (REST: `GET /api/audio/catalog`) — discover all 20 foley SFX categories, 16 ambient beds, and 10 adaptive musical score themes.
+  - `script_to_storyboard(slug, scenes?, script_text?, style_preset?, dry_run?)` (REST: `POST /api/projects/{slug}/storyboard`) — compile a structured multi-scene outline or raw screenplay text into Koma-Wari pages in one call with pacing-matched template selection, 4-chunk prompts, balloons, captions, and SFX.
+  - `export_episode_reel(slug, chapter_slugs?, aspect_ratio?, include_chapter_bumpers?, include_music?, ...)` (REST: `POST /api/projects/{slug}/export/episode-reel`) — stitch multiple chapters into one continuous H.264/AAC Motion Comic Episode Reel MP4 with animated chapter bumpers and unified time-shifted `.srt`/`.vtt` subtitles.
+  - `apply_slot_expression_preset(slug, slot_id, smile?, surprise?, age?, fix_hands?, hyper_8step?)` — attach or adjust bipolar SDXL expression/speed slider LoRAs on a slot while preserving other custom LoRAs.
+  - `get_craft_recipes(style_preset?)` — read camera, lighting, and shot-framing recipes.
+  - `list_engine_models(engine_id, style_preset?)` — inspect installed models and style-matched recommendations on an engine.
+  - `apply_style_preset(slug, style_preset)` — apply a preset's palette, chrome border, print finish, fonts, and SFX defaults across a project.
+  - `render_page(slug, page_number, ...)` — render all unrendered/unlocked slots on a page and composite.
+  - `run_slot_shootout(slug, slot_id, candidates, ...)` & `promote_shootout_winner(slug, slot_id, render_id, ...)` — compare 2–4 styles or checkpoints side-by-side on a slot with shared seed and 1-click promote the winning take/style.
+  - `auto_polish_page(slug, page_number, heal_ocr_baked_text=...)` — snapshot, optionally auto-erase Tiiny OCR baked subtitles via targeted inpaint/reroll, deterministically repair Page Critic lettering/SFX/bounds/reading-order defects, re-composite, and return before/after critic scores.
+  - `get_project_diagnostics(slug)` — summarize slot render coverage, lock state, QA warnings, cast voice assignments, and export readiness.
+- **MCP Resources (`resources/list`, `resources/read`):**
+  - `panelpress://catalog/styles`, `panelpress://catalog/templates`, `panelpress://catalog/craft`, `panelpress://catalog/audio`, `panelpress://projects`, and template `panelpress://projects/{slug}`.
+- **MCP Prompts (`prompts/list`, `prompts/get`):**
+  - `create_comic_issue`, `visual_style_shootout`, `audit_and_polish_issue`, `produce_audio_drama`.
+
+---
+
+## 6. Protected Node Human-Only Safety Boundary
 
 - PanelPress enforces human-only UI approval for protected local GPUs and paid cloud engines (`X-Agent-Caller` / `X-Tool-Caller` calls to `/api/engines/{id}/approval`, `POST/PATCH/DELETE /api/engines`, and `POST /api/onboarding/apply` return HTTP `403`, and MCP never exposes engine CRUD or approval tools).
 - If `render_slot`, `render_cast_sheet`, `render_location_sheet`, or `inpaint_slot` returns `status="approval_needed"`:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import tempfile
@@ -15,8 +16,11 @@ from typing import Any, Literal
 import numpy as np
 
 from panelpress.adapters.cloud_tts import (
+    ELEVENLABS_PREMADE_VOICES,
     ELEVENLABS_TTS_DEFAULT_MODEL,
+    KOKORO_COMPAT_VOICES,
     OPENAI_TTS_DEFAULT_MODEL,
+    OPENAI_VOICES,
     ElevenLabsTTSAdapter,
     OpenAITTSAdapter,
     select_elevenlabs_voice,
@@ -25,6 +29,7 @@ from panelpress.adapters.cloud_tts import (
 from panelpress.adapters.kokoro_tts import (
     KOKORO_DEFAULT_MODEL,
     KOKORO_LOCAL_ENDPOINT,
+    KOKORO_VOICES,
     KokoroTTSAdapter,
     is_local_runtime_available,
     select_kokoro_voice,
@@ -38,16 +43,28 @@ from panelpress.adapters.qwen3_tts import (
 )
 from panelpress.adapters.registry import EngineRegistry
 from panelpress.adapters.tiiny import (
+    TIINY_TTS_CLONE_MODEL,
     TIINY_TTS_VOICEDESIGN_MODEL,
     TiinyAdapter,
     TiinyBusyError,
     is_tiiny_art_mode_active,
 )
 from panelpress.adapters.writer import extract_json_object
-from panelpress.compositor.lettering import normalize_sfx_text, sanitize_comic_text
+from panelpress.compositor.lettering import (
+    normalize_sfx_text,
+    parse_dialogue_stage_cues,
+    sanitize_comic_text,
+)
 from panelpress.config import ConfigManager
 from panelpress.models import CastMember, EngineConfig, Page, ProjectState, Slot
 from panelpress.project_store import ProjectStore, resolve_safe_repo_path
+from panelpress.score_synth import (
+    ensure_music_score_wav,
+    infer_music_theme,
+    list_music_themes,
+)
+from panelpress.sfx_synth import SFX_SYNTH_VERSION, categorize_sfx_detailed, list_sfx_categories
+from panelpress.sfx_synth import synthesize_sfx_stinger_wav as _synth_foley_sfx_wav
 from panelpress.templates_meta import KOMA_TEMPLATES, PAGE_H, PAGE_W, resolve_template_id
 
 DEFAULT_NARRATOR_VOICE_INSTRUCT = (
@@ -84,6 +101,159 @@ _STYLE_DELIVERY_HINT: dict[str, str] = {
     "shout": "explosive high-energy projected shout, urgent intense dramatic projection",
     "thought": "soft introspective internal monologue, reflective intimate cadence",
 }
+
+_STYLE_SPEED_MULT: dict[str, float] = {
+    "speech": 1.0,
+    "whisper": 0.91,
+    "shout": 1.08,
+    "thought": 0.94,
+}
+
+_RADIO_FX_RE = re.compile(r"\b(?:radio|comms?|intercom|headset|helmet|walkie|pa\s+system|broadcast)\b", re.IGNORECASE)
+
+
+def _compute_effective_voice_speed(
+    base_speed: float = 1.0,
+    style: str = "speech",
+    *,
+    prosody_mult: float = 1.0,
+) -> float:
+    norm_style = str(style or "speech").strip().lower()
+    mult = _STYLE_SPEED_MULT.get(norm_style, 1.0) * float(prosody_mult or 1.0)
+    return round(max(0.7, min(1.4, float(base_speed or 1.0) * mult)), 2)
+
+
+def _get_engine_probed_voices(
+    engine: EngineConfig | None,
+    engine_registry: EngineRegistry | None,
+) -> list[str]:
+    if engine is None:
+        return []
+    raw_extra = (engine.extra or {}).get("voices")
+    if isinstance(raw_extra, list) and raw_extra:
+        return [str(v).strip() for v in raw_extra if str(v).strip()]
+    if engine_registry is not None:
+        try:
+            probe = engine_registry.cached_probe(engine)
+            if probe is not None:
+                for src in (probe.details or {}, probe.inventory or {}):
+                    vs = src.get("voices") if isinstance(src, dict) else None
+                    if isinstance(vs, list) and vs:
+                        return [str(v).strip() for v in vs if str(v).strip()]
+        except Exception:
+            pass
+    return []
+
+
+def resolve_beat_tts_engine_id(
+    project: ProjectState,
+    member: CastMember | None,
+    *,
+    voice_mode: Literal["cast", "single"] = "cast",
+    requested_engine_id: str | None = None,
+) -> str | None:
+    """
+    Resolve effective TTS engine ID consistently across playback scripting,
+    beat synthesis, and Audio Drama / Motion Comic mastering:
+    - An explicit session override (`requested_engine_id` differing from `project.default_tts_engine_id`)
+      wins for all beats.
+    - Otherwise in `cast` mode, a character's pinned `member.voice_engine_id` wins.
+    - Otherwise fall back to `requested_engine_id` or `project.default_tts_engine_id`.
+    """
+    req_clean = str(requested_engine_id or "").strip() or None
+    proj_default = str(project.default_tts_engine_id or "").strip() or None
+    if req_clean and req_clean != proj_default:
+        return req_clean
+    if voice_mode == "cast" and member is not None:
+        char_eng = str(member.voice_engine_id or "").strip() or None
+        if char_eng:
+            return char_eng
+    return req_clean or proj_default
+
+
+def _voice_pool_for_engine(
+    engine: EngineConfig | None,
+    engine_registry: EngineRegistry | None = None,
+) -> list[str]:
+    probed = _get_engine_probed_voices(engine, engine_registry)
+    if probed:
+        return probed
+    if engine is None:
+        return list(KOKORO_VOICES)
+    if engine.adapter == "kokoro_tts":
+        return list(KOKORO_VOICES)
+    if engine.adapter == "elevenlabs_tts":
+        return list(ELEVENLABS_PREMADE_VOICES.keys())
+    if engine.adapter == "openai_tts":
+        from panelpress.adapters.cloud_tts import _is_native_openai_tts
+
+        if _is_native_openai_tts(engine.endpoint or ""):
+            return list(OPENAI_VOICES)
+        return list(KOKORO_COMPAT_VOICES)
+    return []
+
+
+def assign_distinct_project_voices(
+    project: ProjectState,
+    engine: EngineConfig | None = None,
+    available_voices: list[str] | None = None,
+    *,
+    engine_registry: EngineRegistry | None = None,
+    overwrite: bool = False,
+) -> dict[str, str]:
+    """Assign non-colliding voice IDs to cast members matching gender/age/accent cues."""
+    pool = [v for v in (available_voices or _voice_pool_for_engine(engine, engine_registry)) if v]
+    if not pool:
+        return {}
+    used: set[str] = set()
+    # Keep explicitly pinned voices first when not overwriting
+    if not overwrite:
+        for member in project.cast.values():
+            if member.voice_id and member.voice_id.strip():
+                used.add(member.voice_id.strip())
+
+    def _matches_gender(voice_id: str, want: str | None) -> int:
+        lv = voice_id.lower()
+        is_f_id = lv.startswith(("af_", "bf_")) or lv in {
+            "nova", "coral", "shimmer", "sage", "sarah", "matilda", "aria", "charlotte", "lily", "jessica", "laura", "alice",
+        }
+        is_m_id = lv.startswith(("am_", "bm_")) or lv in {
+            "onyx", "ash", "ballad", "echo", "verse", "fable", "brian", "george", "bill", "daniel", "eric", "chris", "roger", "liam", "callum",
+        }
+        if want == "female":
+            return 2 if is_f_id else (0 if is_m_id else 1)
+        if want == "male":
+            return 2 if is_m_id else (0 if is_f_id else 1)
+        return 1
+
+    assigned: dict[str, str] = {}
+    for cid, member in sorted(project.cast.items()):
+        if not overwrite and member.voice_id and member.voice_id.strip():
+            assigned[cid] = member.voice_id.strip()
+            continue
+        cue = f"{member.name} {member.voice_description} {member.canonical_hair_lock} {member.sheet_notes}".lower()
+        want: str | None = None
+        has_f = any(tok in cue for tok in ("female", "woman", "girl", "princess", "queen", "heroine", "she ", "lady "))
+        has_m = any(tok in cue for tok in ("male", "man", "boy", "baritone", "bass", "detective", "commander", "captain", "he ", "mr "))
+        if has_f and not has_m:
+            want = "female"
+        elif has_m and not has_f:
+            want = "male"
+        unused = [v for v in pool if v not in used]
+        candidates = unused if unused else pool
+        best_voice = max(
+            candidates,
+            key=lambda v: (
+                _matches_gender(v, want),
+                1 if (v.startswith("bf_") or v.startswith("bm_")) and ("british" in cue or "english" in cue or "uk " in cue) else 0,
+                # Deterministic tie-break per character ID for spread
+                hashlib.sha256(f"{cid}|{v}".encode()).digest()[0] / 255.0,
+            ),
+        )
+        used.add(best_voice)
+        member.voice_id = best_voice
+        assigned[cid] = best_voice
+    return assigned
 
 _SFX_CATEGORY_RULES: list[tuple[str, tuple[str, ...]]] = [
     (
@@ -182,14 +352,44 @@ _SFX_CATEGORY_RULES: list[tuple[str, tuple[str, ...]]] = [
 ]
 
 _AMBIENT_MOOD_RULES: list[tuple[str, tuple[str, ...]]] = [
+    ("cathedral_organ", ("cathedral", "chapel", "stained glass", "organ", "sanctuary", "abbey", "vespers", "rose window", "choir")),
+    ("noir_jazz_lounge", ("jazz", "lounge", "speakeasy", "art deco", "cabaret", "woodcut", "smoky club", "velvet", "detective office", "gatsby")),
+    ("whimsical_musicbox", ("music box", "musicbox", "claymation", "papercut", "toyshop", "carousel", "automaton", "fairy tale", "fable", "diorama", "clockwork")),
+    ("blueprint_telemetry", ("blueprint", "cyanotype", "schematic", "telemetry", "laboratory", "observatory", "radar room", "control room", "mecha bay")),
+    ("cyber_rain_alley", ("cyber rain", "neon rain", "rainy alley", "blade runner", "cyberpunk rain", "wet neon")),
+    ("space_station", ("space", "orbital", "starship", "airlock", "space station", "cockpit", "hull", "docking", "sci-fi ship")),
+    ("subway_train", ("subway", "metro", "train", "platform", "rail", "commuter", "transit", "track")),
+    ("tavern_crowd", ("tavern", "cantina", "pub", "market", "crowd", "plaza", "bazaar", "festival", "inn", "diner")),
+    ("ocean_waves", ("ocean", "beach", "coast", "shore", "surf", "waves", "cliff", "pier", "lighthouse")),
     ("rain", ("rain", "storm", "drizzle", "downpour", "thunder", "wet", "puddle", "dock")),
-    ("neon_city", ("neon", "cyber", "city", "street", "traffic", "arcade", "alley", "downtown", "metro", "synth")),
+    ("neon_city", ("neon", "cyber", "city", "street", "traffic", "arcade", "alley", "downtown", "synth")),
     ("forest_wind", ("forest", "wind", "breeze", "woods", "meadow", "mountain", "jungle", "park", "leaves", "sky")),
     ("action_drone", ("action", "chase", "battle", "combat", "fight", "danger", "warehouse", "boss", "urgent", "alarm", "tension")),
-    ("water_canal", ("river", "canal", "harbor", "ocean", "sea", "lake", "boat", "skiff", "water", "mist", "fog", "brook", "stream")),
+    ("water_canal", ("river", "canal", "harbor", "sea", "lake", "boat", "skiff", "water", "mist", "fog", "brook", "stream")),
     ("ember_fire", ("ember", "fire", "flame", "shrine", "hearth", "crackling", "forge", "torch", "brazier", "campfire", "ash")),
     ("noir_interior", ("noir", "cafe", "coffee", "office", "room", "bar", "hall", "interior", "night", "shadow", "quiet", "library", "studio")),
 ]
+
+_CANONICAL_AMBIENT_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "rain",
+        "neon_city",
+        "forest_wind",
+        "water_canal",
+        "ember_fire",
+        "noir_interior",
+        "action_drone",
+        "subway_train",
+        "space_station",
+        "tavern_crowd",
+        "cyber_rain_alley",
+        "ocean_waves",
+        "cathedral_organ",
+        "noir_jazz_lounge",
+        "whimsical_musicbox",
+        "blueprint_telemetry",
+    }
+)
 
 
 def wav_duration_sec(path: Path) -> float:
@@ -208,15 +408,52 @@ def _estimate_speech_duration(text: str) -> float:
     return round(max(1.4, min(14.0, words * 0.42 + 0.6)), 2)
 
 
-def audio_cache_key(model_id: str, instruct: str, text: str, style: str = "speech") -> str:
+def audio_cache_key(
+    model_id: str,
+    instruct: str,
+    text: str,
+    style: str = "speech",
+    *,
+    speed: float = 1.0,
+    exaggeration: float | None = None,
+    cfg_weight: float | None = None,
+) -> str:
     norm_style = str(style or "speech").strip().lower() or "speech"
+    norm_speed = round(max(0.5, min(2.0, float(speed or 1.0))), 2)
     payload = f"{model_id.strip()}|{instruct.strip()}|{text.strip()}|{norm_style}"
+    if abs(norm_speed - 1.0) >= 0.005:
+        payload = f"{payload}|spd={norm_speed:.2f}"
+    if exaggeration is not None and abs(float(exaggeration) - 0.5) >= 0.005:
+        payload = f"{payload}|exg={round(max(0.25, min(2.0, float(exaggeration))), 2):.2f}"
+    if cfg_weight is not None and abs(float(cfg_weight) - 0.5) >= 0.005:
+        payload = f"{payload}|cfg={round(max(0.0, min(1.0, float(cfg_weight))), 2):.2f}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _voice_ref_cache_fingerprint(
+    ref_audio: str | Path | None,
+    ref_text: str = "",
+) -> str:
+    """Stable content + transcript fingerprint so replacing a ref clip invalidates cached TTS."""
+    ref_path = Path(str(ref_audio))
+    h = hashlib.sha256()
+    h.update(ref_path.name.encode("utf-8"))
+    try:
+        if ref_path.is_file():
+            h.update(ref_path.read_bytes())
+    except OSError:
+        pass
+    clean_rt = str(ref_text or "").strip()
+    if clean_rt:
+        h.update(b"|rt=")
+        h.update(clean_rt.encode("utf-8"))
+    return f"{ref_path.name}:{h.hexdigest()[:10]}"
 
 
 def _qwen3_cache_model_id(
     base_model: str | None,
     ref_audio: str | Path | None = None,
+    ref_text: str = "",
 ) -> tuple[str, str]:
     """Return `(display_model, cache_model_id)` consistent between playback script & synthesis cache."""
     is_clone = bool(ref_audio)
@@ -225,8 +462,29 @@ def _qwen3_cache_model_id(
         base_model,
         is_clone=is_clone,
     )
-    clone_tag = f":clone:{Path(str(ref_audio)).name}" if is_clone else ""
+    clone_tag = f":clone:{_voice_ref_cache_fingerprint(ref_audio, ref_text)}" if is_clone else ""
     return resolved_model, f"{resolved_model}{clone_tag}"
+
+
+def _tiiny_cache_model_id(
+    ref_audio: str | Path | None = None,
+    ref_text: str = "",
+) -> tuple[str, str]:
+    """Return `(display_model, cache_model_id)` for Tiiny VoiceDesign vs Qwen3-TTS Base voice clone."""
+    if ref_audio:
+        fp = _voice_ref_cache_fingerprint(ref_audio, ref_text)
+        return TIINY_TTS_CLONE_MODEL, f"{TIINY_TTS_CLONE_MODEL}:clone:{fp}"
+    return TIINY_TTS_VOICEDESIGN_MODEL, TIINY_TTS_VOICEDESIGN_MODEL
+
+
+def build_page_range_suffix(selected_pages: list[int] | None) -> str:
+    """Build a collision-free filename suffix for a selected subset of page numbers."""
+    if not isinstance(selected_pages, list) or not selected_pages:
+        return ""
+    if len(selected_pages) <= 6:
+        return f"_p{'-'.join(str(p) for p in selected_pages)}"
+    digest = hashlib.sha256(",".join(str(p) for p in selected_pages).encode("utf-8")).hexdigest()[:6]
+    return f"_p{'-'.join(str(p) for p in selected_pages[:4])}_n{len(selected_pages)}_{digest}"
 
 
 def _atomic_write_bytes(target_path: Path, data: bytes) -> None:
@@ -246,8 +504,120 @@ def _atomic_write_bytes(target_path: Path, data: bytes) -> None:
                 pass
 
 
+def compute_beat_stereo_pan(
+    kind: str,
+    panel_bbox: list[float] | tuple[float, ...] | None,
+    item_coords: list[float] | tuple[float, ...] | None = None,
+    position: str | None = None,
+) -> float:
+    """Compute horizontal stereo pan in [-0.65, +0.65] from B5 panel + balloon/SFX coordinates or position."""
+    if kind in ("caption", "cover_title", "cover_synopsis", "silent_panel"):
+        return 0.0
+    bx0, bx1 = 0.0, 1.0
+    if isinstance(panel_bbox, (list, tuple)) and len(panel_bbox) >= 4:
+        try:
+            bx0 = max(0.0, min(1.0, float(panel_bbox[0])))
+            bx1 = max(bx0, min(1.0, float(panel_bbox[2])))
+        except (TypeError, ValueError):
+            bx0, bx1 = 0.0, 1.0
+    bw = max(0.01, bx1 - bx0)
+    cx = (bx0 + bx1) * 0.5
+    used_coords = False
+    if isinstance(item_coords, (list, tuple)):
+        try:
+            if len(item_coords) == 4:
+                local_cx = (float(item_coords[0]) + float(item_coords[2])) * 0.5
+                cx = bx0 + max(0.0, min(1.0, local_cx)) * bw
+                used_coords = True
+            elif len(item_coords) == 2:
+                local_cx = float(item_coords[0])
+                cx = bx0 + max(0.0, min(1.0, local_cx)) * bw
+                used_coords = True
+        except (TypeError, ValueError):
+            pass
+    if not used_coords and position:
+        pos_low = str(position).strip().lower()
+        if "left" in pos_low:
+            cx = bx0 + 0.22 * bw
+        elif "right" in pos_low:
+            cx = bx0 + 0.78 * bw
+    raw_pan = (cx - 0.5) * 1.35
+    return round(max(-0.65, min(0.65, raw_pan)), 3) + 0.0
+
+
+def _apply_scene_room_reverb(
+    mono: np.ndarray,
+    sample_rate: int,
+    ambient_mood: str = "noir_interior",
+    *,
+    style: str = "speech",
+    reverb_amount: float = 0.18,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Synthesize subtle scene-aware stereo early reflections for dialogue & SFX."""
+    n = int(mono.size)
+    if n == 0 or reverb_amount <= 0.001:
+        return np.zeros(n, dtype=np.float64), np.zeros(n, dtype=np.float64)
+
+    amt = max(0.0, min(0.6, float(reverb_amount)))
+    sr = max(8000, int(sample_rate))
+    mood_low = str(ambient_mood or "").strip().lower()
+    style_low = str(style or "speech").strip().lower()
+
+    if style_low == "thought":
+        # Intimate stereo dream shimmer
+        taps_l = [(0.011, 0.24), (0.029, 0.14)]
+        taps_r = [(0.017, 0.24), (0.037, 0.14)]
+        amt *= 0.9
+    elif style_low == "whisper":
+        # Close-mic dry presence
+        taps_l = [(0.009, 0.14)]
+        taps_r = [(0.014, 0.14)]
+        amt *= 0.35
+    elif any(
+        tok in mood_low
+        for tok in ("space", "station", "subway", "train", "tunnel", "cathedral", "cavern", "hall", "vault", "crypt")
+    ):
+        # Spacious metallic/stone chamber reflections
+        taps_l = [(0.021, 0.32), (0.053, 0.22), (0.089, 0.14), (0.132, 0.08)]
+        taps_r = [(0.029, 0.30), (0.064, 0.20), (0.104, 0.13), (0.148, 0.07)]
+        amt *= 1.2
+    elif any(
+        tok in mood_low
+        for tok in ("rain", "alley", "street", "rooftop", "storm", "wind", "ocean", "forest", "city", "battle")
+    ):
+        # Open exterior architectural slapback
+        taps_l = [(0.028, 0.24), (0.062, 0.12)]
+        taps_r = [(0.036, 0.22), (0.074, 0.10)]
+        amt *= 0.85
+    else:
+        # Warm small studio / interior room
+        taps_l = [(0.013, 0.22), (0.031, 0.12)]
+        taps_r = [(0.019, 0.20), (0.041, 0.10)]
+
+    max_delay = max(
+        [int(round(d * sr)) for d, _ in (*taps_l, *taps_r)] or [0]
+    )
+    out_len = n + max_delay
+    wet_l = np.zeros(out_len, dtype=np.float64)
+    wet_r = np.zeros(out_len, dtype=np.float64)
+    for delay_sec, gain in taps_l:
+        d_samp = int(round(delay_sec * sr))
+        wet_l[d_samp : d_samp + n] += mono * (gain * amt)
+    for delay_sec, gain in taps_r:
+        d_samp = int(round(delay_sec * sr))
+        wet_r[d_samp : d_samp + n] += mono * (gain * amt)
+
+    # Gentle 3-tap moving average low-pass damping on wet reflections so reverb sits behind dry vocal clarity
+    if out_len >= 4:
+        kernel = np.array([0.22, 0.56, 0.22], dtype=np.float64)
+        wet_l = np.convolve(wet_l, kernel, mode="same")
+        wet_r = np.convolve(wet_r, kernel, mode="same")
+    return wet_l, wet_r
+
+
 def _encode_pcm16_wav(samples: np.ndarray, sample_rate: int = 24000, nchannels: int = 1) -> bytes:
-    clipped = np.clip(samples * 32767.0, -32768.0, 32767.0).astype("<i2")
+    arr = np.ascontiguousarray(samples)
+    clipped = np.clip(arr * 32767.0, -32768.0, 32767.0).astype("<i2")
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
         wf.setnchannels(int(nchannels))
@@ -359,13 +729,49 @@ def _highpass_1st_order(sig: np.ndarray, sample_rate: int, cutoff_hz: float) -> 
     return np.fft.irfft(np.fft.rfft(sig) * hp_response, n=n)
 
 
-def _process_voice_channel_dsp(x: np.ndarray, style: str, sample_rate: int) -> np.ndarray:
+def _speech_presence_shelf(sig: np.ndarray, sample_rate: int, boost_db: float = 1.8) -> np.ndarray:
+    """Gentle high-shelf presence lift (~2.8 kHz) improving comic dialogue intelligibility."""
+    n = sig.size
+    if n < 16:
+        return sig
+    sr = max(8000, int(sample_rate))
+    freqs = np.fft.rfftfreq(n, d=1.0 / sr)
+    linear_gain = float(10.0 ** (boost_db / 20.0)) - 1.0
+    shelf = 1.0 + linear_gain / (1.0 + np.power(2800.0 / np.maximum(freqs, 20.0), 2.0))
+    return np.fft.irfft(np.fft.rfft(sig) * shelf, n=n)
+
+
+def _radio_comms_filter(sig: np.ndarray, sample_rate: int) -> np.ndarray:
+    """Band-limit voice (320-3200 Hz) with subtle saturation for radio/comms/helmet cues."""
+    n = sig.size
+    if n < 16:
+        return sig
+    sr = max(8000, int(sample_rate))
+    freqs = np.fft.rfftfreq(n, d=1.0 / sr)
+    hp = np.power(np.maximum(freqs, 1.0) / 320.0, 2.0) / (1.0 + np.power(np.maximum(freqs, 1.0) / 320.0, 2.0))
+    lp = 1.0 / np.sqrt(1.0 + np.power(freqs / 3200.0, 6.0))
+    band = np.fft.irfft(np.fft.rfft(sig) * (hp * lp), n=n)
+    return np.tanh(band * 1.35)
+
+
+def _process_voice_channel_dsp(
+    x: np.ndarray,
+    style: str,
+    sample_rate: int,
+    *,
+    radio_fx: bool = False,
+) -> np.ndarray:
     if x.size == 0:
         return x
     # DC removal across all styles
     sig = x - float(np.mean(x))
     if not np.any(np.abs(sig) > 1e-7):
         return np.zeros_like(sig)
+
+    if radio_fx:
+        filtered = _radio_comms_filter(sig, sample_rate)
+        mastered = _rms_master(filtered, target_rms=0.155, peak_ceiling=0.82)
+        return _apply_edge_fades(mastered, sample_rate)
 
     if style == "whisper":
         # Cutoff ~320 Hz attenuates low frequencies while keeping crisp whisper breathiness.
@@ -374,8 +780,8 @@ def _process_voice_channel_dsp(x: np.ndarray, style: str, sample_rate: int) -> n
         return _apply_edge_fades(mastered, sample_rate)
 
     if style == "shout":
-        # Gentle soft saturation drive + punchy RMS master (0.95x ceiling)
-        driven = np.tanh(sig * 1.35)
+        # Gentle soft saturation drive + presence clarity + punchy RMS master (0.95x ceiling)
+        driven = np.tanh(_speech_presence_shelf(sig, sample_rate, boost_db=1.2) * 1.35)
         mastered = _rms_master(driven, target_rms=0.225, peak_ceiling=0.95)
         return _apply_edge_fades(mastered, sample_rate)
 
@@ -391,12 +797,18 @@ def _process_voice_channel_dsp(x: np.ndarray, style: str, sample_rate: int) -> n
         mastered = _rms_master(out, target_rms=0.145, peak_ceiling=0.84)
         return _apply_edge_fades(mastered, sr)
 
-    # Default "speech": consistent active RMS leveling + soft-knee limiting + smooth edge fades
-    mastered = _rms_master(sig, target_rms=0.175, peak_ceiling=0.90)
+    # Default "speech": gentle clarity shelf + consistent active RMS leveling + soft-knee limiting
+    clarified = _speech_presence_shelf(sig, sample_rate, boost_db=1.8)
+    mastered = _rms_master(clarified, target_rms=0.175, peak_ceiling=0.90)
     return _apply_edge_fades(mastered, sample_rate)
 
 
-def apply_voice_style_dsp(wav_bytes: bytes, style: str = "speech") -> bytes:
+def apply_voice_style_dsp(
+    wav_bytes: bytes,
+    style: str = "speech",
+    *,
+    radio_fx: bool = False,
+) -> bytes:
     """Apply lightweight pure-NumPy PCM WAV DSP matching balloon style ('speech', 'whisper', 'shout', 'thought')."""
     if not wav_bytes or len(wav_bytes) < 44:
         return wav_bytes
@@ -416,11 +828,14 @@ def apply_voice_style_dsp(wav_bytes: bytes, style: str = "speech") -> bytes:
     if sampwidth != 2 or nchannels < 1 or nframes <= 0 or not raw_frames:
         return wav_bytes
 
-    pcm = np.frombuffer(raw_frames, dtype="<i2").astype(np.float64) / 32768.0
+    usable_bytes = len(raw_frames) - (len(raw_frames) % 2)
+    if usable_bytes <= 0:
+        return wav_bytes
+    pcm = np.frombuffer(raw_frames[:usable_bytes], dtype="<i2").astype(np.float64) / 32768.0
     if nchannels == 1:
         start, end = _trim_edge_silence_bounds(np.abs(pcm), framerate)
         trimmed = pcm[start:end]
-        processed = _process_voice_channel_dsp(trimmed, norm_style, framerate)
+        processed = _process_voice_channel_dsp(trimmed, norm_style, framerate, radio_fx=radio_fx)
     else:
         usable = (pcm.size // nchannels) * nchannels
         reshaped = pcm[:usable].reshape(-1, nchannels)
@@ -428,7 +843,7 @@ def apply_voice_style_dsp(wav_bytes: bytes, style: str = "speech") -> bytes:
         start, end = _trim_edge_silence_bounds(envelope, framerate)
         trimmed = reshaped[start:end, :]
         cols = [
-            _process_voice_channel_dsp(trimmed[:, ch], norm_style, framerate)
+            _process_voice_channel_dsp(trimmed[:, ch], norm_style, framerate, radio_fx=radio_fx)
             for ch in range(nchannels)
         ]
         processed = np.stack(cols, axis=1).reshape(-1)
@@ -436,89 +851,106 @@ def apply_voice_style_dsp(wav_bytes: bytes, style: str = "speech") -> bytes:
 
 
 def _categorize_sfx(sfx_text: str) -> str:
-    upper = normalize_sfx_text(sfx_text)
-    for category, tokens in _SFX_CATEGORY_RULES:
-        if any(tok in upper for tok in tokens):
-            return category
-    return "impact"
+    return categorize_sfx_detailed(sfx_text)
 
 
 def sfx_cache_key(sfx_text: str) -> str:
     clean = normalize_sfx_text(sfx_text) or "SFX"
-    digest = hashlib.sha256(clean.encode("utf-8")).hexdigest()[:12]
+    digest = hashlib.sha256(f"{SFX_SYNTH_VERSION}|{clean}".encode()).hexdigest()[:12]
     return f"sfx_{digest}"
 
 
 def synthesize_sfx_stinger_wav(sfx_text: str, sample_rate: int = 24000) -> bytes:
-    """Synthesize a deterministic 16-bit PCM WAV procedural SFX stinger from comic SFX text."""
-    sr = max(8000, int(sample_rate))
-    clean = normalize_sfx_text(sfx_text) or "THUD"
-    category = _categorize_sfx(clean)
-    seed_bytes = hashlib.sha256(clean.encode("utf-8")).digest()
-    rng = np.random.default_rng(int.from_bytes(seed_bytes[:8], "little"))
+    """Synthesize a deterministic 16-bit PCM WAV procedural foley SFX stinger."""
+    return _synth_foley_sfx_wav(sfx_text, sample_rate=sample_rate)
 
-    if category == "impact":
-        dur = 0.52
-        t = np.linspace(0.0, dur, int(sr * dur), endpoint=False)
-        freq = 38.0 + 135.0 * np.exp(-t * 16.0)
-        phase = 2.0 * np.pi * np.cumsum(freq) / sr
-        body = np.sin(phase) * np.exp(-t * 8.5)
-        noise = rng.normal(0.0, 1.0, size=t.size)
-        transient = noise * np.exp(-t * 28.0) * 0.45
-        sig = body * 0.85 + transient
-    elif category == "whoosh":
-        dur = 0.48
-        n = int(sr * dur)
-        t = np.linspace(0.0, dur, n, endpoint=False)
-        noise = rng.normal(0.0, 1.0, size=n)
-        freqs = np.fft.rfftfreq(n, d=1.0 / sr)
-        band = np.exp(-0.5 * ((freqs - 950.0) / 550.0) ** 2)
-        shaped = np.fft.irfft(np.fft.rfft(noise) * band, n=n)
-        env = np.sin(np.pi * t / dur) ** 1.6
-        sweep_tone = np.sin(2.0 * np.pi * np.cumsum(260.0 + 520.0 * np.sin(np.pi * t / dur)) / sr) * 0.18
-        sig = (shaped * 1.8 + sweep_tone) * env
-    elif category == "crack_zap":
-        dur = 0.42
-        n = int(sr * dur)
-        t = np.linspace(0.0, dur, n, endpoint=False)
-        freq = 320.0 + 1500.0 * np.exp(-t * 12.0)
-        phase = 2.0 * np.pi * np.cumsum(freq) / sr
-        buzz = np.tanh(2.2 * np.sin(phase)) * np.exp(-t * 10.0)
-        sparks = np.where(rng.random(n) > 0.96, rng.normal(0.0, 1.0, size=n), 0.0) * np.exp(-t * 7.5)
-        sig = buzz * 0.65 + sparks * 0.75
-    elif category == "creak_ambience":
-        dur = 0.62
-        n = int(sr * dur)
-        t = np.linspace(0.0, dur, n, endpoint=False)
-        lfo = 1.0 + 0.35 * np.sin(2.0 * np.pi * 6.5 * t)
-        carrier = np.sin(2.0 * np.pi * np.cumsum(235.0 * lfo) / sr)
-        overtone = 0.45 * np.sin(2.0 * np.pi * np.cumsum(510.0 * lfo) / sr)
-        env = np.sin(np.pi * t / dur) ** 0.85 * (0.65 + 0.35 * np.sin(2.0 * np.pi * 11.0 * t))
-        sig = (carrier + overtone) * env
-    else:  # chime
-        dur = 0.68
-        n = int(sr * dur)
-        t = np.linspace(0.0, dur, n, endpoint=False)
-        base_f = 780.0
-        sig = (
-            0.60 * np.sin(2.0 * np.pi * base_f * t) * np.exp(-t * 4.2)
-            + 0.32 * np.sin(2.0 * np.pi * (base_f * 2.0) * t) * np.exp(-t * 5.8)
-            + 0.18 * np.sin(2.0 * np.pi * (base_f * 2.76) * t) * np.exp(-t * 7.2)
-        )
 
-    # Fade edges 5ms for click-free playback
-    fade = min(sig.size // 6, max(1, int(0.005 * sr)))
-    if fade > 1:
-        sig[:fade] *= np.linspace(0.0, 1.0, fade)
-        sig[-fade:] *= np.linspace(1.0, 0.0, fade)
+def _try_synthesize_external_sfx(
+    sfx_text: str,
+    sfx_engine: EngineConfig | None,
+) -> tuple[bytes, str] | None:
+    """Optionally call an opted-in ElevenLabs or custom HTTP neural SFX sidecar; None on fallback."""
+    if sfx_engine is None or not sfx_engine.enabled:
+        return None
+    import urllib.request
 
-    sig = _rms_master(sig, target_rms=0.125, peak_ceiling=0.68)
-    return _encode_pcm16_wav(sig, sample_rate=sr, nchannels=1)
+    from panelpress.score_synth import _is_safe_external_audio_url
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+            raise ValueError(f"Redirects are not allowed for external SFX endpoint (HTTP {code})")
+
+    extra = sfx_engine.extra or {}
+    custom_ep = str(extra.get("sfx_endpoint") or "").strip().rstrip("/")
+    prompt = f"crisp graphic novel comic book sound effect: {normalize_sfx_text(sfx_text).lower()}, dry studio foley"
+    max_sfx_bytes = 5 * 1024 * 1024
+    opener = urllib.request.build_opener(_NoRedirect())
+    try:
+        if custom_ep and _is_safe_external_audio_url(custom_ep):
+            payload = json.dumps({"prompt": prompt, "text": sfx_text, "duration_sec": 0.9}).encode("utf-8")
+            req = urllib.request.Request(
+                custom_ep,
+                data=payload,
+                headers={"Content-Type": "application/json", "Accept": "audio/wav"},
+                method="POST",
+            )
+            with opener.open(req, timeout=12.0) as resp:
+                raw = resp.read(max_sfx_bytes + 1)
+            if len(raw) <= max_sfx_bytes and len(raw) >= 44 and raw[:4] == b"RIFF":
+                with wave.open(io.BytesIO(raw), "rb") as wf:
+                    sr = wf.getframerate()
+                    nch = wf.getnchannels()
+                    nf = wf.getnframes()
+                    if (
+                        wf.getsampwidth() == 2
+                        and nch in (1, 2)
+                        and 8000 <= sr <= 96000
+                        and 0 < nf <= sr * 30
+                    ):
+                        return raw, str(extra.get("sfx_model") or "external_neural_sfx")
+        if sfx_engine.adapter == "elevenlabs_tts" and bool(extra.get("enable_sfx")):
+            key_env = (sfx_engine.api_key_env or "ELEVENLABS_API_KEY").strip()
+            api_key = (os.environ.get(key_env) or "").strip()
+            if not api_key:
+                return None
+            url = f"{(sfx_engine.endpoint or 'https://api.elevenlabs.io/v1').rstrip('/')}/sound-generation?output_format=pcm_24000"
+            if not _is_safe_external_audio_url(url):
+                return None
+            payload = json.dumps({"text": prompt, "duration_seconds": 0.9}).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                headers={"xi-api-key": api_key, "Content-Type": "application/json"},
+                method="POST",
+            )
+            with opener.open(req, timeout=15.0) as resp:
+                pcm_raw = resp.read(max_sfx_bytes + 1)
+            if len(pcm_raw) <= max_sfx_bytes and len(pcm_raw) >= 480:
+                usable = pcm_raw[: len(pcm_raw) - (len(pcm_raw) % 2)]
+                arr = np.frombuffer(usable, dtype="<i2").astype(np.float64) / 32768.0
+                return _encode_pcm16_wav(arr, sample_rate=24000, nchannels=1), "elevenlabs_sfx"
+    except Exception:
+        return None
+    return None
+
+
+def list_ambient_categories() -> list[str]:
+    """Return all 16 supported loopable ambient bed categories."""
+    return list(_CANONICAL_AMBIENT_CATEGORIES)
+
+
+def get_audio_catalog() -> dict[str, Any]:
+    """Return the complete PanelPress sound-design catalog (foley SFX, ambient beds, musical scores)."""
+    return {
+        "sfx_categories": list_sfx_categories(),
+        "ambient_beds": list_ambient_categories(),
+        "music_themes": list_music_themes(),
+    }
 
 
 def _categorize_ambient_mood(mood: str) -> str:
     low = str(mood or "").strip().lower()
-    if low in {"rain", "neon_city", "forest_wind", "water_canal", "ember_fire", "noir_interior", "action_drone"}:
+    if low in _CANONICAL_AMBIENT_CATEGORIES:
         return low
     for category, tokens in _AMBIENT_MOOD_RULES:
         if any(tok in low for tok in tokens):
@@ -538,8 +970,11 @@ def synthesize_ambient_bed_wav(
     sample_rate: int = 24000,
 ) -> bytes:
     """Synthesize a deterministic, seamlessly loopable low-level atmospheric WAV bed."""
-    sr = max(8000, int(sample_rate))
-    dur = max(0.5, float(duration_sec))
+    import math
+
+    sr = max(8000, min(96000, int(sample_rate)))
+    raw_dur = float(duration_sec) if math.isfinite(float(duration_sec)) else 4.0
+    dur = max(0.5, min(30.0, raw_dur))
     n = int(round(sr * dur))
     category = _categorize_ambient_mood(mood)
     seed_bytes = hashlib.sha256(category.encode("utf-8")).digest()
@@ -601,6 +1036,122 @@ def synthesize_ambient_bed_wav(
         burst_env = np.power(0.5 + 0.5 * np.sin(2.0 * np.pi * (round(3.0 * dur) / dur) * t), 8.0)
         f_warm = round(92.0 * dur) / dur
         sig = hearth * 1.15 + crackle_src * burst_env * 0.55 + 0.12 * np.sin(2.0 * np.pi * f_warm * t)
+    elif category == "subway_train":
+        # Rhythmic periodic rail clatter + deep tunnel air drone
+        w_rumble = np.where((freqs >= 45.0) & (freqs <= 520.0), 1.0 / np.maximum(freqs, 45.0), 0.01)
+        w_rumble[0] = 0.0
+        tunnel = np.fft.irfft(white_spec * w_rumble, n=n)
+        cadence = np.power(0.5 + 0.5 * np.sin(2.0 * np.pi * (round(1.5 * dur) / dur) * t), 6.0)
+        cadence += 0.7 * np.power(0.5 + 0.5 * np.sin(2.0 * np.pi * (round(1.5 * dur) / dur) * t - 0.55), 10.0)
+        f_hum = round(58.0 * dur) / dur
+        f_whine = round(310.0 * dur) / dur
+        sig = tunnel * 1.15 + tunnel * cadence * 0.6 + 0.24 * np.sin(2.0 * np.pi * f_hum * t) + 0.06 * np.sin(2.0 * np.pi * f_whine * t)
+    elif category == "space_station":
+        # Filtered cabin life-support air + shimmering harmonic hull resonance
+        w_air = np.exp(-0.5 * ((freqs - 280.0) / 170.0) ** 2)
+        w_air[0] = 0.0
+        air = np.fft.irfft(white_spec * w_air, n=n)
+        f1 = round(64.0 * dur) / dur
+        f2 = round(128.0 * dur) / dur
+        f3 = round(192.0 * dur) / dur
+        lfo = 0.7 + 0.3 * np.sin(2.0 * np.pi * (1.0 / dur) * t)
+        hull = (0.34 * np.sin(2.0 * np.pi * f1 * t) + 0.16 * np.sin(2.0 * np.pi * f2 * t) + 0.09 * np.sin(2.0 * np.pi * f3 * t)) * lfo
+        sig = air * 0.95 + hull
+    elif category == "tavern_crowd":
+        # Warm formant-band vocal murmur with gentle periodic conversational ebb
+        w_murmur = (
+            np.exp(-0.5 * ((freqs - 340.0) / 160.0) ** 2)
+            + 0.6 * np.exp(-0.5 * ((freqs - 760.0) / 220.0) ** 2)
+            + 0.25 * np.exp(-0.5 * ((freqs - 1500.0) / 350.0) ** 2)
+        )
+        w_murmur[0] = 0.0
+        murmur = np.fft.irfft(white_spec * w_murmur, n=n)
+        ebb = 0.72 + 0.28 * np.sin(2.0 * np.pi * (round(1.0 * dur) / dur) * t)
+        sig = murmur * ebb * 1.15
+    elif category == "cyber_rain_alley":
+        # Crisp urban rain + low synth pad + neon transformer hum
+        w_rain = np.where((freqs >= 450.0) & (freqs <= 6200.0), 1.0 / np.sqrt(np.maximum(freqs, 220.0)), 0.03)
+        w_rain[0] = 0.0
+        rain_layer = np.fft.irfft(white_spec * w_rain, n=n)
+        f_neon = round(120.0 * dur) / dur
+        f_pad = round(165.0 * dur) / dur
+        lfo = 0.65 + 0.35 * np.sin(2.0 * np.pi * (1.0 / dur) * t)
+        synth = 0.18 * np.sin(2.0 * np.pi * f_neon * t) + 0.14 * np.sin(2.0 * np.pi * f_pad * t) * lfo
+        sig = rain_layer * 0.95 + synth
+    elif category == "ocean_waves":
+        # Rolling surf noise swelling periodically across the loop
+        w_surf = np.where((freqs >= 90.0) & (freqs <= 3200.0), 1.0 / np.sqrt(np.maximum(freqs, 90.0)), 0.02)
+        w_surf[0] = 0.0
+        surf = np.fft.irfft(white_spec * w_surf, n=n)
+        swell = 0.35 + 0.65 * np.power(0.5 + 0.5 * np.sin(2.0 * np.pi * (round(1.0 * dur) / dur) * t), 2.2)
+        sig = surf * swell * 1.1
+    elif category == "cathedral_organ":
+        # Deep cathedral pipe-organ open fifths + reverberant stone hall air
+        w_air = np.where((freqs >= 120.0) & (freqs <= 1200.0), 1.0 / np.maximum(freqs, 120.0), 0.01)
+        w_air[0] = 0.0
+        stone_air = np.fft.irfft(white_spec * w_air, n=n)
+        f_root = round(73.42 * dur) / dur   # D2
+        f_fifth = round(110.00 * dur) / dur # A2
+        f_oct = round(146.83 * dur) / dur   # D3
+        f_maj = round(220.00 * dur) / dur   # A3
+        breath = 0.72 + 0.28 * np.sin(2.0 * np.pi * (1.0 / dur) * t)
+        organ = (
+            0.38 * np.sin(2.0 * np.pi * f_root * t)
+            + 0.26 * np.sin(2.0 * np.pi * f_fifth * t)
+            + 0.20 * np.sin(2.0 * np.pi * f_oct * t)
+            + 0.11 * np.sin(2.0 * np.pi * f_maj * t)
+        ) * breath
+        sig = organ + stone_air * 0.45
+    elif category == "noir_jazz_lounge":
+        # Warm muted upright bass pedal walk + brushed ride shimmer + cozy lounge air
+        w_brush = np.where((freqs >= 1800.0) & (freqs <= 6400.0), 1.0 / np.sqrt(np.maximum(freqs, 900.0)), 0.0)
+        w_brush[0] = 0.0
+        brush = np.fft.irfft(white_spec * w_brush, n=n)
+        swing = 0.25 + 0.75 * np.power(0.5 + 0.5 * np.sin(2.0 * np.pi * (round(2.0 * dur) / dur) * t), 4.0)
+        f_b1 = round(65.41 * dur) / dur  # C2
+        f_b2 = round(98.00 * dur) / dur  # G2
+        f_ch = round(196.00 * dur) / dur # G3
+        bass = (
+            0.42 * np.sin(2.0 * np.pi * f_b1 * t)
+            + 0.22 * np.sin(2.0 * np.pi * f_b2 * t) * (0.55 + 0.45 * np.cos(2.0 * np.pi * (1.0 / dur) * t))
+            + 0.10 * np.sin(2.0 * np.pi * f_ch * t)
+        )
+        sig = bass + brush * swing * 0.18
+    elif category == "whimsical_musicbox":
+        # Gentle periodic music-box pentatonic celesta notes over warm tabletop room tone
+        w_room = np.where((freqs >= 90.0) & (freqs <= 900.0), 1.0 / np.maximum(freqs, 90.0), 0.01)
+        w_room[0] = 0.0
+        room = np.fft.irfft(white_spec * w_room, n=n)
+        melody = (523.25, 659.25, 783.99, 1046.50, 783.99, 659.25, 587.33, 659.25)
+        chimes = np.zeros(n, dtype=np.float64)
+        step_sec = dur / float(len(melody))
+        for idx, freq in enumerate(melody):
+            onset = int(round(idx * step_sec * sr))
+            span = int(round(step_sec * 1.4 * sr))
+            if span <= 8:
+                continue
+            tt = np.arange(span, dtype=np.float64) / float(sr)
+            note = (0.34 * np.sin(2.0 * np.pi * freq * tt) + 0.12 * np.sin(2.0 * np.pi * (freq * 2.0) * tt)) * np.exp(-tt * 6.5)
+            # Wrap decaying tail cyclically around loop boundary for seamless looping
+            indices = (onset + np.arange(span, dtype=np.int64)) % n
+            np.add.at(chimes, indices, note)
+        sig = chimes + room * 0.55
+    elif category == "blueprint_telemetry":
+        # Precision drafting-lab hum + soft periodic radar/oscilloscope harmonic telemetry pulses
+        w_hum = np.exp(-0.5 * ((freqs - 240.0) / 140.0) ** 2)
+        w_hum[0] = 0.0
+        lab_air = np.fft.irfft(white_spec * w_hum, n=n)
+        f_base = round(110.0 * dur) / dur
+        f_ping = round(880.0 * dur) / dur
+        f_ping2 = round(1320.0 * dur) / dur
+        pulse1 = np.power(0.5 + 0.5 * np.sin(2.0 * np.pi * (round(1.0 * dur) / dur) * t), 16.0)
+        pulse2 = np.power(0.5 + 0.5 * np.sin(2.0 * np.pi * (round(1.0 * dur) / dur) * t - 1.8), 20.0)
+        sig = (
+            lab_air * 0.75
+            + 0.18 * np.sin(2.0 * np.pi * f_base * t)
+            + 0.16 * np.sin(2.0 * np.pi * f_ping * t) * pulse1
+            + 0.10 * np.sin(2.0 * np.pi * f_ping2 * t) * pulse2
+        )
     else:  # noir_interior
         weights = np.where((freqs >= 70.0) & (freqs <= 900.0), 1.0 / np.maximum(freqs, 70.0), 0.015)
         weights[0] = 0.0
@@ -648,15 +1199,21 @@ def ensure_sfx_stinger_wav(
     *,
     cache_key: str | None = None,
     force: bool = False,
+    sfx_engine: EngineConfig | None = None,
 ) -> dict[str, Any]:
-    """Ensure a deterministic procedural SFX stinger WAV exists in project_dir/audio/ and return metadata."""
+    """Ensure a deterministic physical-modeling (or optional neural) SFX stinger WAV exists."""
     clean = normalize_sfx_text(sfx_text) or "THUD"
     key = cache_key or sfx_cache_key(clean)
     audio_dir = project_dir / "audio"
     target_path = audio_dir / f"{key}.wav"
     existed = target_path.is_file() and target_path.stat().st_size >= 44
+    used_model = "procedural_sfx_v2"
     if force or not existed:
-        wav_bytes = synthesize_sfx_stinger_wav(clean)
+        ext = _try_synthesize_external_sfx(clean, sfx_engine)
+        if ext is not None:
+            wav_bytes, used_model = ext
+        else:
+            wav_bytes = synthesize_sfx_stinger_wav(clean)
         _atomic_write_bytes(target_path, wav_bytes)
     dur = wav_duration_sec(target_path) or 0.55
     return {
@@ -665,8 +1222,9 @@ def ensure_sfx_stinger_wav(
         "audio_url": f"/api/projects/{project_slug}/files/audio/{key}.wav",
         "duration_sec": dur,
         "cached": (existed and not force),
-        "engine_id": None,
-        "model": "procedural_sfx",
+        "engine_id": sfx_engine.id if (sfx_engine is not None and used_model != "procedural_sfx_v2") else None,
+        "model": used_model,
+        "category": categorize_sfx_detailed(clean),
         "fallback_mode": None,
     }
 
@@ -886,6 +1444,24 @@ def _resolve_beat_location_and_mood(
     return loc_id, raw_mood
 
 
+def resolve_music_score_engine(config_manager: ConfigManager | None) -> EngineConfig | None:
+    """Return the first enabled engine advertising an opted-in external `extra.music_endpoint`."""
+    if config_manager is None:
+        return None
+    try:
+        engines = list(config_manager.load().engines)
+    except Exception:
+        return None
+    for eng in engines:
+        if not getattr(eng, "enabled", False):
+            continue
+        extra = getattr(eng, "extra", None) or {}
+        ep = str(extra.get("music_endpoint") or "").strip()
+        if ep.startswith(("http://", "https://")):
+            return eng
+    return None
+
+
 def build_playback_script(
     project: ProjectState,
     project_dir: Path,
@@ -898,11 +1474,14 @@ def build_playback_script(
     config_manager: ConfigManager | None = None,
     engine_registry: EngineRegistry | None = None,
     requested_engine_id: str | None = None,
+    music_theme: str | None = None,
+    readonly: bool = False,
 ) -> dict[str, Any]:
     """Compile ordered audio/camera beats across the issue (covers + panels + captions/balloons/SFX)."""
     beats: list[dict[str, Any]] = []
     audio_dir = project_dir / "audio"
-    audio_dir.mkdir(parents=True, exist_ok=True)
+    if not readonly:
+        audio_dir.mkdir(parents=True, exist_ok=True)
     rdir: Literal["ltr", "rtl"] = project.reading_direction
     eff_requested_engine_id = requested_engine_id or getattr(project, "default_tts_engine_id", None)
     tier, active_tts_eng, active_tts_adapter, _, _ = _resolve_tts_routing(
@@ -948,17 +1527,75 @@ def build_playback_script(
         )
     )
     ambient_beds: dict[str, dict[str, Any]] = {}
+    music_beds: dict[str, dict[str, Any]] = {}
+    default_music_theme = infer_music_theme(
+        style_preset=getattr(project, "style_preset", None),
+        ambient_mood=getattr(getattr(project, "continuity", None), "weather", None),
+        render_mode=project.render_mode,
+        text_hint=f"{project.title} {project.synopsis or ''}",
+        explicit_theme=music_theme,
+    )
 
     def _get_ambient_meta(loc_id: str | None, raw_mood: str) -> dict[str, Any]:
         map_key = loc_id or f"mood:{_categorize_ambient_mood(raw_mood)}"
         if map_key not in ambient_beds:
-            bed = ensure_ambient_bed_wav(project.slug, project_dir, raw_mood)
-            ambient_beds[map_key] = {
-                "location_id": loc_id,
-                "ambient_mood": raw_mood,
-                **bed,
-            }
+            if readonly:
+                cat = _categorize_ambient_mood(raw_mood)
+                key = ambient_cache_key(cat)
+                wav_p = audio_dir / f"{key}.wav"
+                exists = wav_p.is_file() and wav_p.stat().st_size >= 44
+                ambient_beds[map_key] = {
+                    "location_id": loc_id,
+                    "ambient_mood": raw_mood,
+                    "category": cat,
+                    "cache_key": key,
+                    "audio_url": f"/api/projects/{project.slug}/files/audio/{key}.wav" if exists else None,
+                    "duration_sec": wav_duration_sec(wav_p) if exists else 0.0,
+                    "cached": exists,
+                }
+            else:
+                bed = ensure_ambient_bed_wav(project.slug, project_dir, raw_mood)
+                ambient_beds[map_key] = {
+                    "location_id": loc_id,
+                    "ambient_mood": raw_mood,
+                    **bed,
+                }
         return ambient_beds[map_key]
+
+    music_score_engine = None if readonly else resolve_music_score_engine(config_manager)
+
+    def _get_music_meta(raw_mood: str, scene_hint: str = "") -> dict[str, Any]:
+        eff_theme = infer_music_theme(
+            style_preset=getattr(project, "style_preset", None),
+            ambient_mood=raw_mood,
+            render_mode=project.render_mode,
+            text_hint=f"{project.title} {scene_hint}",
+            explicit_theme=music_theme,
+        )
+        if eff_theme not in music_beds:
+            if readonly:
+                from panelpress.score_synth import music_cache_key as _music_cache_key
+
+                key = _music_cache_key(eff_theme, stereo=True)
+                wav_p = audio_dir / f"{key}.wav"
+                exists = wav_p.is_file() and wav_p.stat().st_size >= 44
+                music_beds[eff_theme] = {
+                    "theme": eff_theme,
+                    "cache_key": key,
+                    "audio_url": f"/api/projects/{project.slug}/files/audio/{key}.wav" if exists else None,
+                    "duration_sec": wav_duration_sec(wav_p) if exists else 0.0,
+                    "cached": exists,
+                }
+            else:
+                score = ensure_music_score_wav(
+                    project.slug,
+                    project_dir,
+                    eff_theme,
+                    stereo=True,
+                    music_engine=music_score_engine,
+                )
+                music_beds[eff_theme] = score
+        return music_beds[eff_theme]
 
     pages = sorted(project.pages, key=lambda p: p.page_number)
     for page in pages:
@@ -980,12 +1617,15 @@ def build_playback_script(
             style: str = "speech",
             panel_bbox: list[float] | None = None,
             item_coords: list[float] | None = None,
+            item_position: str | None = None,
             panel_image_url: str | None = None,
             cast_id: str | None = None,
             sfx_text: str | None = None,
             location_id: str | None = None,
             ambient_mood: str = "noir_interior",
             ambient_bed_url: str | None = None,
+            beat_music_theme: str | None = None,
+            music_bed_url: str | None = None,
             page_number: int = page.page_number,
             tpl_id_val: str = tpl_id,
             is_cover_val: bool = is_cover,
@@ -1024,8 +1664,13 @@ def build_playback_script(
                         "location_id": location_id,
                         "ambient_mood": ambient_mood,
                         "ambient_bed_url": ambient_bed_url,
+                        "music_theme": beat_music_theme or default_music_theme,
+                        "music_bed_url": music_bed_url,
                         "panel_bbox": panel_bbox or [0.0, 0.0, 1.0, 1.0],
                         "item_coords": item_coords,
+                        "pan": compute_beat_stereo_pan(
+                            "sfx", panel_bbox, item_coords, position=item_position
+                        ),
                         "page_image_url": page_img_val,
                         "panel_image_url": panel_image_url,
                     }
@@ -1035,9 +1680,9 @@ def build_playback_script(
             clean_txt = sanitize_comic_text(text).strip()
             if not clean_txt:
                 return
-            norm_style = str(style or "speech").strip().lower()
-            if norm_style not in {"speech", "whisper", "shout", "thought"}:
-                norm_style = "speech"
+            spoken_txt, norm_style, prosody_mult = parse_dialogue_stage_cues(
+                clean_txt, explicit_style=style
+            )
             member: CastMember | None = None
             if voice_mode == "single":
                 instruct = derive_default_voice_instruct(
@@ -1056,43 +1701,115 @@ def build_playback_script(
                     render_mode=project.render_mode,
                     narrator_voice_description=narrator_base,
                 )
-            if use_kokoro_keys:
-                voice_id: str | None = _resolve_kokoro_voice(
-                    active_tts_adapter, instruct, speaker=speaker
+
+            # Allow per-character TTS engine pinning (e.g., local-chatterbox for expressive leads)
+            resolved_beat_eng_id = resolve_beat_tts_engine_id(
+                project,
+                member,
+                voice_mode=voice_mode,
+                requested_engine_id=requested_engine_id,
+            )
+            beat_tier = tier
+            beat_eng = active_tts_eng
+            beat_adapter = active_tts_adapter
+            beat_model = resolved_tts_model
+            beat_use_kokoro = use_kokoro_keys
+            if (
+                resolved_beat_eng_id
+                and config_manager is not None
+                and engine_registry is not None
+                and (active_tts_eng is None or resolved_beat_eng_id != active_tts_eng.id)
+            ):
+                c_tier, c_eng, c_adapter, _, _ = _resolve_tts_routing(
+                    config_manager,
+                    engine_registry,
+                    requested_engine_id=resolved_beat_eng_id,
+                )
+                if c_eng is not None and c_adapter is not None:
+                    beat_tier = c_tier
+                    beat_eng = c_eng
+                    beat_adapter = c_adapter
+                    beat_use_kokoro = c_tier == "kokoro_tts"
+                    if c_tier == "kokoro_tts":
+                        beat_model = KOKORO_DEFAULT_MODEL
+                    elif c_tier == "openai_tts":
+                        beat_model = c_eng.default_model or OPENAI_TTS_DEFAULT_MODEL
+                    elif c_tier == "elevenlabs_tts":
+                        beat_model = c_eng.default_model or ELEVENLABS_TTS_DEFAULT_MODEL
+                    elif c_tier == "qwen3_tts":
+                        beat_model = c_eng.default_model or QWEN3_TTS_DEFAULT_VOICEDESIGN_MODEL
+                    else:
+                        beat_model = TIINY_TTS_VOICEDESIGN_MODEL
+
+            if beat_use_kokoro:
+                voice_id: str | None = (
+                    member.voice_id.strip()
+                    if (member is not None and member.voice_id and member.voice_id.strip())
+                    else _resolve_kokoro_voice(beat_adapter, instruct, speaker=speaker)
                 )
                 cache_model = (
                     tts_model_id
-                    if tts_model_id and ":" in tts_model_id
+                    if (tts_model_id and ":" in tts_model_id and beat_eng == active_tts_eng)
                     else f"{KOKORO_DEFAULT_MODEL}:{voice_id}"
                 )
-            elif tier == "openai_tts":
-                voice_id = select_openai_compat_voice(
-                    active_tts_eng,
-                    instruct,
-                    speaker=speaker,
-                    model=resolved_tts_model,
+            elif beat_tier == "openai_tts":
+                probed_vs = _get_engine_probed_voices(beat_eng, engine_registry)
+                voice_id = (
+                    member.voice_id.strip()
+                    if (member is not None and member.voice_id and member.voice_id.strip())
+                    else select_openai_compat_voice(
+                        beat_eng,
+                        instruct,
+                        speaker=speaker,
+                        model=beat_model,
+                        available_voices=probed_vs or None,
+                    )
                 )
-                cache_model = f"{resolved_tts_model}:{voice_id}"
-            elif tier == "elevenlabs_tts":
-                voice_id = select_elevenlabs_voice(instruct, speaker=speaker)
-                cache_model = f"{resolved_tts_model}:{voice_id}"
-            elif tier == "qwen3_tts":
+                cache_model = f"{beat_model}:{voice_id}"
+            elif beat_tier == "elevenlabs_tts":
+                voice_id = (
+                    member.voice_id.strip()
+                    if (member is not None and member.voice_id and member.voice_id.strip())
+                    else select_elevenlabs_voice(instruct, speaker=speaker)
+                )
+                cache_model = f"{beat_model}:{voice_id}"
+            elif beat_tier == "qwen3_tts":
                 voice_id = None
                 safe_ref = (
                     resolve_safe_repo_path(member.voice_ref_audio_path, project_dir)
                     if (member is not None and member.voice_ref_audio_path)
                     else None
                 )
-                _, cache_model = _qwen3_cache_model_id(resolved_tts_model, safe_ref)
+                _, cache_model = _qwen3_cache_model_id(
+                    beat_model, safe_ref, ref_text=member.voice_ref_text if member else ""
+                )
             else:
                 voice_id = None
-                cache_model = resolved_tts_model
-            key = audio_cache_key(cache_model, instruct, clean_txt, style=norm_style)
+                safe_ref = (
+                    resolve_safe_repo_path(member.voice_ref_audio_path, project_dir)
+                    if (member is not None and member.voice_ref_audio_path)
+                    else None
+                )
+                _, cache_model = _tiiny_cache_model_id(
+                    safe_ref, ref_text=member.voice_ref_text if member else ""
+                )
+            raw_speed = float(member.voice_speed if member is not None else 1.0) * float(prosody_mult)
+            char_exg = float(member.voice_exaggeration) if member is not None else 0.5
+            char_cfg = float(member.voice_cfg_weight) if member is not None else 0.5
+            key = audio_cache_key(
+                cache_model,
+                instruct,
+                normalize_tts_all_caps(spoken_txt),
+                style=norm_style,
+                speed=raw_speed,
+                exaggeration=char_exg,
+                cfg_weight=char_cfg,
+            )
             wav_path = audio_dir / f"{key}.wav"
             is_cached = wav_path.is_file() and wav_path.stat().st_size >= 44
             dur = wav_duration_sec(wav_path) if is_cached else 0.0
             if dur <= 0.0:
-                dur = _estimate_speech_duration(clean_txt)
+                dur = _estimate_speech_duration(spoken_txt)
             beats.append(
                 {
                     "beat_id": f"b_{len(beats) + 1:04d}",
@@ -1106,9 +1823,14 @@ def build_playback_script(
                     "speaker": speaker,
                     "cast_id": cast_id,
                     "style": norm_style,
-                    "text": clean_txt,
+                    "text": spoken_txt,
+                    "display_text": clean_txt,
+                    "prosody_speed_mult": prosody_mult,
                     "voice_instruct": instruct,
                     "voice": voice_id,
+                    "voice_engine_id": beat_eng.id if beat_eng is not None else None,
+                    "voice_exaggeration": char_exg,
+                    "voice_cfg_weight": char_cfg,
                     "cache_key": key,
                     "cached": is_cached,
                     "audio_url": f"/api/projects/{project.slug}/files/audio/{key}.wav" if is_cached else None,
@@ -1116,8 +1838,13 @@ def build_playback_script(
                     "location_id": location_id,
                     "ambient_mood": ambient_mood,
                     "ambient_bed_url": ambient_bed_url,
+                    "music_theme": beat_music_theme or default_music_theme,
+                    "music_bed_url": music_bed_url,
                     "panel_bbox": panel_bbox or [0.0, 0.0, 1.0, 1.0],
                     "item_coords": item_coords,
+                    "pan": compute_beat_stereo_pan(
+                        kind, panel_bbox, item_coords, position=item_position
+                    ),
                     "page_image_url": page_img_val,
                     "panel_image_url": panel_image_url,
                 }
@@ -1125,14 +1852,15 @@ def build_playback_script(
 
         if is_cover and cover_role == "front":
             cmeta = page.cover_meta
-            title_txt = (cmeta.cover_title or project.title or "").strip()
-            sub_txt = (cmeta.cover_subtitle or project.subtitle or "").strip()
-            tag_txt = (cmeta.tagline or "").strip()
+            title_txt = ((cmeta.cover_title if cmeta else "") or project.title or "").strip()
+            sub_txt = ((cmeta.cover_subtitle if cmeta else "") or project.subtitle or "").strip()
+            tag_txt = (cmeta.tagline if cmeta else "").strip()
             parts = [p for p in (title_txt, sub_txt, tag_txt) if p]
+            cov_slot = page.slots.get("s1")
+            cov_loc, cov_mood = _resolve_beat_location_and_mood(project, page, cov_slot)
+            cov_amb = _get_ambient_meta(cov_loc, cov_mood)
+            cov_mus = _get_music_meta(cov_mood, page.scene_header or "")
             if parts:
-                cov_slot = page.slots.get("s1")
-                cov_loc, cov_mood = _resolve_beat_location_and_mood(project, page, cov_slot)
-                cov_amb = _get_ambient_meta(cov_loc, cov_mood)
                 _append_beat(
                     kind="cover_title",
                     slot_id="s1",
@@ -1142,17 +1870,58 @@ def build_playback_script(
                     location_id=cov_loc,
                     ambient_mood=cov_mood,
                     ambient_bed_url=cov_amb["audio_url"],
+                    beat_music_theme=cov_mus["theme"],
+                    music_bed_url=cov_mus["audio_url"],
                     panel_bbox=[0.0, 0.0, 1.0, 1.0],
                     panel_image_url=_slot_panel_image_url(project.slug, cov_slot),
+                )
+            elif page_img_url or _slot_panel_image_url(project.slug, cov_slot):
+                beats.append(
+                    {
+                        "beat_id": f"b_{len(beats) + 1:04d}",
+                        "kind": "silent_panel",
+                        "page_number": page.page_number,
+                        "template_id": tpl_id,
+                        "is_cover": True,
+                        "cover_role": "front",
+                        "slot_id": "s1",
+                        "panel_id": f"p{page.page_number}_s1",
+                        "speaker": "",
+                        "cast_id": None,
+                        "style": "speech",
+                        "text": "",
+                        "voice_instruct": "",
+                        "cache_key": "",
+                        "cached": True,
+                        "audio_url": None,
+                        "duration_sec": 2.4,
+                        "location_id": cov_loc,
+                        "ambient_mood": cov_mood,
+                        "ambient_bed_url": cov_amb["audio_url"],
+                        "music_theme": cov_mus["theme"],
+                        "music_bed_url": cov_mus["audio_url"],
+                        "panel_bbox": [0.0, 0.0, 1.0, 1.0],
+                        "item_coords": None,
+                        "pan": 0.0,
+                        "page_image_url": page_img_url,
+                        "panel_image_url": _slot_panel_image_url(project.slug, cov_slot),
+                    }
                 )
             continue
 
         if is_cover and cover_role == "back":
-            syn_txt = (page.cover_meta.synopsis or project.synopsis or "").strip()
+            cmeta = page.cover_meta
+            syn_txt = (
+                (cmeta.synopsis if cmeta else "")
+                or project.synopsis
+                or (cmeta.tagline if cmeta else "")
+                or ""
+            ).strip()
+            cov_slot = page.slots.get("s1")
+            cov_loc, cov_mood = _resolve_beat_location_and_mood(project, page, cov_slot)
+            cov_amb = _get_ambient_meta(cov_loc, cov_mood)
+            cov_mus = _get_music_meta(cov_mood, page.scene_header or "")
             if syn_txt:
-                cov_slot = page.slots.get("s1")
-                cov_loc, cov_mood = _resolve_beat_location_and_mood(project, page, cov_slot)
-                cov_amb = _get_ambient_meta(cov_loc, cov_mood)
                 _append_beat(
                     kind="cover_synopsis",
                     slot_id="s1",
@@ -1162,8 +1931,42 @@ def build_playback_script(
                     location_id=cov_loc,
                     ambient_mood=cov_mood,
                     ambient_bed_url=cov_amb["audio_url"],
+                    beat_music_theme=cov_mus["theme"],
+                    music_bed_url=cov_mus["audio_url"],
                     panel_bbox=[0.0, 0.0, 1.0, 1.0],
                     panel_image_url=_slot_panel_image_url(project.slug, cov_slot),
+                )
+            elif page_img_url or _slot_panel_image_url(project.slug, cov_slot):
+                beats.append(
+                    {
+                        "beat_id": f"b_{len(beats) + 1:04d}",
+                        "kind": "silent_panel",
+                        "page_number": page.page_number,
+                        "template_id": tpl_id,
+                        "is_cover": True,
+                        "cover_role": "back",
+                        "slot_id": "s1",
+                        "panel_id": f"p{page.page_number}_s1",
+                        "speaker": "",
+                        "cast_id": None,
+                        "style": "speech",
+                        "text": "",
+                        "voice_instruct": "",
+                        "cache_key": "",
+                        "cached": True,
+                        "audio_url": None,
+                        "duration_sec": 2.4,
+                        "location_id": cov_loc,
+                        "ambient_mood": cov_mood,
+                        "ambient_bed_url": cov_amb["audio_url"],
+                        "music_theme": cov_mus["theme"],
+                        "music_bed_url": cov_mus["audio_url"],
+                        "panel_bbox": [0.0, 0.0, 1.0, 1.0],
+                        "item_coords": None,
+                        "pan": 0.0,
+                        "page_image_url": page_img_url,
+                        "panel_image_url": _slot_panel_image_url(project.slug, cov_slot),
+                    }
                 )
             continue
 
@@ -1177,6 +1980,7 @@ def build_playback_script(
             p_img_url = _slot_panel_image_url(project.slug, slot)
             slot_loc, slot_mood = _resolve_beat_location_and_mood(project, page, slot)
             slot_amb = _get_ambient_meta(slot_loc, slot_mood)
+            slot_mus = _get_music_meta(slot_mood, page.scene_header or "")
             panel_beat_start = len(beats)
 
             for cap in _order_slot_items(list(slot.captions or []), rdir):
@@ -1190,6 +1994,8 @@ def build_playback_script(
                     location_id=slot_loc,
                     ambient_mood=slot_mood,
                     ambient_bed_url=slot_amb["audio_url"],
+                    beat_music_theme=slot_mus["theme"],
+                    music_bed_url=slot_mus["audio_url"],
                     panel_bbox=bbox,
                     item_coords=list(cap.coords) if cap.coords else None,
                     panel_image_url=p_img_url,
@@ -1208,8 +2014,11 @@ def build_playback_script(
                     location_id=slot_loc,
                     ambient_mood=slot_mood,
                     ambient_bed_url=slot_amb["audio_url"],
+                    beat_music_theme=slot_mus["theme"],
+                    music_bed_url=slot_mus["audio_url"],
                     panel_bbox=bbox,
                     item_coords=list(bal.coords) if bal.coords else None,
+                    item_position=getattr(bal, "position", None),
                     panel_image_url=p_img_url,
                 )
 
@@ -1229,8 +2038,11 @@ def build_playback_script(
                         location_id=slot_loc,
                         ambient_mood=slot_mood,
                         ambient_bed_url=slot_amb["audio_url"],
+                        beat_music_theme=slot_mus["theme"],
+                        music_bed_url=slot_mus["audio_url"],
                         panel_bbox=bbox,
-                        item_coords=None,
+                        item_coords=list(sfx.coords) if sfx.coords else None,
+                        item_position=getattr(sfx, "position", None),
                         panel_image_url=p_img_url,
                     )
 
@@ -1257,8 +2069,11 @@ def build_playback_script(
                         "location_id": slot_loc,
                         "ambient_mood": slot_mood,
                         "ambient_bed_url": slot_amb["audio_url"],
+                        "music_theme": slot_mus["theme"],
+                        "music_bed_url": slot_mus["audio_url"],
                         "panel_bbox": bbox,
                         "item_coords": None,
+                        "pan": 0.0,
                         "page_image_url": page_img_url,
                         "panel_image_url": p_img_url,
                     }
@@ -1279,7 +2094,9 @@ def build_playback_script(
         "spoken_count": spoken_count,
         "cached_count": cached_count,
         "estimated_duration_sec": total_dur,
+        "default_music_theme": default_music_theme,
         "ambient_beds": ambient_beds,
+        "music_beds": music_beds,
         "beats": beats,
     }
 
@@ -1420,7 +2237,9 @@ def _resolve_tts_routing(
             key_env = (eng_cfg.api_key_env or "ELEVENLABS_API_KEY").strip()
             return bool((os.environ.get(key_env) or "").strip())
         if eng_cfg.adapter == "openai_tts":
-            if not ep or "api.openai.com" in ep:
+            from panelpress.adapters.cloud_tts import _is_native_openai_tts
+
+            if _is_native_openai_tts(ep):
                 key_env = (eng_cfg.api_key_env or "OPENAI_API_KEY").strip()
                 return bool((os.environ.get(key_env) or "").strip())
             return True
@@ -1519,6 +2338,44 @@ def _select_tiiny_tts_engine(
     return None, None
 
 
+_TTS_ACRONYM_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "AI", "API", "CBZ", "CEO", "CIA", "CPU", "DNA", "EMP", "FBI", "GPU",
+        "HQ", "HUD", "ID", "LCD", "LED", "MP4", "NASA", "NATO", "NPU", "OCR",
+        "OK", "PDF", "PR", "RAM", "RPM", "SFX", "SOS", "SWAT", "TTS", "TV",
+        "UK", "UN", "US", "USA", "USB", "VIP", "VLM", "VR", "XP",
+    }
+)
+
+
+def normalize_tts_all_caps(text: str) -> str:
+    """Convert shouty ALL-CAPS comic text to natural sentence case for TTS while keeping acronyms."""
+    raw = str(text or "")
+    alpha_chars = [c for c in raw if c.isalpha()]
+    if len(alpha_chars) < 6:
+        return raw
+    upper_ratio = sum(1 for c in alpha_chars if c.isupper()) / float(len(alpha_chars))
+    if upper_ratio < 0.72:
+        return raw
+
+    def _convert_word(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        if tok in _TTS_ACRONYM_ALLOWLIST or len(tok) <= 2:
+            return tok
+        if tok.isupper():
+            return tok.lower()
+        return tok
+
+    lowered = re.sub(r"[A-Z]{3,}", _convert_word, raw)
+    # Re-capitalize first alpha character after sentence boundaries (. ! ? or start)
+    lowered = re.sub(
+        r"(^|[.!?]\s+)([a-z])",
+        lambda m: m.group(1) + m.group(2).upper(),
+        lowered,
+    )
+    return lowered
+
+
 def synthesize_text_cached(
     *,
     project_slug: str,
@@ -1532,12 +2389,15 @@ def synthesize_text_cached(
     style: str = "speech",
     speaker: str = "",
     voice: str | None = None,
+    speed: float = 1.0,
+    exaggeration: float | None = None,
+    cfg_weight: float | None = None,
     ref_audio: str | Path | None = None,
     ref_text: str = "",
     force: bool = False,
 ) -> dict[str, Any]:
     """Synthesize text via Tiiny VoiceDesign, standalone Qwen3-TTS, or Kokoro-82M with WAV caching."""
-    clean_text = sanitize_comic_text(text).strip()
+    clean_text = normalize_tts_all_caps(sanitize_comic_text(text).strip())
     if not clean_text:
         raise ValueError("Cannot synthesize empty text.")
     norm_style = str(style or "speech").strip().lower()
@@ -1575,12 +2435,14 @@ def synthesize_text_cached(
         display_model = KOKORO_DEFAULT_MODEL
     elif tier == "openai_tts":
         base_model = eng.default_model if eng and eng.default_model else OPENAI_TTS_DEFAULT_MODEL
+        probed_vs = _get_engine_probed_voices(eng, engine_registry)
         voice_id = select_openai_compat_voice(
             eng,
             clean_instruct,
             speaker=speaker,
             voice_override=voice,
             model=base_model,
+            available_voices=probed_vs or None,
         )
         display_model = base_model
         cache_model_id = f"{base_model}:{voice_id}"
@@ -1592,13 +2454,20 @@ def synthesize_text_cached(
     elif tier == "qwen3_tts":
         voice_id = voice
         base_qwen = eng.default_model if eng and eng.default_model else QWEN3_TTS_DEFAULT_VOICEDESIGN_MODEL
-        display_model, cache_model_id = _qwen3_cache_model_id(base_qwen, ref_audio)
+        display_model, cache_model_id = _qwen3_cache_model_id(base_qwen, ref_audio, ref_text=ref_text)
     else:
         voice_id = None
-        cache_model_id = TIINY_TTS_VOICEDESIGN_MODEL
-        display_model = TIINY_TTS_VOICEDESIGN_MODEL
+        display_model, cache_model_id = _tiiny_cache_model_id(ref_audio, ref_text=ref_text)
 
-    key = audio_cache_key(cache_model_id, clean_instruct, clean_text, style=norm_style)
+    key = audio_cache_key(
+        cache_model_id,
+        clean_instruct,
+        clean_text,
+        style=norm_style,
+        speed=speed,
+        exaggeration=exaggeration,
+        cfg_weight=cfg_weight,
+    )
     audio_dir = project_dir / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
     target_path = audio_dir / f"{key}.wav"
@@ -1632,6 +2501,8 @@ def synthesize_text_cached(
             "warning": "No enabled TTS engine configured; using browser speech synthesis.",
         }
 
+    eff_speed = _compute_effective_voice_speed(speed, norm_style)
+    is_radio = bool(_RADIO_FX_RE.search(f"{speaker} {clean_instruct}"))
     try:
         if tier == "kokoro_tts":
             res = adapter.synthesize_speech(
@@ -1640,6 +2511,7 @@ def synthesize_text_cached(
                 model=KOKORO_DEFAULT_MODEL,
                 instruct=clean_instruct,
                 voice=voice_id,
+                speed=eff_speed,
                 response_format="wav",
             )
             eff_voice = str(res.get("voice") or voice_id or "") or None
@@ -1651,6 +2523,10 @@ def synthesize_text_cached(
                 instruct=clean_instruct,
                 speaker=speaker,
                 voice=voice_id,
+                speed=eff_speed,
+                style=norm_style,
+                exaggeration=exaggeration,
+                cfg_weight=cfg_weight,
                 response_format="wav",
             )
             eff_voice = str(res.get("voice") or voice_id or "") or None
@@ -1661,6 +2537,7 @@ def synthesize_text_cached(
                 model=display_model,
                 instruct=clean_instruct,
                 voice=voice_id,
+                exaggeration=exaggeration,
                 response_format="wav",
             )
             eff_voice = str(res.get("voice") or voice_id or "") or None
@@ -1677,16 +2554,18 @@ def synthesize_text_cached(
             )
             eff_voice = str(res.get("voice") or voice_id or "") or None
         else:
-            res = adapter.synthesize_speech(
-                eng,
-                clean_text,
-                model=display_model,
-                instruct=_sanitize_voicedesign_instruct(clean_instruct),
-                response_format="wav",
-            )
-            eff_voice = None
+            tiiny_kwargs: dict[str, Any] = {
+                "model": display_model,
+                "instruct": _sanitize_voicedesign_instruct(clean_instruct),
+                "response_format": "wav",
+            }
+            if ref_audio:
+                tiiny_kwargs["ref_audio"] = ref_audio
+                tiiny_kwargs["ref_text"] = ref_text
+            res = adapter.synthesize_speech(eng, clean_text, **tiiny_kwargs)
+            eff_voice = "voice_clone" if ref_audio else None
         raw_audio = bytes(res["audio_bytes"])
-        processed_audio = apply_voice_style_dsp(raw_audio, norm_style)
+        processed_audio = apply_voice_style_dsp(raw_audio, norm_style, radio_fx=is_radio)
         _atomic_write_bytes(target_path, processed_audio)
 
         dur = wav_duration_sec(target_path) or float(res.get("duration_sec") or 0.0) or _estimate_speech_duration(clean_text)
@@ -1707,8 +2586,10 @@ def synthesize_text_cached(
             try:
                 if fb_kokoro_eng.adapter == "qwen3_tts":
                     fb_base = fb_kokoro_eng.default_model or QWEN3_TTS_DEFAULT_VOICEDESIGN_MODEL
-                    fb_model, fb_cache_model = _qwen3_cache_model_id(fb_base, ref_audio)
-                    fb_key = audio_cache_key(fb_cache_model, clean_instruct, clean_text, style=norm_style)
+                    fb_model, fb_cache_model = _qwen3_cache_model_id(fb_base, ref_audio, ref_text=ref_text)
+                    fb_key = audio_cache_key(
+                        fb_cache_model, clean_instruct, clean_text, style=norm_style, speed=speed
+                    )
                     fb_path = audio_dir / f"{fb_key}.wav"
                     if not force and fb_path.is_file() and fb_path.stat().st_size >= 44:
                         return {
@@ -1727,8 +2608,9 @@ def synthesize_text_cached(
                         fb_kokoro_eng,
                         clean_text,
                         model=fb_model,
-                        instruct=clean_instruct,
+                        instruct=_sanitize_voicedesign_instruct(clean_instruct),
                         voice=voice,
+                        speed=speed,
                         ref_audio=ref_audio,
                         ref_text=ref_text,
                         response_format="wav",
@@ -1757,6 +2639,7 @@ def synthesize_text_cached(
                     clean_instruct,
                     clean_text,
                     style=norm_style,
+                    speed=speed,
                 )
                 fb_path = audio_dir / f"{fb_key}.wav"
                 if not force and fb_path.is_file() and fb_path.stat().st_size >= 44:
@@ -1778,6 +2661,7 @@ def synthesize_text_cached(
                     model=KOKORO_DEFAULT_MODEL,
                     instruct=clean_instruct,
                     voice=fb_voice,
+                    speed=speed,
                     response_format="wav",
                 )
                 fb_raw = bytes(fb_res["audio_bytes"])
@@ -1926,12 +2810,568 @@ def auto_cast_project_voices(
             )
         updated_cast[cid] = member.voice_description
 
+    # Assign non-colliding voice IDs from the active TTS pool
+    _, tts_eng, _, _, _ = _resolve_tts_routing(
+        config_manager,
+        engine_registry,
+        requested_engine_id=project.default_tts_engine_id,
+    )
+    assigned_voice_ids = assign_distinct_project_voices(
+        project,
+        tts_eng,
+        engine_registry=engine_registry,
+        overwrite=overwrite,
+    )
+
     saved = project_store.save_project(project)
     return {
         "ok": True,
         "slug": saved.slug,
         "narrator_voice_description": saved.narrator_voice_description,
         "cast_voices": updated_cast,
+        "cast_voice_ids": assigned_voice_ids,
         "model": used_model,
         "project": saved.model_dump(mode="json"),
+    }
+
+
+def _read_wav_mono_f64(path: Path, target_sr: int = 24000) -> np.ndarray:
+    """Read a PCM16 WAV file as mono float64 samples resampled cleanly to `target_sr`."""
+    with wave.open(str(path), "rb") as wf:
+        nch = wf.getnchannels()
+        sw = wf.getsampwidth()
+        sr = wf.getframerate()
+        raw = wf.readframes(wf.getnframes())
+    if sw != 2 or not raw or not (1 <= nch <= 8) or not (8000 <= sr <= 192000):
+        return np.zeros(0, dtype=np.float64)
+    usable_bytes = len(raw) - (len(raw) % 2)
+    if usable_bytes <= 0:
+        return np.zeros(0, dtype=np.float64)
+    arr = np.frombuffer(raw[:usable_bytes], dtype="<i2").astype(np.float64) / 32768.0
+    if nch > 1:
+        usable = (arr.size // nch) * nch
+        arr = arr[:usable].reshape(-1, nch).mean(axis=1)
+    if sr != target_sr and arr.size > 1:
+        max_len = target_sr * 600
+        new_len = max(1, min(max_len, int(round(arr.size * (float(target_sr) / float(sr))))))
+        x_old = np.linspace(0.0, 1.0, arr.size)
+        x_new = np.linspace(0.0, 1.0, new_len)
+        arr = np.interp(x_new, x_old, arr)
+    return arr
+
+
+def _read_wav_stereo_f64(path: Path, target_sr: int = 24000) -> tuple[np.ndarray, np.ndarray]:
+    """Read a PCM16 WAV file as stereo `(left, right)` float64 arrays resampled cleanly to `target_sr`."""
+    with wave.open(str(path), "rb") as wf:
+        nch = wf.getnchannels()
+        sw = wf.getsampwidth()
+        sr = wf.getframerate()
+        raw = wf.readframes(wf.getnframes())
+    if sw != 2 or not raw or not (1 <= nch <= 8) or not (8000 <= sr <= 192000):
+        empty = np.zeros(0, dtype=np.float64)
+        return empty, empty
+    usable_bytes = len(raw) - (len(raw) % 2)
+    if usable_bytes <= 0:
+        empty = np.zeros(0, dtype=np.float64)
+        return empty, empty
+    arr = np.frombuffer(raw[:usable_bytes], dtype="<i2").astype(np.float64) / 32768.0
+    if nch >= 2:
+        usable = (arr.size // nch) * nch
+        mat = arr[:usable].reshape(-1, nch)
+        left, right = mat[:, 0], mat[:, 1]
+    else:
+        left, right = arr, arr.copy()
+    if sr != target_sr and left.size > 1:
+        max_len = target_sr * 600
+        new_len = max(1, min(max_len, int(round(left.size * (float(target_sr) / float(sr))))))
+        x_old = np.linspace(0.0, 1.0, left.size)
+        x_new = np.linspace(0.0, 1.0, new_len)
+        left = np.interp(x_new, x_old, left)
+        right = np.interp(x_new, x_old, right)
+    return left, right
+
+
+def export_audio_drama_mix(
+    *,
+    slug: str,
+    project_store: ProjectStore,
+    config_manager: ConfigManager,
+    engine_registry: EngineRegistry,
+    voice_mode: Literal["cast", "single"] = "cast",
+    include_sfx: bool = True,
+    include_ambient: bool = True,
+    include_music: bool = False,
+    voice_gain: float = 1.0,
+    sfx_gain: float = 0.78,
+    ambient_gain: float = 0.24,
+    music_gain: float = 0.22,
+    music_theme: str | None = None,
+    beat_gap_sec: float = 0.34,
+    synthesize_missing: bool = True,
+    requested_engine_id: str | None = None,
+    sample_rate: int = 24000,
+    stereo: bool = True,
+    reverb_amount: float = 0.18,
+    page_numbers: list[int] | None = None,
+    output_path: Path | None = None,
+) -> dict[str, Any]:
+    """Mix dialogue/captions, foley SFX, sidechain-ducked ambient beds & adaptive musical score into a mastered spatial WAV."""
+    project = project_store.get_project(slug)
+    pdir = project_store.project_dir(slug)
+    sr = max(16000, int(sample_rate))
+    eff_stereo = bool(stereo)
+    eff_reverb = max(0.0, min(0.6, float(reverb_amount)))
+    eff_include_music = bool(include_music and float(music_gain) > 0.001)
+    eff_eng_id = requested_engine_id or project.default_tts_engine_id
+    script = build_playback_script(
+        project,
+        pdir,
+        voice_mode=voice_mode,
+        include_sfx=include_sfx,
+        config_manager=config_manager,
+        engine_registry=engine_registry,
+        requested_engine_id=eff_eng_id,
+        music_theme=music_theme,
+    )
+    eff_music_theme = str(script.get("default_music_theme") or "noir_detective")
+    selected_pages: list[int] | None = None
+    if page_numbers is not None:
+        cleaned_pages = sorted({int(p) for p in page_numbers if int(p) >= 1})
+        if not cleaned_pages:
+            raise ValueError("page_numbers must contain at least one valid page number (>= 1)")
+        existing_pages = {p.page_number for p in project.pages}
+        valid_pages = [p for p in cleaned_pages if p in existing_pages]
+        if not valid_pages:
+            raise ValueError(f"None of the requested page_numbers {cleaned_pages} exist in project {slug!r}")
+        selected_pages = valid_pages
+        allowed_set = set(valid_pages)
+        script = dict(script)
+        script["beats"] = [
+            b for b in list(script.get("beats") or []) if int(b.get("page_number") or 0) in allowed_set
+        ]
+    audio_dir = pdir / "audio"
+    exports_dir = pdir / "exports"
+    exports_dir.mkdir(parents=True, exist_ok=True)
+    warnings: list[str] = []
+
+    gap_samples = max(0, int(round(max(0.05, float(beat_gap_sec)) * sr)))
+    # (samples, amb_url, is_speech, pan, ambient_mood, style, beat_meta)
+    timeline_chunks: list[tuple[np.ndarray, str, bool, float, str, str, dict[str, Any]]] = []
+    spoken_count = 0
+    sfx_count = 0
+    spatial_panned_beats = 0
+    amb_wave_cache: dict[str, np.ndarray] = {}
+    music_wave_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+
+    def _load_audio_from_url(url: str | None) -> np.ndarray | None:
+        if not url or "/files/audio/" not in url:
+            return None
+        fname = url.rsplit("/files/audio/", 1)[-1]
+        cand = audio_dir / fname
+        if cand.is_file() and cand.stat().st_size >= 44:
+            try:
+                arr = _read_wav_mono_f64(cand, target_sr=sr)
+                return arr if arr.size > 0 else None
+            except Exception:
+                return None
+        return None
+
+    def _load_stereo_from_url(url: str | None) -> tuple[np.ndarray, np.ndarray] | None:
+        if not url or "/files/audio/" not in url:
+            return None
+        fname = url.rsplit("/files/audio/", 1)[-1]
+        cand = audio_dir / fname
+        if cand.is_file() and cand.stat().st_size >= 44:
+            try:
+                wl, wr = _read_wav_stereo_f64(cand, target_sr=sr)
+                return (wl, wr) if wl.size > 0 else None
+            except Exception:
+                return None
+        return None
+
+    for beat in script["beats"]:
+        kind = str(beat.get("kind") or "")
+        amb_url = str(beat.get("ambient_bed_url") or "")
+        amb_mood = str(beat.get("ambient_mood") or "noir_interior")
+        beat_style = str(beat.get("style") or "speech")
+        beat_pan = float(
+            beat.get("pan")
+            if beat.get("pan") is not None
+            else compute_beat_stereo_pan(kind, beat.get("panel_bbox"), beat.get("item_coords"))
+        )
+        if abs(beat_pan) >= 0.04:
+            spatial_panned_beats += 1
+
+        if kind == "sfx":
+            sfx_meta = ensure_sfx_stinger_wav(
+                project_slug=project.slug,
+                project_dir=pdir,
+                sfx_text=str(beat.get("sfx_text") or beat.get("text") or ""),
+                cache_key=str(beat.get("cache_key") or "") or None,
+            )
+            arr = _load_audio_from_url(sfx_meta.get("audio_url"))
+            if arr is not None:
+                timeline_chunks.append((arr * float(sfx_gain), amb_url, False, beat_pan, amb_mood, "speech", beat))
+                sfx_count += 1
+            continue
+        if kind == "silent_panel" or not str(beat.get("text") or "").strip():
+            sil_len = int(round(max(0.6, float(beat.get("duration_sec") or 2.0)) * sr))
+            timeline_chunks.append((np.zeros(sil_len, dtype=np.float64), amb_url, False, 0.0, amb_mood, "speech", beat))
+            continue
+
+        arr = _load_audio_from_url(beat.get("audio_url"))
+        if arr is None and synthesize_missing:
+            member = project.cast.get(str(beat.get("cast_id") or ""))
+            ref_path = (
+                resolve_safe_repo_path(member.voice_ref_audio_path, pdir)
+                if (member is not None and member.voice_ref_audio_path)
+                else None
+            )
+            eff_speed = float(member.voice_speed if member else 1.0) * float(
+                beat.get("prosody_speed_mult") or 1.0
+            )
+            beat_eng_id = resolve_beat_tts_engine_id(
+                project,
+                member,
+                voice_mode=voice_mode,
+                requested_engine_id=requested_engine_id,
+            )
+            synth = synthesize_text_cached(
+                project_slug=project.slug,
+                project_dir=pdir,
+                text=str(beat["text"]),
+                instruct=str(beat.get("voice_instruct") or ""),
+                config_manager=config_manager,
+                engine_registry=engine_registry,
+                requested_engine_id=beat_eng_id,
+                style=beat_style,
+                speaker=str(beat.get("speaker") or ""),
+                voice=member.voice_id if (member and member.voice_id) else None,
+                speed=eff_speed,
+                exaggeration=float(member.voice_exaggeration) if member is not None else 0.5,
+                cfg_weight=float(member.voice_cfg_weight) if member is not None else 0.5,
+                ref_audio=ref_path,
+                ref_text=member.voice_ref_text if member else "",
+            )
+            arr = _load_audio_from_url(synth.get("audio_url"))
+            if arr is None and synth.get("warning"):
+                warnings.append(f"{beat['beat_id']}: {synth['warning']}")
+        if arr is not None:
+            timeline_chunks.append((arr * float(voice_gain), amb_url, True, beat_pan, amb_mood, beat_style, beat))
+            spoken_count += 1
+        else:
+            sil_len = int(round(max(0.5, float(beat.get("duration_sec") or 1.4)) * sr))
+            timeline_chunks.append((np.zeros(sil_len, dtype=np.float64), amb_url, False, 0.0, amb_mood, "speech", beat))
+
+    beat_timings: list[dict[str, Any]] = []
+    nch = 2 if eff_stereo else 1
+    if not timeline_chunks:
+        n_empty = int(sr * 0.5)
+        master = np.zeros((n_empty, 2), dtype=np.float64) if eff_stereo else np.zeros(n_empty, dtype=np.float64)
+        n_frames = n_empty
+    else:
+        tail_margin = int(round(0.18 * sr)) if eff_reverb > 0.001 else 0
+        total_len = sum(c[0].size + gap_samples for c in timeline_chunks) + tail_margin
+        duck_env = np.full(total_len, 1.0, dtype=np.float64)
+        music_duck_env = np.full(total_len, 1.0, dtype=np.float64)
+
+        if eff_stereo:
+            fg_l = np.zeros(total_len, dtype=np.float64)
+            fg_r = np.zeros(total_len, dtype=np.float64)
+            amb_l = np.zeros(total_len, dtype=np.float64)
+            amb_r = np.zeros(total_len, dtype=np.float64)
+            mus_l = np.zeros(total_len, dtype=np.float64)
+            mus_r = np.zeros(total_len, dtype=np.float64)
+            cursor = 0
+            for idx, (clip, amb_url, is_speech, pan, amb_mood, b_style, b_meta) in enumerate(timeline_chunks):
+                end = cursor + clip.size
+                beat_timings.append(
+                    {
+                        "beat_id": str(b_meta.get("beat_id") or f"b_{idx + 1:04d}"),
+                        "kind": str(b_meta.get("kind") or "balloon"),
+                        "page_number": int(b_meta.get("page_number") or 1),
+                        "slot_id": str(b_meta.get("slot_id") or "s1"),
+                        "panel_id": str(b_meta.get("panel_id") or ""),
+                        "speaker": str(b_meta.get("speaker") or ""),
+                        "text": str(b_meta.get("text") or b_meta.get("display_text") or ""),
+                        "style": b_style,
+                        "panel_bbox": list(b_meta.get("panel_bbox") or [0.0, 0.0, 1.0, 1.0]),
+                        "pan": round(float(pan), 3),
+                        "ambient_mood": amb_mood,
+                        "music_theme": str(b_meta.get("music_theme") or eff_music_theme),
+                        "start_sec": round(cursor / float(sr), 4),
+                        "end_sec": round((end + gap_samples) / float(sr), 4),
+                        "speech_end_sec": round(end / float(sr), 4),
+                        "duration_sec": round((clip.size + gap_samples) / float(sr), 4),
+                    }
+                )
+                # Constant-power stereo panning law
+                theta = (max(-1.0, min(1.0, pan)) + 1.0) * (math.pi * 0.25)
+                gain_l = math.cos(theta)
+                gain_r = math.sin(theta)
+                fg_l[cursor:end] += clip * gain_l
+                fg_r[cursor:end] += clip * gain_r
+
+                if eff_reverb > 0.001 and np.any(clip):
+                    wl, wr = _apply_scene_room_reverb(
+                        clip,
+                        sr,
+                        amb_mood,
+                        style=b_style,
+                        reverb_amount=eff_reverb,
+                    )
+                    w_end = min(total_len, cursor + wl.size)
+                    fg_l[cursor:w_end] += wl[: w_end - cursor]
+                    fg_r[cursor:w_end] += wr[: w_end - cursor]
+
+                if is_speech:
+                    duck_env[cursor:end] = 0.38
+                    music_duck_env[cursor:end] = 0.28
+                span = min(total_len - cursor, clip.size + gap_samples + (tail_margin if idx == len(timeline_chunks) - 1 else 0))
+                if include_ambient and amb_url:
+                    if amb_url not in amb_wave_cache:
+                        loaded_amb = _load_audio_from_url(amb_url)
+                        amb_wave_cache[amb_url] = loaded_amb if loaded_amb is not None else np.zeros(0, dtype=np.float64)
+                    amb_src = amb_wave_cache[amb_url]
+                    if amb_src.size > 0:
+                        # Uncorrelated non-harmonic loop-phase offset prevents 14ms Haas pull & comb filtering
+                        decorr_shift = (
+                            max(int(0.45 * sr), int(amb_src.size * 0.3713)) % amb_src.size
+                            if amb_src.size > int(0.6 * sr)
+                            else max(1, int(amb_src.size * 0.43)) % max(1, amb_src.size)
+                        )
+                        pos_l = (np.arange(span) + cursor) % amb_src.size
+                        pos_r = (np.arange(span) + cursor + decorr_shift) % amb_src.size
+                        bed_l = amb_src[pos_l] * float(ambient_gain)
+                        bed_r = amb_src[pos_r] * float(ambient_gain)
+                        prev_url = timeline_chunks[idx - 1][1] if idx > 0 else amb_url
+                        if idx > 0 and prev_url != amb_url:
+                            xf_out = min(cursor, int(0.05 * sr))
+                            if xf_out > 1:
+                                fade_out = np.linspace(1.0, 0.0, xf_out)
+                                amb_l[cursor - xf_out : cursor] *= fade_out
+                                amb_r[cursor - xf_out : cursor] *= fade_out
+                            xf = min(span // 4, int(0.05 * sr))
+                            if xf > 1:
+                                ramp = np.linspace(0.0, 1.0, xf)
+                                bed_l[:xf] *= ramp
+                                bed_r[:xf] *= ramp
+                        amb_l[cursor : cursor + span] += bed_l
+                        amb_r[cursor : cursor + span] += bed_r
+                if eff_include_music:
+                    mus_url = str(b_meta.get("music_bed_url") or "")
+                    if mus_url:
+                        if mus_url not in music_wave_cache:
+                            loaded_mus = _load_stereo_from_url(mus_url)
+                            music_wave_cache[mus_url] = (
+                                loaded_mus
+                                if loaded_mus is not None
+                                else (np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64))
+                            )
+                        ms_l, ms_r = music_wave_cache[mus_url]
+                        if ms_l.size > 0:
+                            m_pos = (np.arange(span) + cursor) % ms_l.size
+                            seg_ml = ms_l[m_pos] * float(music_gain)
+                            seg_mr = ms_r[m_pos] * float(music_gain)
+                            prev_mus = str(timeline_chunks[idx - 1][6].get("music_bed_url") or "") if idx > 0 else mus_url
+                            if idx > 0 and prev_mus != mus_url:
+                                xf_out = min(cursor, int(0.08 * sr))
+                                if xf_out > 1:
+                                    fade_out = np.linspace(1.0, 0.0, xf_out)
+                                    mus_l[cursor - xf_out : cursor] *= fade_out
+                                    mus_r[cursor - xf_out : cursor] *= fade_out
+                                xf = min(span // 4, int(0.08 * sr))
+                                if xf > 1:
+                                    ramp = np.linspace(0.0, 1.0, xf)
+                                    seg_ml[:xf] *= ramp
+                                    seg_mr[:xf] *= ramp
+                            mus_l[cursor : cursor + span] += seg_ml
+                            mus_r[cursor : cursor + span] += seg_mr
+                cursor = end + gap_samples
+
+            win = max(1, int(0.12 * sr))
+            mix_l = fg_l.copy()
+            mix_r = fg_r.copy()
+            if include_ambient:
+                if win > 1 and total_len > win:
+                    padded = np.pad(duck_env, (win // 2, win - 1 - win // 2), mode="edge")
+                    csum = np.cumsum(np.insert(padded, 0, 0.0))
+                    smooth_duck = (csum[win:] - csum[:-win]) / float(win)
+                    mix_l += amb_l * smooth_duck
+                    mix_r += amb_r * smooth_duck
+                else:
+                    mix_l += amb_l * duck_env
+                    mix_r += amb_r * duck_env
+            if eff_include_music:
+                mwin = max(1, int(0.16 * sr))
+                if mwin > 1 and total_len > mwin:
+                    mpad = np.pad(music_duck_env, (mwin // 2, mwin - 1 - mwin // 2), mode="edge")
+                    mcsum = np.cumsum(np.insert(mpad, 0, 0.0))
+                    smooth_mduck = (mcsum[mwin:] - mcsum[:-mwin]) / float(mwin)
+                    mix_l += mus_l * smooth_mduck
+                    mix_r += mus_r * smooth_mduck
+                else:
+                    mix_l += mus_l * music_duck_env
+                    mix_r += mus_r * music_duck_env
+
+            # Joint-channel stereo RMS mastering preserves exact L/R spatial pan balance
+            rms = float(np.sqrt(0.5 * (np.mean(mix_l * mix_l) + np.mean(mix_r * mix_r))))
+            if rms > 1e-6:
+                gain = min(4.0, 0.165 / rms)
+                mix_l = mix_l * gain
+                mix_r = mix_r * gain
+            peak = float(max(np.max(np.abs(mix_l)), np.max(np.abs(mix_r))))
+            if peak > 0.92:
+                scale = 0.92 / peak
+                mix_l = mix_l * scale
+                mix_r = mix_r * scale
+            mix_l = _apply_edge_fades(mix_l, sr, fade_in_sec=0.02, fade_out_sec=0.12)
+            mix_r = _apply_edge_fades(mix_r, sr, fade_in_sec=0.02, fade_out_sec=0.12)
+            master = np.stack([mix_l, mix_r], axis=1)
+            n_frames = int(mix_l.size)
+        else:
+            fg = np.zeros(total_len, dtype=np.float64)
+            amb_track = np.zeros(total_len, dtype=np.float64)
+            mus_track = np.zeros(total_len, dtype=np.float64)
+            cursor = 0
+            for idx, (clip, amb_url, is_speech, pan, amb_mood, b_style, b_meta) in enumerate(timeline_chunks):
+                end = cursor + clip.size
+                beat_timings.append(
+                    {
+                        "beat_id": str(b_meta.get("beat_id") or f"b_{idx + 1:04d}"),
+                        "kind": str(b_meta.get("kind") or "balloon"),
+                        "page_number": int(b_meta.get("page_number") or 1),
+                        "slot_id": str(b_meta.get("slot_id") or "s1"),
+                        "panel_id": str(b_meta.get("panel_id") or ""),
+                        "speaker": str(b_meta.get("speaker") or ""),
+                        "text": str(b_meta.get("text") or b_meta.get("display_text") or ""),
+                        "style": b_style,
+                        "panel_bbox": list(b_meta.get("panel_bbox") or [0.0, 0.0, 1.0, 1.0]),
+                        "pan": round(float(pan), 3),
+                        "ambient_mood": amb_mood,
+                        "music_theme": str(b_meta.get("music_theme") or eff_music_theme),
+                        "start_sec": round(cursor / float(sr), 4),
+                        "end_sec": round((end + gap_samples) / float(sr), 4),
+                        "speech_end_sec": round(end / float(sr), 4),
+                        "duration_sec": round((clip.size + gap_samples) / float(sr), 4),
+                    }
+                )
+                fg[cursor:end] += clip
+                if eff_reverb > 0.001 and np.any(clip):
+                    wl, wr = _apply_scene_room_reverb(
+                        clip,
+                        sr,
+                        amb_mood,
+                        style=b_style,
+                        reverb_amount=eff_reverb,
+                    )
+                    wet_m = 0.5 * (wl + wr)
+                    w_end = min(total_len, cursor + wet_m.size)
+                    fg[cursor:w_end] += wet_m[: w_end - cursor]
+                if is_speech:
+                    duck_env[cursor:end] = 0.38
+                    music_duck_env[cursor:end] = 0.28
+                span = min(total_len - cursor, clip.size + gap_samples + (tail_margin if idx == len(timeline_chunks) - 1 else 0))
+                if include_ambient and amb_url:
+                    if amb_url not in amb_wave_cache:
+                        loaded_amb = _load_audio_from_url(amb_url)
+                        amb_wave_cache[amb_url] = loaded_amb if loaded_amb is not None else np.zeros(0, dtype=np.float64)
+                    amb_src = amb_wave_cache[amb_url]
+                    if amb_src.size > 0:
+                        pos_idx = (np.arange(span) + cursor) % amb_src.size
+                        bed_slice = amb_src[pos_idx] * float(ambient_gain)
+                        prev_url = timeline_chunks[idx - 1][1] if idx > 0 else amb_url
+                        if idx > 0 and prev_url != amb_url:
+                            xf_out = min(cursor, int(0.05 * sr))
+                            if xf_out > 1:
+                                amb_track[cursor - xf_out : cursor] *= np.linspace(1.0, 0.0, xf_out)
+                            xf = min(span // 4, int(0.05 * sr))
+                            if xf > 1:
+                                bed_slice[:xf] *= np.linspace(0.0, 1.0, xf)
+                        amb_track[cursor : cursor + span] += bed_slice
+                if eff_include_music:
+                    mus_url = str(b_meta.get("music_bed_url") or "")
+                    if mus_url:
+                        if mus_url not in music_wave_cache:
+                            loaded_mus = _load_stereo_from_url(mus_url)
+                            music_wave_cache[mus_url] = (
+                                loaded_mus
+                                if loaded_mus is not None
+                                else (np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64))
+                            )
+                        ms_l, ms_r = music_wave_cache[mus_url]
+                        if ms_l.size > 0:
+                            m_mono = 0.5 * (ms_l + ms_r)
+                            m_pos = (np.arange(span) + cursor) % m_mono.size
+                            seg_m = m_mono[m_pos] * float(music_gain)
+                            prev_mus = str(timeline_chunks[idx - 1][6].get("music_bed_url") or "") if idx > 0 else mus_url
+                            if idx > 0 and prev_mus != mus_url:
+                                xf_out = min(cursor, int(0.08 * sr))
+                                if xf_out > 1:
+                                    mus_track[cursor - xf_out : cursor] *= np.linspace(1.0, 0.0, xf_out)
+                                xf = min(span // 4, int(0.08 * sr))
+                                if xf > 1:
+                                    seg_m[:xf] *= np.linspace(0.0, 1.0, xf)
+                            mus_track[cursor : cursor + span] += seg_m
+                cursor = end + gap_samples
+
+            win = max(1, int(0.12 * sr))
+            mixed = fg.copy()
+            if include_ambient:
+                if win > 1 and total_len > win:
+                    padded = np.pad(duck_env, (win // 2, win - 1 - win // 2), mode="edge")
+                    csum = np.cumsum(np.insert(padded, 0, 0.0))
+                    smooth_duck = (csum[win:] - csum[:-win]) / float(win)
+                    mixed += amb_track * smooth_duck
+                else:
+                    mixed += amb_track * duck_env
+            if eff_include_music:
+                mwin = max(1, int(0.16 * sr))
+                if mwin > 1 and total_len > mwin:
+                    mpad = np.pad(music_duck_env, (mwin // 2, mwin - 1 - mwin // 2), mode="edge")
+                    mcsum = np.cumsum(np.insert(mpad, 0, 0.0))
+                    smooth_mduck = (mcsum[mwin:] - mcsum[:-mwin]) / float(mwin)
+                    mixed += mus_track * smooth_mduck
+                else:
+                    mixed += mus_track * music_duck_env
+
+            master = _rms_master(mixed, target_rms=0.165, peak_ceiling=0.92, max_gain=4.0)
+            master = _apply_edge_fades(master, sr, fade_in_sec=0.02, fade_out_sec=0.12)
+            n_frames = int(master.size)
+
+    page_suffix = build_page_range_suffix(selected_pages)
+    if output_path is not None:
+        out_path = Path(output_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            out_rel = str(out_path.relative_to(pdir)).replace("\\", "/")
+        except ValueError:
+            out_rel = str(out_path)
+    else:
+        out_rel = f"exports/{project.slug}_audio_drama{page_suffix}.wav"
+        out_path = exports_dir / f"{project.slug}_audio_drama{page_suffix}.wav"
+    _atomic_write_bytes(out_path, _encode_pcm16_wav(master, sample_rate=sr, nchannels=nch))
+    out_size = int(out_path.stat().st_size) if out_path.is_file() else 0
+    dur = round(float(n_frames) / float(sr), 3)
+    return {
+        "ok": True,
+        "slug": project.slug,
+        "audio_path": out_rel,
+        "audio_url": f"/api/projects/{project.slug}/files/{out_rel}",
+        "size_bytes": out_size,
+        "duration_sec": dur,
+        "beat_count": len(script["beats"]),
+        "spoken_count": spoken_count,
+        "sfx_count": sfx_count,
+        "sample_rate": sr,
+        "channels": nch,
+        "stereo": eff_stereo,
+        "reverb_amount": round(eff_reverb, 3),
+        "include_music": eff_include_music,
+        "music_gain": round(float(music_gain), 3) if eff_include_music else 0.0,
+        "music_theme": eff_music_theme if eff_include_music else None,
+        "spatial_panned_beats": spatial_panned_beats if eff_stereo else 0,
+        "page_numbers": selected_pages,
+        "beat_timings": beat_timings,
+        "warnings": warnings[:20],
     }

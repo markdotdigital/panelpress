@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Activity,
   ChevronDown,
@@ -226,9 +226,19 @@ export function resolveAdapterSelectionDefaults(
     if (defaultModel.trim() === "gemini-2.5-flash-image") defaultModel = "";
   }
   if (next !== "openai_image") {
-    if (endpoint.trim() === "https://api.openai.com/v1") endpoint = "";
+    if (
+      endpoint.trim() === "https://api.openai.com/v1" ||
+      endpoint.trim() === "http://127.0.0.1:8000/v1"
+    ) {
+      endpoint = "";
+    }
     if (apiKeyEnv.trim() === "OPENAI_API_KEY") apiKeyEnv = "";
-    if (defaultModel.trim() === "gpt-image-1") defaultModel = "";
+    if (
+      defaultModel.trim() === "gpt-image-1" ||
+      OPEN_DIFFUSERS_WORKER_MODELS.some((m) => m.id === defaultModel.trim())
+    ) {
+      defaultModel = "";
+    }
   }
   if (next !== "runpod_serverless") {
     if (endpoint.trim() === "https://api.runpod.ai/v2") endpoint = "";
@@ -305,6 +315,89 @@ export function resolveAdapterSelectionDefaults(
     endpoint,
     apiKeyEnv,
     defaultModel,
+  };
+}
+
+export const OPEN_DIFFUSERS_WORKER_MODELS: ReadonlyArray<{
+  id: string;
+  label: string;
+  note: string;
+}> = [
+  {
+    id: "Alpha-VLLM/Lumina-Image-2.0",
+    label: "Lumina-Image 2.0",
+    note: "Gemma-2 DiT · 12 GB VRAM",
+  },
+  {
+    id: "Efficient-Large-Model/SANA1.5_1.6B_1024px_diffusers",
+    label: "SANA 1.5 1.6B",
+    note: "Linear-Attn DiT · Ultra-fast",
+  },
+  {
+    id: "cagliostrolab/animagine-xl-4.0",
+    label: "Animagine XL 4.0",
+    note: "Anime / Comic + Inpaint",
+  },
+  {
+    id: "playgroundai/playground-v2.5-1024px-aesthetic",
+    label: "Playground v2.5",
+    note: "Aesthetic SDXL + Inpaint",
+  },
+  {
+    id: "PixArt-alpha/PixArt-Sigma-XL-2-1024-MS",
+    label: "PixArt-Sigma 1024",
+    note: "Fast T5-XXL DiT",
+  },
+  {
+    id: "lodestones/Chroma1-HD",
+    label: "Chroma1-HD",
+    note: "Uncensored FLUX DiT",
+  },
+];
+
+export function resolveOpenDiffusersPreset(
+  modelId?: string,
+  existingEngineIds?: ReadonlyArray<string>
+): {
+  adapter: AdapterType;
+  role: EngineRole;
+  name: string;
+  id: string;
+  endpoint: string;
+  apiKeyEnv: string;
+  defaultModel: string;
+  showGuard: boolean;
+  requireApproval: boolean;
+  requireAc: boolean;
+  requireLidOpen: boolean;
+  minFreeGb: number;
+  safetyMarginGb: number;
+  rejectLargeLlmGb: number;
+  maxLeaseMinutes: number;
+} {
+  const existingSet = new Set(existingEngineIds ?? []);
+  let candidateId = "open-diffusers-worker";
+  let suffix = 2;
+  while (existingSet.has(candidateId)) {
+    candidateId = `open-diffusers-worker-${suffix}`;
+    suffix += 1;
+  }
+  return {
+    adapter: "openai_image",
+    role: "image",
+    name: candidateId === "open-diffusers-worker" ? "Open Diffusers Worker" : `Open Diffusers Worker ${suffix - 1}`,
+    id: candidateId,
+    endpoint: "http://127.0.0.1:8000/v1",
+    apiKeyEnv: "",
+    defaultModel: (modelId && modelId.trim()) || OPEN_DIFFUSERS_WORKER_MODELS[0].id,
+    showGuard: true,
+    requireApproval: true,
+    requireAc: false,
+    requireLidOpen: false,
+    minFreeGb: 0,
+    safetyMarginGb: 0,
+    rejectLargeLlmGb: 0,
+    maxLeaseMinutes: 240,
   };
 }
 
@@ -524,6 +617,17 @@ export function EnginesDrawer({
   const [maxLeaseMinutes, setMaxLeaseMinutes] = useState(1440);
   const [submitting, setSubmitting] = useState(false);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (typeof document !== "undefined" && document.querySelector("dialog[open]")) return;
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   const handleAdapterChange = (next: AdapterType) => {
@@ -554,6 +658,33 @@ export function EnginesDrawer({
       setSafetyMarginGb(guardDefaults.safetyMarginGb);
       setMaxLeaseMinutes(guardDefaults.maxLeaseMinutes);
     }
+  };
+
+  const applyOpenDiffusersPreset = (modelId?: string) => {
+    const preset = resolveOpenDiffusersPreset(
+      modelId,
+      engines.map((e) => e.id)
+    );
+    setAdapter(preset.adapter);
+    setRole(preset.role);
+    setName(preset.name);
+    setId(preset.id);
+    setEndpoint(preset.endpoint);
+    setSecretEnv("");
+    setApiKeyEnv(preset.apiKeyEnv);
+    setDefaultModel(preset.defaultModel);
+    setNodeAgentUrl("");
+    setHeadroomUrl("");
+    setShowDeviceLimits(false);
+    setShowGuard(preset.showGuard);
+    setRequireApproval(preset.requireApproval);
+    setRequireAc(preset.requireAc);
+    setRequireLidOpen(preset.requireLidOpen);
+    setMinFreeGb(preset.minFreeGb);
+    setSafetyMarginGb(preset.safetyMarginGb);
+    setRejectLargeLlmGb(preset.rejectLargeLlmGb);
+    setMaxLeaseMinutes(preset.maxLeaseMinutes);
+    setError(null);
   };
 
   const handleCreate = async (e: React.FormEvent) => {
@@ -709,6 +840,57 @@ export function EnginesDrawer({
               data-testid="add-engine-form"
               className="space-y-3"
             >
+              {/* 1-Click Open Diffusers Worker Preset */}
+              <div className="p-2.5 rounded-xl bg-[#0B0C0F]/80 border border-[#00CEC9]/30 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-semibold text-[#E6E8EC]">
+                      Quick Preset: Open-Model Diffusers Worker
+                    </div>
+                    <p className="text-[10px] text-[#8C93A3] leading-snug">
+                      Connect a local GPU or SSH-tunneled cloud pod running{" "}
+                      <code className="text-[#00CEC9]">panelpress diffusers-worker</code> (keeps human approval guard ON).
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="preset-open-diffusers-worker"
+                    onClick={() => applyOpenDiffusersPreset()}
+                    className="min-h-[36px] px-2.5 rounded-lg bg-[#00CEC9]/15 hover:bg-[#00CEC9]/25 border border-[#00CEC9]/45 text-[11px] font-semibold text-[#00CEC9] shrink-0 cursor-pointer"
+                  >
+                    Apply Preset
+                  </button>
+                </div>
+                {adapter === "openai_image" && (
+                  <div className="space-y-1.5 pt-1 border-t border-white/[0.06]">
+                    <div className="text-[10px] text-[#8C93A3]">
+                      Pick an open HuggingFace checkpoint:
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {OPEN_DIFFUSERS_WORKER_MODELS.map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          data-testid={`open-diffusers-model-${m.id.split("/").pop()?.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`}
+                          onClick={() => setDefaultModel(m.id)}
+                          title={`${m.id} — ${m.note}`}
+                          className={`px-2 py-1 rounded-md border text-[10px] font-medium cursor-pointer ${
+                            defaultModel === m.id
+                              ? "bg-[#00CEC9]/20 border-[#00CEC9]/60 text-[#E6E8EC]"
+                              : "bg-[#181B22] border-white/[0.08] text-[#A6ADBC] hover:text-[#E6E8EC]"
+                          }`}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="p-1.5 rounded bg-[#12141A] border border-white/[0.06] font-mono text-[9.5px] text-[#8C93A3] break-all select-all">
+                      panelpress diffusers-worker --host 127.0.0.1 --port 8000 --cache-dir /dev/shm/hf_cache --evict-cache-on-swap
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <div>
                 <label className="block text-[11px] text-[#8C93A3] mb-1">Adapter Type</label>
                 <select

@@ -669,6 +669,750 @@ KOMA_TEMPLATES: dict[str, dict[str, Any]] = {
             },
         ],
     },
+    "full_bleed_splash_1panel": {
+        "description": "Dramatic full-page interior splash canvas for iconic reveals, awe-inspiring vistas, or chapter climaxes.",
+        "is_cover": False,
+        "cover_role": None,
+        "inset_slots": [],
+        "slot_count": 1,
+        "slot_ids": ["s1"],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "full_page_splash",
+                "bbox": (24, 64, 1256, 1792),
+                "polygon": [(24, 64), (1256, 64), (1256, 1792), (24, 1792)],
+                "is_inset": False,
+                "native_size": (896, 1280),
+            },
+        ],
+    },
+    "manga_4koma_strip": {
+        "description": "Classic centered 4-beat vertical yonkoma strip with balanced side margins for comedy, slice-of-life, or concise setups.",
+        "is_cover": False,
+        "cover_role": None,
+        "inset_slots": [],
+        "slot_count": 4,
+        "slot_ids": ["s1", "s2", "s3", "s4"],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "koma_1_ki_setup",
+                "bbox": (128, 72, 1152, 476),
+                "polygon": [(128, 72), (1152, 72), (1152, 476), (128, 476)],
+                "is_inset": False,
+                "native_size": (1152, 512),
+            },
+            {
+                "slot_id": "s2",
+                "role": "koma_2_sho_develop",
+                "bbox": (128, 504, 1152, 908),
+                "polygon": [(128, 504), (1152, 504), (1152, 908), (128, 908)],
+                "is_inset": False,
+                "native_size": (1152, 512),
+            },
+            {
+                "slot_id": "s3",
+                "role": "koma_3_ten_twist",
+                "bbox": (128, 936, 1152, 1340),
+                "polygon": [(128, 936), (1152, 936), (1152, 1340), (128, 1340)],
+                "is_inset": False,
+                "native_size": (1152, 512),
+            },
+            {
+                "slot_id": "s4",
+                "role": "koma_4_ketsu_payoff",
+                "bbox": (128, 1368, 1152, 1772),
+                "polygon": [(128, 1368), (1152, 1368), (1152, 1772), (128, 1772)],
+                "is_inset": False,
+                "native_size": (1152, 512),
+            },
+        ],
+    },
+    "diagonal_shonen_clash_5panel": {
+        "description": "High-velocity diagonal clash layout: slanted opener pair, dominant diagonal impact band, and twin tilted fallout panels.",
+        "is_cover": False,
+        "cover_role": None,
+        "inset_slots": [],
+        "slot_count": 5,
+        "slot_ids": ["s1", "s2", "s3", "s4", "s5"],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "top_left_charge",
+                "bbox": (32, 68, 636, 560),
+                "polygon": [(32, 68), (636, 68), (596, 520), (32, 560)],
+                "is_inset": False,
+                "native_size": (896, 704),
+            },
+            {
+                "slot_id": "s2",
+                "role": "top_right_charge",
+                "bbox": (616, 68, 1248, 520),
+                "polygon": [(656, 68), (1248, 68), (1248, 480), (616, 520)],
+                "is_inset": False,
+                "native_size": (896, 704),
+            },
+            {
+                "slot_id": "s3",
+                "role": "center_diagonal_clash",
+                "bbox": (32, 502, 1248, 1260),
+                "polygon": [(32, 584), (1248, 502), (1248, 1178), (32, 1260)],
+                "is_inset": False,
+                "native_size": (1088, 640),
+            },
+            {
+                "slot_id": "s4",
+                "role": "bottom_left_recoil",
+                "bbox": (32, 1242, 650, 1784),
+                "polygon": [(32, 1284), (650, 1242), (612, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (832, 768),
+            },
+            {
+                "slot_id": "s5",
+                "role": "bottom_right_resolve",
+                "bbox": (632, 1200, 1248, 1784),
+                "polygon": [(672, 1240), (1248, 1200), (1248, 1784), (632, 1784)],
+                "is_inset": False,
+                "native_size": (832, 768),
+            },
+        ],
+    },
+    "cinematic_9panel_grid": {
+        "description": "Disciplined 3x3 Watchmen-style symmetrical grid for tense interrogations, countdowns, and layered visual echoes.",
+        "is_cover": False,
+        "cover_role": None,
+        "inset_slots": [],
+        "slot_count": 9,
+        "slot_ids": ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9"],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "r1_c1",
+                "bbox": (32, 68, 421, 624),
+                "polygon": [(32, 68), (421, 68), (421, 624), (32, 624)],
+                "is_inset": False,
+                "native_size": (640, 896),
+            },
+            {
+                "slot_id": "s2",
+                "role": "r1_c2",
+                "bbox": (445, 68, 834, 624),
+                "polygon": [(445, 68), (834, 68), (834, 624), (445, 624)],
+                "is_inset": False,
+                "native_size": (640, 896),
+            },
+            {
+                "slot_id": "s3",
+                "role": "r1_c3",
+                "bbox": (858, 68, 1248, 624),
+                "polygon": [(858, 68), (1248, 68), (1248, 624), (858, 624)],
+                "is_inset": False,
+                "native_size": (640, 896),
+            },
+            {
+                "slot_id": "s4",
+                "role": "r2_c1",
+                "bbox": (32, 648, 421, 1204),
+                "polygon": [(32, 648), (421, 648), (421, 1204), (32, 1204)],
+                "is_inset": False,
+                "native_size": (640, 896),
+            },
+            {
+                "slot_id": "s5",
+                "role": "r2_c2_center",
+                "bbox": (445, 648, 834, 1204),
+                "polygon": [(445, 648), (834, 648), (834, 1204), (445, 1204)],
+                "is_inset": False,
+                "native_size": (640, 896),
+            },
+            {
+                "slot_id": "s6",
+                "role": "r2_c3",
+                "bbox": (858, 648, 1248, 1204),
+                "polygon": [(858, 648), (1248, 648), (1248, 1204), (858, 1204)],
+                "is_inset": False,
+                "native_size": (640, 896),
+            },
+            {
+                "slot_id": "s7",
+                "role": "r3_c1",
+                "bbox": (32, 1228, 421, 1784),
+                "polygon": [(32, 1228), (421, 1228), (421, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (640, 896),
+            },
+            {
+                "slot_id": "s8",
+                "role": "r3_c2",
+                "bbox": (445, 1228, 834, 1784),
+                "polygon": [(445, 1228), (834, 1228), (834, 1784), (445, 1784)],
+                "is_inset": False,
+                "native_size": (640, 896),
+            },
+            {
+                "slot_id": "s9",
+                "role": "r3_c3",
+                "bbox": (858, 1228, 1248, 1784),
+                "polygon": [(858, 1228), (1248, 1228), (1248, 1784), (858, 1784)],
+                "is_inset": False,
+                "native_size": (640, 896),
+            },
+        ],
+    },
+    "l_shape_anchor_4panel": {
+        "description": "Three stacked left cutaway beats paired alongside a towering full-height right anchor frame.",
+        "is_cover": False,
+        "cover_role": None,
+        "inset_slots": [],
+        "slot_count": 4,
+        "slot_ids": ["s1", "s2", "s3", "s4"],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "left_cutaway_top",
+                "bbox": (32, 68, 486, 624),
+                "polygon": [(32, 68), (486, 68), (486, 624), (32, 624)],
+                "is_inset": False,
+                "native_size": (768, 960),
+            },
+            {
+                "slot_id": "s2",
+                "role": "left_cutaway_mid",
+                "bbox": (32, 648, 486, 1204),
+                "polygon": [(32, 648), (486, 648), (486, 1204), (32, 1204)],
+                "is_inset": False,
+                "native_size": (768, 960),
+            },
+            {
+                "slot_id": "s3",
+                "role": "left_cutaway_bottom",
+                "bbox": (32, 1228, 486, 1784),
+                "polygon": [(32, 1228), (486, 1228), (486, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (768, 960),
+            },
+            {
+                "slot_id": "s4",
+                "role": "right_tower_anchor",
+                "bbox": (510, 68, 1248, 1784),
+                "polygon": [(510, 68), (1248, 68), (1248, 1784), (510, 1784)],
+                "is_inset": False,
+                "native_size": (576, 1280),
+            },
+        ],
+    },
+    "panorama_and_beats_5panel": {
+        "description": "Wide top establishing panorama, three compact middle reaction beats, and wide bottom payoff strip.",
+        "is_cover": False,
+        "cover_role": None,
+        "inset_slots": [],
+        "slot_count": 5,
+        "slot_ids": ["s1", "s2", "s3", "s4", "s5"],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "top_panorama",
+                "bbox": (32, 68, 1248, 640),
+                "polygon": [(32, 68), (1248, 68), (1248, 640), (32, 640)],
+                "is_inset": False,
+                "native_size": (1152, 576),
+            },
+            {
+                "slot_id": "s2",
+                "role": "mid_beat_left",
+                "bbox": (32, 666, 421, 1186),
+                "polygon": [(32, 666), (421, 666), (421, 1186), (32, 1186)],
+                "is_inset": False,
+                "native_size": (704, 896),
+            },
+            {
+                "slot_id": "s3",
+                "role": "mid_beat_center",
+                "bbox": (445, 666, 834, 1186),
+                "polygon": [(445, 666), (834, 666), (834, 1186), (445, 1186)],
+                "is_inset": False,
+                "native_size": (704, 896),
+            },
+            {
+                "slot_id": "s4",
+                "role": "mid_beat_right",
+                "bbox": (858, 666, 1248, 1186),
+                "polygon": [(858, 666), (1248, 666), (1248, 1186), (858, 1186)],
+                "is_inset": False,
+                "native_size": (704, 896),
+            },
+            {
+                "slot_id": "s5",
+                "role": "bottom_panorama_payoff",
+                "bbox": (32, 1212, 1248, 1784),
+                "polygon": [(32, 1212), (1248, 1212), (1248, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (1152, 576),
+            },
+        ],
+    },
+    "dual_parallel_split_6panel": {
+        "description": "Twin parallel 3-tier vertical columns separated by a bold center gutter for simultaneous timelines or rival POVs.",
+        "is_cover": False,
+        "cover_role": None,
+        "inset_slots": [],
+        "slot_count": 6,
+        "slot_ids": ["s1", "s2", "s3", "s4", "s5", "s6"],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "left_col_r1",
+                "bbox": (32, 68, 620, 624),
+                "polygon": [(32, 68), (620, 68), (620, 624), (32, 624)],
+                "is_inset": False,
+                "native_size": (896, 832),
+            },
+            {
+                "slot_id": "s2",
+                "role": "right_col_r1",
+                "bbox": (660, 68, 1248, 624),
+                "polygon": [(660, 68), (1248, 68), (1248, 624), (660, 624)],
+                "is_inset": False,
+                "native_size": (896, 832),
+            },
+            {
+                "slot_id": "s3",
+                "role": "left_col_r2",
+                "bbox": (32, 648, 620, 1204),
+                "polygon": [(32, 648), (620, 648), (620, 1204), (32, 1204)],
+                "is_inset": False,
+                "native_size": (896, 832),
+            },
+            {
+                "slot_id": "s4",
+                "role": "right_col_r2",
+                "bbox": (660, 648, 1248, 1204),
+                "polygon": [(660, 648), (1248, 648), (1248, 1204), (660, 1204)],
+                "is_inset": False,
+                "native_size": (896, 832),
+            },
+            {
+                "slot_id": "s5",
+                "role": "left_col_r3",
+                "bbox": (32, 1228, 620, 1784),
+                "polygon": [(32, 1228), (620, 1228), (620, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (896, 832),
+            },
+            {
+                "slot_id": "s6",
+                "role": "right_col_r3",
+                "bbox": (660, 1228, 1248, 1784),
+                "polygon": [(660, 1228), (1248, 1228), (1248, 1784), (660, 1784)],
+                "is_inset": False,
+                "native_size": (896, 832),
+            },
+        ],
+    },
+    "spotlight_center_5panel": {
+        "description": "Four surrounding quadrant panels converged on a bold centered floating spotlight inset.",
+        "is_cover": False,
+        "cover_role": None,
+        "inset_slots": ["s5"],
+        "slot_count": 5,
+        "slot_ids": ["s1", "s2", "s3", "s4", "s5"],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "quad_top_left",
+                "bbox": (32, 68, 628, 914),
+                "polygon": [(32, 68), (628, 68), (628, 914), (32, 914)],
+                "is_inset": False,
+                "native_size": (768, 1088),
+            },
+            {
+                "slot_id": "s2",
+                "role": "quad_top_right",
+                "bbox": (652, 68, 1248, 914),
+                "polygon": [(652, 68), (1248, 68), (1248, 914), (652, 914)],
+                "is_inset": False,
+                "native_size": (768, 1088),
+            },
+            {
+                "slot_id": "s3",
+                "role": "quad_bottom_left",
+                "bbox": (32, 938, 628, 1784),
+                "polygon": [(32, 938), (628, 938), (628, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (768, 1088),
+            },
+            {
+                "slot_id": "s4",
+                "role": "quad_bottom_right",
+                "bbox": (652, 938, 1248, 1784),
+                "polygon": [(652, 938), (1248, 938), (1248, 1784), (652, 1784)],
+                "is_inset": False,
+                "native_size": (768, 1088),
+            },
+            {
+                "slot_id": "s5",
+                "role": "center_spotlight_inset",
+                "bbox": (436, 650, 844, 1202),
+                "polygon": [(436, 650), (844, 650), (844, 1202), (436, 1202)],
+                "is_inset": True,
+                "native_size": (768, 1024),
+            },
+        ],
+    },
+    "manga_action_slash_4panel": {
+        "description": "High-energy diagonal action slash page: twin top kinetic leads over a massive slanted strike panel with a floating bottom-left impact inset.",
+        "is_cover": False,
+        "cover_role": None,
+        "inset_slots": ["s4"],
+        "slot_count": 4,
+        "slot_ids": ["s1", "s2", "s3", "s4"],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "top_left_kinetic_lead",
+                "bbox": (32, 68, 748, 696),
+                "polygon": [(32, 68), (748, 68), (684, 660), (32, 696)],
+                "is_inset": False,
+                "native_size": (896, 832),
+            },
+            {
+                "slot_id": "s2",
+                "role": "top_right_speed_slash",
+                "bbox": (704, 68, 1248, 668),
+                "polygon": [(768, 68), (1248, 68), (1248, 628), (704, 668)],
+                "is_inset": False,
+                "native_size": (832, 896),
+            },
+            {
+                "slot_id": "s3",
+                "role": "lower_climax_slash",
+                "bbox": (32, 648, 1248, 1784),
+                "polygon": [(32, 716), (1248, 648), (1248, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (1024, 960),
+            },
+            {
+                "slot_id": "s4",
+                "role": "floating_impact_inset",
+                "bbox": (64, 1240, 488, 1748),
+                "polygon": [(64, 1240), (488, 1240), (488, 1748), (64, 1748)],
+                "is_inset": True,
+                "native_size": (768, 896),
+            },
+        ],
+    },
+    "character_spotlight_3panel": {
+        "description": "Asymmetric editorial hero spread: towering full-height left portrait spotlight paired with two slanted right reaction and detail panels.",
+        "is_cover": False,
+        "cover_role": None,
+        "inset_slots": [],
+        "slot_count": 3,
+        "slot_ids": ["s1", "s2", "s3"],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "left_full_hero_spotlight",
+                "bbox": (32, 68, 736, 1784),
+                "polygon": [(32, 68), (736, 68), (704, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (576, 1280),
+            },
+            {
+                "slot_id": "s2",
+                "role": "top_right_expression_beat",
+                "bbox": (744, 68, 1248, 924),
+                "polygon": [(760, 68), (1248, 68), (1248, 900), (744, 924)],
+                "is_inset": False,
+                "native_size": (704, 1088),
+            },
+            {
+                "slot_id": "s3",
+                "role": "bottom_right_detail_beat",
+                "bbox": (728, 922, 1248, 1784),
+                "polygon": [(744, 946), (1248, 922), (1248, 1784), (728, 1784)],
+                "is_inset": False,
+                "native_size": (704, 1088),
+            },
+        ],
+    },
+    "dramatic_reveal_triptych_3panel": {
+        "description": "High-impact editorial reveal spread: narrow vertical tension column alongside a towering 2/3-width hero reveal above a wide epilogue strip.",
+        "is_cover": False,
+        "cover_role": None,
+        "inset_slots": [],
+        "slot_count": 3,
+        "slot_ids": ["s1", "s2", "s3"],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "left_tension_lead",
+                "bbox": (32, 68, 412, 1304),
+                "polygon": [(32, 68), (412, 68), (412, 1304), (32, 1304)],
+                "is_inset": False,
+                "native_size": (512, 1280),
+            },
+            {
+                "slot_id": "s2",
+                "role": "right_monumental_reveal",
+                "bbox": (432, 68, 1248, 1304),
+                "polygon": [(432, 68), (1248, 68), (1248, 1304), (432, 1304)],
+                "is_inset": False,
+                "native_size": (832, 1216),
+            },
+            {
+                "slot_id": "s3",
+                "role": "bottom_epilogue_strip",
+                "bbox": (32, 1324, 1248, 1784),
+                "polygon": [(32, 1324), (1248, 1324), (1248, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (1280, 512),
+            },
+        ],
+    },
+    "kinetic_shatter_6panel": {
+        "description": "Explosive 6-panel diagonal-shard action spread with twin slanted openers, central diamond shockwave clash, and fractured fallout panels.",
+        "is_cover": False,
+        "cover_role": None,
+        "inset_slots": [],
+        "slot_count": 6,
+        "slot_ids": ["s1", "s2", "s3", "s4", "s5", "s6"],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "top_left_shard",
+                "bbox": (32, 68, 668, 620),
+                "polygon": [(32, 68), (668, 68), (588, 568), (32, 620)],
+                "is_inset": False,
+                "native_size": (896, 832),
+            },
+            {
+                "slot_id": "s2",
+                "role": "top_right_shard",
+                "bbox": (612, 68, 1248, 620),
+                "polygon": [(688, 68), (1248, 68), (1248, 620), (612, 568)],
+                "is_inset": False,
+                "native_size": (896, 832),
+            },
+            {
+                "slot_id": "s3",
+                "role": "mid_left_impact",
+                "bbox": (32, 596, 560, 1228),
+                "polygon": [(32, 644), (560, 596), (492, 1205), (32, 1228)],
+                "is_inset": False,
+                "native_size": (768, 896),
+            },
+            {
+                "slot_id": "s4",
+                "role": "mid_right_clash",
+                "bbox": (516, 596, 1248, 1204),
+                "polygon": [(584, 596), (1248, 644), (1248, 1168), (516, 1204)],
+                "is_inset": False,
+                "native_size": (960, 832),
+            },
+            {
+                "slot_id": "s5",
+                "role": "bottom_left_fallout",
+                "bbox": (32, 1217, 740, 1784),
+                "polygon": [(32, 1252), (740, 1217), (684, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (960, 768),
+            },
+            {
+                "slot_id": "s6",
+                "role": "bottom_right_aftershock",
+                "bbox": (708, 1192, 1248, 1784),
+                "polygon": [(764, 1216), (1248, 1192), (1248, 1784), (708, 1784)],
+                "is_inset": False,
+                "native_size": (768, 832),
+            },
+        ],
+    },
+    "golden_spiral_5panel": {
+        "description": "Fibonacci golden-ratio spiral cascade guiding the reader inward from a commanding top anchor through sweeping turns to a tight focal eye.",
+        "is_cover": False,
+        "cover_role": None,
+        "slot_count": 5,
+        "slot_ids": ["s1", "s2", "s3", "s4", "s5"],
+        "inset_slots": [],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "top_spiral_anchor",
+                "bbox": (32, 68, 1248, 960),
+                "polygon": [(32, 68), (1248, 68), (1248, 960), (32, 960)],
+                "is_inset": False,
+                "native_size": (1152, 832),
+            },
+            {
+                "slot_id": "s2",
+                "role": "bottom_left_spiral_sweep",
+                "bbox": (32, 980, 696, 1784),
+                "polygon": [(32, 980), (696, 980), (696, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (832, 896),
+            },
+            {
+                "slot_id": "s3",
+                "role": "mid_right_spiral_turn",
+                "bbox": (716, 980, 1248, 1436),
+                "polygon": [(716, 980), (1248, 980), (1248, 1436), (716, 1436)],
+                "is_inset": False,
+                "native_size": (832, 704),
+            },
+            {
+                "slot_id": "s4",
+                "role": "bottom_right_inner_beat",
+                "bbox": (716, 1456, 996, 1784),
+                "polygon": [(716, 1456), (996, 1456), (996, 1784), (716, 1784)],
+                "is_inset": False,
+                "native_size": (640, 768),
+            },
+            {
+                "slot_id": "s5",
+                "role": "bottom_right_focal_eye",
+                "bbox": (1016, 1456, 1248, 1784),
+                "polygon": [(1016, 1456), (1248, 1456), (1248, 1784), (1016, 1784)],
+                "is_inset": False,
+                "native_size": (576, 768),
+            },
+        ],
+    },
+    "cinematic_flashback_4panel": {
+        "description": "Wide present-day establishing header, diagonally cleaved dual-memory middle tier, and panoramic bottom reckoning bar.",
+        "is_cover": False,
+        "cover_role": None,
+        "slot_count": 4,
+        "slot_ids": ["s1", "s2", "s3", "s4"],
+        "inset_slots": [],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "top_present_panorama",
+                "bbox": (32, 68, 1248, 540),
+                "polygon": [(32, 68), (1248, 68), (1248, 540), (32, 540)],
+                "is_inset": False,
+                "native_size": (1280, 512),
+            },
+            {
+                "slot_id": "s2",
+                "role": "mid_left_memory_shard",
+                "bbox": (32, 560, 684, 1264),
+                "polygon": [(32, 560), (684, 560), (580, 1264), (32, 1264)],
+                "is_inset": False,
+                "native_size": (832, 896),
+            },
+            {
+                "slot_id": "s3",
+                "role": "mid_right_echo_shard",
+                "bbox": (604, 560, 1248, 1264),
+                "polygon": [(708, 560), (1248, 560), (1248, 1264), (604, 1264)],
+                "is_inset": False,
+                "native_size": (832, 896),
+            },
+            {
+                "slot_id": "s4",
+                "role": "bottom_reckoning_bar",
+                "bbox": (32, 1284, 1248, 1784),
+                "polygon": [(32, 1284), (1248, 1284), (1248, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (1280, 512),
+            },
+        ],
+    },
+    "cinema_anamorphic_4tier": {
+        "description": "Four stacked ultra-widescreen 2.39:1 anamorphic cinema strips for slow-burn filmic montage and dramatic pacing.",
+        "is_cover": False,
+        "cover_role": None,
+        "slot_count": 4,
+        "slot_ids": ["s1", "s2", "s3", "s4"],
+        "inset_slots": [],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "top_anamorphic_strip",
+                "bbox": (32, 68, 1248, 479),
+                "polygon": [(32, 68), (1248, 68), (1248, 479), (32, 479)],
+                "is_inset": False,
+                "native_size": (1280, 512),
+            },
+            {
+                "slot_id": "s2",
+                "role": "upper_mid_anamorphic_strip",
+                "bbox": (32, 503, 1248, 914),
+                "polygon": [(32, 503), (1248, 503), (1248, 914), (32, 914)],
+                "is_inset": False,
+                "native_size": (1280, 512),
+            },
+            {
+                "slot_id": "s3",
+                "role": "lower_mid_anamorphic_strip",
+                "bbox": (32, 938, 1248, 1349),
+                "polygon": [(32, 938), (1248, 938), (1248, 1349), (32, 1349)],
+                "is_inset": False,
+                "native_size": (1280, 512),
+            },
+            {
+                "slot_id": "s4",
+                "role": "bottom_anamorphic_strip",
+                "bbox": (32, 1373, 1248, 1784),
+                "polygon": [(32, 1373), (1248, 1373), (1248, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (1280, 512),
+            },
+        ],
+    },
+    "radial_impact_5panel": {
+        "description": "Four chevron-angled outer reaction panels converging on a bold central floating impact inset for explosive reveals.",
+        "is_cover": False,
+        "cover_role": None,
+        "slot_count": 5,
+        "slot_ids": ["s1", "s2", "s3", "s4", "s5"],
+        "inset_slots": ["s5"],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "top_left_radial_shard",
+                "bbox": (32, 68, 626, 914),
+                "polygon": [(32, 68), (612, 68), (626, 914), (32, 886)],
+                "is_inset": False,
+                "native_size": (768, 960),
+            },
+            {
+                "slot_id": "s2",
+                "role": "top_right_radial_shard",
+                "bbox": (654, 68, 1248, 914),
+                "polygon": [(668, 68), (1248, 68), (1248, 886), (654, 914)],
+                "is_inset": False,
+                "native_size": (768, 960),
+            },
+            {
+                "slot_id": "s3",
+                "role": "bottom_left_radial_shard",
+                "bbox": (32, 914, 626, 1784),
+                "polygon": [(32, 914), (626, 942), (612, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (768, 960),
+            },
+            {
+                "slot_id": "s4",
+                "role": "bottom_right_radial_shard",
+                "bbox": (654, 914, 1248, 1784),
+                "polygon": [(654, 942), (1248, 914), (1248, 1784), (668, 1784)],
+                "is_inset": False,
+                "native_size": (768, 960),
+            },
+            {
+                "slot_id": "s5",
+                "role": "center_radial_impact_inset",
+                "bbox": (384, 640, 896, 1216),
+                "polygon": [(384, 640), (896, 640), (896, 1216), (384, 1216)],
+                "is_inset": True,
+                "native_size": (768, 832),
+            },
+        ],
+    },
 }
 
 KOMA_TEMPLATE_META = KOMA_TEMPLATES
@@ -713,6 +1457,40 @@ TEMPLATE_ALIASES: dict[str, str] = {
     "quiet_4panel": "silent_decompression_4panel",
     "bleed_reveal": "inset_bleed_reveal_3panel",
     "full_bleed_insets": "inset_bleed_reveal_3panel",
+    "full_splash": "full_bleed_splash_1panel",
+    "single_splash": "full_bleed_splash_1panel",
+    "4koma": "manga_4koma_strip",
+    "yonkoma": "manga_4koma_strip",
+    "shonen_clash": "diagonal_shonen_clash_5panel",
+    "diagonal_clash": "diagonal_shonen_clash_5panel",
+    "9panel": "cinematic_9panel_grid",
+    "watchmen_grid": "cinematic_9panel_grid",
+    "l_shape": "l_shape_anchor_4panel",
+    "panorama_beats": "panorama_and_beats_5panel",
+    "parallel_split": "dual_parallel_split_6panel",
+    "spotlight_center": "spotlight_center_5panel",
+    "action_slash": "manga_action_slash_4panel",
+    "manga_slash": "manga_action_slash_4panel",
+    "character_spotlight": "character_spotlight_3panel",
+    "hero_spotlight_3panel": "character_spotlight_3panel",
+    "reveal_triptych": "dramatic_reveal_triptych_3panel",
+    "dramatic_triptych": "dramatic_reveal_triptych_3panel",
+    "triptych_3panel": "dramatic_reveal_triptych_3panel",
+    "kinetic_shatter": "kinetic_shatter_6panel",
+    "shatter_6panel": "kinetic_shatter_6panel",
+    "action_shatter": "kinetic_shatter_6panel",
+    "golden_spiral": "golden_spiral_5panel",
+    "fibonacci_5panel": "golden_spiral_5panel",
+    "spiral_reveal": "golden_spiral_5panel",
+    "flashback_4panel": "cinematic_flashback_4panel",
+    "memory_inset": "cinematic_flashback_4panel",
+    "montage_4panel": "cinematic_flashback_4panel",
+    "anamorphic_4tier": "cinema_anamorphic_4tier",
+    "cinema_4tier": "cinema_anamorphic_4tier",
+    "letterbox_4panel": "cinema_anamorphic_4tier",
+    "radial_impact": "radial_impact_5panel",
+    "radial_5panel": "radial_impact_5panel",
+    "impact_burst_5panel": "radial_impact_5panel",
 }
 
 
@@ -764,20 +1542,46 @@ STORY_TEMPLATE_GUIDE: dict[str, str] = {
     "vertical_drop_3panel": "tall vertical architecture, falling/ascending motion, towering stakes + 2 counter beats (3 panels)",
     "silent_decompression_4panel": "wide opener, twin quiet aspect-to-aspect detail beats, wide payoff (4 panels)",
     "inset_bleed_reveal_3panel": "near-full-bleed scenic reveal canvas with 2 staggered floating insets (3 panels)",
+    "full_bleed_splash_1panel": "single full-page dramatic reveal or iconic climax splash (1 panel)",
+    "manga_4koma_strip": "classic vertical 4-beat yonkoma strip for comedy or crisp slice-of-life gags (4 panels)",
+    "diagonal_shonen_clash_5panel": "high-energy diagonal clash gutters + dominant center impact panel (5 panels)",
+    "cinematic_9panel_grid": "symmetrical 3x3 Watchmen-style grid for countdowns, interrogations, and visual echoes (9 panels)",
+    "l_shape_anchor_4panel": "3 stacked left cutaway beats paired alongside a towering full-height right anchor (4 panels)",
+    "panorama_and_beats_5panel": "wide top panorama, 3 tight middle reaction beats, wide bottom payoff strip (5 panels)",
+    "dual_parallel_split_6panel": "twin 3-tier vertical columns for simultaneous timelines or rival perspectives (6 panels)",
+    "spotlight_center_5panel": "4 corner quadrant panels converged on a bold center floating spotlight inset (5 panels)",
+    "manga_action_slash_4panel": "diagonal kinetic action opener + slanted dominant climax strike + floating bottom-left impact inset (4 panels)",
+    "character_spotlight_3panel": "towering full-height left character portrait spotlight + 2 slanted right expression/detail beats (3 panels)",
+    "dramatic_reveal_triptych_3panel": "narrow vertical tension lead-in beside a massive 2/3-width monumental reveal + wide epilogue strip (3 panels)",
+    "kinetic_shatter_6panel": "explosive 6-panel diagonal-shard action spread for climactic shockwaves and fractured fights (6 panels)",
+    "golden_spiral_5panel": "Fibonacci golden-ratio spiral cascade guiding the eye from wide anchor to tight focal detail (5 panels)",
+    "cinematic_flashback_4panel": "wide present panorama + diagonally cleaved dual-memory middle tier + wide reckoning payoff (4 panels)",
+    "cinema_anamorphic_4tier": "four stacked ultra-widescreen 2.39:1 letterbox film strips for slow-burn cinema montage (4 panels)",
+    "radial_impact_5panel": "four slanted radial reaction shards surrounding a bold central floating impact focal inset (5 panels)",
     "front_cover_hero": "Tankobon front cover only (2 panels, cover)",
     "back_cover_dossier": "Tankobon back cover & synopsis dossier only (2 panels, cover)",
 }
 
 _INTERIOR_ROTATION_4 = (
     "turning_point_4panel",
+    "cinematic_flashback_4panel",
+    "cinema_anamorphic_4tier",
     "silent_decompression_4panel",
     "escalation_hero_insets",
+    "manga_action_slash_4panel",
+    "l_shape_anchor_4panel",
+    "manga_4koma_strip",
     "chapter_cover_splash",
     "climax_resolution_spread",
 )
 _INTERIOR_ROTATION_5 = (
     "establishing_5panel",
+    "golden_spiral_5panel",
+    "radial_impact_5panel",
     "dialogue_duel_5panel",
+    "diagonal_shonen_clash_5panel",
+    "panorama_and_beats_5panel",
+    "spotlight_center_5panel",
     "domino_contagion_insets",
     "harem_ensemble_spread",
 )
@@ -879,6 +1683,30 @@ def recommend_template_for_beat(
         candidates.extend(["escalation_hero_insets", "turning_point_4panel", "domino_contagion_insets"])
     if any(tok in text for tok in ("chapter", "prologue", "entrance")):
         candidates.extend(["chapter_cover_splash", "establishing_5panel"])
+    if any(tok in text for tok in ("9-panel", "nine panel", "countdown", "watchmen", "3x3")):
+        candidates.extend(["cinematic_9panel_grid", "asymmetric_6panel_grid"])
+    if any(tok in text for tok in ("4koma", "yonkoma", "gag", "strip", "punchline")):
+        candidates.extend(["manga_4koma_strip", "silent_decompression_4panel"])
+    if any(tok in text for tok in ("parallel", "split timeline", "simultaneous", "meanwhile", "rival pov")):
+        candidates.extend(["dual_parallel_split_6panel", "dialogue_duel_5panel"])
+    if any(tok in text for tok in ("spotlight", "converge", "centerpiece", "artifact")):
+        candidates.extend(["spotlight_center_5panel", "domino_contagion_insets"])
+    if any(tok in text for tok in ("sword slash", "action slash", "blade strike", "manga slash")):
+        candidates.extend(["manga_action_slash_4panel", "diagonal_shonen_clash_5panel"])
+    if any(tok in text for tok in ("clash", "strike", "explosion", "diagonal", "duel clash")):
+        candidates.extend(["diagonal_shonen_clash_5panel", "manga_action_slash_4panel", "climax_resolution_spread"])
+    if any(tok in text for tok in ("character spotlight", "hero intro", "portrait spread", "grand entrance")):
+        candidates.extend(["character_spotlight_3panel", "chapter_cover_splash"])
+    if any(tok in text for tok in ("triptych", "monumental reveal", "cathedral", "grand reveal")):
+        candidates.extend(["dramatic_reveal_triptych_3panel", "character_spotlight_3panel"])
+    if any(tok in text for tok in ("shatter", "fracture", "shockwave", "6-panel action")):
+        candidates.extend(["kinetic_shatter_6panel", "diagonal_shonen_clash_5panel"])
+    if any(tok in text for tok in ("panorama", "horizon beats", "three beats")):
+        candidates.extend(["panorama_and_beats_5panel", "widescreen_3tier_cinema"])
+    if any(tok in text for tok in ("l-shape", "tall anchor", "right tower")):
+        candidates.extend(["l_shape_anchor_4panel", "vertical_drop_3panel"])
+    if any(tok in text for tok in ("full page", "full bleed", "single splash", "pinup")):
+        candidates.extend(["full_bleed_splash_1panel", "splash_hero_2beat"])
     if any(tok in text for tok in ("widescreen", "cinema", "horizon", "vast", "quiet drive", "landscape")):
         candidates.extend(["widescreen_3tier_cinema", "silent_decompression_4panel"])
     if any(tok in text for tok in ("splash", "awe", "impact", "monument", "arrival", "reveal")):
@@ -930,6 +1758,47 @@ def recommend_template_for_beat(
         if cand != prev_template:
             return cand
     return deduped[0]
+
+
+def is_cover_page(page: Any) -> bool:
+    """Return True if a Page model or dict spec uses a cover template."""
+    raw_tpl = (
+        page.get("template_id") or page.get("koma_template")
+        if isinstance(page, dict)
+        else getattr(page, "template_id", "")
+    )
+    if not raw_tpl:
+        return False
+    tpl_id = resolve_template_id(str(raw_tpl))
+    return bool(KOMA_TEMPLATES.get(tpl_id, {}).get("is_cover", False))
+
+
+def is_hidden_cover_inset_slot(page: Any, slot_id: str) -> bool:
+    """Return True if `slot_id` is an inset slot explicitly hidden via `cover_meta.hide_inset`."""
+    raw_tpl = (
+        page.get("template_id") or page.get("koma_template")
+        if isinstance(page, dict)
+        else getattr(page, "template_id", "")
+    )
+    if not raw_tpl:
+        return False
+    tpl_id = resolve_template_id(str(raw_tpl))
+    tpl_meta = KOMA_TEMPLATES.get(tpl_id, {})
+    if not tpl_meta.get("is_cover", False):
+        return False
+    inset_slots = tpl_meta.get("inset_slots") or []
+    if str(slot_id or "").strip() not in inset_slots:
+        return False
+    cmeta = page.get("cover_meta") if isinstance(page, dict) else getattr(page, "cover_meta", None)
+    if cmeta is None:
+        raw_hide = page.get("hide_inset", False) if isinstance(page, dict) else False
+    elif isinstance(cmeta, dict):
+        raw_hide = cmeta.get("hide_inset", False)
+    else:
+        raw_hide = getattr(cmeta, "hide_inset", False)
+    if isinstance(raw_hide, str):
+        return raw_hide.strip().lower() in ("1", "true", "yes")
+    return bool(raw_hide)
 
 
 def serialize_koma_templates_metadata() -> dict[str, Any]:

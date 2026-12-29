@@ -91,9 +91,13 @@ def _auth_headers(
 
 
 def _is_native_openai(base_url: str, model: str) -> bool:
-    base_low = str(base_url or "").lower()
     model_low = str(model or "").strip().lower()
-    return "api.openai.com" in base_low or model_low.startswith(("gpt-image-", "dall-e-"))
+    try:
+        parsed = urllib.parse.urlparse(str(base_url or "").strip())
+        is_openai_host = parsed.scheme.lower() == "https" and (parsed.hostname or "").lower() == "api.openai.com"
+    except Exception:
+        is_openai_host = False
+    return is_openai_host or model_low.startswith(("gpt-image-", "dall-e-"))
 
 
 def _snap_openai_size(width: int, height: int, model: str) -> str:
@@ -427,6 +431,12 @@ class OpenAIImageAdapter:
                     payload["negative_prompt"] = req.negative_prompt.strip()
                 if req.seed is not None:
                     payload["seed"] = int(req.seed)
+                if req.steps and int(req.steps) > 0:
+                    payload["num_inference_steps"] = int(req.steps)
+                if req.cfg_scale is not None and float(req.cfg_scale) >= 0.0:
+                    payload["guidance_scale"] = float(req.cfg_scale)
+                if req.sampler and str(req.sampler).strip():
+                    payload["sampler"] = str(req.sampler).strip()
                 if ref_paths:
                     payload["images"] = [encode_image_data_uri(rp) for rp in ref_paths]
                 data = cancellable_json_request(
@@ -485,6 +495,7 @@ class OpenAIImageAdapter:
                 },
             )
 
+        worker_meta = data.get("meta") if isinstance(data, dict) and isinstance(data.get("meta"), dict) else {}
         return AdapterRenderResult(
             render_id=req.render_id,
             image_path=req.out_path,
@@ -493,12 +504,16 @@ class OpenAIImageAdapter:
             seed=req.seed,
             engine_id=engine.id,
             model=chosen_model or "openai_image",
-            sampler="cloud",
+            sampler=req.sampler or "cloud",
             steps=req.steps,
             cfg_scale=req.cfg_scale,
             is_inpaint=False,
             elapsed_sec=round(time.time() - t0, 2),
-            metadata={"reference_count": len(ref_paths), "native_openai": native_openai},
+            metadata={
+                "reference_count": len(ref_paths),
+                "native_openai": native_openai,
+                **{k: v for k, v in worker_meta.items() if k in {"vram_peak_mib", "worker_elapsed_sec", "device", "pipeline"}},
+            },
         )
 
     def inpaint_panel(
@@ -621,6 +636,12 @@ class OpenAIImageAdapter:
                     payload["negative_prompt"] = req.negative_prompt.strip()
                 if req.seed is not None:
                     payload["seed"] = int(req.seed)
+                if req.steps and int(req.steps) > 0:
+                    payload["num_inference_steps"] = int(req.steps)
+                if req.cfg_scale is not None and float(req.cfg_scale) >= 0.0:
+                    payload["guidance_scale"] = float(req.cfg_scale)
+                if req.sampler and str(req.sampler).strip():
+                    payload["sampler"] = str(req.sampler).strip()
                 if validated_mask is not None:
                     import base64
 
@@ -682,6 +703,7 @@ class OpenAIImageAdapter:
                 },
             )
 
+        worker_meta = data.get("meta") if isinstance(data, dict) and isinstance(data.get("meta"), dict) else {}
         return AdapterRenderResult(
             render_id=req.render_id,
             image_path=req.out_path,
@@ -690,9 +712,18 @@ class OpenAIImageAdapter:
             seed=req.seed,
             engine_id=engine.id,
             model=chosen_model or "openai_image",
-            sampler="cloud",
+            sampler=req.sampler or "cloud",
             steps=req.steps,
             cfg_scale=req.cfg_scale,
             is_inpaint=True,
             elapsed_sec=round(time.time() - t0, 2),
+            metadata={
+                "reference_count": len(extra_refs),
+                "native_openai": native_openai,
+                **{
+                    k: v
+                    for k, v in worker_meta.items()
+                    if k in {"vram_peak_mib", "worker_elapsed_sec", "device", "pipeline"}
+                },
+            },
         )

@@ -37,12 +37,29 @@ KomaTemplateId = Literal[
     "vertical_drop_3panel",
     "silent_decompression_4panel",
     "inset_bleed_reveal_3panel",
+    "full_bleed_splash_1panel",
+    "manga_4koma_strip",
+    "diagonal_shonen_clash_5panel",
+    "cinematic_9panel_grid",
+    "l_shape_anchor_4panel",
+    "panorama_and_beats_5panel",
+    "dual_parallel_split_6panel",
+    "spotlight_center_5panel",
+    "manga_action_slash_4panel",
+    "character_spotlight_3panel",
+    "dramatic_reveal_triptych_3panel",
+    "kinetic_shatter_6panel",
+    "golden_spiral_5panel",
+    "cinematic_flashback_4panel",
+    "cinema_anamorphic_4tier",
+    "radial_impact_5panel",
 ]
 
 PanelType = Literal["character", "environment"]
 RenderMode = Literal["color", "bw_manga"]
 ReadingDirection = Literal["ltr", "rtl"]
 BalloonStyle = Literal["speech", "thought", "shout", "whisper"]
+SfxStyle = Literal["auto", "impact_burst", "kinetic_slant", "whisper_float", "neon_glow", "noir_ink"]
 CastSheetLayout = Literal["auto", "portrait", "square", "turnaround"]
 CastSheetPosePreset = Literal["a_pose", "relaxed_standing", "dynamic"]
 ShotScale = Literal[
@@ -193,6 +210,13 @@ class Balloon(BaseModel):
     coords: tuple[float, float, float, float] | None = None
     lock_coords: bool = False
     tail_target: tuple[float, float] | None = None
+    linked_to: str | None = None
+
+    @field_validator("linked_to", mode="before")
+    @classmethod
+    def _clean_linked_to(cls, v: Any) -> str | None:
+        s = str(v or "").strip()
+        return s or None
 
     @field_validator("style", mode="before")
     @classmethod
@@ -258,6 +282,17 @@ class SfxItem(BaseModel):
     coords: tuple[float, float] | None = None
     color: str = "#fd79a8"
     outline_color: str = "#10131a"
+    angle: float | None = Field(default=None, ge=-45.0, le=45.0)
+    sfx_style: SfxStyle = "auto"
+    scale: float = Field(default=1.0, ge=0.5, le=2.0)
+    curve: float = Field(default=0.0, ge=-1.0, le=1.0)
+
+    @field_validator("curve", mode="before")
+    @classmethod
+    def _clean_curve(cls, v: Any) -> float:
+        if v is None or v == "":
+            return 0.0
+        return float(v)
 
     @field_validator("coords")
     @classmethod
@@ -270,6 +305,13 @@ class SfxItem(BaseModel):
     @classmethod
     def _check_colors(cls, v: str) -> str:
         return _validate_hex_color(v)
+
+    @field_validator("sfx_style", mode="before")
+    @classmethod
+    def _clean_sfx_style(cls, v: Any) -> str:
+        low = str(v or "auto").strip().lower()
+        valid = {"auto", "impact_burst", "kinetic_slant", "whisper_float", "neon_glow", "noir_ink"}
+        return low if low in valid else "auto"
 
 
 # ---------------------------------------------------------------------------
@@ -304,6 +346,10 @@ class VlmQaReport(BaseModel):
     face_detection_method: str | None = None
     face_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     recommended_crop_center: tuple[float, float] = (0.5, 0.35)
+    ocr_baked_text_detected: bool = False
+    ocr_detected_texts: list[str] = Field(default_factory=list)
+    ocr_boxes: list[tuple[float, float, float, float]] = Field(default_factory=list)
+    ocr_model: str | None = None
     defects: list[str] = Field(default_factory=list)
     reroll_recommended: bool = False
     notes: str = ""
@@ -316,7 +362,7 @@ class VlmQaReport(BaseModel):
             return None
         return _validate_norm_rect(v)
 
-    @field_validator("all_face_bboxes", "all_eye_band_bboxes")
+    @field_validator("all_face_bboxes", "all_eye_band_bboxes", "ocr_boxes")
     @classmethod
     def _check_rect_list(cls, v: list[Any]) -> list[tuple[float, float, float, float]]:
         return [_validate_norm_rect(item) for item in v]
@@ -472,6 +518,8 @@ class PanelRender(BaseModel):
     compiled_negative_prompt: str = ""
     used_reference_labels: list[str] = Field(default_factory=list)
     cast_wardrobe_override_mode: dict[str, str] = Field(default_factory=dict)
+    style_preset: str | None = None
+    shootout_label: str | None = None
     derived_from: str | None = None
     postprocess: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
@@ -491,7 +539,7 @@ class PanelRender(BaseModel):
 
 class LoraSpec(BaseModel):
     file: str = Field(min_length=1, max_length=256)
-    weight: float = Field(default=0.75, ge=0.0, le=2.0)
+    weight: float = Field(default=0.75, ge=-2.0, le=2.0)
     mode: Literal["all", "base", "refiner"] = "all"
 
 
@@ -568,7 +616,7 @@ class Slot(BaseModel):
 class PageSnapshot(BaseModel):
     snapshot_id: str = Field(default_factory=lambda: f"snap_{uuid4().hex[:10]}")
     created_at: str = Field(default_factory=utc_now_iso)
-    reason: Literal["template_switch", "manual", "slot_batch_edit", "showrunner_apply"] = "template_switch"
+    reason: Literal["template_switch", "manual", "slot_batch_edit", "showrunner_apply", "auto_polish"] = "template_switch"
     template_id: KomaTemplateId
     scene_header: str = ""
     cover_meta: CoverMeta | None = None
@@ -753,6 +801,11 @@ class CastMember(BaseModel):
     default_wardrobe: str = ""
     accessories: str = ""
     voice_description: str = ""
+    voice_id: str | None = None
+    voice_speed: float = Field(default=1.0, ge=0.7, le=1.4)
+    voice_engine_id: str | None = None
+    voice_exaggeration: float = Field(default=0.5, ge=0.25, le=2.0)
+    voice_cfg_weight: float = Field(default=0.5, ge=0.0, le=1.0)
     voice_ref_audio_path: str | None = None
     voice_ref_text: str = ""
     archetype: str = ""
@@ -811,6 +864,11 @@ class CastMemberUpsertRequest(BaseModel):
     default_wardrobe: str | None = None
     accessories: str | None = None
     voice_description: str | None = None
+    voice_id: str | None = None
+    voice_speed: float | None = Field(default=None, ge=0.7, le=1.4)
+    voice_engine_id: str | None = None
+    voice_exaggeration: float | None = Field(default=None, ge=0.25, le=2.0)
+    voice_cfg_weight: float | None = Field(default=None, ge=0.0, le=1.0)
     voice_ref_audio_path: str | None = None
     voice_ref_text: str | None = None
     archetype: str | None = None
@@ -928,6 +986,44 @@ PageChromeBorderStyle = Literal[
     "rough_heavy",
     "storybook_frame",
     "rounded_thin",
+    "european_clean",
+    "woodblock_double",
+    "riso_offset",
+    "vintage_ink",
+    "gallery_matte",
+    "brush_raw",
+    "nouveau_gilded",
+    "pixel_bevel",
+    "shadowbox_cut",
+    "stained_glass_lead",
+    "cyanotype_grid",
+    "woodcut_carved",
+    "clay_diorama",
+    "art_deco_gilded",
+    "charcoal_deckle",
+    "vaporwave_chrome",
+    "codex_filigree",
+]
+
+PrintFinishMode = Literal[
+    "none",
+    "auto",
+    "bw_screentone",
+    "risograph_overprint",
+    "vintage_ben_day",
+    "retro_ova_halation",
+    "ukiyoe_washi",
+    "sumie_ink_wash",
+    "gouache_canvas",
+    "pixel_crisp",
+    "cathedral_glow",
+    "cyanotype_print",
+    "woodcut_relief",
+    "miniature_tiltshift",
+    "gold_foil_emboss",
+    "charcoal_vellum",
+    "vhs_chromatic_bloom",
+    "gilded_parchment",
 ]
 
 
@@ -938,6 +1034,7 @@ class PageChromeConfig(BaseModel):
     gutter_color: str = "#F4F5F8"
     border_width: int = Field(default=4, ge=1, le=12)
     border_style: PageChromeBorderStyle = "clean_ink"
+    print_finish: PrintFinishMode = "none"
 
     @field_validator(
         "header_accent_color",
@@ -1267,6 +1364,7 @@ class ProjectState(BaseModel):
     default_image_engine_id: str | None = "blueprint-local"
     default_writer_engine_id: str | None = None
     default_tts_engine_id: str | None = None
+    default_music_theme: str | None = None
     cast_sheet_engine_id: str | None = None
     cast_sheet_model: str | None = None
     cast: dict[str, CastMember] = Field(default_factory=dict)
@@ -1289,6 +1387,7 @@ class ProjectState(BaseModel):
     style_preset: str | None = None
     page_chrome: PageChromeConfig = Field(default_factory=PageChromeConfig)
     tone_harmonization: bool = True
+    default_music_theme: str | None = None
     parent_project_slug: str | None = None
     series_chapter_number: int = Field(default=1, ge=1)
     chat_history: list[ChatTurn] = Field(default_factory=list)
@@ -1521,8 +1620,12 @@ class EngineConfig(BaseModel):
             self.endpoint = "https://api.openai.com/v1"
         elif self.adapter != "blueprint" and (not self.endpoint or not self.endpoint.strip()):
             raise ValueError(f"Adapter {self.adapter!r} requires a non-empty endpoint")
-        if self.adapter == "openai_tts" and "api.openai.com" in (self.endpoint or "").lower() and not (self.api_key_env or "").strip():
-            self.api_key_env = "OPENAI_API_KEY"
+        if self.adapter == "openai_tts" and not (self.api_key_env or "").strip():
+            from urllib.parse import urlparse as _urlparse
+
+            _ep_parsed = _urlparse((self.endpoint or "").strip())
+            if _ep_parsed.scheme.lower() == "https" and (_ep_parsed.hostname or "").lower() == "api.openai.com":
+                self.api_key_env = "OPENAI_API_KEY"
         if self.adapter == "elevenlabs_tts" and not (self.api_key_env or "").strip():
             self.api_key_env = "ELEVENLABS_API_KEY"
         if self.adapter in {"fal_ai", "gemini_image"}:
@@ -1668,6 +1771,7 @@ class ProjectCreateRequest(BaseModel):
     default_image_engine_id: str | None = None
     default_writer_engine_id: str | None = None
     default_tts_engine_id: str | None = None
+    default_music_theme: str | None = None
     cast_sheet_engine_id: str | None = None
     cast_sheet_model: str | None = None
     initial_template: str = "escalation_hero_insets"
@@ -1728,6 +1832,7 @@ class ProjectPatchRequest(BaseModel):
     default_image_engine_id: str | None = None
     default_writer_engine_id: str | None = None
     default_tts_engine_id: str | None = None
+    default_music_theme: str | None = None
     cast_sheet_engine_id: str | None = None
     cast_sheet_model: str | None = None
     cast: dict[str, CastMember] | None = None
@@ -1962,6 +2067,7 @@ class ActionPlanRejectRequest(BaseModel):
 
 class SlotQaRequest(BaseModel):
     page_number: int | None = Field(default=None, ge=1)
+    render_id: str | None = None
     use_vlm: bool = True
     vlm_model: str | None = None
     engine_id: str | None = None

@@ -678,6 +678,7 @@ _MODERN_DIT_TOKENS: tuple[str, ...] = (
     "ernie_image",
     "ernie-image",
     "hidream",
+    "anima",
 )
 
 
@@ -689,6 +690,7 @@ def _is_modern_dit_model(model_name: str | None) -> bool:
         if spec is not None:
             return spec.arch_group in {
                 "qwen_image",
+                "qwen_image_2.1",
                 "flux1",
                 "flux2",
                 "flux3",
@@ -698,6 +700,7 @@ def _is_modern_dit_model(model_name: str | None) -> bool:
                 "ernie",
                 "hidream",
                 "z_image",
+                "anima",
                 "cloud",
             }
     except Exception:
@@ -799,9 +802,11 @@ def normalize_drawthings_knobs(
     is_hidream = bool("hidream" in m_low)
     is_hidream_fast = is_hidream and "fast" in m_low
     is_hidream_dev = is_hidream and "dev" in m_low
+    is_anima = bool("anima" in m_low)
+    is_anima_turbo = is_anima and "turbo" in m_low
 
     has_lightning = any(
-        "lightning" in str((lora.get("file") if isinstance(lora, dict) else "") or "").lower()
+        any(tok in str((lora.get("file") if isinstance(lora, dict) else "") or "").lower() for tok in ("lightning", "hyper_sdxl"))
         for lora in (loras or [])
     )
     has_dmd2 = any(
@@ -811,6 +816,26 @@ def normalize_drawthings_knobs(
     has_turbo_lora = any(
         "turbo" in str((lora.get("file") if isinstance(lora, dict) else "") or "").lower()
         for lora in (loras or [])
+    )
+    is_sdxl_turbo = (
+        not is_qwen21
+        and not is_zimage_any
+        and not is_flux3_klein
+        and not is_ideogram46
+        and not is_ideogram4
+        and not is_krea2
+        and not is_flux2_klein
+        and not is_flux2_dev
+        and not is_minimax_h3
+        and not is_ernie_image
+        and not is_hidream
+        and not is_anima
+        and (
+            ("dreamshaper" in m_low and "turbo" in m_low)
+            or "sd_xl_turbo" in m_low
+            or "sdxl_turbo" in m_low
+            or ("juggernaut_xl" in m_low and "lightning" in m_low)
+        )
     )
     is_vpred_sdxl = (
         not is_qwen21
@@ -824,15 +849,27 @@ def normalize_drawthings_knobs(
         and not is_minimax_h3
         and not is_ernie_image
         and not is_hidream
+        and not is_anima
         and not has_lightning
         and not has_dmd2
         and ("wai_shuffle_noob" in m_low or "v_pred" in m_low or "vpred" in m_low)
+    )
+    is_playground_v25 = (
+        not is_qwen21
+        and not is_zimage_any
+        and not is_flux3_klein
+        and not is_anima
+        and ("playground_v2.5" in m_low or "playground_v25" in m_low or "playground-v2.5" in m_low)
     )
 
     if is_qwen21 or is_flux3_klein or is_ideogram46 or is_ideogram4 or is_minimax_h3:
         default_sampler = "DDIM Trailing"
     elif has_dmd2:
         default_sampler = "LCM"
+    elif is_sdxl_turbo:
+        default_sampler = "DPM++ SDE Karras"
+    elif is_playground_v25:
+        default_sampler = "DPM++ 2M Karras"
     elif (
         is_zimage_any
         or is_krea2
@@ -840,6 +877,7 @@ def normalize_drawthings_knobs(
         or is_flux2_dev
         or is_ernie_image
         or is_hidream
+        or is_anima
         or is_vpred_sdxl
         or has_lightning
     ):
@@ -849,6 +887,8 @@ def normalize_drawthings_knobs(
 
     if has_dmd2:
         default_steps = 4
+    elif is_sdxl_turbo:
+        default_steps = 8
     elif is_flux3_distilled:
         default_steps = 16
     elif is_flux3_base:
@@ -883,6 +923,10 @@ def normalize_drawthings_knobs(
         default_steps = 28
     elif is_hidream:
         default_steps = 32
+    elif is_anima_turbo:
+        default_steps = 10
+    elif is_anima:
+        default_steps = 32
     elif is_qwen21_turbo or is_zimage_turbo or has_lightning:
         default_steps = 8
     elif is_vpred_sdxl or is_zimage_base:
@@ -907,14 +951,21 @@ def normalize_drawthings_knobs(
         or is_ernie_turbo
         or is_hidream_fast
         or is_hidream_dev
+        or is_anima_turbo
     ):
         default_cfg = 1.0
+    elif is_anima:
+        default_cfg = 4.5
     elif is_flux3_base or is_ideogram4 or is_flux2_klein_base or is_ernie_image or is_hidream:
         default_cfg = 4.0
     elif is_zimage_base or is_krea2:
         default_cfg = 3.5
     elif has_lightning:
         default_cfg = 1.5
+    elif is_sdxl_turbo:
+        default_cfg = 2.0
+    elif is_playground_v25:
+        default_cfg = 3.0
     else:
         default_cfg = 5.5
 
@@ -933,6 +984,7 @@ def normalize_drawthings_knobs(
         or is_minimax_h3
         or is_ernie_image
         or is_hidream
+        or is_anima
     ):
         default_shift = 3.0
     else:
@@ -944,6 +996,8 @@ def normalize_drawthings_knobs(
         has_dmd2
         or has_lightning
         or has_turbo_lora
+        or is_sdxl_turbo
+        or is_playground_v25
         or is_vpred_sdxl
         or is_flux3_base
         or is_ideogram4_instant
@@ -974,7 +1028,15 @@ def normalize_drawthings_knobs(
     eff_hires = bool(hires_fix)
     eff_upscaler = str(upscaler or "").strip() or None
     eff_rds = resolution_dependent_shift
-    no_rds_family = is_qwen21_turbo or is_flux3_klein or is_ideogram46 or is_ideogram4 or is_krea2 or is_minimax_h3
+    no_rds_family = (
+        is_qwen21_turbo
+        or is_flux3_klein
+        or is_ideogram46
+        or is_ideogram4
+        or is_krea2
+        or is_minimax_h3
+        or is_anima
+    )
     if eff_rds is None:
         if reg_spec is not None and reg_spec.sampler_defaults.resolution_dependent_shift is not None and not is_flux3_base:
             eff_rds = bool(reg_spec.sampler_defaults.resolution_dependent_shift)
@@ -1038,6 +1100,25 @@ def normalize_drawthings_knobs(
                 eff_shift = 3.0
             if eff_sampler in ("DPM++ 2M AYS", "DPM++ 2M Karras", ""):
                 eff_sampler = "DDIM Trailing"
+            eff_clip = 1
+            eff_rds = False
+            eff_hires = False
+            eff_upscaler = None
+        elif is_anima:
+            if is_anima_turbo:
+                if eff_steps > 16 or eff_steps < 4:
+                    eff_steps = 10
+                if eff_cfg > 2.0:
+                    eff_cfg = 1.0
+            else:
+                if eff_steps < 16:
+                    eff_steps = 32
+                if eff_cfg < 2.0:
+                    eff_cfg = 4.5
+            if eff_shift <= 1.2:
+                eff_shift = 3.0
+            if eff_sampler in ("DPM++ 2M AYS", "DPM++ 2M Karras", ""):
+                eff_sampler = "Euler A Trailing"
             eff_clip = 1
             eff_rds = False
             eff_hires = False
@@ -1186,6 +1267,24 @@ def normalize_drawthings_knobs(
             eff_cfg = min(eff_cfg, 1.5)
             if eff_sampler in ("DPM++ 2M AYS", "DPM++ 2M Karras", "DDIM Trailing", ""):
                 eff_sampler = "Euler A Trailing"
+        elif is_sdxl_turbo:
+            if eff_steps > 12 or eff_steps < 4:
+                eff_steps = 8
+            if eff_cfg > 3.5 or eff_cfg < 1.2:
+                eff_cfg = 2.0
+            if eff_sampler in ("DPM++ 2M AYS", "DDIM Trailing", ""):
+                eff_sampler = "DPM++ SDE Karras"
+            eff_shift = 1.0
+        elif is_playground_v25:
+            if eff_steps < 16 or eff_steps > 40:
+                eff_steps = 26
+            if eff_cfg > 5.0 or eff_cfg < 1.8:
+                eff_cfg = 3.0
+            if eff_sampler in ("DPM++ 2M AYS", "DDIM Trailing", "Euler A Trailing", ""):
+                eff_sampler = "DPM++ 2M Karras"
+            eff_shift = 1.0
+            eff_clip = 1
+            eff_rds = False
         elif is_vpred_sdxl:
             if eff_sampler in ("DDIM Trailing", "DPM++ 2M AYS", "DPM++ 2M Karras", ""):
                 eff_sampler = "Euler A Trailing"
@@ -1246,6 +1345,13 @@ def _normalize_cast_entry(entry: CastMember | dict[str, Any]) -> dict[str, Any]:
         return {
             "id": entry.id,
             "name": entry.name,
+            "archetype": str(getattr(entry, "archetype", "") or ""),
+            "personality": str(getattr(entry, "personality", "") or ""),
+            "sheet_notes": str(getattr(entry, "sheet_notes", "") or ""),
+            "relationships": str(getattr(entry, "relationships", "") or ""),
+            "role": str(getattr(entry, "role", "") or ""),
+            "notes": str(getattr(entry, "notes", "") or ""),
+            "voice_description": str(getattr(entry, "voice_description", "") or ""),
             "chunk1_identity": entry.canonical_hair_lock,
             "chunk2_wardrobe": entry.default_wardrobe,
             "chunk3_accessories": entry.accessories,
@@ -1359,6 +1465,19 @@ def _strip_layout_meta_phrases(text: str) -> str:
     cleaned = re.sub(r"\s+,", ",", cleaned)
     cleaned = re.sub(r"(?:,\s*){2,}", ", ", cleaned)
     return cleaned.strip(" ,;:")
+
+
+_NEGATED_STYLE_PHRASE_RE = re.compile(
+    r"\b(?:not|no|non|never|anti|avoid|without)[\s\-]+(?:a\s+)?"
+    r"(?:photoreal(?:istic|ism)?|hyperreal(?:istic|ism)?|photograph(?:y|ic)?|"
+    r"live[\s\-]+action|real[\s\-]+photo)\b",
+    re.IGNORECASE,
+)
+
+
+def strip_negated_photoreal_phrases(text: str) -> str:
+    """Remove negated photorealism phrases ('NOT photorealistic', 'non-photorealistic') before style detection."""
+    return _NEGATED_STYLE_PHRASE_RE.sub(" ", str(text or ""))
 
 
 def compile_drawthings_prompt(
@@ -1491,6 +1610,14 @@ def compile_drawthings_prompt(
         or ref_style == "moodboard"
     )
     is_modern_dit = is_qwen21 or _is_modern_dit_model(model_low)
+    is_anima = "anima" in model_low or (reg_spec is not None and reg_spec.family == "anima")
+    model_supports_refs = (
+        reg_spec is None
+        or reg_spec.supports_kontext
+        or reg_spec.supports_multi_ref
+        or int(reg_spec.max_refs or 0) > 0
+    )
+    effective_has_refs = bool(has_references) and (model_supports_refs or not is_modern_dit)
     is_illustrious = (not is_modern_dit) and (
         (reg_spec is not None and reg_spec.prompt_syntax == "booru_tags")
         or any(tok in model_low for tok in ("illustrious", "hassaku", "nova", "pony", "anime", "wai", "noob"))
@@ -1500,8 +1627,9 @@ def compile_drawthings_prompt(
     pos_low = pos_text.lower()
     style_low = clean_style.lower()
     style_haystack = f"{pos_low} {style_low}"
+    style_haystack_affirmed = strip_negated_photoreal_phrases(style_haystack).lower()
     photoreal_requested = any(
-        t in style_haystack
+        t in style_haystack_affirmed
         for t in (
             "photoreal",
             "hyperreal",
@@ -1541,9 +1669,22 @@ def compile_drawthings_prompt(
             "moebius",
             "euro-bd",
             "art deco",
+            "art nouveau",
+            "mucha",
+            "lithograph",
             "arcane",
             "woodblock",
             "ukiyo-e",
+            "ukiyoe",
+            "risograph",
+            "ben-day",
+            "halftone",
+            "pixel art",
+            "16-bit",
+            "papercut",
+            "diorama",
+            "sumi-e",
+            "sumie",
             "editorial",
             "noir illustration",
             "concept art",
@@ -1553,10 +1694,15 @@ def compile_drawthings_prompt(
     )
     non_anime_style = photoreal_requested or stylized_non_anime_requested
     style_allows_realistic = non_anime_style or any(
-        t in style_low for t in ("realistic", "3d", "cel")
+        t in strip_negated_photoreal_phrases(style_low).lower() for t in ("realistic", "3d", "cel")
     )
     extra_dna: list[str] = []
     extra_negs: list[str] = []
+    if is_anima and not is_cast_sheet:
+        extra_negs.append(
+            "comic page, multi-panel, split panels, panel grid, gutter, speech bubble, "
+            "comic strip, borders, diptych, triptych, collage"
+        )
 
     if is_illustrious or (is_modern_dit and not non_anime_style):
         if not (is_cast_sheet and style_allows_realistic):
@@ -1656,7 +1802,7 @@ def compile_drawthings_prompt(
     for pr in matched_presets[:4]:
         char_name = str(pr.get("name") or pr.get("id") or "").strip()
         c1 = str(pr.get("chunk1_identity") or "").strip()
-        if c1 and (not is_modern_dit or not has_references) and c1.lower()[:28] not in pos_low:
+        if c1 and (not is_modern_dit or not effective_has_refs) and c1.lower()[:28] not in pos_low:
             extra_identity_dna.append(
                 f"{char_name}: {c1}" if len(matched_presets) > 1 and char_name else c1
             )
@@ -1686,10 +1832,35 @@ def compile_drawthings_prompt(
     parts: list[str] = []
     if is_modern_dit:
         if stylized_non_anime_requested and not any(
-            t in style_haystack for t in ("hyperreal", "35mm", "anamorphic", "live action", "real photo")
+            t in style_haystack_affirmed for t in ("hyperreal", "35mm", "anamorphic", "live action", "real photo")
         ):
+            is_matte_print_style = any(
+                t in style_haystack
+                for t in (
+                    "ligne claire",
+                    "woodblock",
+                    "ukiyo-e",
+                    "ukiyoe",
+                    "risograph",
+                    "ben-day",
+                    "halftone",
+                    "art nouveau",
+                    "mucha",
+                    "lithograph",
+                    "pixel art",
+                    "16-bit",
+                    "papercut",
+                    "diorama",
+                    "sumi-e",
+                    "sumie",
+                    "gouache",
+                    "watercolor",
+                )
+            ) and not any(t in style_haystack for t in ("gta", "rockstar", "vice city", "key art", "glossy"))
             panel_frame_lead = (
-                "Single full-bleed glossy cinematic key-art comic panel illustration in a rich atmospheric environment. "
+                "Single full-bleed stylized graphic novel comic panel illustration in a rich atmospheric environment. "
+                if is_matte_print_style
+                else "Single full-bleed glossy cinematic key-art comic panel illustration in a rich atmospheric environment. "
             )
         elif photoreal_requested:
             panel_frame_lead = (
@@ -1701,7 +1872,7 @@ def compile_drawthings_prompt(
             )
         if is_cast_sheet:
             style_clause = f" ({clean_style})" if clean_style else ""
-            if has_references:
+            if effective_has_refs:
                 if str(sheet_layout or "").strip().lower() == "turnaround":
                     parts.append(
                         f"Clean character turnaround reference sheet{style_clause} on a solid neutral white studio background. "
@@ -1718,7 +1889,7 @@ def compile_drawthings_prompt(
                 parts.append(
                     f"Clean character reference sheet{style_clause} on a solid neutral white studio background:"
                 )
-        elif has_references:
+        elif effective_has_refs:
             clean_ref_labels = [
                 str(lbl).strip() for lbl in (reference_labels or []) if str(lbl).strip()
             ][:4]
@@ -1893,7 +2064,7 @@ def compile_drawthings_prompt(
             parts.append(pos_text)
         if not is_cast_sheet and clean_style and clean_style.lower()[:24] not in pos_low:
             parts.append(f"Visual aesthetic: {clean_style}.")
-        if extra_identity_dna and not has_references:
+        if extra_identity_dna and not effective_has_refs:
             parts.append(", ".join(extra_identity_dna))
         if extra_wardrobe_dna:
             parts.append("Character wardrobes: " + "; ".join(extra_wardrobe_dna) + ".")
@@ -1933,37 +2104,61 @@ def compile_drawthings_prompt(
         if is_illustrious and "masterpiece" not in pos_low:
             parts.append(quality_prefix)
         non_human_re = re.compile(
-            r"\b(?:wolf|creature|monster|animal|dog|cat|fox|bear|dragon|beast|robot|mech|bird|owl|crow|horse|deer|stag|werewolf)\b"
+            r"\b(?:wolf|creature|monster|animal|dog|cat|fox|bear|dragon|beast|robot|mech|automaton|android|bird|owl|crow|horse|deer|stag|werewolf)\b"
         )
         female_re = re.compile(
-            r"\b(?:1girl|girl|woman|female|grandmother|grandma|mother|lady|daughter|sister|wife|queen|princess|maiden)\b"
+            r"\b(?:1girl|girl|woman|women|female|she|her|hers|grandmother|grandma|mother|lady|daughter|sister|wife|queen|princess|maiden|aunt|feminine|soprano|alto|gown|blouse|bikini|lingerie|breasts)\b"
         )
         male_re = re.compile(
-            r"\b(?:1boy|boy|man|male|gentleman|woodsman|woodcutter|huntsman|hunter|father|son|brother|husband|king|prince|grandfather)\b"
+            r"\b(?:1boy|boy|man|men|male|he|his|him|gentleman|guy|lad|sir|mr|woodsman|woodcutter|huntsman|hunter|father|son|brother|husband|king|prince|grandfather|grandpa|uncle|beard|bearded|mustache|moustache|goatee|stubble|baritone|bass|masculine|menswear|waistcoat|tuxedo)\b"
         )
         crowd_re = re.compile(
             r"\b(?:crowd|group|army|pack|audience|classmates|horde|villagers|soldiers|mob|many people|several people)\b"
         )
         is_turnaround_sheet = is_cast_sheet and str(sheet_layout or "").strip().lower() == "turnaround"
         if not is_multi_char:
-            subj_source = (
-                " ".join(str(pr.get("chunk1_identity") or "") for pr in matched_presets).strip().lower()
-                or pos_low
-            )
+            preset_gender_blob = " ".join(
+                " ".join(
+                    str(pr.get(k) or "")
+                    for k in (
+                        "chunk1_identity",
+                        "chunk2_wardrobe",
+                        "archetype",
+                        "personality",
+                        "sheet_notes",
+                        "relationships",
+                        "role",
+                        "notes",
+                        "voice_description",
+                        "visual_lock",
+                        "description",
+                        "bio",
+                    )
+                )
+                for pr in matched_presets
+            ).strip().lower()
+            subj_source = preset_gender_blob or pos_low
+            has_female = bool(female_re.search(subj_source))
+            has_male = bool(male_re.search(subj_source))
+            if preset_gender_blob and not has_female and not has_male:
+                # Cast visual lock had no explicit gender words (e.g. "silver hair, trench coat");
+                # fall back to checking the scene prompt before deciding gender tags.
+                has_female = bool(female_re.search(pos_low))
+                has_male = bool(male_re.search(pos_low))
             is_non_human = "no humans" in pos_low or bool(
-                non_human_re.search(subj_source) and not female_re.search(subj_source)
+                non_human_re.search(subj_source) and not has_female and not has_male
             )
-            is_male_only = (
-                not is_non_human
-                and bool(male_re.search(subj_source))
-                and not female_re.search(subj_source)
-            )
+            is_male_only = not is_non_human and has_male and not has_female
+            is_female_only = not is_non_human and has_female and not has_male
             if is_non_human:
                 solo_tag = "solo"
             elif is_male_only:
                 solo_tag = "1boy, solo"
-            else:
+            elif is_female_only:
                 solo_tag = "1girl, solo"
+            else:
+                # Never force `1girl` onto gender-unspecified or masked/neutral subjects.
+                solo_tag = "solo"
             if not is_turnaround_sheet and solo_tag.split(",")[0] not in pos_low and "solo" not in pos_low:
                 parts.append(solo_tag)
             if not is_turnaround_sheet:
@@ -1975,6 +2170,14 @@ def compile_drawthings_prompt(
             extra_negs.append(
                 "crowd, clones, duplicate faces, extra people, split screen, "
                 "comic strip, multiple views, character sheet, turnaround, reference sheet, collage"
+            )
+        if not is_cast_sheet and any(
+            tok in pos_low
+            for tok in ("mid-dialogue", "dialogue", "speaking", "talking", "shouting", "whispering", "yelling", "monologue")
+        ):
+            extra_negs.append(
+                "subtitles, anime subtitles, english text, japanese text, bottom caption, "
+                "speech bubble, comic text, dialogue box, watermark, signature"
             )
         if pos_text:
             parts.append(pos_text)

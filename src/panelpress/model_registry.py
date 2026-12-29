@@ -29,6 +29,7 @@ LoraFormat = Literal[
     "sdxl",
     "pony_sdxl",
     "qwen_image",
+    "qwen_image_2.1",
     "z_image",
     "none",
 ]
@@ -143,6 +144,24 @@ _CANONICAL_GENRE_FALLBACKS: dict[str, tuple[str, ...]] = {
     "charsheet": ("charsheet", "cast_adherence"),
     "environment": ("environment", "photoreal"),
     "shonen_action": ("shonen_action", "color_shonen", "anime"),
+    "ligne_claire_euro": ("ligne_claire_euro", "whimsical_fantasy", "slice_of_life_indie", "graphic_novel"),
+    "ukiyoe_woodblock": ("ukiyoe_woodblock", "anime", "whimsical_fantasy", "graphic_novel"),
+    "retro_ova_anime": ("retro_ova_anime", "anime", "color_shonen", "cyberpunk_hyperreal"),
+    "risograph_zine": ("risograph_zine", "slice_of_life_indie", "vice_sunset_gta", "graphic_novel"),
+    "vintage_pulp_halftone": ("vintage_pulp_halftone", "vice_sunset_gta", "color_shonen", "graphic_novel"),
+    "gouache_impasto_epic": ("gouache_impasto_epic", "whimsical_fantasy", "horror_occult", "photoreal"),
+    "sumie_brush_scroll": ("sumie_brush_scroll", "bw_noir_manga", "manga_bw", "anime"),
+    "art_nouveau_mucha": ("art_nouveau_mucha", "whimsical_fantasy", "ligne_claire_euro", "gouache_impasto_epic"),
+    "pixel_art_16bit": ("pixel_art_16bit", "cyberpunk_hyperreal", "retro_ova_anime", "risograph_zine"),
+    "papercut_diorama": ("papercut_diorama", "whimsical_fantasy", "risograph_zine", "slice_of_life_indie"),
+    "stained_glass_gothic": ("stained_glass_gothic", "horror_occult", "art_nouveau_mucha", "whimsical_fantasy"),
+    "blueprint_cyber_manual": ("blueprint_cyber_manual", "cyberpunk_hyperreal", "ligne_claire_euro", "risograph_zine"),
+    "woodcut_linocut_noir": ("woodcut_linocut_noir", "bw_noir_manga", "sumie_brush_scroll", "horror_occult"),
+    "claymation_stopmotion": ("claymation_stopmotion", "papercut_diorama", "whimsical_fantasy", "gouache_impasto_epic"),
+    "art_deco_gilded_noir": ("art_deco_gilded_noir", "art_nouveau_mucha", "vice_sunset_gta", "bw_noir_manga"),
+    "chiaroscuro_charcoal_sketch": ("chiaroscuro_charcoal_sketch", "woodcut_linocut_noir", "sumie_brush_scroll", "bw_noir_manga"),
+    "vaporwave_dreamscape": ("vaporwave_dreamscape", "cyberpunk_hyperreal", "vice_sunset_gta", "risograph_zine"),
+    "botanical_illuminated_codex": ("botanical_illuminated_codex", "art_nouveau_mucha", "whimsical_fantasy", "watercolor_fable"),
 }
 
 

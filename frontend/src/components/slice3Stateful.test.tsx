@@ -5,6 +5,7 @@ import * as api from "../api/client";
 import { App } from "../App";
 import { B5Canvas } from "./B5Canvas";
 import { CastBibleModal } from "./CastBibleModal";
+import { ComicPlayerModal } from "./ComicPlayerModal";
 import { DirectorChatPane } from "./DirectorChatPane";
 import { PanelQuickDrawer } from "./PanelQuickDrawer";
 import { ProjectModal } from "./ProjectModal";
@@ -362,6 +363,20 @@ class MiniElement extends MiniNode {
     };
     visit(this);
     return results;
+  }
+
+  currentTime = 0;
+  volume = 1;
+  muted = false;
+  paused = true;
+  playbackRate = 1;
+  src = "";
+  pause() {
+    this.paused = true;
+  }
+  play() {
+    this.paused = false;
+    return Promise.resolve();
   }
 
   querySelector(selector: string): MiniElement | null {
@@ -4441,5 +4456,647 @@ describe("Slice 3 stateful regression tests", () => {
     await act(async () => {
       resolveChat();
     });
+  });
+
+  it("Wave 8 stateful UI: ProjectModal StylePresetGallery syncs Print Finish & ComicPlayerModal toggles Spatial Stereo + Reverb into Export WAV", async () => {
+    vi.spyOn(api, "listStylePresets").mockResolvedValue({
+      presets: [],
+    });
+    const exportSpy = vi.spyOn(api, "exportAudioDrama").mockResolvedValue({
+      ok: true,
+      slug: "wave8-ui",
+      audio_path: "exports/wave8-ui_audio_drama.wav",
+      audio_url: "/api/projects/wave8-ui/files/exports/wave8-ui_audio_drama.wav",
+      sample_rate: 24000,
+      duration_sec: 4.2,
+      beat_count: 2,
+      spoken_count: 1,
+      sfx_count: 1,
+      channels: 1,
+      stereo: false,
+      reverb_amount: 0.42,
+      spatial_panned_beats: 0,
+      warnings: [],
+    });
+    vi.spyOn(api, "getPlaybackScript").mockResolvedValue({
+      ok: true,
+      slug: "wave8-ui",
+      title: "Wave 8 UI",
+      voice_mode: "cast",
+      reading_direction: "ltr",
+      tts_model: "kokoro",
+      beat_count: 1,
+      spoken_count: 1,
+      cached_count: 0,
+      estimated_duration_sec: 1.5,
+      beats: [
+        {
+          beat_id: "b1",
+          kind: "balloon",
+          page_number: 1,
+          template_id: "full_bleed_splash_1panel",
+          is_cover: false,
+          cover_role: null,
+          slot_id: "s1",
+          panel_id: "p1_s1",
+          speaker: "Celeste",
+          cast_id: "celeste",
+          style: "speech",
+          text: "The seventh gear is waking.",
+          voice_instruct: "clear",
+          cache_key: "k1",
+          cached: false,
+          audio_url: null,
+          duration_sec: 1.5,
+          panel_bbox: [0, 0, 1, 1],
+          item_coords: [0.1, 0.1, 0.3, 0.3],
+          pan: -0.45,
+          page_image_url: null,
+          panel_image_url: null,
+        },
+      ],
+    });
+
+    const h = await setupDom();
+    harness = h;
+    const createdPayloads: Array<Record<string, unknown>> = [];
+    await act(async () => {
+      h.root.render(
+        <ProjectModal
+          open
+          onClose={() => {}}
+          projects={[]}
+          activeProject={null}
+          templates={{ turning_point_4panel: TEMPLATE_META } as Record<any, any>}
+          engines={[]}
+          fonts={[]}
+          onSelectProject={() => {}}
+          onCreateProject={async (payload) => {
+            createdPayloads.push(payload as unknown as Record<string, unknown>);
+          }}
+          onPatchProject={async () => {}}
+        />
+      );
+    });
+
+    // Click New Project style preset card for Art Nouveau Mucha -> submit form to prove Print Finish synced to ukiyoe_washi
+    const muchaCard = h.container.querySelector('[data-testid="style-card-art_nouveau_mucha"]')!;
+    expect(muchaCard).not.toBeNull();
+    await act(async () => {
+      muchaCard.click();
+    });
+    const titleInput = h.container.querySelector('input[placeholder*="Midnight"]') as MiniHTMLInputElement | null;
+    const allInputs = h.container.querySelectorAll("input");
+    const targetTitleInput = titleInput ?? (allInputs.find((el) => el.getAttribute("type") === "text") as MiniHTMLInputElement);
+    await act(async () => {
+      setInputValue(targetTitleInput, "Gilded Test");
+    });
+    const newForm = h.container.querySelector("form")!;
+    await act(async () => {
+      newForm.dispatchEvent(new MiniEvent("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(createdPayloads).toHaveLength(1);
+    expect(createdPayloads[0].style_preset).toBe("art_nouveau_mucha");
+    expect((createdPayloads[0].page_chrome as Record<string, unknown>).print_finish).toBe("ukiyoe_washi");
+
+    // Re-open New Project tab, override Print Finish to 'auto', and verify updated payload
+    await act(async () => {
+      h.container.querySelector('[data-testid="tab-new-project"]')!.click();
+    });
+    const finishSelect = h.container.querySelector(
+      '[data-testid="new-project-chrome-print-finish"]'
+    )!;
+    const titleInput2 = h.container.querySelector('input[placeholder*="Midnight"]') as MiniHTMLInputElement | null;
+    const targetTitleInput2 =
+      titleInput2 ??
+      (h.container.querySelectorAll("input").find((el) => el.getAttribute("type") === "text") as MiniHTMLInputElement);
+    await act(async () => {
+      setSelectValue(finishSelect, "auto");
+    });
+    await act(async () => {
+      setInputValue(targetTitleInput2, "Auto Finish Test");
+    });
+    const newForm2 = h.container.querySelector("form")!;
+    await act(async () => {
+      newForm2.dispatchEvent(new MiniEvent("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(createdPayloads).toHaveLength(2);
+    expect((createdPayloads[1].page_chrome as Record<string, unknown>).print_finish).toBe("auto");
+
+    // Now mount ComicPlayerModal and toggle Spatial Stereo OFF + set Reverb to 0.42 + click Export WAV
+    const proj: ProjectState = {
+      schema_version: 1,
+      slug: "wave8-ui",
+      title: "Wave 8 UI",
+      subtitle: "",
+      issue_badge: "ISSUE #01",
+      synopsis: "",
+      autonomy_level: 2,
+      default_image_engine_id: "blueprint-local",
+      default_writer_engine_id: null,
+      cast: {},
+      pages: [
+        {
+          page_number: 1,
+          template_id: "full_bleed_splash_1panel",
+          scene_header: "S1",
+          cover_meta: null,
+          composite_path: null,
+          slots: {},
+          snapshots: [],
+        },
+      ],
+      chat_history: [],
+      pdf_path: null,
+      continuity_sheet_path: null,
+      created_at: "2026-12-29T00:00:00Z",
+      updated_at: "2026-12-29T00:00:00Z",
+    };
+
+    await act(async () => {
+      h.root.render(
+        <ComicPlayerModal
+          open
+          onClose={() => {}}
+          project={proj}
+          cacheBust={1}
+          pdfUrl="/test.pdf"
+          initialBeats={[
+            {
+              beat_id: "b1",
+              kind: "balloon",
+              page_number: 1,
+              template_id: "full_bleed_splash_1panel",
+              is_cover: false,
+              cover_role: null,
+              slot_id: "s1",
+              panel_id: "p1_s1",
+              speaker: "Celeste",
+              cast_id: "celeste",
+              style: "speech",
+              text: "The seventh gear is waking.",
+              voice_instruct: "clear",
+              cache_key: "k1",
+              cached: false,
+              audio_url: null,
+              duration_sec: 1.5,
+              panel_bbox: [0, 0, 1, 1],
+              item_coords: [0.1, 0.1, 0.3, 0.3],
+              pan: -0.45,
+              page_image_url: null,
+              panel_image_url: null,
+            },
+          ]}
+        />
+      );
+    });
+
+    // Spatial Stereo starts ON -> pan indicator is visible
+    expect(h.container.querySelector('[data-testid="mixer-pan-indicator"]')).not.toBeNull();
+
+    // Toggle Spatial Stereo OFF -> pan indicator hides
+    const stereoToggle = h.container.querySelector(
+      '[data-testid="mixer-spatial-stereo"]'
+    ) as MiniHTMLInputElement;
+    await act(async () => {
+      setCheckboxChecked(stereoToggle, false);
+    });
+    expect(h.container.querySelector('[data-testid="mixer-pan-indicator"]')).toBeNull();
+
+    // Adjust Reverb slider to 0.42
+    const reverbSlider = h.container.querySelector(
+      '[data-testid="mixer-reverb-amount"]'
+    ) as MiniHTMLInputElement;
+    await act(async () => {
+      setInputValue(reverbSlider, "0.42");
+    });
+
+    // Click Export Audio Drama (.wav) and verify stereo=false and reverb_amount=0.42 reach backend API
+    const exportBtn = h.container.querySelector('[data-testid="export-audio-drama-btn"]')!;
+    await act(async () => {
+      exportBtn.click();
+    });
+    expect(exportSpy).toHaveBeenCalledWith(
+      "wave8-ui",
+      expect.objectContaining({
+        stereo: false,
+        reverb_amount: 0.42,
+      })
+    );
+    const link = h.container.querySelector('[data-testid="export-audio-drama-link"]');
+    expect(link?.textContent).toContain("MONO");
+  });
+
+  it("Wave 9 stateful UI: ComicPlayerModal Motion Comic MP4 export toggles aspect, subtitles, cache-busts <video>, and keeps exported download filename", async () => {
+    const videoExportSpy = vi.spyOn(api, "exportMotionComicVideo").mockResolvedValue({
+      ok: true,
+      slug: "wave9-video-ui",
+      video_path: "exports/wave9-video-ui_motion_comic_portrait.mp4",
+      video_url: "/api/projects/wave9-video-ui/files/exports/wave9-video-ui_motion_comic_portrait.mp4",
+      poster_path: "exports/wave9-video-ui_motion_comic_portrait_poster.jpg",
+      poster_url: "/api/projects/wave9-video-ui/files/exports/wave9-video-ui_motion_comic_portrait_poster.jpg",
+      audio_path: "exports/wave9-video-ui_audio_drama.wav",
+      audio_url: "/api/projects/wave9-video-ui/files/exports/wave9-video-ui_audio_drama.wav",
+      duration_sec: 12.4,
+      width: 720,
+      height: 1280,
+      fps: 24,
+      frame_count: 298,
+      size_bytes: 2621440,
+      aspect_ratio: "portrait",
+      burn_subtitles: true,
+      beat_count: 4,
+      spoken_count: 3,
+      sfx_count: 1,
+      stereo: true,
+      reverb_amount: 0.18,
+      warnings: [],
+    });
+
+    const h = await setupDom();
+    harness = h;
+    const proj: ProjectState = {
+      schema_version: 1,
+      slug: "wave9-video-ui",
+      title: "Wave 9 Video UI",
+      subtitle: "",
+      issue_badge: "ISSUE #01",
+      synopsis: "",
+      autonomy_level: 2,
+      default_image_engine_id: "blueprint-local",
+      default_writer_engine_id: null,
+      cast: {},
+      pages: [
+        {
+          page_number: 1,
+          template_id: "character_spotlight_3panel",
+          scene_header: "S1",
+          cover_meta: null,
+          composite_path: null,
+          slots: {},
+          snapshots: [],
+        },
+      ],
+      chat_history: [],
+      pdf_path: null,
+      continuity_sheet_path: null,
+      created_at: "2026-12-29T00:00:00Z",
+      updated_at: "2026-12-29T00:00:00Z",
+    };
+
+    await act(async () => {
+      h.root.render(
+        <ComicPlayerModal
+          open
+          onClose={() => {}}
+          project={proj}
+          cacheBust={1}
+          pdfUrl="/test.pdf"
+          initialBeats={[
+            {
+              beat_id: "b1",
+              kind: "balloon",
+              page_number: 1,
+              template_id: "character_spotlight_3panel",
+              is_cover: false,
+              cover_role: null,
+              slot_id: "s1",
+              panel_id: "p1_s1",
+              speaker: "Hannah",
+              cast_id: "hannah",
+              style: "whisper",
+              text: "Follow the lantern light.",
+              voice_instruct: "gentle",
+              cache_key: "k1",
+              cached: false,
+              audio_url: null,
+              duration_sec: 2.0,
+              panel_bbox: [0, 0, 0.57, 1],
+              item_coords: [0.1, 0.1, 0.4, 0.3],
+              pan: -0.35,
+              page_image_url: null,
+              panel_image_url: null,
+            },
+          ]}
+        />
+      );
+    });
+
+    // Select 9:16 portrait aspect + enable Burn cinema subtitles
+    const portraitBtn = h.container.querySelector('[data-testid="video-aspect-portrait"]')!;
+    await act(async () => {
+      portraitBtn.click();
+    });
+    const subCheckbox = h.container.querySelector(
+      '[data-testid="video-burn-subtitles"]'
+    ) as MiniHTMLInputElement;
+    await act(async () => {
+      setCheckboxChecked(subCheckbox, true);
+    });
+
+    // Export Motion Comic (.mp4)
+    const vidBtn = h.container.querySelector('[data-testid="export-motion-comic-btn"]')!;
+    await act(async () => {
+      vidBtn.click();
+    });
+
+    expect(videoExportSpy).toHaveBeenCalledWith(
+      "wave9-video-ui",
+      expect.objectContaining({
+        aspect_ratio: "portrait",
+        burn_subtitles: true,
+        stereo: true,
+      })
+    );
+
+    const videoEl = h.container.querySelector('[data-testid="export-motion-comic-preview"]')!;
+    expect(videoEl).not.toBeNull();
+    expect(videoEl.getAttribute("src")).toContain("_motion_comic_portrait.mp4?t=");
+    expect(videoEl.getAttribute("poster")).toContain("_motion_comic_portrait_poster.jpg?t=");
+    expect(videoEl.getAttribute("width")).toBe("720");
+    expect(videoEl.getAttribute("height")).toBe("1280");
+
+    // Switching aspect toggle to 16:9 BEFORE downloading must NOT corrupt the already-exported download filename!
+    const landscapeBtn = h.container.querySelector('[data-testid="video-aspect-landscape"]')!;
+    await act(async () => {
+      landscapeBtn.click();
+    });
+    const dlLink = h.container.querySelector('[data-testid="export-motion-comic-link"]')!;
+    expect(dlLink.getAttribute("download")).toBe("wave9-video-ui_motion_comic_portrait.mp4");
+    expect(dlLink.textContent).toContain("720x1280");
+  });
+
+  it("recovers cleanly from spreadOverridePage when advancing beats paused and respects RTL spread order", async () => {
+    const h = await setupDom();
+    harness = h;
+    const makePg = (n: number, tpl: Page["template_id"]): Page => ({
+      page_number: n,
+      template_id: tpl,
+      scene_header: `Page ${n}`,
+      cover_meta: null,
+      composite_path: `pages/page_${String(n).padStart(3, "0")}.png`,
+      critic_report: null,
+      snapshots: [],
+      slots: {},
+    });
+    const rtlProj: ProjectState = {
+      ...makeProject(),
+      slug: "wave15-rtl-spread",
+      reading_direction: "rtl",
+      pages: [
+        makePg(1, "front_cover_hero"),
+        makePg(2, "establishing_5panel"),
+        makePg(3, "turning_point_4panel"),
+        makePg(4, "back_cover_dossier"),
+      ],
+    };
+    vi.spyOn(api, "getPlaybackScript").mockResolvedValue({
+      ok: true,
+      slug: "wave15-rtl-spread",
+      title: "RTL Spread Test",
+      reading_direction: "rtl",
+      voice_mode: "cast",
+      tts_model: "kokoro",
+      beat_count: 2,
+      spoken_count: 2,
+      cached_count: 0,
+      estimated_duration_sec: 4,
+      beats: [
+        {
+          beat_id: "b1",
+          kind: "cover_title",
+          page_number: 1,
+          template_id: "front_cover_hero",
+          is_cover: true,
+          cover_role: "front",
+          slot_id: "s1",
+          panel_id: "p1_s1",
+          speaker: "Narrator",
+          cast_id: null,
+          style: "speech",
+          text: "Issue #01",
+          voice_instruct: "",
+          cache_key: "k1",
+          cached: false,
+          audio_url: null,
+          duration_sec: 2.0,
+          panel_bbox: [0, 0, 1, 1],
+          item_coords: null,
+          pan: 0,
+          page_image_url: null,
+          panel_image_url: null,
+        },
+        {
+          beat_id: "b2",
+          kind: "balloon",
+          page_number: 2,
+          template_id: "establishing_5panel",
+          is_cover: false,
+          cover_role: null,
+          slot_id: "s1",
+          panel_id: "p2_s1",
+          speaker: "Lyra",
+          cast_id: "lyra",
+          style: "speech",
+          text: "Eclipse frozen.",
+          voice_instruct: "",
+          cache_key: "k2",
+          cached: false,
+          audio_url: null,
+          duration_sec: 2.0,
+          panel_bbox: [0, 0, 0.5, 0.5],
+          item_coords: null,
+          pan: -0.2,
+          page_image_url: null,
+          panel_image_url: null,
+        },
+      ],
+    });
+
+    await act(async () => {
+      h.root.render(
+        <ComicPlayerModal
+          open
+          onClose={() => {}}
+          project={rtlProj}
+          cacheBust={1}
+          initialPageNumber={1}
+          initialViewMode="spread"
+          pdfUrl="/test.pdf"
+        />
+      );
+    });
+
+    // Jump directly to Back Cover (Page 4, spread pill 2) which has NO beats -> sets spreadOverridePage=4
+    const bcPill = h.container.querySelector('[data-testid="spread-pill-2"]')!;
+    expect(bcPill).not.toBeNull();
+    await act(async () => {
+      bcPill.click();
+    });
+    expect(h.container.querySelector('[data-testid="spread-page-4"]')).not.toBeNull();
+
+    // Clicking Next Beat while paused must clear spreadOverridePage and advance view to Spread 2–3!
+    const nextBeatBtn = h.container.querySelector('[data-testid="player-next-beat"]')!;
+    await act(async () => {
+      nextBeatBtn.click();
+    });
+    expect(h.container.querySelector('[data-testid="spread-page-4"]')).toBeNull();
+    expect(h.container.querySelector('[data-testid="spread-page-2"]')).not.toBeNull();
+    expect(h.container.querySelector('[data-testid="spread-page-3"]')).not.toBeNull();
+    expect(h.container.querySelector('[data-testid="player-topbar-page-badge"]')?.textContent).toBe("2–3");
+  });
+
+  it("polls async Export-All jobs and blocks stale-slug overwrite when switching projects mid-polish", async () => {
+    const h = await setupDom();
+    harness = h;
+    const projA: ProjectState = { ...makeProject(), slug: "wave15-proj-a" };
+    const projB: ProjectState = { ...makeProject(), slug: "wave15-proj-b" };
+    const onProjectUpdated = vi.fn();
+
+    vi.spyOn(api, "fetchProjectDiagnostics").mockImplementation(async (slug) => ({
+      ok: true,
+      slug,
+      title: slug,
+      subtitle: "",
+      render_mode: "color",
+      reading_direction: "ltr",
+      style_preset: "retro_ova_anime",
+      autonomy_level: 2,
+      telemetry_enabled: true,
+      readiness_score: 100,
+      status: "ready",
+      cast_sheets: "1/1",
+      location_sheets: "1/1",
+      slots_rendered: "1/1",
+      slots_qa_passed: "1/1",
+      ocr_warning_count: 0,
+      cast: { total: 1, with_sheets: 1, missing_sheet_ids: [], items: [] },
+      locations: { total: 1, with_sheets: 1, missing_sheet_ids: [], items: [] },
+      pages: [],
+      continuity: {
+        current_time_of_day: "",
+        weather: "",
+        active_location_id: null,
+        character_states: {},
+        plot_facts: [],
+        plot_facts_count: 0,
+        last_updated_page: 1,
+        chapter_outline_count: 0,
+      },
+      audio: { spoken_count: 0, cached_count: 0, sfx_cue_count: 0, estimated_duration_sec: 0, ready_pct: 100 },
+      active_jobs: [],
+      exports: {
+        pdf_path: null,
+        cbz_path: null,
+        webtoon_zip_path: null,
+        continuity_sheet_path: null,
+        audio_drama_path: null,
+        video_exports: [],
+        video_exports_count: 0,
+      },
+      issues_total: 0,
+      issues: [],
+    }));
+    vi.spyOn(api, "fetchRecentTelemetry").mockResolvedValue({
+      ok: true,
+      count: 0,
+      events: [],
+    });
+
+    const exportSpy = vi.spyOn(api, "exportAllIssueFormats").mockResolvedValue({
+      ok: true,
+      status: "running",
+      job_id: "exall_test99",
+      slug: "wave15-proj-a",
+      poll_url: "/api/jobs/exall_test99",
+    } as unknown as Awaited<ReturnType<typeof api.exportAllIssueFormats>>);
+    const jobSpy = vi.spyOn(api, "fetchJobStatus").mockResolvedValue({
+      ok: true,
+      job_id: "exall_test99",
+      kind: "export_all",
+      status: "completed",
+      slug: "wave15-proj-a",
+      progress_pct: 100,
+      stage: "completed",
+      detail: "Exported 4 format(s)",
+      result: {
+        ok: true,
+        slug: "wave15-proj-a",
+        page_count: 1,
+        formats_exported: ["pdf", "cbz", "webtoon", "continuity"],
+        warnings: [],
+        project: projA,
+      },
+    });
+
+    let resolveStalePolish: ((v: Awaited<ReturnType<typeof api.autoPolishIssue>>) => void) | null = null;
+    vi.spyOn(api, "autoPolishIssue").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveStalePolish = resolve;
+        })
+    );
+
+    await act(async () => {
+      h.root.render(
+        <TelemetryDrawer
+          open
+          onClose={() => {}}
+          activeProject={projA}
+          initialTab="diagnostics"
+          onProjectUpdated={onProjectUpdated}
+        />
+      );
+    });
+
+    // Click Export All Formats -> triggers async_mode: true & polls job to completion
+    const expBtn = h.container.querySelector('[data-testid="cockpit-export-all-btn"]')!;
+    await act(async () => {
+      expBtn.click();
+    });
+    expect(exportSpy).toHaveBeenCalledWith(
+      "wave15-proj-a",
+      expect.objectContaining({ include_covers: true, async_mode: true })
+    );
+    expect(jobSpy).toHaveBeenCalledWith("exall_test99");
+    expect(onProjectUpdated).toHaveBeenCalledTimes(1);
+    expect(h.container.querySelector('[data-testid="cockpit-issue-action-status"]')?.textContent).toContain(
+      "PDF, CBZ, WEBTOON, CONTINUITY"
+    );
+
+    // Now start Polish Issue on projA, then switch activeProject to projB before it resolves!
+    onProjectUpdated.mockClear();
+    const polishBtn = h.container.querySelector('[data-testid="cockpit-polish-issue-btn"]')!;
+    await act(async () => {
+      polishBtn.click();
+    });
+    await act(async () => {
+      h.root.render(
+        <TelemetryDrawer
+          open
+          onClose={() => {}}
+          activeProject={projB}
+          initialTab="diagnostics"
+          onProjectUpdated={onProjectUpdated}
+        />
+      );
+    });
+    await act(async () => {
+      resolveStalePolish?.({
+        ok: true,
+        slug: "wave15-proj-a",
+        pages_polished: 1,
+        page_numbers: [1],
+        total_fixes: 0,
+        total_ocr_fixes: 0,
+        all_passed: true,
+        min_score: 100,
+        avg_score: 100,
+        pages: [],
+        project: projA,
+      });
+    });
+    // Must NOT overwrite projB with stale projA!
+    expect(onProjectUpdated).not.toHaveBeenCalled();
   });
 });

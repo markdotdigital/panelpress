@@ -16,6 +16,7 @@ from panelpress.compositor.fonts import (
 )
 from panelpress.compositor.koma import (
     apply_bw_manga_panel_grade,
+    apply_style_print_finish,
     expand_polygon,
     get_slot_spec,
     harmonize_page_panel_tones,
@@ -35,6 +36,10 @@ from panelpress.compositor.lettering import (
     resolve_balloon_placement,
     sanitize_comic_text,
     wrap_vertical_manga_text,
+)
+from panelpress.compositor.video_export import (
+    MotionComicExportError,
+    export_motion_comic_video,
 )
 from panelpress.templates_meta import (
     GUTTER_COLOR,
@@ -61,12 +66,14 @@ __all__ = [
     "PAGE_W",
     "TEMPLATE_ALIASES",
     "apply_bw_manga_panel_grade",
+    "apply_style_print_finish",
     "build_continuity_progression_sheet",
     "detect_face_and_eye_regions",
     "draw_editorial_caption",
     "draw_manga_balloon",
     "draw_sfx",
     "expand_polygon",
+    "export_motion_comic_video",
     "export_project_pdf",
     "extract_512_audit_crop",
     "get_comic_font",
@@ -75,6 +82,7 @@ __all__ = [
     "get_title_font",
     "harmonize_page_panel_tones",
     "measure_text_width",
+    "MotionComicExportError",
     "normalize_panel_data",
     "page_model_to_koma_spec",
     "render_back_cover_overlay",

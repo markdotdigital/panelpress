@@ -796,6 +796,11 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
             "sheet_notes": {"type": "string", "description": "Extra character design guidance."},
             "voice_description": {"type": "string", "description": "Voice casting description for Audio Drama."},
+            "voice_id": {"type": "string", "description": "Optional TTS voice preset ID (e.g. 'bf_emma', 'am_adam', 'default')."},
+            "voice_speed": {"type": "number", "description": "Speech cadence multiplier 0.7-1.4 (default 1.0)."},
+            "voice_engine_id": {"type": "string", "description": "Optional per-character TTS engine ID override (e.g. 'local-chatterbox' or 'local-kokoro')."},
+            "voice_exaggeration": {"type": "number", "description": "Expressive emotional intensity 0.25-2.0 for Chatterbox/ElevenLabs (default 0.5)."},
+            "voice_cfg_weight": {"type": "number", "description": "Pace/prompt adherence 0.0-1.0 for Chatterbox (default 0.5)."},
             "archetype": {"type": "string", "description": "Narrative archetype (Director Chat only, never sent to image generators)."},
             "personality": {"type": "string", "description": "Personality, goals, flaws (Director Chat only)."},
             "speech_style": {"type": "string", "description": "Dialogue cadence and quirks (Director Chat only)."},
@@ -902,11 +907,13 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "Patch a page's template_id, scene_header, cover_meta, and/or individual slot prompts and lettering. "
             "Set panel_type='character' (default) with character_profile_ids to enable Cast Bible reference locks, "
             "or panel_type='environment' to disable character locks. "
-            "Lettering fields: balloons=[{speaker, text, style ('speech'|'thought'|'shout'|'whisper'), "
+            "Lettering fields: balloons=[{id, speaker, text, style ('speech'|'thought'|'shout'|'whisper'), "
             "position ('auto'|'top_left'|'top_right'|'bottom_left'|'bottom_right'|'top_center'|'bottom_center'), "
-            "coords: [x0,y0,x1,y1], tail_target: [x,y]}], "
+            "coords: [x0,y0,x1,y1], tail_target: [x,y], linked_to: '<partner_balloon_id>'}], "
             "captions=[{text, position ('auto'|'top'|'bottom'|'top_left'|'top_right'|'bottom_left'|'bottom_right'), coords: [x0,y0,x1,y1]}], "
-            "sfx=[{text, position, coords: [x,y], color: '#fd79a8', outline_color: '#10131a'}]. "
+            "sfx=[{text, position, coords: [x,y], color: '#fd79a8', outline_color: '#10131a', "
+            "sfx_style ('auto'|'impact_burst'|'kinetic_slant'|'neon_glow'|'noir_ink'|'whisper_float'), "
+            "angle (-45..45), scale (0.5..2.0), curve (-1.0..1.0)}]. "
             "COORDS: all lettering coords are normalized 0..1 WITHIN THE PANEL (0,0 = top-left of the slot, "
             "1,1 = bottom-right); balloon/caption coords are a rect [x0,y0,x1,y1], sfx coords are the center point [x,y], "
             "tail_target is the [x,y] point the balloon tail points at. Supplying coords PINS the item there (lock_coords is "
@@ -1235,6 +1242,23 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "type": "boolean",
                 "description": "Queue the critic in background and immediately return job_id for get_job_status polling (default false; recommended when use_vlm=true to avoid client timeouts).",
             },
+        },
+        required=["slug", "page_number"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=True,
+    ),
+    _tool_spec(
+        "auto_polish_page",
+        "Self-healing page polish: snapshots the page, optionally heals OCR-detected baked subtitles via targeted inpaint/reroll, automatically fixes Page Critic lettering/SFX/bounds/reading-order defects, re-composites, and returns before/after critic scores.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "page_number": {"type": "integer", "description": "1-based page number."},
+            "use_vlm": {"type": "boolean", "description": "Run VLM critic verification after polishing (default false for fast deterministic polish)."},
+            "save_snapshot": {"type": "boolean", "description": "Save a reversible snapshot before applying fixes (default true)."},
+            "heal_ocr_baked_text": {"type": "boolean", "description": "Scan slots with Tiiny PP-OCRv6 and auto-erase baked subtitles via targeted inpaint or clean reroll (default false)."},
+            "ocr_heal_engine_id": {"type": "string", "description": "Optional image engine ID override for OCR self-healing."},
         },
         required=["slug", "page_number"],
         read_only=False,
@@ -1773,6 +1797,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "include_sfx": {"type": "boolean", "description": "Include SFX stinger beats (default true)."},
             "start_page": {"type": "integer", "description": "1-based starting page (default 1)."},
             "engine_id": {"type": "string", "description": "Optional TTS engine override."},
+            "music_theme": {"type": "string", "description": "Optional musical underscore theme override (see list_audio_catalog)."},
         },
         required=["slug"],
         read_only=True,
@@ -1801,10 +1826,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "auto_cast_voices",
-        "Automatically assign expressive Audio Drama voice_description profiles to Cast Bible characters in a project.",
+        "Automatically assign expressive Audio Drama voice_description profiles and distinct non-colliding voice_ids to Cast Bible characters.",
         {
             "slug": {"type": "string", "description": "Target project slug."},
-            "overwrite": {"type": "boolean", "description": "Overwrite existing character voice descriptions (default false)."},
+            "overwrite": {"type": "boolean", "description": "Overwrite existing character voice descriptions and voice IDs (default false)."},
         },
         required=["slug"],
         read_only=False,
@@ -1812,6 +1837,419 @@ MCP_TOOLS: list[dict[str, Any]] = [
         idempotent=False,
         open_world=True,
     ),
+    _tool_spec(
+        "list_styles",
+        "List all comic visual style presets (fonts, border chrome, render_mode, reading_direction, SFX colors, and visual DNA).",
+        {},
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "get_craft_recipes",
+        "Return modern comic cinematography, lighting/color-script, dialogue pacing, and page-rhythm craft recipes.",
+        {
+            "style_preset": {"type": "string", "description": "Optional style preset ID to rank matching recipes."},
+            "beat_type": {"type": "string", "description": "Optional dramatic beat (opening, dialogue, clash, climax, decompression)."},
+        },
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "list_engine_models",
+        "List installed and recommended checkpoints/LoRAs for an engine (read-only; never installs or approves engines).",
+        {
+            "engine_id": {"type": "string", "description": "Configured engine ID (e.g. 'local-drawthings', 'local-npu')."},
+            "include_catalog": {"type": "boolean", "description": "Include downloadable catalog entries (default false for compact output)."},
+        },
+        required=["engine_id"],
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=True,
+    ),
+    _tool_spec(
+        "apply_style_preset",
+        "Atomically apply a named comic style preset (fonts, chrome border, render_mode, reading_direction) to a project.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "style_preset": {"type": "string", "description": "Style preset ID or alias (e.g. 'ligne_claire_euro', 'ukiyoe_woodblock', 'retro_ova_anime')."},
+        },
+        required=["slug", "style_preset"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "render_page",
+        "Render all missing (or targeted) slots on a page in sequence, returning per-slot status/job_ids while honoring human-only approval boundaries.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "page_number": {"type": "integer", "description": "1-based page number to render."},
+            "only_missing": {"type": "boolean", "description": "Skip slots that already have an active render (default true)."},
+            "slot_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of slot IDs (e.g. ['s1', 's3'])."},
+            "engine_id": {"type": "string", "description": "Optional image engine override."},
+            "model": {"type": "string", "description": "Optional checkpoint/model override."},
+            "async_mode": {"type": "boolean", "description": "Queue each slot asynchronously and return job_ids (recommended on slow NPUs/GPUs)."},
+        },
+        required=["slug", "page_number"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=True,
+    ),
+    _tool_spec(
+        "preview_voice",
+        "Synthesize and cache a short voice preview clip for a Cast Bible character or custom voice description.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "text": {"type": "string", "description": "Short sample line to speak."},
+            "cast_id": {"type": "string", "description": "Optional Cast Bible character ID."},
+            "instruct": {"type": "string", "description": "Optional voice design instruction."},
+            "voice": {"type": "string", "description": "Optional explicit voice ID override."},
+            "speed": {"type": "number", "description": "Optional speech speed multiplier 0.7-1.4."},
+            "exaggeration": {"type": "number", "description": "Optional Chatterbox/ElevenLabs expressive intensity 0.25-2.0."},
+            "cfg_weight": {"type": "number", "description": "Optional Chatterbox pace adherence 0.0-1.0."},
+            "style": {"type": "string", "enum": ["speech", "thought", "shout", "whisper"], "description": "Delivery style."},
+            "engine_id": {"type": "string", "description": "Optional TTS engine override."},
+        },
+        required=["slug", "text"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=True,
+    ),
+    _tool_spec(
+        "export_audio_drama",
+        "Mix dialogue/captions, foley SFX, and sidechain-ducked ambient beds into a mastered full-issue WAV file under exports/.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "voice_mode": {"type": "string", "enum": ["cast", "single"], "description": "Use cast voices or a single narrator."},
+            "include_sfx": {"type": "boolean", "description": "Include procedural/external foley SFX (default true)."},
+            "include_ambient": {"type": "boolean", "description": "Include crossfaded sidechain-ducked ambient beds (default true)."},
+            "include_music": {"type": "boolean", "description": "Include adaptive procedural musical scene score sidechain-ducked under speech (default true)."},
+            "voice_gain": {"type": "number", "description": "Voice mix gain 0.0-2.0 (default 1.0)."},
+            "sfx_gain": {"type": "number", "description": "SFX mix gain 0.0-2.0 (default 0.78)."},
+            "ambient_gain": {"type": "number", "description": "Ambient bed gain 0.0-1.0 (default 0.24)."},
+            "music_gain": {"type": "number", "description": "Musical underscore gain 0.0-1.0 (default 0.22)."},
+            "music_theme": {"type": "string", "description": "Optional explicit musical score theme (see list_audio_catalog; auto-inferred from style if omitted)."},
+            "stereo": {"type": "boolean", "description": "Render true spatial stereo WAV panned by panel/balloon position (default true)."},
+            "reverb_amount": {"type": "number", "description": "Scene-aware room acoustics early-reflection amount 0.0-0.6 (default 0.18)."},
+            "page_numbers": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "Optional subset of 1-based page numbers to include (for teaser or chapter reels).",
+            },
+            "engine_id": {"type": "string", "description": "Optional TTS engine override."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=True,
+    ),
+    _tool_spec(
+        "export_motion_comic_video",
+        "Render a broadcast-ready H.264/AAC Motion Comic MP4 video (plus synced .srt/.vtt subtitle sidecars) synchronized to the Spatial Stereo Audio Drama with Ken Burns panel pans, spotlight dimming, and SFX impact shake.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "aspect_ratio": {"type": "string", "enum": ["landscape", "portrait", "square"], "description": "Output framing: landscape (1280x720), portrait (720x1280), or square (1080x1080)."},
+            "fps": {"type": "integer", "description": "Frame rate 12-30 (default 24)."},
+            "burn_subtitles": {"type": "boolean", "description": "Burn cinema lower-third subtitles for dialogue/captions (default false)."},
+            "spotlight_dim": {"type": "number", "description": "Neighboring panel dimming 0.0-0.7 (default 0.34)."},
+            "ken_burns_zoom": {"type": "number", "description": "Gentle push-in zoom per beat 0.0-0.18 (default 0.06)."},
+            "sfx_shake": {"type": "boolean", "description": "Apply damped micro-camera shake on SFX beats (default true)."},
+            "include_title_card": {"type": "boolean", "description": "Prepend an animated cinema title-card intro styled with the issue's fonts and chrome accent (default false)."},
+            "title_card_sec": {"type": "number", "description": "Title card duration in seconds 1.0-6.0 (default 2.4)."},
+            "voice_mode": {"type": "string", "enum": ["cast", "single"], "description": "Use cast voices or a single narrator."},
+            "include_sfx": {"type": "boolean", "description": "Include foley SFX cues (default true)."},
+            "include_ambient": {"type": "boolean", "description": "Include crossfaded sidechain-ducked ambient beds (default true)."},
+            "include_music": {"type": "boolean", "description": "Include adaptive procedural musical score sidechain-ducked beneath speech (default true)."},
+            "music_gain": {"type": "number", "description": "Musical score gain 0.0-1.0 (default 0.22)."},
+            "music_theme": {"type": "string", "description": "Optional musical underscore theme override (see list_audio_catalog)."},
+            "stereo": {"type": "boolean", "description": "Render spatial stereo audio track (default true)."},
+            "reverb_amount": {"type": "number", "description": "Room acoustics reverb 0.0-0.6 (default 0.18)."},
+            "page_numbers": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "Optional subset of 1-based page numbers to export as a teaser or chapter reel.",
+            },
+            "engine_id": {"type": "string", "description": "Optional TTS engine override."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=True,
+    ),
+    _tool_spec(
+        "run_slot_shootout",
+        "Run a non-destructive A/B Style & Model Shootout on a single slot: renders 2-4 style/model candidates with a shared seed, scores each via local QA + Tiiny OCR, and recommends the winner.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "slot_id": {"type": "string", "description": "Target slot ID (e.g. 's1') or panel_id (e.g. 'p1_s1')."},
+            "page_number": {"type": "integer", "description": "1-based page number (default 1)."},
+            "candidates": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 4,
+                "description": "2 to 4 candidate specs: {label?, style_preset?, model?, engine_id?, steps?, cfg_scale?, seed?}.",
+                "items": {"type": "object"},
+            },
+            "shared_seed": {"type": "integer", "description": "Optional shared seed for apples-to-apples comparison across candidates."},
+            "run_qa": {"type": "boolean", "description": "Run local CV + OCR QA on every candidate take (default true)."},
+            "override_locked": {"type": "boolean", "description": "Allow shootout on locked/approved slots (default false)."},
+        },
+        required=["slug", "slot_id", "candidates"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=True,
+    ),
+    _tool_spec(
+        "promote_shootout_winner",
+        "Promote a winning A/B Shootout render to active_render_id on the slot, optionally applying its style preset to the project or pinning its model, and re-compositing the page.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "slot_id": {"type": "string", "description": "Target slot ID or panel_id."},
+            "render_id": {"type": "string", "description": "Winning candidate render_id returned by run_slot_shootout."},
+            "page_number": {"type": "integer", "description": "Optional 1-based page number."},
+            "apply_style_to_project": {"type": "boolean", "description": "Apply the winning candidate's style_preset across the whole project (default false)."},
+            "pin_model_to_slot": {"type": "boolean", "description": "Pin the winning candidate's checkpoint model onto the slot (default false)."},
+            "override_locked": {"type": "boolean", "description": "Allow promotion on locked/approved slots (default false)."},
+        },
+        required=["slug", "slot_id", "render_id"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "script_to_storyboard",
+        "Compile structured multi-scene beats or raw screenplay text into Koma-Wari pages in one call, auto-selecting cinematic templates by beat count and pacing, and populating visual chunks, balloons, captions, SFX, and cast locks.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "scenes": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 12,
+                "description": "Ordered scene/page entries: {title?, template_id?, pacing?, location_id?, beats: [{description, subject_pose?, wardrobe_props?, lighting_mood?, medium_camera?, speaker?, dialogue?, dialogue_style?, caption?, sfx?, cast_ids?, panel_type?, shot_scale?}]}.",
+                "items": {"type": "object"},
+            },
+            "script_text": {
+                "type": "string",
+                "description": "Optional raw screenplay / beat-sheet text (e.g. 'SCENE 1: Rooftop [pacing: action]\\n- Beat | KIRA: \"Go!\" [SFX: WHOOSH]') used when scenes is omitted.",
+            },
+            "style_preset": {"type": "string", "description": "Optional style preset ID to apply before storyboarding."},
+            "replace_existing_empty": {
+                "type": "boolean",
+                "description": "Reuse Page 1 if it has no rendered panels or dialogue yet (default true).",
+            },
+            "dry_run": {
+                "type": "boolean",
+                "description": "Preview planned template assignments without mutating the project (default false).",
+            },
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=False,
+    ),
+    _tool_spec(
+        "apply_slot_expression_preset",
+        "Attach or adjust SDXL facial expression and speed LoRA sliders (smile, surprise, age, fix_hands, hyper_8step) cleanly on a slot while preserving other custom LoRAs.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "slot_id": {"type": "string", "description": "Target slot ID (e.g. 's1')."},
+            "page_number": {"type": "integer", "description": "1-based page number (default 1)."},
+            "smile": {"type": "number", "description": "Optional Smiling Slider LoRA weight (-2.0 to 2.0; 0 removes it)."},
+            "surprise": {"type": "number", "description": "Optional Surprised Look Slider LoRA weight (-2.0 to 2.0; 0 removes it)."},
+            "age": {"type": "number", "description": "Optional Age Slider LoRA weight (-2.0 to 2.0; 0 removes it)."},
+            "fix_hands": {"type": "boolean", "description": "Enable/disable Fix Hands Slider LoRA (weight 0.85)."},
+            "hyper_8step": {"type": "boolean", "description": "Enable/disable Hyper SDXL 8-Step speed LoRA (weight 0.80)."},
+            "clear_existing_sliders": {"type": "boolean", "description": "Remove all previously attached expression/speed slider LoRAs first (default false)."},
+        },
+        required=["slug", "slot_id"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "export_episode_reel",
+        "Stitch multiple chapters/issues into one continuous H.264/AAC Motion Comic Episode Reel MP4 with animated chapter bumpers and unified time-shifted .srt/.vtt subtitles.",
+        {
+            "slug": {"type": "string", "description": "Primary project slug where the stitched Episode Reel will be saved under exports/."},
+            "chapter_slugs": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Ordered list of 1..12 project slugs to stitch (auto-discovers matching series_id chapters if omitted).",
+            },
+            "aspect_ratio": {"type": "string", "enum": ["landscape", "portrait", "square"], "description": "Output framing (default landscape 1280x720)."},
+            "fps": {"type": "integer", "description": "Frame rate 12-30 (default 24)."},
+            "burn_subtitles": {"type": "boolean", "description": "Burn lower-third cinema subtitles (default false)."},
+            "include_chapter_bumpers": {"type": "boolean", "description": "Insert animated CHAPTER 01/02 divider cards between chapters (default true)."},
+            "bumper_sec": {"type": "number", "description": "Bumper duration in seconds 0.8-5.0 (default 2.0)."},
+            "include_music": {"type": "boolean", "description": "Include adaptive procedural musical score (default true)."},
+            "music_theme": {"type": "string", "description": "Optional musical underscore theme override."},
+            "engine_id": {"type": "string", "description": "Optional TTS engine override."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=True,
+    ),
+    _tool_spec(
+        "list_audio_catalog",
+        "List all PanelPress foley SFX categories, loopable ambient soundbeds, and adaptive procedural musical score themes (with recommended comic style mappings).",
+        {},
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "get_project_diagnostics",
+        "Compile a single readiness summary for a project: cast-sheet coverage, unrendered slots, Page Critic scores, audio beat cache coverage, and exports.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+        },
+        required=["slug"],
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "auto_polish_issue",
+        "Audit and auto-polish every page (or selected pages) of a multi-page comic issue in one pass: lettering/SFX repair, optional OCR baked-text healing, recompositing, and Page Critic scoring.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "page_numbers": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "Optional list of specific 1-indexed page numbers to polish (defaults to all pages).",
+            },
+            "use_vlm": {"type": "boolean", "description": "Run VLM Hybrid Page Critic verification on each page (default false)."},
+            "heal_ocr_baked_text": {"type": "boolean", "description": "Scan & heal OCR-detected baked text via targeted inpaint/reroll (default false)."},
+            "ocr_heal_engine_id": {"type": "string", "description": "Optional image engine ID override for OCR healing."},
+            "override_locked": {"type": "boolean", "description": "Allow healing locked/approved slots (default false)."},
+            "save_snapshot": {"type": "boolean", "description": "Save pre-polish page snapshots before modifying (default true)."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=True,
+    ),
+    _tool_spec(
+        "export_all_issue_formats",
+        "Export a complete multi-page comic issue bundle in one call: 300 DPI Tankobon PDF, ComicInfo.xml CBZ, 800px Webtoon vertical-scroll ZIP, 5-column Continuity Sheet, and optionally Spatial Stereo Audio Drama WAV & Motion Comic MP4.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "page_numbers": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "Optional subset of page numbers (defaults to entire issue).",
+            },
+            "include_covers": {"type": "boolean", "description": "Include front & back covers in Webtoon vertical scroll (default true)."},
+            "include_audio_drama": {"type": "boolean", "description": "Also mix & export full-issue Spatial Stereo Audio Drama WAV (default false)."},
+            "include_motion_comic": {"type": "boolean", "description": "Also encode H.264/AAC Motion Comic MP4 + .srt/.vtt subtitles (default false)."},
+            "motion_aspect_ratio": {"type": "string", "enum": ["landscape", "portrait", "square"], "description": "Motion Comic aspect preset (default landscape)."},
+            "include_title_card": {"type": "boolean", "description": "Include animated title card intro on Motion Comic MP4 (default true)."},
+            "include_music": {"type": "boolean", "description": "Include adaptive procedural musical score on audio/video exports (default true)."},
+            "music_theme": {"type": "string", "description": "Optional musical score theme override."},
+            "tts_engine_id": {"type": "string", "description": "Optional TTS engine override."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=True,
+    ),
+]
+
+MCP_RESOURCES: list[dict[str, Any]] = [
+    {
+        "uri": "panelpress://catalog/styles",
+        "name": "Style Presets Catalog",
+        "description": "All PanelPress genre style presets (fonts, borders, chrome, SFX colors, visual DNA).",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "panelpress://catalog/templates",
+        "name": "Koma-Wari Templates Catalog",
+        "description": "All B5 1280x1816 Koma-Wari page layout templates and slot geometries.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "panelpress://catalog/craft",
+        "name": "Comic Craft Recipes",
+        "description": "Empirical camera, lighting/color, dialogue pacing, and page-rhythm recipes.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "panelpress://catalog/audio",
+        "name": "Audio & Musical Score Catalog",
+        "description": "All 20 physical-modeling foley SFX categories, 16 ambient soundbeds, and 10 adaptive musical score themes.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "panelpress://projects",
+        "name": "Studio Projects Index",
+        "description": "Summary list of all comic projects in the workspace.",
+        "mimeType": "application/json",
+    },
+]
+
+MCP_RESOURCE_TEMPLATES: list[dict[str, Any]] = [
+    {
+        "uriTemplate": "panelpress://projects/{slug}",
+        "name": "Comic Project Summary",
+        "description": "Compact state summary for a single comic project.",
+        "mimeType": "application/json",
+    },
+]
+
+MCP_PROMPTS: list[dict[str, Any]] = [
+    {
+        "name": "create_comic_issue",
+        "description": "End-to-end comic production workflow from concept through cast sheets, layout, visual QA, and 300 DPI PDF export.",
+        "arguments": [
+            {"name": "concept", "description": "Story premise or pitch", "required": True},
+            {"name": "style_preset", "description": "Preferred style preset ID", "required": False},
+            {"name": "pages", "description": "Target page count (default 3)", "required": False},
+        ],
+    },
+    {
+        "name": "visual_style_shootout",
+        "description": "Run a controlled multi-style visual benchmark comparing checkpoints, LoRAs, and comic presets.",
+        "arguments": [
+            {"name": "prompt", "description": "Shared subject/scene prompt", "required": True},
+            {"name": "engine_id", "description": "Image engine ID to benchmark", "required": False},
+        ],
+    },
+    {
+        "name": "audit_and_polish_issue",
+        "description": "Inspect diagnostics, Page Critic scores, and rendered PNGs, then repair weak panels and lettering.",
+        "arguments": [
+            {"name": "slug", "description": "Target project slug", "required": True},
+        ],
+    },
+    {
+        "name": "produce_audio_drama",
+        "description": "Auto-cast distinct voices, synthesize dialogue/SFX/ambient stems, and export a mastered full-issue WAV.",
+        "arguments": [
+            {"name": "slug", "description": "Target project slug", "required": True},
+            {"name": "engine_id", "description": "Optional TTS engine ID", "required": False},
+        ],
+    },
 ]
 
 
@@ -1938,7 +2376,11 @@ class PanelPressMCPServer:
                 "id": req_id,
                 "result": {
                     "protocolVersion": negotiated,
-                    "capabilities": {"tools": {"listChanged": False}},
+                    "capabilities": {
+                        "tools": {"listChanged": False},
+                        "resources": {"listChanged": False},
+                        "prompts": {"listChanged": False},
+                    },
                     "serverInfo": {"name": "panelpress", "version": __version__},
                     "instructions": SERVER_INSTRUCTIONS,
                 },
@@ -1947,6 +2389,45 @@ class PanelPressMCPServer:
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
         if method == "tools/list":
             return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+        if method == "resources/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": MCP_RESOURCES}}
+        if method == "resources/templates/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"resourceTemplates": MCP_RESOURCE_TEMPLATES}}
+        if method == "resources/read":
+            uri = params.get("uri") if isinstance(params, dict) else None
+            if not isinstance(uri, str) or not uri.strip():
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Invalid params: 'uri' is required"},
+                }
+            res_out = await self.read_resource(uri.strip())
+            if res_out is None:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32002, "message": f"Resource not found: {uri!r}"},
+                }
+            return {"jsonrpc": "2.0", "id": req_id, "result": res_out}
+        if method == "prompts/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": MCP_PROMPTS}}
+        if method == "prompts/get":
+            p_name = params.get("name") if isinstance(params, dict) else None
+            p_args = (params.get("arguments") or {}) if isinstance(params, dict) else {}
+            if not isinstance(p_name, str) or not p_name.strip():
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Invalid params: 'name' is required"},
+                }
+            pr_out = self.get_prompt(p_name.strip(), p_args if isinstance(p_args, dict) else {})
+            if pr_out is None:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": f"Unknown prompt: {p_name!r}"},
+                }
+            return {"jsonrpc": "2.0", "id": req_id, "result": pr_out}
         if method == "tools/call":
             if not isinstance(params, dict) or not isinstance(params.get("name"), str):
                 return {
@@ -2071,6 +2552,7 @@ class PanelPressMCPServer:
         if name == "probe_engine":
             target_eid = str(args.get("engine_id") or "").strip()
             if target_eid:
+                target_eid = _validate_identifier(target_eid, name="engine_id")
                 _, data, is_err = await self._request_json(client, "POST", f"/api/engines/{target_eid}/probe")
                 return _text_result(data, is_error=is_err)
             _, list_data, list_err = await self._request_json(client, "GET", "/api/engines")
@@ -2083,6 +2565,32 @@ class PanelPressMCPServer:
                     _, pdata, _ = await self._request_json(client, "POST", f"/api/engines/{eid}/probe")
                     results.append(pdata if isinstance(pdata, dict) else {"engine_id": eid, "raw": pdata})
             return _text_result({"ok": True, "probed": results})
+
+        if name == "list_styles":
+            _, data, is_err = await self._request_json(client, "GET", "/api/style-presets")
+            return _text_result(data, is_error=is_err)
+
+        if name == "list_audio_catalog":
+            _, data, is_err = await self._request_json(client, "GET", "/api/audio/catalog")
+            return _text_result(data, is_error=is_err)
+
+        if name == "get_craft_recipes":
+            qparams = {k: v for k, v in args.items() if k in {"style_preset", "beat_type"} and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "GET", "/api/craft/recipes", params=qparams or None
+            )
+            return _text_result(data, is_error=is_err)
+
+        if name == "list_engine_models":
+            engine_id = _validate_identifier(args.get("engine_id"), name="engine_id")
+            inc_cat = bool(args.get("include_catalog", False))
+            _, data, is_err = await self._request_json(
+                client,
+                "GET",
+                f"/api/engines/{engine_id}/models",
+                params={"include_catalog": str(inc_cat).lower()},
+            )
+            return _text_result(data, is_error=is_err)
 
         if name == "list_templates":
             _, data, is_err = await self._request_json(client, "GET", "/api/health")
@@ -2223,9 +2731,7 @@ class PanelPressMCPServer:
             if action == "list":
                 _, data, is_err = await self._request_json(client, "GET", f"/api/projects/{slug}/plans")
                 return _text_result(data, is_error=is_err)
-            plan_id = str(args.get("plan_id") or "").strip()
-            if not plan_id:
-                raise ValueError("plan_id is required for approve, reject, or cancel")
+            plan_id = _validate_identifier(args.get("plan_id"), name="plan_id")
             body: dict[str, Any] = {}
             if action == "approve" and "override_locked" in args:
                 body["override_locked"] = bool(args["override_locked"])
@@ -2242,10 +2748,10 @@ class PanelPressMCPServer:
             return _text_result(data, is_error=is_err)
 
         if name == "upsert_cast":
-            profile_id = str(args.get("profile_id") or "").strip()
+            profile_id = _validate_identifier(args.get("profile_id"), name="profile_id")
             char_name = str(args.get("name") or "").strip()
-            if not profile_id or not char_name:
-                raise ValueError("profile_id and name are required")
+            if not char_name:
+                raise ValueError("name is required")
             payload: dict[str, Any] = {"name": char_name}
             for field in (
                 "canonical_hair_lock",
@@ -2254,6 +2760,11 @@ class PanelPressMCPServer:
                 "default_wardrobe",
                 "accessories",
                 "voice_description",
+                "voice_id",
+                "voice_speed",
+                "voice_engine_id",
+                "voice_exaggeration",
+                "voice_cfg_weight",
                 "voice_ref_audio_path",
                 "voice_ref_text",
                 "archetype",
@@ -2351,9 +2862,7 @@ class PanelPressMCPServer:
             return _text_result(udata, is_error=u_err)
 
         if name == "render_cast_sheet":
-            profile_id = str(args.get("profile_id") or "").strip()
-            if not profile_id:
-                raise ValueError("profile_id is required")
+            profile_id = _validate_identifier(args.get("profile_id"), name="profile_id")
             payload = {
                 "generate": True,
                 **{k: v for k, v in args.items() if k not in {"slug", "profile_id"} and v is not None},
@@ -2435,9 +2944,7 @@ class PanelPressMCPServer:
             return _text_result(data, is_error=is_err)
 
         if name == "render_slot":
-            slot_id = str(args.get("slot_id") or "").strip()
-            if not slot_id:
-                raise ValueError("slot_id is required")
+            slot_id = _validate_identifier(args.get("slot_id"), name="slot_id")
             payload = {k: v for k, v in args.items() if k not in {"slug", "slot_id"} and v is not None}
             _, data, is_err = await self._request_json(
                 client, "POST", f"/api/projects/{slug}/slots/{slot_id}/render", json_body=payload
@@ -2445,14 +2952,33 @@ class PanelPressMCPServer:
             return _text_result(data, is_error=is_err)
 
         if name == "inpaint_slot":
-            slot_id = str(args.get("slot_id") or "").strip()
-            if not slot_id:
-                raise ValueError("slot_id is required")
+            slot_id = _validate_identifier(args.get("slot_id"), name="slot_id")
             payload: dict[str, Any] = {}
             aliases = {
                 "mask_base64": "mask_b64",
                 "prompt_override": "prompt",
                 "denoise_strength": "strength",
+            }
+            allowed_inpaint_keys = {
+                "page_number",
+                "mask_path",
+                "mask_data_url",
+                "mask_b64",
+                "auto_align",
+                "prompt",
+                "negative_prompt",
+                "strength",
+                "steps",
+                "cfg_scale",
+                "seed",
+                "engine_id",
+                "model",
+                "override_locked",
+                "async_mode",
+                "job_id",
+                "region",
+                "region_box",
+                "dry_run",
             }
             dry_run = bool(args.get("dry_run", False))
             region_name = args.get("region")
@@ -2473,6 +2999,8 @@ class PanelPressMCPServer:
                 if k in {"slug", "slot_id", "region", "region_box", "dry_run"} or v is None:
                     continue
                 target_k = aliases.get(k, k)
+                if target_k not in allowed_inpaint_keys:
+                    continue
                 payload.setdefault(target_k, v)
             if dry_run:
                 # Read-only preview: never renders, queues, or consults the approval gate.
@@ -2546,10 +3074,10 @@ class PanelPressMCPServer:
             return _text_result(data, is_error=is_err)
 
         if name == "switch_take":
-            slot_id = str(args.get("slot_id") or "").strip()
+            slot_id = _validate_identifier(args.get("slot_id"), name="slot_id")
             render_id = str(args.get("render_id") or "").strip()
-            if not slot_id or not render_id:
-                raise ValueError("slot_id and render_id are required")
+            if not render_id:
+                raise ValueError("render_id is required")
             payload = {k: v for k, v in args.items() if k not in {"slug", "slot_id"} and v is not None}
             _, data, is_err = await self._request_json(
                 client,
@@ -2598,6 +3126,22 @@ class PanelPressMCPServer:
             )
             if not is_err and isinstance(data, dict) and "critic_report" in data:
                 data = _compact_critic_payload(data)
+            return _text_result(data, is_error=is_err)
+
+        if name == "auto_polish_page":
+            page_num = _clamp_int(args.get("page_number"), default=1, lo=1, hi=128, name="page_number")
+            payload: dict[str, Any] = {
+                "use_vlm": bool(args.get("use_vlm", False)),
+                "save_snapshot": bool(args.get("save_snapshot", True)),
+                "heal_ocr_baked_text": bool(args.get("heal_ocr_baked_text", False)),
+            }
+            if args.get("ocr_heal_engine_id"):
+                payload["ocr_heal_engine_id"] = str(args["ocr_heal_engine_id"]).strip()
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/pages/{page_num}/auto-polish", json_body=payload
+            )
+            if not is_err and isinstance(data, dict) and "project" in data:
+                data = {k: v for k, v in data.items() if k != "project"}
             return _text_result(data, is_error=is_err)
 
         if name == "inspect_image":
@@ -3016,7 +3560,368 @@ class PanelPressMCPServer:
                 data = _strip_project_blob(data)
             return _text_result(data, is_error=is_err)
 
+        if name == "apply_style_preset":
+            preset = str(args.get("style_preset") or "").strip()
+            if not preset:
+                raise ValueError("style_preset is required")
+            _, data, is_err = await self._request_json(
+                client,
+                "PATCH",
+                f"/api/projects/{slug}",
+                json_body={"style_preset": preset},
+            )
+            if not is_err and isinstance(data, dict) and isinstance(data.get("project"), dict):
+                data = {**data, "project": _summarize_project(data["project"])}
+            return _text_result(data, is_error=is_err)
+
+        if name == "render_page":
+            page_num = _clamp_int(args.get("page_number"), default=1, lo=1, hi=500, name="page_number")
+            only_missing = bool(args.get("only_missing", True))
+            req_slots = args.get("slot_ids")
+            async_mode = bool(args.get("async_mode", False))
+            _, proj_data, p_err = await self._request_json(client, "GET", f"/api/projects/{slug}")
+            if p_err or not isinstance(proj_data, dict):
+                return _text_result(proj_data, is_error=True)
+            proj_obj = proj_data.get("project") if isinstance(proj_data.get("project"), dict) else proj_data
+            target_page = next((p for p in (proj_obj.get("pages") or []) if p.get("page_number") == page_num), None)
+            if target_page is None:
+                return _text_result({"ok": False, "error": f"Page {page_num} not found"}, is_error=True)
+            slots_dict = target_page.get("slots") or {}
+            chosen_ids = (
+                [str(s).strip() for s in req_slots if str(s).strip() in slots_dict]
+                if isinstance(req_slots, list) and req_slots
+                else list(slots_dict.keys())
+            )
+            results: list[dict[str, Any]] = []
+            for sid in chosen_ids:
+                sdata = slots_dict[sid]
+                if only_missing and sdata.get("active_render_id"):
+                    results.append({"slot_id": sid, "skipped": True, "reason": "already_rendered"})
+                    continue
+                body: dict[str, Any] = {"page_number": page_num, "async_mode": async_mode}
+                if args.get("engine_id"):
+                    body["engine_id"] = str(args["engine_id"]).strip()
+                if args.get("model"):
+                    body["model"] = str(args["model"]).strip()
+                _, rdata, r_err = await self._request_json(
+                    client, "POST", f"/api/projects/{slug}/slots/{sid}/render", json_body=body
+                )
+                results.append({"slot_id": sid, "ok": not r_err, "result": _strip_project_blob(rdata)})
+                if isinstance(rdata, dict) and rdata.get("approval_needed"):
+                    break
+            return _text_result({"ok": True, "slug": slug, "page_number": page_num, "results": results})
+
+        if name == "preview_voice":
+            text = str(args.get("text") or "").strip()
+            if not text:
+                raise ValueError("text is required")
+            payload = {k: v for k, v in args.items() if k != "slug" and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/playback/voice-preview", json_body=payload
+            )
+            return _text_result(data, is_error=is_err)
+
+        if name == "export_audio_drama":
+            payload = {k: v for k, v in args.items() if k != "slug" and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/playback/export-mix", json_body=payload
+            )
+            return _text_result(data, is_error=is_err)
+
+        if name == "export_motion_comic_video":
+            payload = {k: v for k, v in args.items() if k != "slug" and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/export/video", json_body=payload
+            )
+            return _text_result(data, is_error=is_err)
+
+        if name == "export_episode_reel":
+            payload = {k: v for k, v in args.items() if k != "slug" and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/export/episode-reel", json_body=payload
+            )
+            return _text_result(data, is_error=is_err)
+
+        if name == "run_slot_shootout":
+            slot_id = _validate_identifier(args.get("slot_id"), name="slot_id")
+            payload = {k: v for k, v in args.items() if k not in {"slug", "slot_id"} and v is not None}
+            payload["async_mode"] = False
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/slots/{slot_id}/shootout", json_body=payload
+            )
+            if not is_err and isinstance(data, dict) and "project" in data:
+                data = {k: v for k, v in data.items() if k != "project"}
+            return _text_result(data, is_error=is_err)
+
+        if name == "promote_shootout_winner":
+            slot_id = _validate_identifier(args.get("slot_id"), name="slot_id")
+            payload = {k: v for k, v in args.items() if k not in {"slug", "slot_id"} and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/slots/{slot_id}/shootout/promote", json_body=payload
+            )
+            if not is_err and isinstance(data, dict) and "project" in data:
+                data = {k: v for k, v in data.items() if k != "project"}
+            return _text_result(data, is_error=is_err)
+
+        if name == "script_to_storyboard":
+            payload = {k: v for k, v in args.items() if k != "slug" and v is not None}
+            if not payload.get("scenes") and not str(payload.get("script_text") or "").strip():
+                raise ValueError("scenes or script_text is required")
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/storyboard", json_body=payload
+            )
+            if not is_err and isinstance(data, dict) and "project" in data:
+                data = {k: v for k, v in data.items() if k != "project"}
+            return _text_result(data, is_error=is_err)
+
+        if name == "apply_slot_expression_preset":
+            slot_id = _validate_identifier(args.get("slot_id"), name="slot_id")
+            page_num = max(1, int(args.get("page_number") or 1))
+            _, proj_data, p_err = await self._request_json(client, "GET", f"/api/projects/{slug}")
+            if p_err or not isinstance(proj_data, dict):
+                return _text_result(proj_data, is_error=True)
+            proj_obj = proj_data.get("project") if isinstance(proj_data.get("project"), dict) else proj_data
+            target_page = next((p for p in (proj_obj.get("pages") or []) if p.get("page_number") == page_num), None)
+            if target_page is None:
+                return _text_result({"ok": False, "error": f"Page {page_num} not found"}, is_error=True)
+            target_slot = (target_page.get("slots") or {}).get(slot_id)
+            if not isinstance(target_slot, dict):
+                return _text_result({"ok": False, "error": f"Slot {slot_id!r} not found on page {page_num}"}, is_error=True)
+            if str(target_slot.get("panel_type") or "character") == "environment":
+                return _text_result(
+                    {
+                        "ok": False,
+                        "error": (
+                            f"Slot {slot_id!r} has panel_type='environment', which disables character/slot LoRAs. "
+                            "Switch panel_type to 'character' first via update_page_slots."
+                        ),
+                    },
+                    is_error=True,
+                )
+
+            slider_files = {
+                "smile": "smiling_slider_lora_f16.ckpt",
+                "surprise": "surprised_look_slider_lora_f16.ckpt",
+                "age": "age_slider_lora_f16.ckpt",
+                "fix_hands": "fix_hands_slider_lora_f16.ckpt",
+                "hyper_8step": "hyper_sdxl_8_step_lora_f16.ckpt",
+            }
+            managed_set = set(slider_files.values())
+            existing_loras = [
+                dict(item)
+                for item in (target_slot.get("loras") or [])
+                if isinstance(item, dict) and str(item.get("file") or "").strip()
+            ]
+            if bool(args.get("clear_existing_sliders", False)):
+                existing_loras = [it for it in existing_loras if str(it.get("file")) not in managed_set]
+
+            def _set_lora_weight(fname: str, weight: float | None) -> None:
+                nonlocal existing_loras
+                existing_loras = [it for it in existing_loras if str(it.get("file")) != fname]
+                if weight is not None and abs(float(weight)) >= 0.01:
+                    clamped = round(max(-2.0, min(2.0, float(weight))), 2)
+                    existing_loras.append({"file": fname, "weight": clamped, "mode": "all"})
+
+            for key in ("smile", "surprise", "age"):
+                if key in args and args[key] is not None:
+                    _set_lora_weight(slider_files[key], float(args[key]))
+            if "fix_hands" in args and args["fix_hands"] is not None:
+                _set_lora_weight(slider_files["fix_hands"], 0.85 if bool(args["fix_hands"]) else None)
+            if "hyper_8step" in args and args["hyper_8step"] is not None:
+                _set_lora_weight(slider_files["hyper_8step"], 0.80 if bool(args["hyper_8step"]) else None)
+
+            _, upd_data, upd_err = await self._request_json(
+                client,
+                "PATCH",
+                f"/api/projects/{slug}/pages/{page_num}",
+                json_body={"slots": {slot_id: {"loras": existing_loras}}},
+            )
+            if upd_err:
+                return _text_result(upd_data, is_error=True)
+            persisted_loras = existing_loras
+            if isinstance(upd_data, dict) and isinstance(upd_data.get("page"), dict):
+                saved_slot = (upd_data["page"].get("slots") or {}).get(slot_id)
+                if isinstance(saved_slot, dict) and isinstance(saved_slot.get("loras"), list):
+                    persisted_loras = saved_slot["loras"]
+            return _text_result(
+                {
+                    "ok": True,
+                    "slug": slug,
+                    "page_number": page_num,
+                    "slot_id": slot_id,
+                    "loras": persisted_loras,
+                }
+            )
+
+        if name == "get_project_diagnostics":
+            _, diag_data, d_err = await self._request_json(
+                client, "GET", f"/api/projects/{slug}/diagnostics"
+            )
+            if not d_err and isinstance(diag_data, dict):
+                return _text_result(diag_data)
+            return _text_result(diag_data, is_error=True)
+
+        if name == "auto_polish_issue":
+            payload: dict[str, Any] = {
+                "use_vlm": bool(args.get("use_vlm", False)),
+                "save_snapshot": bool(args.get("save_snapshot", True)),
+                "heal_ocr_baked_text": bool(args.get("heal_ocr_baked_text", False)),
+                "override_locked": bool(args.get("override_locked", False)),
+            }
+            if args.get("page_numbers") is not None:
+                raw_pages = args["page_numbers"]
+                if not isinstance(raw_pages, list):
+                    raise ValueError("page_numbers must be an array of integers")
+                payload["page_numbers"] = [int(p) for p in raw_pages]
+            if args.get("ocr_heal_engine_id"):
+                payload["ocr_heal_engine_id"] = str(args["ocr_heal_engine_id"])
+            _, p_data, p_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/auto-polish", json_body=payload
+            )
+            if not p_err and isinstance(p_data, dict):
+                return _text_result(_strip_project_blob(p_data))
+            return _text_result(p_data, is_error=True)
+
+        if name == "export_all_issue_formats":
+            payload = {
+                "include_covers": bool(args.get("include_covers", True)),
+                "include_audio_drama": bool(args.get("include_audio_drama", False)),
+                "include_motion_comic": bool(args.get("include_motion_comic", False)),
+                "motion_aspect_ratio": str(args.get("motion_aspect_ratio") or "landscape"),
+                "include_title_card": bool(args.get("include_title_card", True)),
+                "include_music": bool(args.get("include_music", True)),
+            }
+            if args.get("page_numbers") is not None:
+                raw_pages = args["page_numbers"]
+                if not isinstance(raw_pages, list):
+                    raise ValueError("page_numbers must be an array of integers")
+                payload["page_numbers"] = [int(p) for p in raw_pages]
+            if args.get("music_theme"):
+                payload["music_theme"] = str(args["music_theme"])
+            if args.get("tts_engine_id"):
+                payload["tts_engine_id"] = str(args["tts_engine_id"])
+            _, e_data, e_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/export/all", json_body=payload
+            )
+            if not e_err and isinstance(e_data, dict):
+                return _text_result(e_data)
+            return _text_result(e_data, is_error=True)
+
         raise ValueError(f"Unhandled tool {name!r}")
+
+    async def read_resource(self, uri: str) -> dict[str, Any] | None:
+        client = await self._get_client()
+        if uri == "panelpress://catalog/styles":
+            _, data, is_err = await self._request_json(client, "GET", "/api/style-presets")
+            return None if is_err else {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(data, indent=2)}]}
+        if uri == "panelpress://catalog/templates":
+            _, data, is_err = await self._request_json(client, "GET", "/api/health")
+            payload = {"templates": (data or {}).get("koma_templates", {})} if isinstance(data, dict) else {}
+            return None if is_err else {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(payload, indent=2)}]}
+        if uri == "panelpress://catalog/craft":
+            _, data, is_err = await self._request_json(client, "GET", "/api/craft/recipes")
+            return None if is_err else {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(data, indent=2)}]}
+        if uri == "panelpress://catalog/audio":
+            _, data, is_err = await self._request_json(client, "GET", "/api/audio/catalog")
+            return None if is_err else {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(data, indent=2)}]}
+        if uri == "panelpress://projects":
+            _, data, is_err = await self._request_json(client, "GET", "/api/projects")
+            return None if is_err else {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(data, indent=2)}]}
+        if uri.startswith("panelpress://projects/"):
+            raw_slug = uri.removeprefix("panelpress://projects/").strip()
+            try:
+                clean_slug = validate_slug(raw_slug)
+            except ValueError:
+                return None
+            _, data, is_err = await self._request_json(client, "GET", f"/api/projects/{clean_slug}")
+            if is_err or not isinstance(data, dict):
+                return None
+            proj_obj = data.get("project") if isinstance(data.get("project"), dict) else data
+            return {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(_summarize_project(proj_obj), indent=2)}]}
+        return None
+
+    def get_prompt(self, name: str, args: dict[str, Any]) -> dict[str, Any] | None:
+        if name == "create_comic_issue":
+            concept = str(args.get("concept") or "An atmospheric sci-fi mystery").strip()
+            style = str(args.get("style_preset") or "ligne_claire_euro").strip()
+            pages = str(args.get("pages") or "3").strip()
+            return {
+                "description": f"Create a {pages}-page comic in style '{style}'",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": (
+                                f"Create a polished {pages}-page comic issue for: {concept}.\n"
+                                f"1. Call list_engines(probe=true), list_styles, and list_templates.\n"
+                                f"2. Create project and apply style_preset='{style}'.\n"
+                                "3. Upsert Cast Bible entries and render QA-verified turnaround sheets first.\n"
+                                "4. Populate layouts via update_page_slots (using dynamic SFX sfx_style & concise 4-13 word balloons).\n"
+                                "5. Run lint_script -> render_page -> composite_page -> run_page_critic -> inspect_image on every page.\n"
+                                "6. Export 300 DPI PDF, auto_cast_voices, and export_audio_drama."
+                            ),
+                        },
+                    }
+                ],
+            }
+        if name == "visual_style_shootout":
+            prompt = str(args.get("prompt") or "Detective standing in sunlit clocktower plaza").strip()
+            eng = str(args.get("engine_id") or "local-drawthings").strip()
+            return {
+                "description": "Compare checkpoints and styles on a shared prompt",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": (
+                                f"Run a visual shootout on engine '{eng}' using prompt: {prompt}.\n"
+                                "Call list_engine_models(include_catalog=false), list_styles, and get_craft_recipes, "
+                                "render one slot per style/model variant, and compare them visually via inspect_image."
+                            ),
+                        },
+                    }
+                ],
+            }
+        if name == "audit_and_polish_issue":
+            slug = str(args.get("slug") or "").strip()
+            return {
+                "description": f"Audit and polish '{slug}'",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": (
+                                f"Call get_project_diagnostics(slug='{slug}') and lint_script(slug='{slug}', auto_clean=true). "
+                                "Inspect every composited page with inspect_image, fix weak panels/balloons/SFX, re-composite, and re-verify Page Critic >= 90."
+                            ),
+                        },
+                    }
+                ],
+            }
+        if name == "produce_audio_drama":
+            slug = str(args.get("slug") or "").strip()
+            eng = str(args.get("engine_id") or "").strip()
+            return {
+                "description": f"Produce mastered Audio Drama for '{slug}'",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": (
+                                f"Call auto_cast_voices(slug='{slug}') to assign distinct character voices"
+                                + (f" targeting engine '{eng}'" if eng else "")
+                                + f", verify with get_playback_script(slug='{slug}'), preview leads with preview_voice, "
+                                f"and call export_audio_drama(slug='{slug}') to mix dialogue + foley SFX + ducked ambient beds."
+                            ),
+                        },
+                    }
+                ],
+            }
+        return None
 
 
 async def run_stdio_loop(

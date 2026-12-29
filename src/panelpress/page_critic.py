@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from panelpress.adapters.tiiny import TiinyBusyError, is_qwen4_model_id, is_tiiny_art_mode_active
 from panelpress.adapters.writer import _encode_image_to_b64_and_data_url, extract_json_object
@@ -26,7 +26,14 @@ from panelpress.sfx_lexicon import (
     normalize_sfx_text,
     suggest_canonical_sfx,
 )
-from panelpress.templates_meta import KOMA_TEMPLATES, PAGE_H, PAGE_W, resolve_template_id
+from panelpress.templates_meta import (
+    KOMA_TEMPLATES,
+    PAGE_H,
+    PAGE_W,
+    is_cover_page,
+    is_hidden_cover_inset_slot,
+    resolve_template_id,
+)
 from panelpress.waivers import CRITIC_CODE_CATEGORY, apply_critic_waivers
 
 _PAGE_TRIM_BOUNDS: tuple[float, float, float, float] = (
@@ -404,7 +411,9 @@ def collect_scene_groups(
     """
     char_entries: dict[str, list[tuple[int, Slot, Path]]] = {}
     for spg in spread_pages:
-        for slot_obj in spg.slots.values():
+        for sid_sp, slot_obj in spg.slots.items():
+            if is_hidden_cover_inset_slot(spg, sid_sp):
+                continue
             if slot_obj.panel_type == "environment" or not slot_obj.character_profile_ids:
                 continue
             active_ren = _get_active_render(slot_obj)
@@ -461,26 +470,83 @@ def _run_vlm_spread_critic(
     if status_mode != "ok" or not candidates:
         return None, None
 
+    tpl_id = resolve_template_id(page.template_id)
+    tpl_meta = KOMA_TEMPLATES.get(tpl_id, {})
+    target_is_cover = bool(tpl_meta.get("is_cover", False))
+    cover_role = tpl_meta.get("cover_role")
+    adj_is_cover = adjacent_page is not None and is_cover_page(adjacent_page)
+
     attached: list[Path] = [page_image_path]
-    if adjacent_page is not None and adjacent_page.composite_path and project_dir is not None:
+    if (
+        not target_is_cover
+        and not adj_is_cover
+        and adjacent_page is not None
+        and adjacent_page.composite_path
+        and project_dir is not None
+    ):
         adj_path = resolve_safe_repo_path(adjacent_page.composite_path, project_dir)
         if adj_path is not None and adj_path.is_file():
             attached.append(adj_path)
 
-    sys_prompt = (
-        "You are a fast Post-Composite Comic Page Critic. Inspect the finished composited comic page(s) "
-        "for cross-panel character consistency (hair color/style, costume palette, species across panels), "
-        "overlapping speech balloons on character eyes/faces, clipped balloon tails/starbursts, and reading flow. "
-        "Respond ONLY with JSON: "
-        '{"cross_panel_consistency_ok": bool, "notes": str, "issues": [{"code": str, "message": str}]}'
-    )
-    user_text = (
-        f"Page {page.page_number} ({page.template_id})"
-        + (f" paired with adjacent spread page {adjacent_page.page_number}." if len(attached) > 1 else ".")
-        + " Evaluate cross-panel character consistency and composite polish."
-    )
+    if target_is_cover:
+        cover_label = "BACK COVER DOSSIER" if cover_role == "back" else "FRONT COVER"
+        sys_prompt = (
+            f"You are a fast Post-Composite Comic Cover Critic inspecting a Tankobon {cover_label}. "
+            "Covers intentionally include publication masthead typography, issue badges, credits, or "
+            "back-cover synopsis/dossier cards and ISBN barcode — do NOT flag those compositor-rendered "
+            "cover elements as speech balloons, missing dialogue, or baked text defects. "
+            "Inspect ONLY for genuine visual flaws: unintended garbled text inside the artwork itself, "
+            "clipped or obscured main character faces behind the masthead, or severe framing/art errors. "
+            "Respond ONLY with JSON: "
+            '{"cross_panel_consistency_ok": bool, "notes": str, "issues": [{"code": str, "slot_id": str | null, "message": str}]}'
+        )
+        slot_list_str = ", ".join(
+            sorted(sid for sid in page.slots.keys() if not is_hidden_cover_inset_slot(page, sid))
+        )
+        user_text = (
+            f"Image 1 is TARGET {cover_label} (Page {page.page_number}, template={page.template_id}, "
+            f"active_slots=[{slot_list_str}]). Verify cover art framing, masthead/dossier readability, "
+            "and absence of garbled in-art text."
+        )
+    else:
+        sys_prompt = (
+            "You are a fast Post-Composite Comic Page Critic. Inspect ONLY Image 1 (the TARGET PAGE) "
+            "for overlapping speech balloons on character eyes/faces, clipped balloon tails/starbursts, "
+            "clipped SFX, and reading flow. If Image 2 (an ADJACENT REFERENCE PAGE) is attached, use "
+            "Image 2 EXCLUSIVELY to verify cross-page character continuity (hair/costume/species); "
+            "NEVER report layout, balloon, caption, or SFX issues from Image 2 as defects of Image 1. "
+            "Respond ONLY with JSON: "
+            '{"cross_panel_consistency_ok": bool, "notes": str, "issues": [{"code": str, "slot_id": str | null, "message": str}]}'
+        )
+        slot_list_str = ", ".join(sorted(page.slots.keys()))
+        user_text = (
+            f"Image 1 is TARGET PAGE {page.page_number} (template={page.template_id}, slots=[{slot_list_str}])."
+            + (
+                f" Image 2 is ADJACENT REFERENCE PAGE {adjacent_page.page_number} (continuity reference ONLY — do NOT flag Image 2's layout/lettering)."
+                if len(attached) > 1 and adjacent_page is not None
+                else ""
+            )
+            + f" Report ONLY issues present on TARGET PAGE {page.page_number}."
+        )
     user_content: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
-    for img_p in attached:
+    for idx_img, img_p in enumerate(attached):
+        if idx_img == 0:
+            user_content.append(
+                {
+                    "type": "text",
+                    "text": f"[Image 1: TARGET PAGE {page.page_number} — audit this page]",
+                }
+            )
+        elif adjacent_page is not None:
+            user_content.append(
+                {
+                    "type": "text",
+                    "text": (
+                        f"[Image 2: ADJACENT REFERENCE PAGE {adjacent_page.page_number} "
+                        "— continuity reference ONLY]"
+                    ),
+                }
+            )
         _, data_url = _encode_image_to_b64_and_data_url(img_p)
         user_content.append({"type": "image_url", "image_url": {"url": data_url}})
 
@@ -489,13 +555,21 @@ def _run_vlm_spread_critic(
         {"role": "user", "content": user_content},
     ]
 
+    def _parse_spread_critic_json(raw_text: str) -> dict[str, Any] | None:
+        parsed = extract_json_object(raw_text)
+        if not isinstance(parsed, dict) or not any(
+            k in parsed for k in ("cross_panel_consistency_ok", "issues", "notes")
+        ):
+            return None
+        return parsed
+
     return run_vlm_chat_over_candidates(
         candidates,
         engine_registry,
         messages,
-        parse=extract_json_object,
+        parse=_parse_spread_critic_json,
         max_tokens=768,
-        max_tokens_qwen4_tiiny=1024,
+        max_tokens_qwen4_tiiny=2048,
     )
 
 
@@ -544,6 +618,8 @@ def run_vlm_chat_over_candidates(
             reply = adapter.chat(eng, messages, **chat_kwargs)
             raw_text = str(reply.get("content") or reply.get("raw_content") or "")
             parsed = parse(raw_text)
+            if parsed is None:
+                continue
             used_model = str(reply.get("model") or model_id)
             return parsed, used_model
         except TiinyBusyError:
@@ -907,6 +983,8 @@ def audit_composited_page(
     total_rendered_slots = 0
     vlm_audited_slots = 0
     for sid in sorted(page.slots.keys()):
+        if is_hidden_cover_inset_slot(page, sid):
+            continue
         slot_obj = page.slots[sid]
         active_render = _get_active_render(slot_obj)
         if active_render is None:
@@ -922,6 +1000,7 @@ def audit_composited_page(
             slot_obj,
             qa_rep.all_face_bboxes,
             face_detection_method=qa_rep.face_detection_method,
+            style_preset=getattr(project, "style_preset", None) if project is not None else None,
         )
         if has_clone_defect or clone_triggered:
             expected = len(slot_obj.character_profile_ids or [])
@@ -945,11 +1024,45 @@ def audit_composited_page(
                 )
             )
 
-    spread_pages = [page] + ([adjacent_page] if adjacent_page is not None else [])
+        qa_defects_set = set(qa_rep.defects or [])
+        if getattr(qa_rep, "ocr_baked_text_detected", False) or (
+            "baked_subtitle_ocr" in qa_defects_set or "baked_text_ocr" in qa_defects_set
+        ):
+            is_sub = "baked_subtitle_ocr" in qa_defects_set
+            ocr_code = "baked_subtitle_ocr" if is_sub else "baked_text_ocr"
+            ocr_texts = list(getattr(qa_rep, "ocr_detected_texts", None) or [])
+            ocr_boxes = [list(b) for b in (getattr(qa_rep, "ocr_boxes", None) or [])]
+            sample = ", ".join(repr(t) for t in ocr_texts[:3]) if ocr_texts else "unwanted panel text"
+            issues.append(
+                PageCriticIssue(
+                    code=ocr_code,
+                    severity="warning",
+                    slot_id=slot_obj.slot_id,
+                    message=(
+                        f"Panel {slot_obj.slot_id} contains OCR-detected baked "
+                        f"{'subtitle' if is_sub else 'text'} artifacts ({sample})."
+                    ),
+                    details={
+                        "source": "tiiny_ocr",
+                        "ocr_model": getattr(qa_rep, "ocr_model", None),
+                        "ocr_detected_texts": ocr_texts,
+                        "ocr_boxes": ocr_boxes,
+                    },
+                )
+            )
+
+    adj_for_consistency = (
+        adjacent_page
+        if (not is_cover and adjacent_page is not None and not is_cover_page(adjacent_page))
+        else None
+    )
+    spread_pages = [page] + ([adj_for_consistency] if adj_for_consistency is not None else [])
     for group in collect_scene_groups(spread_pages, project, project_dir):
         cid = group["character_id"]
         bucket = group["bucket"]
         scene_items = [(pnum, sl, stats) for pnum, sl, _img, stats in group["items"]]
+        if not any(pnum == page.page_number for pnum, _, _ in scene_items):
+            continue
         metrics = scene_drift_metrics([item[2] for item in scene_items], is_bw_manga)
         luma_spread = metrics["luma_spread"]
         rgb_spread = metrics["rgb_spread"]
@@ -967,11 +1080,15 @@ def audit_composited_page(
                 if bucket and bucket != "__default_scene__"
                 else ""
             )
+            target_slot_id = next(
+                (sl.slot_id for pnum, sl, _ in scene_items if pnum == page.page_number),
+                scene_items[0][1].slot_id,
+            )
             issues.append(
                 PageCriticIssue(
                     code="cross_panel_consistency_drift",
                     severity="warning",
-                    slot_id=scene_items[0][1].slot_id,
+                    slot_id=target_slot_id,
                     message=(
                         f"{display_name} looks noticeably brighter, darker, or differently colored across "
                         f"panels {display_refs}{scene_suffix}."
@@ -1005,13 +1122,36 @@ def audit_composited_page(
             config_manager=config_manager,
             engine_registry=engine_registry,
         )
-        if isinstance(vlm_parsed, dict) and used_vlm_model:
+        if (
+            isinstance(vlm_parsed, dict)
+            and any(k in vlm_parsed for k in ("cross_panel_consistency_ok", "issues", "notes"))
+            and used_vlm_model
+        ):
             mode = "vlm_hybrid"
             vlm_model = used_vlm_model
+            raw_vlm_issues = vlm_parsed.get("issues")
+            parsed_vlm_issues: list[PageCriticIssue] = []
+            if isinstance(raw_vlm_issues, list):
+                for raw_iss in raw_vlm_issues[:6]:
+                    if isinstance(raw_iss, dict) and str(raw_iss.get("message") or "").strip():
+                        parsed_vlm_issues.append(
+                            PageCriticIssue(
+                                code=str(raw_iss.get("code") or "vlm_spread_note"),
+                                severity="warning",
+                                slot_id=raw_iss.get("slot_id"),
+                                message=str(raw_iss["message"]).strip(),
+                                details={"source": "vlm_hybrid", "vlm_model": used_vlm_model},
+                            )
+                        )
+            vlm_flagged_drift = any(
+                iss.code == "cross_panel_consistency_drift" for iss in parsed_vlm_issues
+            )
             vlm_cons = vlm_parsed.get("cross_panel_consistency_ok")
-            if isinstance(vlm_cons, bool) and not vlm_cons:
+            if (isinstance(vlm_cons, bool) and not vlm_cons) or vlm_flagged_drift:
                 cross_panel_consistency_ok = False
-                if not any(iss.code == "cross_panel_consistency_drift" for iss in issues):
+                if not vlm_flagged_drift and not any(
+                    iss.code == "cross_panel_consistency_drift" for iss in issues
+                ):
                     issues.append(
                         PageCriticIssue(
                             code="cross_panel_consistency_drift",
@@ -1024,19 +1164,25 @@ def audit_composited_page(
                             details={"source": "vlm_hybrid", "vlm_model": used_vlm_model},
                         )
                     )
-            raw_vlm_issues = vlm_parsed.get("issues")
-            if isinstance(raw_vlm_issues, list):
-                for raw_iss in raw_vlm_issues[:6]:
-                    if isinstance(raw_iss, dict) and str(raw_iss.get("message") or "").strip():
-                        issues.append(
-                            PageCriticIssue(
-                                code=str(raw_iss.get("code") or "vlm_spread_note"),
-                                severity="warning",
-                                slot_id=raw_iss.get("slot_id"),
-                                message=str(raw_iss["message"]).strip(),
-                                details={"source": "vlm_hybrid"},
-                            )
-                        )
+            elif vlm_cons is True and not cross_panel_consistency_ok:
+                # Reconcile crude pre-VLM RGB-patch lighting variance heuristics when the VLM
+                # visually inspected the composited spread and confirmed character identity holds.
+                filtered_issues = [
+                    iss
+                    for iss in issues
+                    if not (
+                        iss.code == "cross_panel_consistency_drift"
+                        and (iss.details or {}).get("source") != "vlm_hybrid"
+                    )
+                ]
+                if len(filtered_issues) != len(issues):
+                    issues = filtered_issues
+                    cross_panel_consistency_ok = True
+                    notes_parts.append(
+                        "VLM spread inspection confirmed character continuity across dramatic lighting contrast."
+                    )
+            if parsed_vlm_issues:
+                issues.extend(parsed_vlm_issues)
             vlm_note = str(vlm_parsed.get("notes") or "").strip()
             if vlm_note:
                 notes_parts.append(vlm_note)
@@ -1119,3 +1265,325 @@ def audit_composited_page(
         waived_count=len(waived_issues),
         notes=" ".join(notes_parts),
     )
+
+
+def classify_polish_issue(iss: PageCriticIssue) -> str:
+    """Classify a PageCriticIssue into 'baked_text_ocr', 'sfx_spell', 'sfx_bounds', 'balloon', 'caption', or 'visual'."""
+    code_low = str(iss.code or "").strip().lower()
+    msg_low = str(iss.message or "").strip().lower()
+    if "baked_subtitle" in code_low or "baked_text_ocr" in code_low:
+        return "baked_text_ocr"
+    if "sfx" in code_low and ("spell" in code_low or "awkward" in code_low or "mood" in msg_low):
+        return "sfx_spell"
+    if (
+        "sfx" in code_low
+        or "clipped_sfx" in code_low
+        or "sfx_clip" in code_low
+        or "sfx_overlap" in code_low
+        or "sfx_placement" in code_low
+    ):
+        return "sfx_bounds"
+    if any(
+        tok in code_low
+        for tok in (
+            "balloon",
+            "bubble",
+            "speech",
+            "tail",
+            "starburst",
+            "reading_order",
+            "gutter",
+            "face_collision",
+            "face_overlap",
+            "overlaps_face",
+        )
+    ) or (
+        ("balloon" in msg_low or "bubble" in msg_low)
+        and any(tok in msg_low for tok in ("face", "eye", "overlap", "clip", "gutter", "reading order", "chin"))
+    ):
+        return "balloon"
+    if "caption" in code_low:
+        return "caption"
+    return "visual"
+
+
+def build_ocr_erase_mask_png(
+    image_path: Path,
+    ocr_boxes: list[tuple[float, float, float, float] | list[float]],
+    out_path: Path,
+    *,
+    pad_norm: float = 0.032,
+    min_pad_px: int = 16,
+    max_inpaint_coverage: float = 0.38,
+) -> dict[str, Any]:
+    """
+    Create a Directive-5-compliant 64px-aligned binary inpaint mask covering normalized OCR text boxes.
+    Returns mask metadata including `active_pixels`, `coverage_ratio`, and `inpaint_viable`.
+    """
+    if not image_path.is_file():
+        raise FileNotFoundError(f"Panel image not found for OCR erase mask: {image_path}")
+    if not ocr_boxes:
+        raise ValueError("Cannot build OCR erase mask from empty ocr_boxes")
+
+    with Image.open(image_path) as im:
+        raw_w, raw_h = im.size
+    w = max(64, (int(raw_w) // 64) * 64)
+    h = max(64, (int(raw_h) // 64) * 64)
+    mask = Image.new("L", (w, h), 0)
+    try:
+        draw = ImageDraw.Draw(mask)
+        px_pad_x = max(int(min_pad_px), int(round(w * pad_norm)))
+        px_pad_y = max(int(min_pad_px), int(round(h * pad_norm)))
+        drawn = 0
+        for box in ocr_boxes:
+            if not isinstance(box, (list, tuple)) or len(box) != 4:
+                continue
+            try:
+                nx0, ny0, nx1, ny1 = (float(box[0]), float(box[1]), float(box[2]), float(box[3]))
+            except (TypeError, ValueError):
+                continue
+            if not all(math.isfinite(v) for v in (nx0, ny0, nx1, ny1)) or nx0 >= nx1 or ny0 >= ny1:
+                continue
+            x0 = max(0, int(math.floor(nx0 * w)) - px_pad_x)
+            y0 = max(0, int(math.floor(ny0 * h)) - px_pad_y)
+            x1 = min(w - 1, int(math.ceil(nx1 * w)) + px_pad_x)
+            y1 = min(h - 1, int(math.ceil(ny1 * h)) + px_pad_y)
+            # Guarantee at least a 20x20 patch (>= 400 active pixels > Directive 5 >= 100 floor),
+            # clamping back inward when the box hugs the right/bottom panel edges.
+            if (x1 - x0 + 1) < 20:
+                cx = (x0 + x1) // 2
+                x0 = max(0, cx - 10)
+                x1 = min(w - 1, x0 + 19)
+                if (x1 - x0 + 1) < 20:
+                    x0 = max(0, x1 - 19)
+            if (y1 - y0 + 1) < 20:
+                cy = (y0 + y1) // 2
+                y0 = max(0, cy - 10)
+                y1 = min(h - 1, y0 + 19)
+                if (y1 - y0 + 1) < 20:
+                    y0 = max(0, y1 - 19)
+            draw.rectangle([x0, y0, x1, y1], fill=255)
+            drawn += 1
+
+        if drawn == 0:
+            raise ValueError("No valid normalized OCR boxes provided for erase mask")
+
+        arr = np.asarray(mask, dtype=np.uint8)
+        active_pixels = int(np.count_nonzero(arr > 127))
+        if active_pixels < 100:
+            raise ValueError(f"OCR erase mask has fewer than 100 active pixels ({active_pixels})")
+        coverage_ratio = active_pixels / float(max(1, w * h))
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        mask.save(out_path, format="PNG")
+    finally:
+        mask.close()
+
+    return {
+        "mask_path": str(out_path),
+        "width": w,
+        "height": h,
+        "active_pixels": active_pixels,
+        "coverage_ratio": round(coverage_ratio, 4),
+        "inpaint_viable": bool(0.0 < coverage_ratio <= float(max_inpaint_coverage)),
+    }
+
+
+def _pick_face_avoiding_balloon_position(slot: Slot) -> str:
+    """Pick the corner farthest from the slot's detected face center for face-overlap repair."""
+    fx, fy = 0.5, 0.36
+    active_ren = _get_active_render(slot)
+    if active_ren is not None and active_ren.qa_report is not None:
+        fb = active_ren.qa_report.face_bbox or (
+            active_ren.qa_report.all_face_bboxes[0]
+            if active_ren.qa_report.all_face_bboxes
+            else None
+        )
+        if fb is not None and len(fb) == 4:
+            fx = (float(fb[0]) + float(fb[2])) * 0.5
+            fy = (float(fb[1]) + float(fb[3])) * 0.5
+    horiz = "right" if fx < 0.5 else "left"
+    vert = "bottom" if fy < 0.48 else "top"
+    return f"{vert}_{horiz}"
+
+
+def auto_polish_page_state(
+    page: Page,
+    critic_report: PageCriticReport,
+) -> list[dict[str, Any]]:
+    """
+    Deterministically repair lettering/layout/SFX defects flagged by Page Critic in-place on `page`.
+    Returns a structured list of applied fixes so callers can snapshot, re-composite, and audit delta.
+    """
+    fixes: list[dict[str, Any]] = []
+    balloon_fix_slots: set[str] = set()
+    balloon_face_slots: set[str] = set()
+    sfx_bounds_fix_slots: set[str] = set()
+    caption_fix_slots: set[str] = set()
+    sfx_spell_slots: set[str] = set()
+
+    for iss in critic_report.issues or []:
+        code_low = str(iss.code or "").strip().lower()
+        msg_low = str(iss.message or "").strip().lower()
+        sid = str(iss.slot_id or "").strip()
+        target_sids = [sid] if (sid and sid in page.slots) else list(page.slots.keys())
+        cat = classify_polish_issue(iss)
+
+        if cat == "sfx_spell":
+            sfx_spell_slots.update(target_sids)
+        elif cat == "sfx_bounds":
+            sfx_bounds_fix_slots.update(target_sids)
+        elif cat == "balloon":
+            balloon_fix_slots.update(target_sids)
+            if any(tok in code_low or tok in msg_low for tok in ("face", "eye", "overlap", "chin")):
+                balloon_face_slots.update(target_sids)
+        elif cat == "caption":
+            caption_fix_slots.update(target_sids)
+
+    # 1. Fix non-canonical / mood-blacklisted SFX spelling across flagged slots (or all slots if any exist)
+    for sid in sorted(page.slots.keys()):
+        slot = page.slots[sid]
+        for sfx_item in slot.sfx or []:
+            raw_txt = str(sfx_item.text or "").strip()
+            if not raw_txt:
+                continue
+            norm = normalize_sfx_text(raw_txt)
+            core = norm.strip("!?.~…\"' ")
+            needs_spell = (
+                sid in sfx_spell_slots
+                or core in SFX_MOOD_BLACKLIST
+                or norm in SFX_MOOD_BLACKLIST
+                or not is_canonical_sfx(raw_txt)
+            )
+            if needs_spell:
+                cand = suggest_canonical_sfx(raw_txt)
+                suggestion = cand if (cand and is_canonical_sfx(cand)) else "CRACK!"
+                if suggestion != raw_txt:
+                    sfx_item.text = suggestion
+                    fixes.append(
+                        {
+                            "slot_id": sid,
+                            "action": "canonicalize_sfx",
+                            "before": raw_txt,
+                            "after": suggestion,
+                            "reason": "Replaced non-canonical or mood-label SFX with canonical comic onomatopoeia.",
+                        }
+                    )
+
+    # 2. Repair colliding / out-of-bounds / inverted-reading-order balloons
+    for sid in sorted(balloon_fix_slots):
+        slot = page.slots.get(sid)
+        if slot is None:
+            continue
+        for idx_b, bal in enumerate(slot.balloons or []):
+            before_state = {
+                "position": bal.position,
+                "coords": list(bal.coords) if bal.coords is not None else None,
+                "lock_coords": bal.lock_coords,
+                "tail_target": list(bal.tail_target) if bal.tail_target is not None else None,
+            }
+            if bal.coords is not None or bal.lock_coords or bal.position != "auto" or bal.tail_target is not None:
+                bal.coords = None
+                bal.lock_coords = False
+                bal.position = "auto"
+                bal.tail_target = None
+                fixes.append(
+                    {
+                        "slot_id": sid,
+                        "action": "reset_balloon_auto_layout",
+                        "balloon_index": idx_b,
+                        "before": before_state,
+                        "after": {"position": "auto", "coords": None, "lock_coords": False, "tail_target": None},
+                        "reason": "Unlocked balloon coordinates so collision-free compositor auto-layout avoids faces, gutters, and reading-order inversions.",
+                    }
+                )
+            elif sid in balloon_face_slots:
+                safe_pos = _pick_face_avoiding_balloon_position(slot)
+                if safe_pos != bal.position:
+                    bal.position = safe_pos
+                    fixes.append(
+                        {
+                            "slot_id": sid,
+                            "action": "relocate_balloon_away_from_face",
+                            "balloon_index": idx_b,
+                            "before": before_state,
+                            "after": {"position": safe_pos, "coords": None, "lock_coords": False, "tail_target": None},
+                            "reason": f"Moved auto-placed balloon to '{safe_pos}' away from detected face zone to resolve VLM face-overlap warning.",
+                        }
+                    )
+
+    # 3. Clamp edge-hugging / oversized / overlapping SFX back inside safe panel bounds
+    for sid in sorted(page.slots.keys()):
+        slot = page.slots[sid]
+        for idx_s, sfx_item in enumerate(slot.sfx or []):
+            coords = sfx_item.coords
+            edge_risk = (
+                coords is not None
+                and (coords[0] < 0.16 or coords[0] > 0.84 or coords[1] < 0.16 or coords[1] > 0.84)
+            )
+            cur_scale = float(sfx_item.scale or 1.0)
+            oversized = cur_scale > 1.25
+            if sid in sfx_bounds_fix_slots or edge_risk:
+                before_s = {
+                    "position": sfx_item.position,
+                    "coords": list(coords) if coords is not None else None,
+                    "scale": cur_scale,
+                }
+                changed_s = False
+                if coords is not None:
+                    nx = round(max(0.20, min(0.80, float(coords[0]))), 4)
+                    ny = round(max(0.20, min(0.80, float(coords[1]))), 4)
+                    if (nx, ny) != coords:
+                        sfx_item.coords = (nx, ny)
+                        changed_s = True
+                elif sid in sfx_bounds_fix_slots and sfx_item.position != "auto":
+                    sfx_item.position = "auto"
+                    changed_s = True
+                if oversized and sid in sfx_bounds_fix_slots:
+                    sfx_item.scale = 1.1
+                    changed_s = True
+                elif sid in sfx_bounds_fix_slots and not changed_s and cur_scale > 0.95:
+                    sfx_item.scale = 0.9
+                    changed_s = True
+                if changed_s:
+                    fixes.append(
+                        {
+                            "slot_id": sid,
+                            "action": "clamp_sfx_safe_bounds",
+                            "sfx_index": idx_s,
+                            "before": before_s,
+                            "after": {
+                                "position": sfx_item.position,
+                                "coords": list(sfx_item.coords) if sfx_item.coords is not None else None,
+                                "scale": float(sfx_item.scale or 1.0),
+                            },
+                            "reason": "Clamped SFX placement/scale inside safe interior margin to prevent panel-edge clipping or subject overlap.",
+                        }
+                    )
+
+    # 4. Unlock out-of-bounds captions
+    for sid in sorted(caption_fix_slots):
+        slot = page.slots.get(sid)
+        if slot is None:
+            continue
+        for idx_c, cap in enumerate(slot.captions or []):
+            if cap.coords is not None or cap.lock_coords or cap.position != "auto":
+                before_c = {
+                    "position": cap.position,
+                    "coords": list(cap.coords) if cap.coords is not None else None,
+                    "lock_coords": cap.lock_coords,
+                }
+                cap.coords = None
+                cap.lock_coords = False
+                cap.position = "auto"
+                fixes.append(
+                    {
+                        "slot_id": sid,
+                        "action": "reset_caption_auto_layout",
+                        "caption_index": idx_c,
+                        "before": before_c,
+                        "after": {"position": "auto", "coords": None, "lock_coords": False},
+                        "reason": "Reset caption geometry to safe auto-placement.",
+                    }
+                )
+
+    return fixes

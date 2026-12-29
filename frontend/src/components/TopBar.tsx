@@ -1,4 +1,4 @@
-import { Activity, ChevronDown, LayoutGrid, MessageSquare, Play, Plug } from "lucide-react";
+import { Activity, BookOpen, ChevronDown, Clapperboard, LayoutGrid, MessageSquare, Play, Plug } from "lucide-react";
 import type { DotStatus, ProjectState, StudioView } from "../types/api";
 
 interface TopBarProps {
@@ -7,11 +7,14 @@ interface TopBarProps {
   onChangeView: (view: StudioView) => void;
   dotStatus: DotStatus;
   busyEngineCount?: number;
+  liveEventCount?: number;
   onOpenProjects: () => void;
   onOpenEngines: () => void;
   onOpenActivity?: () => void;
   onOpenMcp?: () => void;
+  onOpenReader?: () => void;
   onOpenPlayer?: () => void;
+  onOpenStoryboard?: () => void;
 }
 
 const DOT_STYLES: Record<DotStatus, { dot: string; label: string }> = {
@@ -27,11 +30,14 @@ export function TopBar({
   onChangeView,
   dotStatus,
   busyEngineCount = 0,
+  liveEventCount = 0,
   onOpenProjects,
   onOpenEngines,
   onOpenActivity,
   onOpenMcp,
+  onOpenReader,
   onOpenPlayer,
+  onOpenStoryboard,
 }: TopBarProps) {
   const statusStyle = DOT_STYLES[dotStatus] ?? DOT_STYLES.offline;
 
@@ -93,8 +99,34 @@ export function TopBar({
         </button>
       </nav>
 
-      {/* Right: Play Comic + Activity Drawer + Single Engines Status Dot */}
+      {/* Right: Storyboard + Play Comic + Activity Drawer + Single Engines Status Dot */}
       <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+        {project && onOpenStoryboard && (
+          <button
+            type="button"
+            onClick={onOpenStoryboard}
+            data-testid="topbar-storyboard-btn"
+            aria-label="Open Script-to-Storyboard Wizard"
+            title="Script-to-Storyboard Wizard"
+            className="flex min-h-[40px] min-w-[40px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0"
+          >
+            <Clapperboard className="w-3.5 h-3.5 text-[#00CEC9] shrink-0" />
+            <span className="hidden lg:inline text-xs font-medium text-[#E6E8EC]">Storyboard</span>
+          </button>
+        )}
+        {project && onOpenReader && (
+          <button
+            type="button"
+            onClick={onOpenReader}
+            data-testid="topbar-read-issue-btn"
+            aria-label="Read comic issue in 2-page spread flipbook"
+            title="Read Issue (2-Page Spread Flipbook)"
+            className="min-h-[40px] min-w-[40px] px-2 sm:px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-[#00CEC9]/35 text-[#E6E8EC] flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0"
+          >
+            <BookOpen className="w-3.5 h-3.5 text-[#00CEC9] shrink-0" aria-hidden="true" />
+            <span className="hidden sm:inline text-xs font-medium">Read</span>
+          </button>
+        )}
         {project && onOpenPlayer && (
           <button
             type="button"
@@ -113,12 +145,19 @@ export function TopBar({
             type="button"
             onClick={onOpenActivity}
             data-testid="activity-log-btn"
-            aria-label="Open activity and telemetry log"
-            title="Activity Log"
-            className="min-h-[40px] min-w-[40px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0"
+            aria-label="Open Studio Cockpit, Diagnostics, and Activity Log"
+            title="Studio Cockpit, Diagnostics & Activity Log"
+            className="relative min-h-[40px] min-w-[40px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0"
           >
             <Activity className="w-3.5 h-3.5 text-[#00CEC9] shrink-0" />
             <span className="hidden md:inline text-xs font-medium text-[#E6E8EC]">Logs</span>
+            {liveEventCount > 0 && (
+              <span
+                data-testid="topbar-live-dot"
+                aria-hidden="true"
+                className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0"
+              />
+            )}
           </button>
         )}
         {onOpenMcp && (

@@ -16,6 +16,9 @@ JobKind = Literal[
     "inpaint_slot",
     "render_cast_sheet",
     "render_location_sheet",
+    "export_video",
+    "ab_shootout",
+    "auto_polish",
     "page_critic",
     "vlm_ask",
 ]
@@ -60,6 +63,9 @@ class JobManager:
             "location_id": meta.get("location_id"),
             "engine_id": meta.get("engine_id"),
             "elapsed_s": 0.0,
+            "progress_pct": 0.0,
+            "stage": str(meta.get("stage") or "queued"),
+            "detail": str(meta.get("detail") or ""),
             "approval_needed": False,
             "result": None,
             "error": None,
@@ -93,6 +99,8 @@ class JobManager:
                                 rec["error"] = "Cancelled by user"
                         else:
                             rec["status"] = "completed"
+                            rec["progress_pct"] = 100.0
+                            rec["stage"] = "completed"
                             rec["result"] = res
             except RenderCancelledError as exc:
                 elapsed = round(time.monotonic() - started_mono, 2)
@@ -136,6 +144,52 @@ class JobManager:
             daemon=True,
         ).start()
         return self.get_status(job_id) or {"job_id": job_id, "status": "running"}
+
+    def set_active_engine(
+        self,
+        job_id: str,
+        *,
+        engine_id: str | None,
+        adapter_type: str | None = None,
+    ) -> None:
+        """Update the currently executing engine/adapter on a multi-step job for live cancellation."""
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            if rec is None or rec.get("status") != "running":
+                return
+            rec["engine_id"] = engine_id
+            rec["_adapter_type"] = adapter_type
+
+    def update_progress(
+        self,
+        job_id: str,
+        *,
+        progress_pct: float | None = None,
+        stage: str | None = None,
+        detail: str | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            if rec is None:
+                return None
+            if rec.get("status") != "running":
+                payload = {k: v for k, v in rec.items() if not str(k).startswith("_")}
+                return sanitize_for_json(payload)
+            if progress_pct is not None:
+                rec["progress_pct"] = round(max(0.0, min(100.0, float(progress_pct))), 1)
+            if stage is not None:
+                rec["stage"] = str(stage)
+            if detail is not None:
+                rec["detail"] = str(detail)
+            if isinstance(extra, dict):
+                for k, v in extra.items():
+                    if not str(k).startswith("_") and k not in {"job_id", "status", "result", "error"}:
+                        rec[k] = v
+            if "_started_mono" in rec:
+                rec["elapsed_s"] = round(time.monotonic() - float(rec["_started_mono"]), 2)
+            payload = {k: v for k, v in rec.items() if not str(k).startswith("_")}
+        return sanitize_for_json(payload)
 
     def get_status(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -228,6 +282,36 @@ class JobManager:
                 v.get("status") == "running" and v.get("slug") == slug
                 for v in self._jobs.values()
             )
+
+    def list_for_slug(
+        self,
+        slug: str,
+        *,
+        include_recent: bool = True,
+        limit: int = 12,
+    ) -> list[dict[str, Any]]:
+        """Return sanitized active (and optionally recent) background jobs for a project slug."""
+        clean_slug = str(slug or "").strip()
+        cap = max(1, min(50, int(limit)))
+        now_mono = time.monotonic()
+        with self._lock:
+            matched: list[tuple[int, float, dict[str, Any]]] = []
+            for rec in self._jobs.values():
+                if str(rec.get("slug") or "").strip() != clean_slug:
+                    continue
+                st = str(rec.get("status") or "")
+                if not include_recent and st != "running":
+                    continue
+                payload = {k: v for k, v in rec.items() if not str(k).startswith("_")}
+                started = float(rec.get("_started_mono") or now_mono)
+                if st == "running":
+                    payload["elapsed_s"] = round(max(0.0, now_mono - started), 2)
+                # Strip bulky full results from diagnostic job lists
+                payload.pop("result", None)
+                priority = 0 if st == "running" else 1
+                matched.append((priority, -started, sanitize_for_json(payload)))
+        matched.sort(key=lambda item: (item[0], item[1]))
+        return [item[2] for item in matched[:cap]]
 
 
 def get_job_manager(app_or_request: Any) -> JobManager:

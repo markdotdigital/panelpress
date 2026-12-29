@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Brush,
@@ -6,6 +6,7 @@ import {
   Contrast,
   Dices,
   Eraser,
+  Link2,
   Lock,
   Plus,
   Redo2,
@@ -31,6 +32,7 @@ import type {
   Page,
   RenderProgressState,
   SfxItem,
+  SfxStyle,
   Slot,
 } from "../types/api";
 import { isQaPassed, isVlmAudited } from "../types/api";
@@ -45,6 +47,7 @@ import {
   clamp,
   clampNormPoint,
   clampNormRect,
+  computeBalloonBridgePolygon,
   computeBalloonTailPolygon,
   countActiveMaskPixels,
   defaultBalloonRect,
@@ -176,21 +179,32 @@ export function B5Canvas({
   const longPressTimerRef = useRef<number | null>(null);
   const longPressFiredRef = useRef(false);
 
-  // Letter mode local drafts
-  const activeSlot: Slot | undefined = page.slots[activeSlotId] ?? Object.values(page.slots)[0];
-  const resolvedSlotId = activeSlot?.slot_id ?? "s1";
+  const hideCoverInset = Boolean(templateMeta.is_cover && page.cover_meta?.hide_inset);
 
   const slotMetaList: KomaSlotMeta[] = useMemo(() => {
     const base = templateMeta.slots.filter((s) => !s.is_inset);
-    const insets = templateMeta.slots.filter((s) => s.is_inset);
+    const insets = hideCoverInset ? [] : templateMeta.slots.filter((s) => s.is_inset);
     return [...base, ...insets];
-  }, [templateMeta]);
+  }, [templateMeta, hideCoverInset]);
+
+  // Letter mode local drafts
+  const hiddenInsetIds = useMemo(
+    () => new Set(hideCoverInset ? templateMeta.inset_slots ?? [] : []),
+    [hideCoverInset, templateMeta.inset_slots]
+  );
+  const firstVisibleSlotId = slotMetaList[0]?.slot_id ?? "s1";
+  const activeSlot: Slot | undefined =
+    (!hiddenInsetIds.has(activeSlotId) ? page.slots[activeSlotId] : undefined) ??
+    page.slots[firstVisibleSlotId] ??
+    Object.values(page.slots)[0];
+  const resolvedSlotId = activeSlot?.slot_id ?? firstVisibleSlotId;
 
   const activeSlotMeta = useMemo(
     () =>
-      templateMeta.slots.find((s) => s.slot_id === resolvedSlotId) ??
+      slotMetaList.find((s) => s.slot_id === resolvedSlotId) ??
+      slotMetaList[0] ??
       templateMeta.slots[0],
-    [templateMeta, resolvedSlotId]
+    [slotMetaList, templateMeta, resolvedSlotId]
   );
 
   const [letterBalloons, setLetterBalloons] = useState<Balloon[]>(() =>
@@ -216,6 +230,99 @@ export function B5Canvas({
   const letterKeyRef = useRef<string>("");
   const dragRef = useRef<DragTarget | null>(null);
   const letterLongPressRef = useRef<number | null>(null);
+  const sfxCurveIdPrefix = useId();
+  type LetterSnapshot = { balloons: Balloon[]; captions: Caption[]; sfx: SfxItem[] };
+  const letterUndoStackRef = useRef<LetterSnapshot[]>([]);
+  const letterRedoStackRef = useRef<LetterSnapshot[]>([]);
+  const dragSnapshotRef = useRef<LetterSnapshot | null>(null);
+  const [letterUndoCount, setLetterUndoCount] = useState(0);
+  const [letterRedoCount, setLetterRedoCount] = useState(0);
+  const letterStateRef = useRef<LetterSnapshot>({
+    balloons: letterBalloons,
+    captions: letterCaptions,
+    sfx: letterSfx,
+  });
+  letterStateRef.current = {
+    balloons: letterBalloons,
+    captions: letterCaptions,
+    sfx: letterSfx,
+  };
+
+  const pushLetterUndoSnapshot = useCallback((explicitSnap?: LetterSnapshot) => {
+    const snap = explicitSnap ?? structuredClone(letterStateRef.current);
+    letterUndoStackRef.current = [...letterUndoStackRef.current.slice(-24), snap];
+    letterRedoStackRef.current = [];
+    setLetterUndoCount(letterUndoStackRef.current.length);
+    setLetterRedoCount(0);
+  }, []);
+
+  const commitPendingDragUndoSnapshot = useCallback(() => {
+    if (dragSnapshotRef.current) {
+      pushLetterUndoSnapshot(dragSnapshotRef.current);
+      dragSnapshotRef.current = null;
+    }
+  }, [pushLetterUndoSnapshot]);
+
+  const handleLetterUndo = useCallback(() => {
+    if (letterUndoStackRef.current.length === 0) return;
+    const prevSnap = letterUndoStackRef.current.pop()!;
+    letterRedoStackRef.current = [
+      ...letterRedoStackRef.current.slice(-24),
+      structuredClone(letterStateRef.current),
+    ];
+    setLetterBalloons(prevSnap.balloons);
+    setLetterCaptions(prevSnap.captions);
+    setLetterSfx(prevSnap.sfx);
+    setLetterDirty(true);
+    setLetterUndoCount(letterUndoStackRef.current.length);
+    setLetterRedoCount(letterRedoStackRef.current.length);
+    setLetterLiveAnnouncement("Undid lettering edit");
+  }, []);
+
+  const handleLetterRedo = useCallback(() => {
+    if (letterRedoStackRef.current.length === 0) return;
+    const nextSnap = letterRedoStackRef.current.pop()!;
+    letterUndoStackRef.current = [
+      ...letterUndoStackRef.current.slice(-24),
+      structuredClone(letterStateRef.current),
+    ];
+    setLetterBalloons(nextSnap.balloons);
+    setLetterCaptions(nextSnap.captions);
+    setLetterSfx(nextSnap.sfx);
+    setLetterDirty(true);
+    setLetterUndoCount(letterUndoStackRef.current.length);
+    setLetterRedoCount(letterRedoStackRef.current.length);
+    setLetterLiveAnnouncement("Redid lettering edit");
+  }, []);
+
+  useEffect(() => {
+    if (mode !== "letter") return;
+    const onLetterUndoKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          Boolean(target.isContentEditable))
+      ) {
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        if (e.shiftKey) {
+          handleLetterRedo();
+        } else {
+          handleLetterUndo();
+        }
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        handleLetterRedo();
+      }
+    };
+    window.addEventListener("keydown", onLetterUndoKeyDown);
+    return () => window.removeEventListener("keydown", onLetterUndoKeyDown);
+  }, [mode, handleLetterUndo, handleLetterRedo]);
 
   useEffect(() => {
     if (mode !== "letter") {
@@ -223,6 +330,10 @@ export function B5Canvas({
       setLetterContext(null);
       setActiveLetterItem(null);
       dragRef.current = null;
+      letterUndoStackRef.current = [];
+      letterRedoStackRef.current = [];
+      setLetterUndoCount(0);
+      setLetterRedoCount(0);
     }
   }, [mode]);
 
@@ -235,6 +346,10 @@ export function B5Canvas({
       setLetterContext(null);
       setActiveLetterItem(null);
       letterKeyRef.current = "";
+      letterUndoStackRef.current = [];
+      letterRedoStackRef.current = [];
+      setLetterUndoCount(0);
+      setLetterRedoCount(0);
       return;
     }
     const key = `${page.page_number}:${resolvedSlotId}`;
@@ -246,6 +361,10 @@ export function B5Canvas({
       setLetterContext(null);
       setActiveLetterItem(null);
       letterKeyRef.current = key;
+      letterUndoStackRef.current = [];
+      letterRedoStackRef.current = [];
+      setLetterUndoCount(0);
+      setLetterRedoCount(0);
     }
   }, [page.page_number, resolvedSlotId, activeSlot, letterDirty]);
 
@@ -607,6 +726,9 @@ export function B5Canvas({
     ];
     if (combined.length === 0) return;
     const solved = autoAvoidRectsForFaces(combined, letterObstacles);
+    if (solved.some((s) => s.moved)) {
+      pushLetterUndoSnapshot();
+    }
     const byKey = new Map(solved.map((s) => [s.id, s]));
     let anyMoved = false;
     setLetterBalloons((prev) =>
@@ -631,6 +753,9 @@ export function B5Canvas({
   };
 
   const registerLetterPointerDown = (e: React.PointerEvent<HTMLElement>): boolean => {
+    if (e.pointerType === "mouse" && e.button !== 0) {
+      return false;
+    }
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (pointersRef.current.size >= 2) {
       dragRef.current = null;
@@ -679,6 +804,7 @@ export function B5Canvas({
 
     const dxNorm = (e.clientX - drag.startClient[0]) / slotPxW;
     const dyNorm = (e.clientY - drag.startClient[1]) / slotPxH;
+    if (!Number.isFinite(dxNorm) || !Number.isFinite(dyNorm)) return;
     if (Math.hypot(e.clientX - drag.startClient[0], e.clientY - drag.startClient[1]) > 5) {
       if (letterLongPressRef.current !== null) {
         window.clearTimeout(letterLongPressRef.current);
@@ -687,6 +813,7 @@ export function B5Canvas({
     }
 
     if (drag.kind === "balloon") {
+      commitPendingDragUndoSnapshot();
       const next = clampNormRect([
         drag.startNorm[0] + dxNorm,
         drag.startNorm[1] + dyNorm,
@@ -698,12 +825,14 @@ export function B5Canvas({
         prev.map((b) => (b.id === drag.id ? { ...b, coords: next, lock_coords: true } : b))
       );
     } else if (drag.kind === "balloon-resize") {
+      commitPendingDragUndoSnapshot();
       const next = resizeNormRect(drag.startNorm, drag.corner, dxNorm, dyNorm, 0.12, 0.08);
       setLetterDirty(true);
       setLetterBalloons((prev) =>
         prev.map((b) => (b.id === drag.id ? { ...b, coords: next, lock_coords: true } : b))
       );
     } else if (drag.kind === "caption") {
+      commitPendingDragUndoSnapshot();
       const next = clampNormRect([
         drag.startNorm[0] + dxNorm,
         drag.startNorm[1] + dyNorm,
@@ -715,21 +844,26 @@ export function B5Canvas({
         prev.map((c) => (c.id === drag.id ? { ...c, coords: next, lock_coords: true } : c))
       );
     } else if (drag.kind === "caption-resize") {
+      commitPendingDragUndoSnapshot();
       const next = resizeNormRect(drag.startNorm, drag.corner, dxNorm, dyNorm, 0.14, 0.06);
       setLetterDirty(true);
       setLetterCaptions((prev) =>
         prev.map((c) => (c.id === drag.id ? { ...c, coords: next, lock_coords: true } : c))
       );
     } else if (drag.kind === "tail") {
+      commitPendingDragUndoSnapshot();
       const box = e.currentTarget.getBoundingClientRect();
-      const nx = (e.clientX - box.left) / Math.max(1, box.width);
-      const ny = (e.clientY - box.top) / Math.max(1, box.height);
+      if (box.width <= 0 || box.height <= 0) return;
+      const nx = (e.clientX - box.left) / box.width;
+      const ny = (e.clientY - box.top) / box.height;
+      if (!Number.isFinite(nx) || !Number.isFinite(ny)) return;
       const nextPt = clampNormPoint([nx, ny]);
       setLetterDirty(true);
       setLetterBalloons((prev) =>
         prev.map((b) => (b.id === drag.id ? { ...b, tail_target: nextPt } : b))
       );
     } else if (drag.kind === "sfx") {
+      commitPendingDragUndoSnapshot();
       const nextPt = clampNormPoint([
         drag.startPoint[0] + dxNorm,
         drag.startPoint[1] + dyNorm,
@@ -747,6 +881,7 @@ export function B5Canvas({
       pinchStartRef.current = null;
     }
     dragRef.current = null;
+    dragSnapshotRef.current = null;
     if (letterLongPressRef.current !== null) {
       window.clearTimeout(letterLongPressRef.current);
       letterLongPressRef.current = null;
@@ -769,6 +904,7 @@ export function B5Canvas({
   };
 
   const handleAddLetterBalloon = () => {
+    pushLetterUndoSnapshot();
     const idx = letterBalloons.length;
     const rect = defaultBalloonRect(idx, "auto");
     const id = `bal_${Date.now().toString(36)}_${idx}`;
@@ -781,6 +917,7 @@ export function B5Canvas({
       coords: rect,
       lock_coords: true,
       tail_target: [clamp((rect[0] + rect[2]) / 2, 0.1, 0.9), clamp(rect[3] + 0.08, 0.1, 0.95)],
+      linked_to: null,
     };
     setLetterDirty(true);
     setLetterBalloons((prev) => [...prev, nextItem]);
@@ -789,6 +926,7 @@ export function B5Canvas({
   };
 
   const handleAddLetterCaption = () => {
+    pushLetterUndoSnapshot();
     const idx = letterCaptions.length;
     const rect = defaultCaptionRect(idx, "bottom");
     const id = `cap_${Date.now().toString(36)}_${idx}`;
@@ -806,6 +944,7 @@ export function B5Canvas({
   };
 
   const handleAddLetterSfx = () => {
+    pushLetterUndoSnapshot();
     const idx = letterSfx.length;
     const pt = defaultSfxPoint(idx);
     const id = `sfx_${Date.now().toString(36)}_${idx}`;
@@ -816,6 +955,8 @@ export function B5Canvas({
       coords: pt,
       color: "#fd79a8",
       outline_color: "#10131a",
+      sfx_style: "auto",
+      curve: 0,
     };
     setLetterDirty(true);
     setLetterSfx((prev) => [...prev, nextItem]);
@@ -849,6 +990,8 @@ export function B5Canvas({
       return;
     }
     e.preventDefault();
+    e.stopPropagation();
+    pushLetterUndoSnapshot();
     setLetterDirty(true);
     if (kind === "balloon") {
       setLetterBalloons((prev) =>
@@ -988,11 +1131,45 @@ export function B5Canvas({
   }, [activeSlotId, page.page_number]);
 
   useEffect(() => {
+    return () => {
+      if (longPressTimerRef.current !== null) {
+        window.clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+      if (letterLongPressRef.current !== null) {
+        window.clearTimeout(letterLongPressRef.current);
+        letterLongPressRef.current = null;
+      }
+      if (maskGraceTimerRef.current !== null) {
+        window.clearTimeout(maskGraceTimerRef.current);
+        maskGraceTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (mode !== "letter" && letterLongPressRef.current !== null) {
+      window.clearTimeout(letterLongPressRef.current);
+      letterLongPressRef.current = null;
+    }
+    if (mode !== "mask" && maskGraceTimerRef.current !== null) {
+      window.clearTimeout(maskGraceTimerRef.current);
+      maskGraceTimerRef.current = null;
+    }
+  }, [mode]);
+
+  useEffect(() => {
     if (mode !== "view") return;
     const onViewKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT")) {
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          Boolean(target.isContentEditable))
+      ) {
         return;
       }
       setToolbarDismissed(true);
@@ -1005,7 +1182,15 @@ export function B5Canvas({
     if (mode !== "mask") return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          Boolean(target.isContentEditable))
+      ) {
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
         if (e.shiftKey) {
@@ -1026,8 +1211,9 @@ export function B5Canvas({
     const canvas = maskCanvasRef.current;
     if (!canvas) return { x: 0, y: 0 };
     const rect = canvas.getBoundingClientRect();
-    const x = ((clientX - rect.left) / Math.max(1, rect.width)) * canvas.width;
-    const y = ((clientY - rect.top) / Math.max(1, rect.height)) * canvas.height;
+    if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 };
+    const x = ((clientX - rect.left) / rect.width) * canvas.width;
+    const y = ((clientY - rect.top) / rect.height) * canvas.height;
     return { x, y };
   };
 
@@ -1286,6 +1472,28 @@ export function B5Canvas({
                 <Plus className="w-3 h-3 text-pink-400" />
                 <span>SFX</span>
               </button>
+              <button
+                type="button"
+                data-testid="letter-tool-undo"
+                aria-label="Undo lettering edit"
+                disabled={letterUndoCount === 0}
+                onClick={handleLetterUndo}
+                title="Undo lettering edit (Ctrl/Cmd+Z)"
+                className="min-h-[40px] sm:min-h-[36px] min-w-[36px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.1] text-[#E6E8EC] flex items-center justify-center cursor-pointer disabled:opacity-35"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                data-testid="letter-tool-redo"
+                aria-label="Redo lettering edit"
+                disabled={letterRedoCount === 0}
+                onClick={handleLetterRedo}
+                title="Redo lettering edit (Ctrl/Cmd+Shift+Z)"
+                className="min-h-[40px] sm:min-h-[36px] min-w-[36px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.1] text-[#E6E8EC] flex items-center justify-center cursor-pointer disabled:opacity-35"
+              >
+                <Redo2 className="w-3.5 h-3.5" />
+              </button>
               {activeEyeWarning && (
                 <span
                   data-testid="eye-clearance-warning"
@@ -1373,6 +1581,7 @@ export function B5Canvas({
                     value={selectedBalloon.style || "speech"}
                     onChange={(e) => {
                       const st = e.target.value as BalloonStyle;
+                      pushLetterUndoSnapshot();
                       setLetterDirty(true);
                       setLetterBalloons((prev) =>
                         prev.map((b) => (b.id === selectedBalloon.id ? { ...b, style: st } : b))
@@ -1385,11 +1594,60 @@ export function B5Canvas({
                     <option value="shout">Shout</option>
                     <option value="whisper">Whisper</option>
                   </select>
+                  {letterBalloons.length >= 2 && (
+                    <label className="flex items-center gap-1 text-[10px] text-[#8C93A3]">
+                      <Link2 className="w-3 h-3 text-[#00CEC9]" />
+                      <select
+                        data-testid="letter-inline-link"
+                        aria-label="Link balloon to another balloon"
+                        value={selectedBalloon.linked_to ?? ""}
+                        onChange={(e) => {
+                          const targetId = e.target.value || null;
+                          pushLetterUndoSnapshot();
+                          setLetterDirty(true);
+                          setLetterBalloons((prev) => {
+                            const targetBal = targetId
+                              ? prev.find((other) => other.id === targetId) ?? null
+                              : null;
+                            const sameSpeaker =
+                              Boolean(targetBal) &&
+                              targetBal!.speaker.trim().toLowerCase() ===
+                                selectedBalloon.speaker.trim().toLowerCase();
+                            return prev.map((b) =>
+                              b.id === selectedBalloon.id
+                                ? {
+                                    ...b,
+                                    linked_to: targetId,
+                                    // Clear default redundant tail on same-speaker linked secondary balloon
+                                    tail_target: sameSpeaker ? null : b.tail_target,
+                                  }
+                                : b
+                            );
+                          });
+                          setLetterLiveAnnouncement(
+                            targetId ? "Linked double balloon bridge" : "Unlinked balloon bridge"
+                          );
+                        }}
+                        className="min-h-[40px] sm:min-h-[34px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                      >
+                        <option value="">No link</option>
+                        {letterBalloons
+                          .map((other, oIdx) => ({ other, num: oIdx + 1 }))
+                          .filter(({ other }) => other.id !== selectedBalloon.id)
+                          .map(({ other, num }) => (
+                            <option key={other.id} value={other.id}>
+                              Link → #{num} {other.speaker}
+                            </option>
+                          ))}
+                      </select>
+                    </label>
+                  )}
                   <button
                     type="button"
                     data-testid="letter-inline-reset-auto"
                     aria-label="Reset balloon position to auto"
                     onClick={() => {
+                      pushLetterUndoSnapshot();
                       setLetterDirty(true);
                       setLetterBalloons((prev) =>
                         prev.map((b) =>
@@ -1408,8 +1666,15 @@ export function B5Canvas({
                     data-testid="letter-inline-delete"
                     aria-label="Delete selected balloon"
                     onClick={() => {
+                      pushLetterUndoSnapshot();
                       setLetterDirty(true);
-                      setLetterBalloons((prev) => prev.filter((b) => b.id !== selectedBalloon.id));
+                      setLetterBalloons((prev) =>
+                        prev
+                          .filter((b) => b.id !== selectedBalloon.id)
+                          .map((b) =>
+                            b.linked_to === selectedBalloon.id ? { ...b, linked_to: null } : b
+                          )
+                      );
                       setActiveLetterItem(null);
                     }}
                     className="min-h-[34px] px-2 rounded-lg bg-[#E5484D]/20 text-[11px] text-[#E5484D] flex items-center gap-1 cursor-pointer"
@@ -1441,6 +1706,7 @@ export function B5Canvas({
                     data-testid="letter-inline-reset-auto"
                     aria-label="Reset caption position to auto"
                     onClick={() => {
+                      pushLetterUndoSnapshot();
                       setLetterDirty(true);
                       setLetterCaptions((prev) =>
                         prev.map((c) =>
@@ -1459,6 +1725,7 @@ export function B5Canvas({
                     data-testid="letter-inline-delete"
                     aria-label="Delete selected caption"
                     onClick={() => {
+                      pushLetterUndoSnapshot();
                       setLetterDirty(true);
                       setLetterCaptions((prev) => prev.filter((c) => c.id !== selectedCaption.id));
                       setActiveLetterItem(null);
@@ -1500,11 +1767,121 @@ export function B5Canvas({
                     }}
                     className="w-9 h-[34px] rounded bg-[#181B22] border border-white/[0.08] cursor-pointer"
                   />
+                  <select
+                    data-testid="letter-inline-sfx-style"
+                    aria-label="SFX visual style"
+                    value={selectedSfx.sfx_style ?? "auto"}
+                    onChange={(e) => {
+                      const nextStyle = e.target.value as SfxStyle;
+                      pushLetterUndoSnapshot();
+                      setLetterDirty(true);
+                      setLetterSfx((prev) =>
+                        prev.map((s) =>
+                          s.id === selectedSfx.id ? { ...s, sfx_style: nextStyle } : s
+                        )
+                      );
+                    }}
+                    className="min-h-[34px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px] text-[#E6E8EC] cursor-pointer"
+                  >
+                    <option value="auto">Auto</option>
+                    <option value="classic_burst">Classic Burst</option>
+                    <option value="impact_burst">Impact Burst</option>
+                    <option value="kinetic_slant">Kinetic Slant</option>
+                    <option value="neon_glow">Neon Glow</option>
+                    <option value="noir_ink">Noir Ink</option>
+                    <option value="whisper_float">Whisper Float</option>
+                  </select>
+                  <label className="flex items-center gap-1 text-[10px] text-[#8C93A3]">
+                    <span>Angle</span>
+                    <input
+                      type="range"
+                      data-testid="letter-inline-sfx-angle"
+                      aria-label="SFX rotation angle"
+                      aria-valuetext={`${selectedSfx.angle ?? 0} degrees`}
+                      min={-45}
+                      max={45}
+                      step={1}
+                      value={selectedSfx.angle ?? 0}
+                      onPointerDown={() => pushLetterUndoSnapshot()}
+                      onChange={(e) => {
+                        const ang = Number(e.target.value);
+                        setLetterDirty(true);
+                        setLetterSfx((prev) =>
+                          prev.map((s) =>
+                            s.id === selectedSfx.id ? { ...s, angle: ang } : s
+                          )
+                        );
+                      }}
+                      className="w-16 accent-[#E5484D] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E5484D]"
+                    />
+                    <span className="font-mono w-7 text-right text-[#E6E8EC]">
+                      {selectedSfx.angle ?? 0}°
+                    </span>
+                  </label>
+                  <label className="flex items-center gap-1 text-[10px] text-[#8C93A3]">
+                    <span>Scale</span>
+                    <input
+                      type="range"
+                      data-testid="letter-inline-sfx-scale"
+                      aria-label="SFX scale"
+                      aria-valuetext={`${(selectedSfx.scale ?? 1).toFixed(2)}x`}
+                      min={0.5}
+                      max={2.0}
+                      step={0.05}
+                      value={selectedSfx.scale ?? 1.0}
+                      onPointerDown={() => pushLetterUndoSnapshot()}
+                      onChange={(e) => {
+                        const sc = Number(e.target.value);
+                        setLetterDirty(true);
+                        setLetterSfx((prev) =>
+                          prev.map((s) =>
+                            s.id === selectedSfx.id ? { ...s, scale: sc } : s
+                          )
+                        );
+                      }}
+                      className="w-16 accent-[#E5484D] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E5484D]"
+                    />
+                    <span className="font-mono w-7 text-right text-[#E6E8EC]">
+                      {(selectedSfx.scale ?? 1.0).toFixed(1)}×
+                    </span>
+                  </label>
+                  <label className="flex items-center gap-1 text-[10px] text-[#8C93A3]">
+                    <span>Curve</span>
+                    <input
+                      type="range"
+                      data-testid="letter-inline-sfx-curve"
+                      aria-label="SFX curve arc"
+                      aria-valuetext={
+                        Math.abs(selectedSfx.curve ?? 0) < 0.05
+                          ? "Straight"
+                          : `${(selectedSfx.curve ?? 0) > 0 ? "Arch up" : "Swoop down"} ${Math.round(Math.abs(selectedSfx.curve ?? 0) * 100)}%`
+                      }
+                      min={-1.0}
+                      max={1.0}
+                      step={0.1}
+                      value={selectedSfx.curve ?? 0}
+                      onPointerDown={() => pushLetterUndoSnapshot()}
+                      onChange={(e) => {
+                        const cv = Number(e.target.value);
+                        setLetterDirty(true);
+                        setLetterSfx((prev) =>
+                          prev.map((s) =>
+                            s.id === selectedSfx.id ? { ...s, curve: cv } : s
+                          )
+                        );
+                      }}
+                      className="w-16 accent-[#00CEC9] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00CEC9]"
+                    />
+                    <span className="font-mono w-8 text-right text-[#E6E8EC]">
+                      {Math.round((selectedSfx.curve ?? 0) * 100)}%
+                    </span>
+                  </label>
                   <button
                     type="button"
                     data-testid="letter-inline-reset-auto"
                     aria-label="Reset SFX position to auto"
                     onClick={() => {
+                      pushLetterUndoSnapshot();
                       setLetterDirty(true);
                       setLetterSfx((prev) =>
                         prev.map((s) =>
@@ -1521,6 +1898,7 @@ export function B5Canvas({
                     data-testid="letter-inline-delete"
                     aria-label="Delete selected SFX"
                     onClick={() => {
+                      pushLetterUndoSnapshot();
                       setLetterDirty(true);
                       setLetterSfx((prev) => prev.filter((s) => s.id !== selectedSfx.id));
                       setActiveLetterItem(null);
@@ -2359,13 +2737,51 @@ export function B5Canvas({
                 />
               ))}
 
-              {/* Live Comic Tail Polygons & Connector Lines */}
+              {/* Live Comic Tail Polygons, Connected Balloon Bridges & Connector Lines */}
               <svg
                 viewBox="0 0 100 100"
                 preserveAspectRatio="none"
                 className="absolute inset-0 w-full h-full pointer-events-none overflow-visible"
               >
+                {(() => {
+                  const seenPairs = new Set<string>();
+                  return letterBalloons.map((b, idx) => {
+                    if (!b.linked_to) return null;
+                    const targetIdx = letterBalloons.findIndex((other) => other.id === b.linked_to);
+                    if (targetIdx < 0 || targetIdx === idx) return null;
+                    const pairKey = `${Math.min(idx, targetIdx)}:${Math.max(idx, targetIdx)}`;
+                    if (seenPairs.has(pairKey)) return null;
+                    seenPairs.add(pairKey);
+                    const targetBal = letterBalloons[targetIdx];
+                    const rectA = targetBal.coords ?? defaultBalloonRect(targetIdx, targetBal.position);
+                    const rectB = b.coords ?? defaultBalloonRect(idx, b.position);
+                    const bridgePoly = computeBalloonBridgePolygon(rectA, rectB);
+                    if (!bridgePoly) return null;
+                    const isThoughtLink = b.style === "thought" || targetBal.style === "thought";
+                    const isWhisperLink = b.style === "whisper" || targetBal.style === "whisper";
+                    return (
+                      <polygon
+                        key={`bridge-${targetBal.id}-${b.id}`}
+                        data-testid={`letter-balloon-bridge-${idx}`}
+                        points={bridgePoly}
+                        fill="rgba(255,255,255,0.92)"
+                        stroke={isWhisperLink ? "#475569" : "#10131A"}
+                        strokeWidth={isWhisperLink ? "0.55" : "0.7"}
+                        strokeDasharray={isThoughtLink || isWhisperLink ? "1.8 1.5" : undefined}
+                      />
+                    );
+                  });
+                })()}
                 {letterBalloons.map((b, idx) => {
+                  // Match backend WYSIWYG: suppress redundant tail on same-speaker linked secondary balloon without explicit tail
+                  const linkedPartner = b.linked_to
+                    ? letterBalloons.find((other) => other.id === b.linked_to) ?? null
+                    : null;
+                  const suppressLinkedTail =
+                    Boolean(linkedPartner) &&
+                    b.tail_target == null &&
+                    linkedPartner!.speaker.trim().toLowerCase() === b.speaker.trim().toLowerCase();
+                  if (suppressLinkedTail) return null;
                   const rect = b.coords ?? defaultBalloonRect(idx, b.position);
                   const tail = b.tail_target ?? [
                     clamp((rect[0] + rect[2]) / 2, 0.1, 0.9),
@@ -2427,6 +2843,7 @@ export function B5Canvas({
                       onPointerDown={(e) => {
                         e.stopPropagation();
                         if (!registerLetterPointerDown(e)) return;
+                        dragSnapshotRef.current = structuredClone(letterStateRef.current);
                         try {
                           e.currentTarget.setPointerCapture(e.pointerId);
                         } catch {
@@ -2442,7 +2859,12 @@ export function B5Canvas({
                         letterLongPressRef.current = window.setTimeout(() => {
                           setLetterContext({ kind: "balloon", id: b.id });
                           dragRef.current = null;
+                          dragSnapshotRef.current = null;
                         }, 450);
+                      }}
+                      onLostPointerCapture={() => {
+                        dragRef.current = null;
+                        dragSnapshotRef.current = null;
                       }}
                       style={{
                         left: `${rect[0] * 100}%`,
@@ -2484,6 +2906,7 @@ export function B5Canvas({
                             onPointerDown={(e) => {
                               e.stopPropagation();
                               if (!registerLetterPointerDown(e)) return;
+                              dragSnapshotRef.current = structuredClone(letterStateRef.current);
                               try {
                                 e.currentTarget.setPointerCapture(e.pointerId);
                               } catch {
@@ -2497,6 +2920,10 @@ export function B5Canvas({
                                 startNorm: rect,
                                 startClient: [e.clientX, e.clientY],
                               };
+                            }}
+                            onLostPointerCapture={() => {
+                              dragRef.current = null;
+                              dragSnapshotRef.current = null;
                             }}
                             style={{ touchAction: "none", WebkitUserSelect: "none", userSelect: "none" }}
                             className={`absolute w-4 h-4 rounded-full bg-[#00CEC9] border-2 border-[#0B0C0F] shadow transition-opacity ${posClass} ${
@@ -2513,6 +2940,7 @@ export function B5Canvas({
                       onPointerDown={(e) => {
                         e.stopPropagation();
                         if (!registerLetterPointerDown(e)) return;
+                        dragSnapshotRef.current = structuredClone(letterStateRef.current);
                         try {
                           e.currentTarget.setPointerCapture(e.pointerId);
                         } catch {
@@ -2524,6 +2952,10 @@ export function B5Canvas({
                           id: b.id,
                           startClient: [e.clientX, e.clientY],
                         };
+                      }}
+                      onLostPointerCapture={() => {
+                        dragRef.current = null;
+                        dragSnapshotRef.current = null;
                       }}
                       style={{
                         left: `${tail[0] * 100}%`,
@@ -2558,6 +2990,7 @@ export function B5Canvas({
                     onPointerDown={(e) => {
                       e.stopPropagation();
                       if (!registerLetterPointerDown(e)) return;
+                      dragSnapshotRef.current = structuredClone(letterStateRef.current);
                       try {
                         e.currentTarget.setPointerCapture(e.pointerId);
                       } catch {
@@ -2573,7 +3006,12 @@ export function B5Canvas({
                       letterLongPressRef.current = window.setTimeout(() => {
                         setLetterContext({ kind: "caption", id: c.id });
                         dragRef.current = null;
+                        dragSnapshotRef.current = null;
                       }, 450);
+                    }}
+                    onLostPointerCapture={() => {
+                      dragRef.current = null;
+                      dragSnapshotRef.current = null;
                     }}
                     style={{
                       left: `${rect[0] * 100}%`,
@@ -2613,6 +3051,7 @@ export function B5Canvas({
                           onPointerDown={(e) => {
                             e.stopPropagation();
                             if (!registerLetterPointerDown(e)) return;
+                            dragSnapshotRef.current = structuredClone(letterStateRef.current);
                             try {
                               e.currentTarget.setPointerCapture(e.pointerId);
                             } catch {
@@ -2626,6 +3065,10 @@ export function B5Canvas({
                               startNorm: rect,
                               startClient: [e.clientX, e.clientY],
                             };
+                          }}
+                          onLostPointerCapture={() => {
+                            dragRef.current = null;
+                            dragSnapshotRef.current = null;
                           }}
                           style={{ touchAction: "none", WebkitUserSelect: "none", userSelect: "none" }}
                           className={`absolute w-3.5 h-3.5 rounded-full bg-[#00CEC9] border-2 border-[#0B0C0F] shadow transition-opacity ${posClass} ${
@@ -2655,6 +3098,7 @@ export function B5Canvas({
                     onPointerDown={(e) => {
                       e.stopPropagation();
                       if (!registerLetterPointerDown(e)) return;
+                      dragSnapshotRef.current = structuredClone(letterStateRef.current);
                       try {
                         e.currentTarget.setPointerCapture(e.pointerId);
                       } catch {
@@ -2670,13 +3114,27 @@ export function B5Canvas({
                       letterLongPressRef.current = window.setTimeout(() => {
                         setLetterContext({ kind: "sfx", id: s.id });
                         dragRef.current = null;
+                        dragSnapshotRef.current = null;
                       }, 450);
+                    }}
+                    onLostPointerCapture={() => {
+                      dragRef.current = null;
+                      dragSnapshotRef.current = null;
                     }}
                     style={{
                       left: `${pt[0] * 100}%`,
                       top: `${pt[1] * 100}%`,
                       color: s.color,
-                      textShadow: `0 1px 2px ${s.outline_color}`,
+                      transform: `translate(-50%, -50%) rotate(${s.angle ?? 0}deg) scale(${s.scale ?? 1})${s.sfx_style === "kinetic_slant" ? " skewX(-12deg)" : ""}`,
+                      textShadow:
+                        s.sfx_style === "neon_glow"
+                          ? `0 0 8px ${s.color}, 0 0 18px ${s.color}, 0 1px 2px ${s.outline_color}`
+                          : s.sfx_style === "impact_burst"
+                          ? `-2px -2px 0 ${s.outline_color}, 2px -2px 0 ${s.outline_color}, -2px 2px 0 ${s.outline_color}, 2px 2px 0 ${s.outline_color}`
+                          : `0 1px 2px ${s.outline_color}`,
+                      opacity: s.sfx_style === "whisper_float" ? 0.78 : 1,
+                      fontStyle: s.sfx_style === "kinetic_slant" ? "italic" : "normal",
+                      letterSpacing: s.sfx_style === "whisper_float" ? "0.14em" : undefined,
                       zIndex: isActive ? 25 : 10,
                       touchAction: "none",
                       WebkitUserSelect: "none",
@@ -2687,7 +3145,40 @@ export function B5Canvas({
                       eyeHit ? "ring-2 ring-[#E5484D] bg-black/60" : "bg-black/40"
                     }`}
                   >
-                    {s.text}
+                    {Math.abs(s.curve ?? 0) >= 0.05 ? (
+                      <svg
+                        data-testid={`letter-sfx-curved-${idx}`}
+                        viewBox="0 0 220 84"
+                        className="w-[144px] h-[56px] overflow-visible pointer-events-none"
+                        aria-hidden="true"
+                      >
+                        <defs>
+                          <path
+                            id={`${sfxCurveIdPrefix}-${idx}`}
+                            d={`M 10,${44 + (s.curve ?? 0) * 16} Q 110,${44 - (s.curve ?? 0) * 38} 210,${44 + (s.curve ?? 0) * 16}`}
+                          />
+                        </defs>
+                        <text
+                          fill={s.color}
+                          stroke={s.outline_color}
+                          strokeWidth={1.6}
+                          paintOrder="stroke fill"
+                          fontSize={Math.max(10, Math.min(16, Math.floor(185 / Math.max(6, s.text.length))))}
+                          fontWeight={900}
+                          style={sfxFontFamily ? { fontFamily: sfxFontFamily } : undefined}
+                        >
+                          <textPath
+                            href={`#${sfxCurveIdPrefix}-${idx}`}
+                            startOffset="50%"
+                            textAnchor="middle"
+                          >
+                            {s.text}
+                          </textPath>
+                        </text>
+                      </svg>
+                    ) : (
+                      s.text
+                    )}
                   </div>
                 );
               })}
@@ -2698,6 +3189,7 @@ export function B5Canvas({
                   <button
                     type="button"
                     onClick={() => {
+                      pushLetterUndoSnapshot();
                       setLetterDirty(true);
                       if (letterContext.kind === "balloon") {
                         setLetterBalloons((prev) =>
@@ -2731,10 +3223,15 @@ export function B5Canvas({
                   <button
                     type="button"
                     onClick={() => {
+                      pushLetterUndoSnapshot();
                       setLetterDirty(true);
                       if (letterContext.kind === "balloon") {
                         setLetterBalloons((prev) =>
-                          prev.filter((b) => b.id !== letterContext.id)
+                          prev
+                            .filter((b) => b.id !== letterContext.id)
+                            .map((b) =>
+                              b.linked_to === letterContext.id ? { ...b, linked_to: null } : b
+                            )
                         );
                       } else if (letterContext.kind === "caption") {
                         setLetterCaptions((prev) =>
@@ -2745,6 +3242,11 @@ export function B5Canvas({
                           prev.filter((s) => s.id !== letterContext.id)
                         );
                       }
+                      setActiveLetterItem((cur) =>
+                        cur && cur.kind === letterContext.kind && cur.id === letterContext.id
+                          ? null
+                          : cur
+                      );
                       setLetterContext(null);
                     }}
                     className="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-[#E5484D]/20 text-xs text-[#E5484D] flex items-center gap-1 cursor-pointer"

@@ -21,6 +21,7 @@ import type {
   KomaTemplateId,
   KomaTemplateMeta,
   NormPoint,
+  PageAutoPolishResponse,
   PageRenderBatchState,
   ProjectState,
   ProjectSummary,
@@ -62,8 +63,10 @@ import { ChapterStudioModal } from "./components/ChapterStudioModal";
 import { OnboardingWizardModal } from "./components/OnboardingWizardModal";
 import { PanelQuickDrawer } from "./components/PanelQuickDrawer";
 import { TelemetryDrawer } from "./components/TelemetryDrawer";
-import { ComicPlayerModal } from "./components/ComicPlayerModal";
+import { ComicPlayerModal, type CinemaViewMode } from "./components/ComicPlayerModal";
+import { StoryboardWizardModal } from "./components/StoryboardWizardModal";
 import { McpConnectModal } from "./components/McpConnectModal";
+import { KeyboardShortcutsModal } from "./components/KeyboardShortcutsModal";
 import { DEFAULT_BUNDLED_FONTS, cssFontFamilyFor, ensureFontFacesLoaded } from "./utils/fonts";
 import { countMissingCastSheets, getMissingCastMembersForSlots } from "./utils/castRefs";
 
@@ -114,9 +117,12 @@ export function App() {
   const [worldbookModalOpen, setWorldbookModalOpen] = useState(false);
   const [chapterModalOpen, setChapterModalOpen] = useState(false);
   const [playerModalOpen, setPlayerModalOpen] = useState(false);
+  const [playerInitialViewMode, setPlayerInitialViewMode] = useState<CinemaViewMode>("cinema");
+  const [storyboardModalOpen, setStoryboardModalOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
   const [mcpModalOpen, setMcpModalOpen] = useState(false);
+  const [shortcutsModalOpen, setShortcutsModalOpen] = useState(false);
   const [sampleLoading, setSampleLoading] = useState(false);
   const [quickDrawerOpen, setQuickDrawerOpen] = useState(false);
   const [bundledFonts, setBundledFonts] = useState<FontCatalogEntry[]>(DEFAULT_BUNDLED_FONTS);
@@ -151,6 +157,16 @@ export function App() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [bootLoading, setBootLoading] = useState(true);
   const [pageBatch, setPageBatch] = useState<PageRenderBatchState | null>(null);
+  const [autoPolishJob, setAutoPolishJob] = useState<{
+    jobId: string;
+    slug: string;
+    pageNumber: number;
+    progressPct: number | null;
+    detail: string;
+  } | null>(null);
+  const autoPolishPollActiveRef = useRef(false);
+  const activeSlugRef = useRef<string | null>(null);
+  activeSlugRef.current = project?.slug ?? null;
   const [failedBatch, setFailedBatch] = useState<{
     pageNumber: number;
     slotIds: string[];
@@ -176,8 +192,110 @@ export function App() {
   useEffect(() => {
     const onResize = () => setIsDesktop(window.innerWidth >= 1024);
     window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      autoPolishPollActiveRef.current = false;
+    };
   }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName ?? "";
+      if (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        Boolean(target?.isContentEditable)
+      ) {
+        return;
+      }
+      const hasNativeDialogOpen =
+        typeof document !== "undefined" && Boolean(document.querySelector("dialog[open]"));
+      const anyBlockingModalOpen =
+        projectsModalOpen ||
+        enginesDrawerOpen ||
+        activityDrawerOpen ||
+        coverModalOpen ||
+        castModalOpen ||
+        worldbookModalOpen ||
+        chapterModalOpen ||
+        playerModalOpen ||
+        onboardingOpen ||
+        mcpModalOpen ||
+        shortcutsModalOpen ||
+        storyboardModalOpen ||
+        quickDrawerOpen ||
+        hasNativeDialogOpen;
+      if (e.key === "?") {
+        if (!anyBlockingModalOpen || shortcutsModalOpen) {
+          e.preventDefault();
+          setShortcutsModalOpen((v) => !v);
+        }
+        return;
+      }
+      if (e.key === "c" || e.key === "C") {
+        if (!anyBlockingModalOpen && projectRef.current) {
+          e.preventDefault();
+          setCastModalOpen(true);
+        }
+        return;
+      }
+      if (anyBlockingModalOpen) return;
+      if (e.key === "1") {
+        setCanvasMode("view");
+      } else if (e.key === "2") {
+        setCanvasMode("letter");
+      } else if (e.key === "3") {
+        setCanvasMode("mask");
+      } else if (e.key === " " && projectRef.current) {
+        if (target?.closest("button, a, [role='button'], summary")) return;
+        e.preventDefault();
+        setPlayerModalOpen(true);
+      } else if (
+        e.key === "ArrowLeft" &&
+        projectRef.current &&
+        canvasMode === "view" &&
+        !slotSheetOpen
+      ) {
+        const curPages = projectRef.current.pages;
+        setActivePageNumber((prev) => {
+          const idx = curPages.findIndex((p) => p.page_number === prev);
+          return idx > 0 ? curPages[idx - 1].page_number : prev;
+        });
+      } else if (
+        e.key === "ArrowRight" &&
+        projectRef.current &&
+        canvasMode === "view" &&
+        !slotSheetOpen
+      ) {
+        const curPages = projectRef.current.pages;
+        setActivePageNumber((prev) => {
+          const idx = curPages.findIndex((p) => p.page_number === prev);
+          return idx >= 0 && idx < curPages.length - 1 ? curPages[idx + 1].page_number : prev;
+        });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    projectsModalOpen,
+    enginesDrawerOpen,
+    activityDrawerOpen,
+    coverModalOpen,
+    castModalOpen,
+    worldbookModalOpen,
+    chapterModalOpen,
+    playerModalOpen,
+    onboardingOpen,
+    mcpModalOpen,
+    shortcutsModalOpen,
+    storyboardModalOpen,
+    quickDrawerOpen,
+    canvasMode,
+    slotSheetOpen,
+  ]);
 
   const refreshEnginesAndHealth = useCallback(async () => {
     try {
@@ -203,6 +321,8 @@ export function App() {
     return () => window.clearInterval(id);
   }, [refreshEnginesAndHealth]);
 
+  const projectLoadSeqRef = useRef(0);
+
   const loadProjectBySlug = useCallback(
     async (
       slug: string,
@@ -213,7 +333,9 @@ export function App() {
         preferredSlotTab?: SlotSheetTab;
       }
     ) => {
+      const seq = ++projectLoadSeqRef.current;
       const loaded = await api.getProject(slug);
+      if (seq !== projectLoadSeqRef.current) return loaded;
       setProject(loaded);
       if (typeof window !== "undefined" && window.localStorage) {
         window.localStorage.setItem(ACTIVE_SLUG_KEY, loaded.slug);
@@ -342,6 +464,7 @@ export function App() {
   }, [loadProjectBySlug, pushToast]);
 
   const {
+    connected: sseConnected,
     renderProgress,
     setOptimisticRenderProgress,
     clearSlotRenderProgress,
@@ -355,6 +478,8 @@ export function App() {
     beginShowrunnerTurn,
     completeShowrunnerTurn,
     resetShowrunnerStream,
+    liveEvents,
+    clearLiveEvents,
   } = useProjectStream(project?.slug ?? null, {
     onProjectRefresh: () => void refreshActiveProject(),
     onEnginesRefresh: () => void refreshEnginesAndHealth(),
@@ -686,12 +811,22 @@ export function App() {
         prevProj.tone_harmonization !== updated.tone_harmonization ||
         JSON.stringify(prevProj.page_chrome ?? null) !==
           JSON.stringify(updated.page_chrome ?? null));
-    if (visualSettingsChanged && activePage?.composite_path) {
+    const hasRenderedArt = Boolean(
+      activePage &&
+        Object.values(activePage.slots).some((s) => Array.isArray(s.renders) && s.renders.length > 0)
+    );
+    if (visualSettingsChanged && activePage && (activePage.composite_path || hasRenderedArt)) {
+      setBusyAction("composite");
       try {
         await api.compositePage(updated.slug, activePage.page_number, false);
         bumpCacheBust();
+        if (!activePage.composite_path) {
+          await loadProjectBySlug(updated.slug);
+        }
       } catch {
         // Non-fatal if composite refresh cannot run immediately
+      } finally {
+        setBusyAction((cur) => (cur === "composite" ? null : cur));
       }
     }
   };
@@ -1382,6 +1517,113 @@ export function App() {
     }
   };
 
+  const handleAutoPolishPage = async (overridePageNum?: number) => {
+    if (!project || (!activePage && overridePageNum == null)) return;
+    const targetSlug = project.slug;
+    const targetPageNum = overridePageNum ?? activePage!.page_number;
+    const fallbackEngineId = project.default_image_engine_id ?? "protected-node";
+    setBusyAction("auto_polish");
+    autoPolishPollActiveRef.current = true;
+    const finishPolish = async (res: PageAutoPolishResponse | Record<string, unknown>) => {
+      const typed = res as {
+        page_number?: number;
+        before_score?: number;
+        after_score?: number;
+        fixes_applied?: Array<{ action?: string }>;
+      };
+      if (activeSlugRef.current === targetSlug) {
+        bumpCacheBust();
+        await loadProjectBySlug(targetSlug);
+      }
+      const fixes = Array.isArray(typed.fixes_applied) ? typed.fixes_applied : [];
+      const totalChanges = fixes.length;
+      const ocrCount = fixes.filter(
+        (f) =>
+          f &&
+          (f.action === "heal_baked_text_inpaint" || f.action === "heal_baked_text_reroll")
+      ).length;
+      const suffix = ocrCount > 0 ? ` (${ocrCount} OCR healed)` : "";
+      pushToast(
+        totalChanges > 0 ? "success" : "info",
+        totalChanges > 0
+          ? `Auto-Polished Page ${typed.page_number ?? targetPageNum}: ${totalChanges} fix(es)${suffix} (${typed.before_score ?? "?"} → ${typed.after_score ?? "?"}/100)`
+          : `Page ${typed.page_number ?? targetPageNum} already clean (${typed.after_score ?? "?"}/100)`
+      );
+    };
+    try {
+      const initial = await api.autoPolishPage(targetSlug, targetPageNum, {
+        use_vlm: false,
+        heal_ocr_baked_text: true,
+        save_snapshot: true,
+        async_mode: true,
+      });
+      if (!autoPolishPollActiveRef.current) return;
+      if (initial.job_id && initial.status === "running") {
+        const jid = initial.job_id;
+        setAutoPolishJob({
+          jobId: jid,
+          slug: targetSlug,
+          pageNumber: targetPageNum,
+          progressPct: 10,
+          detail: `Polishing Page ${targetPageNum}...`,
+        });
+        while (autoPolishPollActiveRef.current && activeSlugRef.current === targetSlug) {
+          const st = await api.fetchJobStatus<Record<string, unknown>>(jid);
+          if (!autoPolishPollActiveRef.current || activeSlugRef.current !== targetSlug) break;
+          setAutoPolishJob({
+            jobId: jid,
+            slug: targetSlug,
+            pageNumber: targetPageNum,
+            progressPct: typeof st.progress_pct === "number" ? st.progress_pct : null,
+            detail: st.detail || st.stage || `Polishing Page ${targetPageNum}...`,
+          });
+          if (st.status === "completed") {
+            if (st.result) {
+              await finishPolish(st.result);
+            } else {
+              if (activeSlugRef.current === targetSlug) {
+                bumpCacheBust();
+                await loadProjectBySlug(targetSlug);
+              }
+              pushToast("success", `Auto-Polished Page ${targetPageNum}.`);
+            }
+            break;
+          }
+          if (st.status === "cancelled") {
+            pushToast("info", `Auto-Polish cancelled on Page ${targetPageNum}.`);
+            break;
+          }
+          if (st.status === "approval_needed" || st.approval_needed) {
+            const alert = buildApprovalAlertFrom202(
+              st as unknown as Record<string, unknown>,
+              fallbackEngineId
+            );
+            setApprovalAlert(alert);
+            pushToast(
+              "warning",
+              st.error || `Approval needed for ${alert.engine_id} to heal OCR baked text.`
+            );
+            break;
+          }
+          if (st.status === "failed" || st.status !== "running") {
+            throw new Error(st.error || "Auto-polish page failed");
+          }
+          await new Promise((r) => window.setTimeout(r, 400));
+        }
+      } else {
+        await finishPolish(initial);
+      }
+    } catch (err) {
+      if (autoPolishPollActiveRef.current) {
+        handleApiError(err, "Auto-polish page failed");
+      }
+    } finally {
+      autoPolishPollActiveRef.current = false;
+      setAutoPolishJob(null);
+      setBusyAction(null);
+    }
+  };
+
   const handleRenderAllSlotsOnPage = async (
     engineOverride?: string,
     opts?: { slotIds?: string[]; onlyUnrendered?: boolean }
@@ -1396,8 +1638,13 @@ export function App() {
 
     const isBlueprint =
       engineMeta?.adapter === "blueprint" || targetEngine === "blueprint-local";
+    const hiddenInsetSet = new Set(
+      activeTemplateMeta?.is_cover && activePage.cover_meta?.hide_inset
+        ? activeTemplateMeta.inset_slots ?? []
+        : []
+    );
     const unlockedSlots = Object.values(activePage.slots).filter(
-      (s) => !s.locked && s.approval_state !== "approved"
+      (s) => !hiddenInsetSet.has(s.slot_id) && !s.locked && s.approval_state !== "approved"
     );
     const hasPrompt = (s: Slot) => s.chunks.some((c) => Boolean(c && c.trim()));
     const baseCandidates = opts?.slotIds
@@ -2330,11 +2577,20 @@ export function App() {
         }}
         dotStatus={dotStatus}
         busyEngineCount={busyEngineCount}
+        liveEventCount={liveEvents.length}
         onOpenProjects={() => setProjectsModalOpen(true)}
         onOpenEngines={() => setEnginesDrawerOpen(true)}
         onOpenActivity={() => setActivityDrawerOpen(true)}
         onOpenMcp={() => setMcpModalOpen(true)}
-        onOpenPlayer={() => setPlayerModalOpen(true)}
+        onOpenReader={() => {
+          setPlayerInitialViewMode("spread");
+          setPlayerModalOpen(true);
+        }}
+        onOpenPlayer={() => {
+          setPlayerInitialViewMode("cinema");
+          setPlayerModalOpen(true);
+        }}
+        onOpenStoryboard={() => setStoryboardModalOpen(true)}
       />
 
       {/* Protected Node Inline Approval Banner */}
@@ -2595,6 +2851,20 @@ export function App() {
                 onOpenCoverMeta={() => setCoverModalOpen(true)}
                 onToggleBadges={() => setShowCanvasBadges((v) => !v)}
                 onToggleRawArt={() => setShowRawArt((v) => !v)}
+                pageChrome={project.page_chrome}
+                onUpdatePageChrome={(patch) => {
+                  const latest = projectRef.current ?? project;
+                  void handlePatchProject(latest.slug, {
+                    page_chrome: {
+                      ...latest.page_chrome,
+                      ...patch,
+                    },
+                  })
+                    .then(() => {
+                      pushToast("success", "Updated live print finish & panel frame");
+                    })
+                    .catch((err) => handleApiError(err, "Failed to update print finish/frame"));
+                }}
               />
 
               {(activePage.composite_path || activePage.critic_report) && (
@@ -2638,14 +2908,68 @@ export function App() {
                         </span>
                       )}
                   </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      data-testid="auto-polish-page-btn"
+                      disabled={Boolean(busyAction) || !activePage.composite_path}
+                      onClick={() => void handleAutoPolishPage()}
+                      title="Snapshot and auto-repair lettering/SFX/bounds issues flagged by Page Critic"
+                      className="px-2 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/45 text-[10px] font-medium text-emerald-200 cursor-pointer disabled:opacity-45 shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400"
+                    >
+                      {busyAction === "auto_polish" ? "Polishing..." : "Auto-Polish"}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="run-page-critic-btn"
+                      disabled={Boolean(busyAction) || !activePage.composite_path}
+                      onClick={() => void handleRunPageCritic()}
+                      className="px-2 py-0.5 rounded bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.1] text-[10px] font-medium text-[#E6E8EC] cursor-pointer disabled:opacity-45 shrink-0"
+                    >
+                      {busyAction === "page_critic" ? "Critiquing..." : "Run Page Critic"}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {autoPolishJob && (
+                <div
+                  data-testid="auto-polish-progress-bar"
+                  role="status"
+                  aria-live="polite"
+                  className="mx-3 mb-1.5 px-3 py-2 rounded-lg bg-emerald-500/10 border border-emerald-400/35 flex items-center gap-3"
+                >
+                  <div className="flex-1 min-w-0 space-y-1">
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-emerald-100">
+                      <span className="truncate font-medium">{autoPolishJob.detail}</span>
+                      {autoPolishJob.progressPct !== null && (
+                        <span className="font-mono text-[10px] shrink-0">
+                          {Math.round(autoPolishJob.progressPct)}%
+                        </span>
+                      )}
+                    </div>
+                    <progress
+                      className="studio-progress w-full h-1.5"
+                      aria-label={`Auto-Polish progress for Page ${autoPolishJob.pageNumber}`}
+                      max={100}
+                      value={
+                        autoPolishJob.progressPct !== null && autoPolishJob.progressPct > 0
+                          ? autoPolishJob.progressPct
+                          : undefined
+                      }
+                    />
+                  </div>
                   <button
                     type="button"
-                    data-testid="run-page-critic-btn"
-                    disabled={Boolean(busyAction) || !activePage.composite_path}
-                    onClick={() => void handleRunPageCritic()}
-                    className="px-2 py-0.5 rounded bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.1] text-[10px] font-medium text-[#E6E8EC] cursor-pointer disabled:opacity-45 shrink-0"
+                    data-testid="cancel-auto-polish-btn"
+                    onClick={() => {
+                      void api.cancelBackgroundJob(autoPolishJob.jobId).catch((err) => {
+                        handleApiError(err, "Failed to cancel Auto-Polish");
+                      });
+                    }}
+                    className="px-2.5 py-1 rounded bg-[#E5484D]/20 hover:bg-[#E5484D]/35 border border-[#E5484D]/50 text-[10px] font-medium text-[#E6E8EC] cursor-pointer shrink-0"
                   >
-                    {busyAction === "page_critic" ? "Critiquing..." : "Run Page Critic"}
+                    Cancel
                   </button>
                 </div>
               )}
@@ -2789,6 +3113,10 @@ export function App() {
               onSelectTake={handleSelectSlotTake}
               onRunSlotQa={handleRunSlotQa}
               onAutofixSlot={handleAutofixSlot}
+              onProjectUpdated={(nextProj) => {
+                setProject(nextProj);
+                setCacheBust(Date.now());
+              }}
             />
           )}
 
@@ -2849,6 +3177,10 @@ export function App() {
               onSelectTake={handleSelectSlotTake}
               onRunSlotQa={handleRunSlotQa}
               onAutofixSlot={handleAutofixSlot}
+              onProjectUpdated={(nextProj) => {
+                setProject(nextProj);
+                setCacheBust(Date.now());
+              }}
             />
           )}
         </div>
@@ -2878,11 +3210,27 @@ export function App() {
           open={playerModalOpen}
           onClose={() => setPlayerModalOpen(false)}
           project={project}
+          projects={projects}
           engines={engines}
           cacheBust={cacheBust}
           initialPageNumber={activePageNumber}
+          initialViewMode={playerInitialViewMode}
           pdfUrl={pdfUrl}
           onProjectUpdated={setProject}
+        />
+      )}
+      {storyboardModalOpen && project && (
+        <StoryboardWizardModal
+          open={storyboardModalOpen}
+          onClose={() => setStoryboardModalOpen(false)}
+          project={project}
+          templates={templates}
+          onProjectUpdated={(updated) => {
+            setProject(updated);
+            setActivePageNumber(updated.pages[0]?.page_number ?? 1);
+            bumpCacheBust();
+            pushToast("success", `Scaffolded storyboard (${updated.pages.length} page${updated.pages.length === 1 ? "" : "s"})`);
+          }}
         />
       )}
       {chapterModalOpen && project && (
@@ -2925,6 +3273,37 @@ export function App() {
         open={activityDrawerOpen}
         onClose={() => setActivityDrawerOpen(false)}
         activeProject={project}
+        sseConnected={sseConnected}
+        liveEvents={liveEvents}
+        onClearLiveEvents={clearLiveEvents}
+        onJumpToPage={(pageNumber, slotId) => {
+          setStudioView("canvas");
+          setActivePageNumber(pageNumber);
+          if (slotId) {
+            setActiveSlotId(slotId);
+            setSlotSheetOpen(true);
+          }
+          setActivityDrawerOpen(false);
+        }}
+        onIssueAction={(hint) => {
+          setActivityDrawerOpen(false);
+          if (hint === "cast_bible" || hint === "location_bible") {
+            setCastModalOpen(true);
+          } else if (hint === "watch_mode") {
+            setPlayerModalOpen(true);
+          }
+        }}
+        onAutoPolishPage={(pageNumber) => {
+          setStudioView("canvas");
+          setActivePageNumber(pageNumber);
+          setActivityDrawerOpen(false);
+          void handleAutoPolishPage(pageNumber);
+        }}
+        onProjectUpdated={(updated) => {
+          setProject(updated);
+          bumpCacheBust();
+        }}
+        onToast={pushToast}
         onToggleProjectTelemetry={async (slug, enabled) => {
           await handlePatchProject(slug, { telemetry_enabled: enabled });
           pushToast("info", `Activity logs ${enabled ? "enabled" : "disabled"} for ${slug}`);
@@ -3038,6 +3417,10 @@ export function App() {
       />
 
       <McpConnectModal open={mcpModalOpen} onClose={() => setMcpModalOpen(false)} />
+      <KeyboardShortcutsModal
+        open={shortcutsModalOpen}
+        onClose={() => setShortcutsModalOpen(false)}
+      />
 
       {project && (
         <WorldbookModal

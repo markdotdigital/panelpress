@@ -370,6 +370,13 @@ models:
       slice_of_life_indie: 82
       color_shonen: 84
       bw_noir_manga: 78
+      ligne_claire_euro: 97
+      vintage_pulp_halftone: 91
+      gouache_impasto_epic: 90
+      risograph_zine: 88
+      ukiyoe_woodblock: 84
+      retro_ova_anime: 82
+      sumie_brush_scroll: 84
       charsheet: 93
       cast_adherence: 96
     supports_inpaint: true
@@ -512,6 +519,10 @@ models:
       cyberpunk_hyperreal: 91
       vice_sunset_gta: 92
       horror_occult: 87
+      gouache_impasto_epic: 94
+      ligne_claire_euro: 86
+      vintage_pulp_halftone: 88
+      risograph_zine: 85
       environment: 96
     supports_inpaint: true
     supports_kontext: false
@@ -669,13 +680,17 @@ models:
     asset_kind: checkpoint
     aliases:
       - "chroma_1_hd_r0.1_q8p.ckpt"
+      - "lodestones/Chroma1-HD"
+      - "Chroma1-HD"
     patterns:
       - "chroma_1"
       - "chroma-1"
+      - "chroma1"
       - "chroma"
     min_vram_gb: 10.0
     footprint_gb: 10.0
     max_refs: 0
+    provider_model_id: "lodestones/Chroma1-HD"
     lora_format: flux
     prompt_syntax: natural_prose
     sampler_defaults:
@@ -683,19 +698,22 @@ models:
       comfy_sampler: "dpmpp_2m"
       comfy_scheduler: "karras"
       steps: 26
-      cfg_scale: 5.0
+      cfg_scale: 4.5
       clip_skip: 1
       shift: 1.0
       hires_fix: false
       resolution_dependent_shift: true
       negative_prompt_supported: true
     recommended_genres:
-      anime: 84
-      color_shonen: 84
-      photoreal: 82
-      whimsical_fantasy: 84
-      bw_noir_manga: 80
-      charsheet: 85
+      anime: 88
+      color_shonen: 88
+      photoreal: 86
+      whimsical_fantasy: 90
+      bw_noir_manga: 84
+      vaporwave_dreamscape: 94
+      botanical_illuminated_codex: 93
+      art_deco_gilded_noir: 92
+      charsheet: 86
     supports_inpaint: true
     supports_kontext: false
     supports_multi_ref: false
@@ -703,11 +721,12 @@ models:
     runtime_compatibility:
       - draw_things_grpc
       - comfyui
+      - openai_image
     comfyui_workflow_template: flux_lora_gguf.json
     purpose_tags: ["anime", "graphic_novel", "photoreal", "bw_manga"]
     style_tags: ["anime", "graphic_novel", "photoreal", "bw_manga"]
-    rank_score: 75
-    recommended_for: "Versatile CFG-steerable anime & comic style"
+    rank_score: 48
+    recommended_for: "Apache-2.0 8.9B CFG-steerable FLUX-derived DiT — strong anime, fantasy, vaporwave & comic framing"
 
   # =========================================================================
   # SDXL + Anime / Cartoon Family
@@ -1152,6 +1171,10 @@ models:
       anime: 97
       color_shonen: 95
       horror_occult: 89
+      sumie_brush_scroll: 95
+      ukiyoe_woodblock: 92
+      retro_ova_anime: 91
+      vintage_pulp_halftone: 88
       charsheet: 94
     supports_inpaint: true
     supports_kontext: false
@@ -1204,6 +1227,13 @@ models:
       manga_bw: 95
       whimsical_fantasy: 91
       slice_of_life_indie: 90
+      retro_ova_anime: 94
+      ukiyoe_woodblock: 91
+      ligne_claire_euro: 90
+      vintage_pulp_halftone: 88
+      sumie_brush_scroll: 89
+      risograph_zine: 86
+      gouache_impasto_epic: 85
       charsheet: 93
     supports_inpaint: true
     supports_kontext: false
@@ -1225,7 +1255,7 @@ models:
   - id: qwen_image_2_1
     display_name: "Qwen Image 2.1"
     family: qwen_image
-    arch_group: qwen_image
+    arch_group: qwen_image_2.1
     asset_kind: checkpoint
     aliases:
       - "qwen_image_2.1_q8p.ckpt"
@@ -1236,7 +1266,7 @@ models:
     min_vram_gb: 12.0
     footprint_gb: 12.0
     max_refs: 2
-    lora_format: qwen_image
+    lora_format: qwen_image_2.1
     prompt_syntax: natural_prose
     sampler_defaults:
       sampler: "DDIM Trailing"
@@ -1260,6 +1290,13 @@ models:
       slice_of_life_indie: 88
       horror_occult: 87
       anime: 88
+      risograph_zine: 93
+      sumie_brush_scroll: 92
+      ligne_claire_euro: 91
+      ukiyoe_woodblock: 89
+      gouache_impasto_epic: 90
+      vintage_pulp_halftone: 89
+      retro_ova_anime: 87
       charsheet: 97
       cast_adherence: 98
     supports_inpaint: true
@@ -1282,7 +1319,7 @@ models:
   - id: qwen_image_2_1_turbo
     display_name: "Qwen Image 2.1 Turbo"
     family: qwen_image
-    arch_group: qwen_image
+    arch_group: qwen_image_2.1
     asset_kind: checkpoint
     aliases:
       - "qwen_image_2.1_turbo_q8p.ckpt"
@@ -1293,7 +1330,7 @@ models:
     min_vram_gb: 12.0
     footprint_gb: 12.0
     max_refs: 2
-    lora_format: qwen_image
+    lora_format: qwen_image_2.1
     prompt_syntax: natural_prose
     sampler_defaults:
       sampler: "DDIM Trailing"
@@ -1317,6 +1354,13 @@ models:
       whimsical_fantasy: 87
       slice_of_life_indie: 88
       horror_occult: 86
+      risograph_zine: 94
+      sumie_brush_scroll: 92
+      ligne_claire_euro: 90
+      ukiyoe_woodblock: 89
+      gouache_impasto_epic: 88
+      vintage_pulp_halftone: 88
+      retro_ova_anime: 86
       charsheet: 95
       cast_adherence: 97
       environment: 88
@@ -1333,7 +1377,7 @@ models:
     style_tags: ["cast_adherence", "graphic_novel", "anime", "bw_manga", "photoreal", "cyberpunk", "fast_turbo"]
     rank_score: 10
     recommended_for: "Best all-around cast consistency & multi-style"
-    drawthings_version: qwen_image
+    drawthings_version: qwen_image_2.1
     drawthings_modifier: kontext
     reference_prompt_style: composite_plate
 
@@ -1434,6 +1478,9 @@ models:
       vice_sunset_gta: 85
       bw_noir_manga: 80
       manga_bw: 80
+      ligne_claire_euro: 84
+      risograph_zine: 82
+      vintage_pulp_halftone: 82
     supports_inpaint: true
     supports_kontext: false
     supports_multi_ref: false
@@ -1586,6 +1633,9 @@ models:
       vice_sunset_gta: 93
       color_shonen: 84
       whimsical_fantasy: 88
+      ligne_claire_euro: 92
+      gouache_impasto_epic: 91
+      vintage_pulp_halftone: 88
       charsheet: 95
       cast_adherence: 96
     supports_inpaint: true
@@ -1646,6 +1696,9 @@ models:
       vice_sunset_gta: 93
       color_shonen: 85
       whimsical_fantasy: 88
+      ligne_claire_euro: 93
+      gouache_impasto_epic: 92
+      risograph_zine: 89
       charsheet: 95
       cast_adherence: 96
     supports_inpaint: true
@@ -1705,6 +1758,11 @@ models:
       color_shonen: 87
       whimsical_fantasy: 90
       slice_of_life_indie: 88
+      ligne_claire_euro: 91
+      ukiyoe_woodblock: 89
+      retro_ova_anime: 90
+      risograph_zine: 90
+      gouache_impasto_epic: 89
       charsheet: 93
       cast_adherence: 95
     supports_inpaint: true
@@ -2119,3 +2177,842 @@ models:
     rank_score: 70
     recommended_for: "Distilled turbo LoRA for FLUX.2 dev"
     drawthings_version: flux2
+
+  # =========================================================================
+  # Anima (Cosmos 2.5 2B) & Benchmarked Style Checkpoints / LoRAs
+  # =========================================================================
+  - id: anima_turbo_1_0
+    display_name: "Anima Turbo 1.0 (Cosmos 2B)"
+    family: anima
+    arch_group: anima
+    asset_kind: checkpoint
+    aliases:
+      - "anima_turbo_1.0_q8p.ckpt"
+      - "anima_turbo_1.0_f16.ckpt"
+      - "circlestone-labs/Anima"
+    patterns:
+      - "anima_turbo"
+      - "anima-turbo"
+    min_vram_gb: 6.0
+    footprint_gb: 3.2
+    max_refs: 0
+    lora_format: none
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "Euler A Trailing"
+      comfy_sampler: "euler_ancestral"
+      comfy_scheduler: "simple"
+      steps: 10
+      cfg_scale: 1.0
+      clip_skip: 1
+      shift: 3.0
+      hires_fix: false
+      resolution_dependent_shift: false
+      negative_prompt_supported: false
+    recommended_genres:
+      anime: 94
+      retro_ova_anime: 95
+      ukiyoe_woodblock: 92
+      color_shonen: 91
+      whimsical_fantasy: 90
+      slice_of_life_indie: 89
+      sumie_brush_scroll: 88
+      risograph_zine: 86
+      ligne_claire_euro: 86
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["anime", "graphic_novel", "fast_turbo"]
+    style_tags: ["anime", "graphic_novel", "fast_turbo"]
+    rank_score: 48
+    recommended_for: "Fast 10-step 2B Cosmos-based anime, retro OVA & stylized comic illustration"
+    drawthings_version: cosmos2.5_2b
+
+  - id: anima_aesthetic_1_1
+    display_name: "Anima Aesthetic 1.1 (Cosmos 2B)"
+    family: anima
+    arch_group: anima
+    asset_kind: checkpoint
+    aliases:
+      - "anima_aesthetic_1.1_q8p.ckpt"
+      - "anima_aesthetic_1.1_f16.ckpt"
+      - "anima_aesthetic_1.1_i8x.ckpt"
+    patterns:
+      - "anima_aesthetic"
+      - "anima-aesthetic"
+    min_vram_gb: 6.0
+    footprint_gb: 3.2
+    max_refs: 0
+    lora_format: none
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "Euler A Trailing"
+      comfy_sampler: "euler_ancestral"
+      comfy_scheduler: "simple"
+      steps: 32
+      cfg_scale: 4.5
+      clip_skip: 1
+      shift: 3.0
+      hires_fix: false
+      resolution_dependent_shift: false
+      negative_prompt_supported: true
+    recommended_genres:
+      anime: 96
+      retro_ova_anime: 96
+      ukiyoe_woodblock: 93
+      whimsical_fantasy: 93
+      gouache_impasto_epic: 88
+      sumie_brush_scroll: 90
+      ligne_claire_euro: 89
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["anime", "graphic_novel"]
+    style_tags: ["anime", "graphic_novel"]
+    rank_score: 53
+    recommended_for: "High-aesthetic undistilled 2B Cosmos anime & graphic illustration"
+    drawthings_version: cosmos2.5_2b
+
+  - id: animagine_xl_4_0
+    display_name: "Animagine XL 4.0 Opt"
+    family: sdxl
+    arch_group: sdxl_anime
+    asset_kind: checkpoint
+    aliases:
+      - "cagliostrolab/animagine-xl-4.0"
+      - "animagine-xl-4.0-opt.safetensors"
+      - "animagine-xl-4.0.safetensors"
+    patterns:
+      - "animagine_xl_4"
+      - "animagine-xl-4"
+    min_vram_gb: 10.0
+    footprint_gb: 6.5
+    max_refs: 1
+    provider_model_id: "cagliostrolab/animagine-xl-4.0"
+    lora_format: pony_sdxl
+    prompt_syntax: booru_tags
+    sampler_defaults:
+      sampler: "DPM++ 2M Karras"
+      comfy_sampler: "dpmpp_2m"
+      comfy_scheduler: "karras"
+      steps: 28
+      cfg_scale: 5.5
+      clip_skip: 2
+      shift: 1.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: true
+    recommended_genres:
+      ligne_claire_euro: 96
+      ukiyoe_woodblock: 98
+      retro_ova_anime: 97
+      sumie_brush_scroll: 96
+      anime: 97
+      color_shonen: 95
+      bw_noir_manga: 93
+      whimsical_fantasy: 92
+      slice_of_life_indie: 90
+      charsheet: 92
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - comfyui
+      - runpod_serverless
+      - draw_things_grpc
+      - openai_image
+    comfyui_workflow_template: sdxl_illustrious_lora_ipa.json
+    purpose_tags: ["anime", "bw_manga", "graphic_novel"]
+    style_tags: ["anime", "bw_manga", "graphic_novel"]
+    rank_score: 46
+    recommended_for: "RunPod-verified flagship for Ukiyo-e, Ligne Claire, Retro OVA & Sumi-e (~5s/panel A40)"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: ccxl_mucha_art_style
+    display_name: "CCXL Mucha Art Style LoRA"
+    family: sdxl
+    arch_group: sdxl
+    asset_kind: lora
+    aliases:
+      - "ccxl_mucha_art_style_lora_f16.ckpt"
+    patterns:
+      - "ccxl_mucha"
+      - "mucha_art_style"
+    min_vram_gb: 0.0
+    footprint_gb: 0.35
+    max_refs: 0
+    lora_format: sdxl
+    prompt_syntax: hybrid_sdxl
+    recommended_genres:
+      art_nouveau_mucha: 99
+      whimsical_fantasy: 92
+      ligne_claire_euro: 88
+      gouache_impasto_epic: 88
+      vintage_pulp_halftone: 84
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["graphic_novel", "anime"]
+    style_tags: ["graphic_novel", "anime"]
+    rank_score: 32
+    recommended_for: "Art Nouveau Mucha ornamental framing & ink linework (SDXL)"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: papercut_sdxl
+    display_name: "Papercut SDXL LoRA"
+    family: sdxl
+    arch_group: sdxl
+    asset_kind: lora
+    aliases:
+      - "papercut_sdxl_lora_f16.ckpt"
+    patterns:
+      - "papercut_sdxl"
+    min_vram_gb: 0.0
+    footprint_gb: 0.35
+    max_refs: 0
+    lora_format: sdxl
+    prompt_syntax: hybrid_sdxl
+    recommended_genres:
+      papercut_diorama: 99
+      whimsical_fantasy: 94
+      risograph_zine: 86
+      slice_of_life_indie: 86
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["graphic_novel"]
+    style_tags: ["graphic_novel"]
+    rank_score: 36
+    recommended_for: "Layered cut-paper diorama storybook illustration (SDXL)"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: pixel_art_xl_v1_1
+    display_name: "Pixel Art XL v1.1 LoRA"
+    family: sdxl
+    arch_group: sdxl
+    asset_kind: lora
+    aliases:
+      - "pixel_art_xl_v1.1_lora_f16.ckpt"
+    patterns:
+      - "pixel_art_xl"
+    min_vram_gb: 0.0
+    footprint_gb: 0.18
+    max_refs: 0
+    lora_format: sdxl
+    prompt_syntax: hybrid_sdxl
+    recommended_genres:
+      pixel_art_16bit: 99
+      cyberpunk_hyperreal: 88
+      retro_ova_anime: 86
+      risograph_zine: 85
+      vice_sunset_gta: 84
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["graphic_novel", "cyberpunk"]
+    style_tags: ["graphic_novel", "cyberpunk"]
+    rank_score: 38
+    recommended_for: "Crisp 16-bit pixel-art comic panels (SDXL)"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: ghibli_cartoon_art
+    display_name: "Ghibli Cartoon Art LoRA (FLUX.1)"
+    family: flux_1
+    arch_group: flux1
+    asset_kind: lora
+    aliases:
+      - "ghibli_cartoon_art_lora_f16.ckpt"
+    patterns:
+      - "ghibli_cartoon_art"
+    min_vram_gb: 0.0
+    footprint_gb: 0.35
+    max_refs: 0
+    lora_format: flux
+    prompt_syntax: natural_prose
+    recommended_genres:
+      whimsical_fantasy: 93
+      slice_of_life_indie: 92
+      gouache_impasto_epic: 88
+      retro_ova_anime: 86
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["anime", "graphic_novel"]
+    style_tags: ["anime", "graphic_novel"]
+    rank_score: 42
+    recommended_for: "Soft hand-painted Ghibli-inspired storybook cel look (FLUX.1)"
+    drawthings_version: flux1
+
+  - id: qwen_edit_2509_fusion
+    display_name: "Qwen Edit 2509 Fusion LoRA"
+    family: qwen_image
+    arch_group: qwen_image
+    asset_kind: lora
+    aliases:
+      - "qwen_edit_2509_fusion_lora_f16.ckpt"
+    patterns:
+      - "qwen_edit_2509_fusion"
+    min_vram_gb: 0.0
+    footprint_gb: 0.28
+    max_refs: 4
+    lora_format: qwen_image
+    prompt_syntax: natural_prose
+    recommended_genres:
+      cast_adherence: 94
+      cyberpunk_hyperreal: 90
+      ligne_claire_euro: 88
+      risograph_zine: 88
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["cast_adherence", "graphic_novel", "utility"]
+    style_tags: ["cast_adherence", "graphic_novel", "utility"]
+    rank_score: 22
+    recommended_for: "Multi-reference character & environment fusion (Qwen Image)"
+    drawthings_version: qwen_image
+
+  - id: qwen_edit_2509_white_to_scene
+    display_name: "Qwen Edit 2509 White-to-Scene LoRA"
+    family: qwen_image
+    arch_group: qwen_image
+    asset_kind: lora
+    aliases:
+      - "qwen_edit_2509_white_to_scene_lora_f16.ckpt"
+    patterns:
+      - "qwen_edit_2509_white_to_scene"
+    min_vram_gb: 0.0
+    footprint_gb: 0.28
+    max_refs: 4
+    lora_format: qwen_image
+    prompt_syntax: natural_prose
+    recommended_genres:
+      cast_adherence: 95
+      charsheet: 92
+      color_shonen: 90
+      modern_anime: 90
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["cast_adherence", "graphic_novel", "utility"]
+    style_tags: ["cast_adherence", "graphic_novel", "utility"]
+    rank_score: 24
+    recommended_for: "Places turnaround character sheets cleanly into comic scenes (Qwen Image)"
+    drawthings_version: qwen_image
+
+  - id: peoples_works_v8_illusv
+    display_name: "People's Works v8 Illusv 2.0 LoRA"
+    family: sdxl
+    arch_group: sdxl_anime
+    asset_kind: lora
+    aliases:
+      - "pony__people_s_works_v8_illusv_2.0_stable_lora_f16.ckpt"
+    patterns:
+      - "people_s_works_v8"
+      - "illusv_2.0"
+    min_vram_gb: 0.0
+    footprint_gb: 0.99
+    max_refs: 0
+    lora_format: pony_sdxl
+    prompt_syntax: booru_tags
+    recommended_genres:
+      modern_anime: 94
+      retro_ova_anime: 93
+      art_nouveau_mucha: 91
+      whimsical_fantasy: 92
+      gouache_impasto_epic: 90
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["anime", "graphic_novel"]
+    style_tags: ["anime", "graphic_novel"]
+    rank_score: 34
+    recommended_for: "High-detail painterly comic & anime illustration boost (SDXL)"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: dreamshaper_xl_v2_1_turbo
+    display_name: "DreamShaper XL v2.1 Turbo"
+    family: sdxl
+    arch_group: sdxl_general
+    asset_kind: checkpoint
+    aliases:
+      - "dreamshaper_xl_v2.1_turbo_q6p_q8p.ckpt"
+      - "dreamshaper_xl_v2.1_turbo_f16.ckpt"
+    patterns:
+      - "dreamshaper_xl_v2.1_turbo"
+      - "dreamshaper_xl_turbo"
+      - "dreamshaper_xl"
+    min_vram_gb: 6.0
+    footprint_gb: 3.6
+    max_refs: 1
+    lora_format: sdxl
+    prompt_syntax: hybrid_sdxl
+    sampler_defaults:
+      sampler: "DPM++ SDE Karras"
+      comfy_sampler: "dpmpp_sde"
+      comfy_scheduler: "karras"
+      steps: 8
+      cfg_scale: 2.0
+      clip_skip: 2
+      shift: 1.0
+      hires_fix: false
+      resolution_dependent_shift: true
+      negative_prompt_supported: true
+    recommended_genres:
+      stained_glass_gothic: 96
+      claymation_stopmotion: 95
+      woodcut_linocut_noir: 92
+      gouache_impasto_epic: 94
+      whimsical_fantasy: 94
+      horror_occult: 92
+      vintage_pulp_halftone: 91
+      blueprint_cyber_manual: 88
+      papercut_diorama: 92
+      cyberpunk_hyperreal: 88
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["graphic_novel", "photoreal", "cyberpunk", "fast_turbo"]
+    style_tags: ["graphic_novel", "photoreal", "cyberpunk", "fast_turbo"]
+    rank_score: 43
+    recommended_for: "Fast 8-step Western comic, stained-glass, fantasy & claymation SDXL Turbo"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: playground_v2_5
+    display_name: "Playground v2.5 Aesthetic (EDM)"
+    family: sdxl
+    arch_group: sdxl_general
+    asset_kind: checkpoint
+    aliases:
+      - "playground_v2.5_q6p_q8p.ckpt"
+      - "playground_v2.5_f16.ckpt"
+      - "playgroundai/playground-v2.5-1024px-aesthetic"
+    patterns:
+      - "playground_v2.5"
+      - "playground_v25"
+      - "playground-v2.5"
+    min_vram_gb: 6.0
+    footprint_gb: 3.7
+    max_refs: 1
+    lora_format: sdxl
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "DPM++ 2M Karras"
+      comfy_sampler: "dpmpp_2m"
+      comfy_scheduler: "karras"
+      steps: 26
+      cfg_scale: 3.0
+      clip_skip: 1
+      shift: 1.0
+      hires_fix: false
+      resolution_dependent_shift: false
+      negative_prompt_supported: true
+    recommended_genres:
+      art_deco_gilded_noir: 97
+      chiaroscuro_charcoal_sketch: 95
+      woodcut_linocut_noir: 95
+      claymation_stopmotion: 96
+      gouache_impasto_epic: 96
+      stained_glass_gothic: 96
+      whimsical_fantasy: 95
+      art_nouveau_mucha: 94
+      horror_occult: 93
+      vice_sunset_gta: 92
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["graphic_novel", "photoreal", "anime"]
+    style_tags: ["graphic_novel", "photoreal", "anime"]
+    rank_score: 41
+    recommended_for: "High-aesthetic EDM diffusion for Art Deco, woodcut, claymation, painterly fantasy & gothic comic plates"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: hyper_sdxl_8_step
+    display_name: "Hyper SDXL 8-Step LoRA"
+    family: sdxl
+    arch_group: sdxl
+    asset_kind: lora
+    aliases:
+      - "hyper_sdxl_8_step_lora_f16.ckpt"
+    patterns:
+      - "hyper_sdxl_8_step"
+      - "hyper_sdxl"
+    min_vram_gb: 0.0
+    footprint_gb: 0.39
+    max_refs: 0
+    lora_format: sdxl
+    prompt_syntax: hybrid_sdxl
+    recommended_genres:
+      color_shonen: 90
+      stained_glass_gothic: 90
+      woodcut_linocut_noir: 90
+      claymation_stopmotion: 90
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["fast_turbo", "utility"]
+    style_tags: ["fast_turbo", "utility"]
+    rank_score: 44
+    recommended_for: "High-coherence 8-step SDXL acceleration LoRA"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: smiling_slider
+    display_name: "Smiling Slider LoRA (SDXL)"
+    family: sdxl
+    arch_group: sdxl
+    asset_kind: lora
+    aliases:
+      - "smiling_slider_lora_f16.ckpt"
+    patterns:
+      - "smiling_slider"
+    min_vram_gb: 0.0
+    footprint_gb: 0.01
+    max_refs: 0
+    lora_format: sdxl
+    prompt_syntax: hybrid_sdxl
+    recommended_genres:
+      slice_of_life_indie: 90
+      whimsical_fantasy: 88
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["utility", "anime", "graphic_novel"]
+    style_tags: ["utility", "anime", "graphic_novel"]
+    rank_score: 62
+    recommended_for: "Fine facial smile/expression slider for SDXL characters"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: surprised_look_slider
+    display_name: "Surprised Look Slider LoRA (SDXL)"
+    family: sdxl
+    arch_group: sdxl
+    asset_kind: lora
+    aliases:
+      - "surprised_look_slider_lora_f16.ckpt"
+    patterns:
+      - "surprised_look_slider"
+    min_vram_gb: 0.0
+    footprint_gb: 0.01
+    max_refs: 0
+    lora_format: sdxl
+    prompt_syntax: hybrid_sdxl
+    recommended_genres:
+      color_shonen: 90
+      horror_occult: 88
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["utility", "anime", "graphic_novel"]
+    style_tags: ["utility", "anime", "graphic_novel"]
+    rank_score: 63
+    recommended_for: "Expressive shock/surprise facial slider for SDXL characters"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: age_slider
+    display_name: "Age Slider LoRA (SDXL)"
+    family: sdxl
+    arch_group: sdxl
+    asset_kind: lora
+    aliases:
+      - "age_slider_lora_f16.ckpt"
+    patterns:
+      - "age_slider"
+    min_vram_gb: 0.0
+    footprint_gb: 0.01
+    max_refs: 0
+    lora_format: sdxl
+    prompt_syntax: hybrid_sdxl
+    recommended_genres:
+      bw_noir_manga: 88
+      slice_of_life_indie: 88
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["utility", "anime", "graphic_novel"]
+    style_tags: ["utility", "anime", "graphic_novel"]
+    rank_score: 64
+    recommended_for: "Character age variation slider for SDXL"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: playground_v2_5
+    display_name: "Playground v2.5 1024px Aesthetic"
+    family: sdxl
+    arch_group: sdxl_general
+    asset_kind: checkpoint
+    aliases:
+      - "playgroundai/playground-v2.5-1024px-aesthetic"
+      - "playground-v2.5-1024px-aesthetic.fp16.safetensors"
+      - "playground_v2.5_q6p_q8p.ckpt"
+    patterns:
+      - "playground-v2.5"
+      - "playground_v2.5"
+      - "playground_v2_5"
+    min_vram_gb: 10.0
+    footprint_gb: 6.5
+    max_refs: 0
+    provider_model_id: "playgroundai/playground-v2.5-1024px-aesthetic"
+    lora_format: sdxl
+    prompt_syntax: hybrid_sdxl
+    sampler_defaults:
+      sampler: "EDM DPM++ 2M Karras"
+      comfy_sampler: "dpmpp_2m"
+      comfy_scheduler: "karras"
+      steps: 28
+      cfg_scale: 3.0
+      clip_skip: 1
+      shift: 1.0
+      hires_fix: false
+      resolution_dependent_shift: false
+      negative_prompt_supported: true
+    recommended_genres:
+      stained_glass_gothic: 98
+      woodcut_linocut_noir: 98
+      claymation_stopmotion: 97
+      blueprint_cyber_manual: 96
+      art_deco_gilded_noir: 97
+      chiaroscuro_charcoal_sketch: 96
+      vaporwave_dreamscape: 94
+      botanical_illuminated_codex: 97
+      gouache_impasto_epic: 95
+      art_nouveau_mucha: 95
+      whimsical_fantasy: 94
+      horror_occult: 93
+      papercut_diorama: 95
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - comfyui
+      - runpod_serverless
+      - draw_things_grpc
+      - openai_image
+    comfyui_workflow_template: sdxl_illustrious_lora_ipa.json
+    purpose_tags: ["graphic_novel", "photoreal", "cyberpunk"]
+    style_tags: ["graphic_novel", "photoreal", "cyberpunk"]
+    rank_score: 41
+    recommended_for: "Museum-grade aesthetic EDM SDXL — excels on stained glass, woodcut, claymation & blueprints"
+    drawthings_version: sdxl_base_v0.9
+
+  - id: pixart_sigma_1024
+    display_name: "PixArt-Sigma XL-2 1024-MS (DiT)"
+    family: pixart
+    arch_group: pixart_sigma
+    asset_kind: checkpoint
+    aliases:
+      - "PixArt-alpha/PixArt-Sigma-XL-2-1024-MS"
+      - "pixart_sigma_xl_2_1024_ms_q8p.ckpt"
+    patterns:
+      - "pixart-sigma"
+      - "pixart_sigma"
+    min_vram_gb: 12.0
+    footprint_gb: 5.8
+    max_refs: 0
+    provider_model_id: "PixArt-alpha/PixArt-Sigma-XL-2-1024-MS"
+    lora_format: none
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "DPM++ 2M Karras"
+      comfy_sampler: "dpmpp_2m"
+      comfy_scheduler: "karras"
+      steps: 20
+      cfg_scale: 4.5
+      clip_skip: 1
+      shift: 1.0
+      hires_fix: false
+      resolution_dependent_shift: false
+      negative_prompt_supported: true
+    recommended_genres:
+      stained_glass_gothic: 97
+      blueprint_cyber_manual: 98
+      claymation_stopmotion: 97
+      woodcut_linocut_noir: 93
+      papercut_diorama: 94
+      risograph_zine: 92
+      ligne_claire_euro: 91
+    supports_inpaint: false
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - comfyui
+      - runpod_serverless
+      - draw_things_grpc
+      - openai_image
+    purpose_tags: ["graphic_novel", "fast_turbo"]
+    style_tags: ["graphic_novel", "fast_turbo"]
+    rank_score: 42
+    recommended_for: "Ultra-fast T5-XXL Apache-2.0 DiT (~4s/img on A40) — crisp blueprints, cathedral glass & tactile claymation"
+    drawthings_version: pixart
+
+  - id: lumina_image_2_0
+    display_name: "Lumina-Image 2.0 (Gemma-2 DiT)"
+    family: lumina
+    arch_group: lumina_2
+    asset_kind: checkpoint
+    aliases:
+      - "Alpha-VLLM/Lumina-Image-2.0"
+      - "lumina_image_2.0_q8p.ckpt"
+    patterns:
+      - "lumina-image-2"
+      - "lumina_image_2"
+      - "lumina2"
+    min_vram_gb: 12.2
+    footprint_gb: 10.5
+    max_refs: 0
+    provider_model_id: "Alpha-VLLM/Lumina-Image-2.0"
+    lora_format: none
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "Euler A Trailing"
+      comfy_sampler: "euler"
+      comfy_scheduler: "simple"
+      steps: 30
+      cfg_scale: 4.0
+      clip_skip: 1
+      shift: 3.0
+      hires_fix: false
+      resolution_dependent_shift: false
+      negative_prompt_supported: true
+    recommended_genres:
+      art_deco_gilded_noir: 98
+      chiaroscuro_charcoal_sketch: 97
+      vaporwave_dreamscape: 97
+      botanical_illuminated_codex: 98
+      ligne_claire_euro: 95
+      gouache_impasto_epic: 94
+      art_nouveau_mucha: 95
+      stained_glass_gothic: 93
+      woodcut_linocut_noir: 92
+    supports_inpaint: false
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - comfyui
+      - runpod_serverless
+      - draw_things_grpc
+      - openai_image
+    purpose_tags: ["graphic_novel", "photoreal", "cyberpunk"]
+    style_tags: ["graphic_novel", "photoreal", "cyberpunk"]
+    rank_score: 38
+    recommended_for: "Apache-2.0 2.6B Gemma-2 Flow-Matching DiT (11.3s/img on A40, 12.1 GB VRAM) — excels at Art Deco, Charcoal Vellum, Vaporwave & Botanical Codex"
+    drawthings_version: lumina2
+
+  - id: sd_3_5_medium
+    display_name: "Stable Diffusion 3.5 Medium (MMDiT-X)"
+    family: sd3
+    arch_group: sd3_5
+    asset_kind: checkpoint
+    aliases:
+      - "stabilityai/stable-diffusion-3.5-medium"
+      - "sd3.5_medium.safetensors"
+    patterns:
+      - "sd_3_5_medium"
+      - "sd3.5_medium"
+      - "stable-diffusion-3.5-medium"
+    min_vram_gb: 12.0
+    footprint_gb: 9.5
+    max_refs: 0
+    provider_model_id: "stabilityai/stable-diffusion-3.5-medium"
+    lora_format: none
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "Euler A Trailing"
+      comfy_sampler: "euler"
+      comfy_scheduler: "sgm_uniform"
+      steps: 28
+      cfg_scale: 4.5
+      clip_skip: 1
+      shift: 3.0
+      hires_fix: false
+      resolution_dependent_shift: false
+      negative_prompt_supported: true
+    recommended_genres:
+      photoreal: 93
+      cyberpunk_hyperreal: 92
+      vaporwave_dreamscape: 94
+      botanical_illuminated_codex: 93
+      gouache_impasto_epic: 92
+      art_deco_gilded_noir: 92
+      ligne_claire_euro: 90
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - comfyui
+      - openai_image
+      - runpod_serverless
+    purpose_tags: ["graphic_novel", "photoreal", "cyberpunk"]
+    style_tags: ["graphic_novel", "photoreal", "cyberpunk"]
+    rank_score: 43
+    recommended_for: "2.5B MMDiT-X multi-resolution model with strong typography and architectural composition"
+
+  - id: sana_1_5_1600m
+    display_name: "NVIDIA SANA 1.5 1.6B (Linear-Attention DiT)"
+    family: sana
+    arch_group: sana_1_5
+    asset_kind: checkpoint
+    aliases:
+      - "Efficient-Large-Model/SANA1.5_1.6B_1024px_diffusers"
+      - "Efficient-Large-Model/Sana_1600M_1024px_BF16_diffusers"
+      - "sana_1.5_1600m"
+    patterns:
+      - "sana1.5"
+      - "sana_1600m"
+      - "sana_1_5"
+    min_vram_gb: 9.5
+    footprint_gb: 8.6
+    max_refs: 0
+    provider_model_id: "Efficient-Large-Model/SANA1.5_1.6B_1024px_diffusers"
+    lora_format: none
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "DPM++ 2M Karras"
+      comfy_sampler: "dpmpp_2m"
+      comfy_scheduler: "karras"
+      steps: 20
+      cfg_scale: 4.5
+      clip_skip: 1
+      shift: 1.0
+      hires_fix: false
+      resolution_dependent_shift: false
+      negative_prompt_supported: true
+    recommended_genres:
+      vaporwave_dreamscape: 95
+      cyberpunk_2d_comic: 95
+      blueprint_cyber_manual: 94
+      ligne_claire_euro: 94
+      art_deco_gilded_noir: 95
+      botanical_illuminated_codex: 94
+      gouache_impasto_epic: 93
+      risograph_zine: 93
+    supports_inpaint: false
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - comfyui
+      - openai_image
+      - runpod_serverless
+    purpose_tags: ["graphic_novel", "cyberpunk", "photoreal"]
+    style_tags: ["graphic_novel", "cyberpunk", "photoreal"]
+    rank_score: 40
+    recommended_for: "Apache-2.0 Linear-Attention DiT + 32x DC-AE + Gemma-2-2B (~8.6 GB footprint, ultra-fast 1024px renders on open diffusers worker)"

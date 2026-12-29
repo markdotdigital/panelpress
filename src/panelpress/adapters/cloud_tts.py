@@ -207,6 +207,14 @@ def _repair_streaming_wav_bytes(wav_bytes: bytes) -> bytes:
     return bytes(buf)
 
 
+def _read_bounded_response(resp: Any, max_bytes: int) -> bytes:
+    """Read up to `max_bytes + 1` bytes from an HTTP response (fallback for zero-arg test stubs)."""
+    try:
+        return resp.read(max_bytes + 1)
+    except TypeError:
+        return resp.read()
+
+
 def _pick_by_speaker(candidates: tuple[str, ...], speaker: str) -> str:
     if not candidates:
         return ""
@@ -218,14 +226,15 @@ def _pick_by_speaker(candidates: tuple[str, ...], speaker: str) -> str:
 
 
 def _is_native_openai_tts(endpoint: str) -> bool:
-    raw = str(endpoint or "").strip().lower()
+    raw = str(endpoint or "").strip()
     if not raw:
         return True
     try:
-        host = (urllib.parse.urlparse(raw).hostname or "").lower()
+        parsed = urllib.parse.urlparse(raw)
+        host = (parsed.hostname or "").lower()
+        return parsed.scheme.lower() == "https" and host == "api.openai.com"
     except Exception:
-        host = ""
-    return host == "api.openai.com" or "api.openai.com" in raw
+        return False
 
 
 def _resolve_secret(engine: EngineConfig, default_env: str) -> tuple[str, str | None, bool]:
@@ -294,6 +303,47 @@ def is_kokoro_compat_engine(engine: EngineConfig | None, model: str | None = Non
         )
     ).lower()
     return "kokoro" in tokens
+
+
+def is_chatterbox_compat_engine(engine: EngineConfig | None, model: str | None = None) -> bool:
+    """Return True when an OpenAI-compatible TTS engine targets Chatterbox expressive synthesis."""
+    if engine is None:
+        return False
+    extra = engine.extra or {}
+    tokens = " ".join(
+        str(v or "")
+        for v in (
+            model,
+            engine.default_model,
+            engine.id,
+            extra.get("voice_preset"),
+        )
+    ).lower()
+    return "chatterbox" in tokens
+
+
+def compute_chatterbox_expressive_params(
+    style: str = "speech",
+    *,
+    base_exaggeration: float | None = None,
+    base_cfg_weight: float | None = None,
+) -> tuple[float, float]:
+    """Map comic balloon style + character baseline to Chatterbox (exaggeration, cfg_weight)."""
+    exg = float(base_exaggeration if base_exaggeration is not None else 0.5)
+    cfg = float(base_cfg_weight if base_cfg_weight is not None else 0.5)
+    norm_style = str(style or "speech").strip().lower()
+    if norm_style == "shout":
+        exg += 0.45
+        cfg -= 0.10
+    elif norm_style == "whisper":
+        exg -= 0.18
+        cfg += 0.12
+    elif norm_style == "thought":
+        exg -= 0.12
+        cfg += 0.08
+    exg = round(max(0.25, min(2.0, exg)), 2)
+    cfg = round(max(0.0, min(1.0, cfg)), 2)
+    return exg, cfg
 
 
 def _select_kokoro_compat_voice(
@@ -390,6 +440,7 @@ def select_openai_compat_voice(
     speaker: str = "",
     voice_override: str | None = None,
     model: str | None = None,
+    available_voices: list[str] | tuple[str, ...] | None = None,
 ) -> str:
     """Select a voice ID compatible with native OpenAI, Kokoro-FastAPI, or generic compat servers."""
     if engine is None:
@@ -397,21 +448,45 @@ def select_openai_compat_voice(
     base = (engine.endpoint or OPENAI_TTS_DEFAULT_ENDPOINT).strip().rstrip("/")
     if _is_native_openai_tts(base):
         return select_openai_voice(instruct, speaker=speaker, voice_override=voice_override)
-    if is_kokoro_compat_engine(engine, model=model):
-        chosen = _select_kokoro_compat_voice(instruct, speaker=speaker, voice_override=voice_override)
-        # Allow any explicit custom Kokoro blend/voice override; default picks come from KOKORO_COMPAT_VOICES
-        return chosen if chosen in _KOKORO_COMPAT_VOICE_SET or voice_override or _EXPLICIT_VOICE_RE.search(str(instruct or "")) else _pick_by_speaker(KOKORO_COMPAT_VOICES, speaker)
-    raw_voices = (engine.extra or {}).get("voices")
-    custom_voices = (
+    raw_voices = available_voices if available_voices else (engine.extra or {}).get("voices")
+    probed_voices = (
         tuple(str(v).strip() for v in raw_voices if isinstance(v, str) and str(v).strip())
-        if isinstance(raw_voices, list)
+        if isinstance(raw_voices, (list, tuple))
         else None
     )
+    if is_kokoro_compat_engine(engine, model=model):
+        chosen = _select_kokoro_compat_voice(instruct, speaker=speaker, voice_override=voice_override)
+        # Allow any explicit custom Kokoro blend/voice override; default picks come from pool
+        if voice_override or _EXPLICIT_VOICE_RE.search(str(instruct or "")):
+            return chosen
+        if probed_voices:
+            if chosen in probed_voices:
+                return chosen
+            # Prefer matching gender prefix inside probed list (e.g. Timbre Studio af_*/am_*)
+            prefix = chosen[:2] if len(chosen) >= 3 and chosen[2] == "_" else ""
+            if prefix:
+                same_pfx = tuple(v for v in probed_voices if v.startswith(f"{prefix}_"))
+                if same_pfx:
+                    return _pick_by_speaker(same_pfx, speaker)
+        return chosen if chosen in _KOKORO_COMPAT_VOICE_SET else _pick_by_speaker(KOKORO_COMPAT_VOICES, speaker)
+    # Non-Kokoro compat server (e.g. Chatterbox / Orpheus on Timbre Studio): respect gender prefix when available
+    if probed_voices and not voice_override and not _EXPLICIT_VOICE_RE.search(str(instruct or "")):
+        low = str(instruct or "").lower()
+        is_male = _has_cue(low, _MALE_CUES) and not _has_cue(low, _FEMALE_CUES)
+        is_female = _has_cue(low, _FEMALE_CUES) and not _has_cue(low, _MALE_CUES)
+        if is_male:
+            m_pool = tuple(v for v in probed_voices if v.startswith(("am_", "bm_")))
+            if m_pool:
+                return _pick_by_speaker(m_pool, speaker)
+        elif is_female:
+            f_pool = tuple(v for v in probed_voices if v.startswith(("af_", "bf_")))
+            if f_pool:
+                return _pick_by_speaker(f_pool, speaker)
     return _select_classic_openai_voice(
         instruct,
         speaker=speaker,
         voice_override=voice_override,
-        allowed_voices=custom_voices or None,
+        allowed_voices=probed_voices or None,
     )
 
 
@@ -607,6 +682,10 @@ class OpenAITTSAdapter:
         instruct: str = "",
         speaker: str = "",
         voice: str | None = None,
+        speed: float = 1.0,
+        style: str = "speech",
+        exaggeration: float | None = None,
+        cfg_weight: float | None = None,
         ref_audio: Any = None,  # noqa: ARG002
         ref_text: str = "",  # noqa: ARG002
         response_format: str = "wav",
@@ -632,15 +711,30 @@ class OpenAITTSAdapter:
         if native_openai and chosen_voice not in _OPENAI_VOICE_SET:
             chosen_voice = select_openai_voice(instruct, speaker=speaker)
 
+        eff_speed = max(0.7, min(1.4, float(speed or 1.0)))
         payload: dict[str, Any] = {
             "model": chosen_model,
             "input": clean_text,
             "voice": chosen_voice,
+            "speed": round(eff_speed, 2),
             "response_format": response_format or "wav",
         }
+        chatterbox_mode = not native_openai and is_chatterbox_compat_engine(engine, chosen_model)
+        eff_exaggeration: float | None = None
+        eff_cfg_weight: float | None = None
+        if chatterbox_mode:
+            eff_style = style if style in {"speech", "whisper", "shout", "thought"} else _infer_style_from_instruct(instruct)
+            eff_exaggeration, eff_cfg_weight = compute_chatterbox_expressive_params(
+                eff_style,
+                base_exaggeration=exaggeration,
+                base_cfg_weight=cfg_weight,
+            )
+            payload["exaggeration"] = eff_exaggeration
+            payload["cfg_weight"] = eff_cfg_weight
         clean_instruct = str(instruct or "").strip()
+        low_model = chosen_model.lower()
         send_instructions = (
-            native_openai and chosen_model.lower() not in {"tts-1", "tts-1-hd"}
+            native_openai and low_model not in {"tts-1", "tts-1-hd"}
         ) or bool((engine.extra or {}).get("send_instructions"))
         if clean_instruct and send_instructions:
             payload["instructions"] = clean_instruct
@@ -656,14 +750,17 @@ class OpenAITTSAdapter:
             headers=headers,
             method="POST",
         )
+        max_tts_bytes = 25 * 1024 * 1024
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw_bytes = resp.read()
+                raw_bytes = _read_bounded_response(resp, max_tts_bytes)
         except urllib.error.HTTPError as exc:
             body = _redact_secret(exc.read().decode("utf-8", errors="replace")[:400], secret_val)
             raise RuntimeError(f"OpenAI TTS HTTP {exc.code}: {body}") from exc
         except Exception as exc:
             raise RuntimeError(f"OpenAI TTS request failed: {_redact_secret(str(exc), secret_val)}") from exc
+        if len(raw_bytes) > max_tts_bytes:
+            raise RuntimeError("OpenAI TTS response exceeded 25 MiB limit.")
 
         if not raw_bytes or len(raw_bytes) < 44:
             raise RuntimeError("OpenAI TTS returned empty or truncated audio.")
@@ -676,7 +773,7 @@ class OpenAITTSAdapter:
             samples = np.frombuffer(usable, dtype="<i2").astype(np.float32) / 32768.0
             wav_bytes, dur = encode_pcm16_wav(samples, OPENAI_TTS_SAMPLE_RATE)
 
-        return {
+        out_meta: dict[str, Any] = {
             "audio_bytes": wav_bytes,
             "content_type": "audio/wav",
             "duration_sec": dur,
@@ -684,6 +781,11 @@ class OpenAITTSAdapter:
             "voice": chosen_voice,
             "mode": "openai_tts_cloud" if native_openai else "openai_tts_compat",
         }
+        if eff_exaggeration is not None:
+            out_meta["exaggeration"] = eff_exaggeration
+        if eff_cfg_weight is not None:
+            out_meta["cfg_weight"] = eff_cfg_weight
+        return out_meta
 
 
 class ElevenLabsTTSAdapter:
@@ -754,6 +856,7 @@ class ElevenLabsTTSAdapter:
         model: str | None = None,
         instruct: str = "",
         voice: str | None = None,
+        exaggeration: float | None = None,
         ref_audio: Any = None,  # noqa: ARG002
         ref_text: str = "",  # noqa: ARG002
         response_format: str = "wav",  # noqa: ARG002
@@ -770,10 +873,14 @@ class ElevenLabsTTSAdapter:
         chosen_model = (model or engine.default_model or ELEVENLABS_TTS_DEFAULT_MODEL).strip()
         voice_id = select_elevenlabs_voice(instruct, voice_override=voice)
         eff_style = _infer_style_from_instruct(instruct)
+        v_settings = dict(_elevenlabs_voice_settings(eff_style, instruct))
+        if exaggeration is not None and abs(float(exaggeration) - 0.5) >= 0.01:
+            scale = max(0.35, min(2.0, float(exaggeration) / 0.5))
+            v_settings["style"] = round(max(0.0, min(1.0, v_settings["style"] * scale)), 2)
         payload = {
             "text": clean_text,
             "model_id": chosen_model,
-            "voice_settings": _elevenlabs_voice_settings(eff_style, instruct),
+            "voice_settings": v_settings,
         }
         url = f"{base}/text-to-speech/{urllib.parse.quote(voice_id, safe='')}?output_format=pcm_24000"
         req = urllib.request.Request(
@@ -786,9 +893,10 @@ class ElevenLabsTTSAdapter:
             },
             method="POST",
         )
+        max_tts_bytes = 25 * 1024 * 1024
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw_bytes = resp.read()
+                raw_bytes = _read_bounded_response(resp, max_tts_bytes)
         except urllib.error.HTTPError as exc:
             body = _redact_secret(exc.read().decode("utf-8", errors="replace")[:400], secret_val)
             raise RuntimeError(f"ElevenLabs TTS HTTP {exc.code}: {body}") from exc
@@ -796,6 +904,8 @@ class ElevenLabsTTSAdapter:
             raise RuntimeError(
                 f"ElevenLabs TTS request failed: {_redact_secret(str(exc), secret_val)}"
             ) from exc
+        if len(raw_bytes) > max_tts_bytes:
+            raise RuntimeError("ElevenLabs TTS response exceeded 25 MiB limit.")
 
         if not raw_bytes or len(raw_bytes) < 64:
             raise RuntimeError("ElevenLabs TTS returned empty or truncated audio.")

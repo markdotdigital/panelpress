@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -10,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 from panelpress.compositor.fonts import (
     get_comic_font,
@@ -203,6 +204,312 @@ def apply_bw_manga_panel_grade(rgb: Image.Image) -> Image.Image:
     return Image.fromarray(rgb_arr, mode="RGB")
 
 
+def apply_style_print_finish(
+    rgb: Image.Image,
+    finish: str | None,
+    *,
+    seed_key: str = "",
+) -> Image.Image:
+    """
+    Apply a deterministic print/paper/press post-processing finish to a fitted RGB panel.
+    Preserves exact dimensions and RGB mode; `sumie_ink_wash` and `bw_screentone` preserve strict R==G==B.
+    """
+    mode = str(finish or "none").strip().lower()
+    if mode in ("", "none", "auto"):
+        return rgb.convert("RGB")
+    if mode == "bw_screentone":
+        return apply_bw_manga_panel_grade(rgb)
+
+    src = rgb.convert("RGB")
+    w, h = src.size
+    if w < 4 or h < 4:
+        return src
+
+    seed_int = int(
+        hashlib.sha256(f"{mode}:{w}x{h}:{seed_key}".encode()).hexdigest()[:8], 16
+    )
+    rng = np.random.default_rng(seed_int)
+    arr = np.asarray(src, dtype=np.float32)
+
+    if mode == "risograph_overprint":
+        # Subtle 2px coral/teal misregistration (edge-clamped to avoid wraparound seams) + soy-ink grain
+        r_shift = np.pad(arr[:, :, 0], ((1, 0), (2, 0)), mode="edge")[:-1, :-2]
+        b_shift = np.pad(arr[:, :, 2], ((0, 1), (0, 1)), mode="edge")[1:, 1:]
+        out = arr.copy()
+        out[:, :, 0] = arr[:, :, 0] * 0.62 + r_shift * 0.38
+        out[:, :, 2] = arr[:, :, 2] * 0.65 + b_shift * 0.35
+        grain = rng.normal(0.0, 5.5, size=(h, w, 1)).astype(np.float32)
+        out = out * np.array([1.02, 1.0, 0.97], dtype=np.float32) + grain
+        # Soft paper-white floor & deep soy-navy ink shadows
+        out = np.clip(out * 0.96 + 6.0, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
+    if mode == "vintage_ben_day":
+        # Angled 45-degree Ben-Day halftone dot screen in midtones + Silver Age newsprint warmth
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        period = 5.0
+        u = (xx + yy) * (math.pi / period)
+        v = (xx - yy) * (math.pi / period)
+        dots = (np.sin(u) * np.sin(v)) * 0.5 + 0.5  # [0..1]
+        luma = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+        mid_weight = np.clip(1.0 - np.abs(luma - 135.0) / 105.0, 0.0, 1.0)
+        dot_mod = 1.0 + (dots - 0.5) * 0.16 * mid_weight
+        out = arr * dot_mod[:, :, None]
+        # Warm newsprint ink curve
+        out = out * np.array([1.03, 1.005, 0.935], dtype=np.float32)
+        grain = rng.normal(0.0, 2.5, size=(h, w, 1)).astype(np.float32)
+        out = np.clip(out + grain, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
+    if mode == "retro_ova_halation":
+        # 1990s theatrical OVA cel halation bloom on highlights + warm optical film grain
+        luma = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+        hi_mask = np.clip((luma - 172.0) / 83.0, 0.0, 1.0)[:, :, None]
+        hi_u8 = np.clip(np.rint(arr * hi_mask), 0, 255).astype(np.uint8)
+        hi_img = Image.fromarray(hi_u8, mode="RGB")
+        try:
+            bloom_img = hi_img.filter(ImageFilter.GaussianBlur(radius=6))
+            try:
+                bloom = np.asarray(bloom_img, dtype=np.float32) * np.array(
+                    [1.08, 0.94, 0.92], dtype=np.float32
+                )
+            finally:
+                bloom_img.close()
+        finally:
+            hi_img.close()
+        # Screen blend halation + subtle warm shadow lift + 35mm grain
+        a_norm = arr / 255.0
+        b_norm = np.clip(bloom / 255.0, 0.0, 1.0) * 0.28
+        screened = (1.0 - (1.0 - a_norm) * (1.0 - b_norm)) * 255.0
+        grain = rng.normal(0.0, 3.2, size=(h, w, 1)).astype(np.float32)
+        out = np.clip(screened * 0.985 + 3.0 + grain, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
+    if mode == "ukiyoe_washi":
+        # Organic directional mulberry washi paper fibers + mineral pigment tone balance
+        coarse_h = max(2, h // 4)
+        coarse_w = max(2, w // 4)
+        h_fibers = rng.normal(0.0, 1.0, size=(coarse_h, max(2, coarse_w // 4))).astype(np.float32)
+        v_fibers = rng.normal(0.0, 1.0, size=(max(2, coarse_h // 4), coarse_w)).astype(np.float32)
+        hf_img = Image.fromarray(
+            np.clip(h_fibers * 36.0 + 128.0, 0, 255).astype(np.uint8), mode="L"
+        ).resize((w, h), Image.Resampling.BILINEAR)
+        vf_img = Image.fromarray(
+            np.clip(v_fibers * 36.0 + 128.0, 0, 255).astype(np.uint8), mode="L"
+        ).resize((w, h), Image.Resampling.BILINEAR)
+        try:
+            fiber_field = (
+                (np.asarray(hf_img, dtype=np.float32) - 128.0) * 0.65
+                + (np.asarray(vf_img, dtype=np.float32) - 128.0) * 0.35
+            ) / 128.0
+        finally:
+            hf_img.close()
+            vf_img.close()
+        fine = rng.normal(0.0, 2.0, size=(h, w)).astype(np.float32)
+        paper_mult = (1.0 + fiber_field * 0.055)[:, :, None]
+        out = arr * paper_mult * np.array([1.018, 1.004, 0.96], dtype=np.float32) + fine[:, :, None]
+        out = np.clip(out, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
+    if mode == "sumie_ink_wash":
+        # Monochrome wet-brush sumi-e ink curve + organic washi fiber paper tooth (strict R==G==B)
+        gray = np.asarray(src.convert("L"), dtype=np.float32)
+        norm = gray / 255.0
+        # Expressive sumi ink S-curve with airy paper highlights and rich wet-ink blacks
+        curved = np.clip((norm - 0.48) * 1.32 + 0.50, 0.0, 1.0)
+        curved = curved * curved * (3.0 - 2.0 * curved)
+        coarse_h = max(2, h // 4)
+        coarse_w = max(2, w // 12)
+        fibers = rng.normal(0.0, 1.0, size=(coarse_h, coarse_w)).astype(np.float32)
+        f_img = Image.fromarray(
+            np.clip(fibers * 38.0 + 128.0, 0, 255).astype(np.uint8), mode="L"
+        ).resize((w, h), Image.Resampling.BILINEAR)
+        try:
+            f_arr = (np.asarray(f_img, dtype=np.float32) - 128.0) / 128.0
+        finally:
+            f_img.close()
+        fine = rng.normal(0.0, 2.8, size=(h, w)).astype(np.float32)
+        washed = curved * 255.0 * (1.0 + f_arr * 0.065) + fine
+        u8 = np.clip(np.rint(washed), 0, 255).astype(np.uint8)
+        return Image.fromarray(np.stack([u8, u8, u8], axis=2), mode="RGB")
+
+    if mode == "gouache_canvas":
+        # Subtle cold-press canvas tooth + velvety matte highlight compression
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        weave = (np.sin(xx * 1.55) * 0.5 + np.sin(yy * 1.55) * 0.5) * 2.8
+        tooth = rng.normal(0.0, 2.4, size=(h, w)).astype(np.float32) + weave
+        out = arr + tooth[:, :, None]
+        # Velvety matte rolloff above 232 so highlights feel like opaque gouache pigment
+        out = np.where(out > 232.0, 232.0 + (out - 232.0) * 0.55, out)
+        out = np.clip(out, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
+    if mode == "pixel_crisp":
+        # Crisp 16-bit quantized color luster & micro-contrast without smearing pixel boundaries
+        quant = np.rint(arr / 10.0) * 10.0
+        out = arr * 0.55 + quant * 0.45
+        out = np.clip((out - 127.5) * 1.06 + 127.5, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
+    if mode == "cathedral_glow":
+        # Backlit stained-glass jewel vibrancy + rich dark lead shadow depth + luminous highlight bloom
+        luma = (0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2])[:, :, None]
+        sat = luma + (arr - luma) * 1.24
+        # Slight jewel-glass S-curve & warm backlit highlight glow
+        hi_mask = np.clip((luma - 160.0) / 95.0, 0.0, 1.0)
+        hi_u8 = np.clip(np.rint(sat * hi_mask), 0, 255).astype(np.uint8)
+        hi_img = Image.fromarray(hi_u8, mode="RGB")
+        try:
+            bloom_img = hi_img.filter(ImageFilter.GaussianBlur(radius=5))
+            try:
+                bloom = np.asarray(bloom_img, dtype=np.float32) * np.array(
+                    [1.06, 0.99, 1.04], dtype=np.float32
+                )
+            finally:
+                bloom_img.close()
+        finally:
+            hi_img.close()
+        a_norm = np.clip(sat / 255.0, 0.0, 1.0)
+        b_norm = np.clip(bloom / 255.0, 0.0, 1.0) * 0.26
+        screened = (1.0 - (1.0 - a_norm) * (1.0 - b_norm)) * 255.0
+        # Subtle rippled glass texture
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        ripple = (np.sin(xx * 0.22 + yy * 0.07) * np.cos(yy * 0.19)) * 3.0
+        out = np.clip((screened - 124.0) * 1.07 + 124.0 + ripple[:, :, None], 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
+    if mode == "cyanotype_print":
+        # Prussian-blue photographic cyanotype blueprint tone mapping + fine drafting grid grain
+        gray = np.asarray(src.convert("L"), dtype=np.float32) / 255.0
+        # Invert-friendly contrast curve keeping bright highlights crisp cyan-white and shadows deep Prussian navy
+        curved = np.clip((gray - 0.45) * 1.28 + 0.50, 0.0, 1.0)
+        dark_rgb = np.array([11.0, 34.0, 74.0], dtype=np.float32)
+        mid_rgb = np.array([28.0, 96.0, 168.0], dtype=np.float32)
+        hi_rgb = np.array([232.0, 247.0, 255.0], dtype=np.float32)
+        low_t = np.clip(curved * 2.0, 0.0, 1.0)[:, :, None]
+        hi_t = np.clip((curved - 0.5) * 2.0, 0.0, 1.0)[:, :, None]
+        mapped = np.where(
+            curved[:, :, None] < 0.5,
+            dark_rgb + (mid_rgb - dark_rgb) * low_t,
+            mid_rgb + (hi_rgb - mid_rgb) * hi_t,
+        )
+        grain = rng.normal(0.0, 2.4, size=(h, w, 1)).astype(np.float32)
+        out = np.clip(mapped + grain, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
+    if mode == "woodcut_relief":
+        # High-contrast carved linocut relief ink on warm cream rag paper with fine horizontal gouge grain
+        gray = np.asarray(src.convert("L"), dtype=np.float32)
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        gouge = np.sin(yy * 0.95 + np.sin(xx * 0.05) * 2.2) * 14.0
+        pushed = np.clip((gray + gouge - 126.0) * 1.65 + 126.0, 0.0, 255.0) / 255.0
+        ink_rgb = np.array([20.0, 17.0, 15.0], dtype=np.float32)
+        paper_rgb = np.array([242.0, 232.0, 214.0], dtype=np.float32)
+        fiber = rng.normal(0.0, 2.6, size=(h, w, 1)).astype(np.float32)
+        out = np.clip(ink_rgb + (paper_rgb - ink_rgb) * pushed[:, :, None] + fiber, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
+    if mode == "miniature_tiltshift":
+        # Warm stop-motion miniature tilt-shift shallow-DOF + soft matte plasticine highlight rolloff
+        blurred_im = src.filter(ImageFilter.GaussianBlur(radius=3.2))
+        try:
+            blur_arr = np.asarray(blurred_im, dtype=np.float32)
+        finally:
+            blurred_im.close()
+        yy_norm = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+        # Keep center focus band (0.28..0.72) sharp, gently soften extreme top/bottom foreground planes
+        blur_weight = np.clip((np.abs(yy_norm - 0.50) - 0.22) / 0.28, 0.0, 1.0) ** 1.5 * 0.65
+        blended = arr * (1.0 - blur_weight[:, :, None]) + blur_arr * blur_weight[:, :, None]
+        # Warm tungsten studio tint + gentle saturation lift + matte specular shoulder
+        luma = (0.299 * blended[:, :, 0] + 0.587 * blended[:, :, 1] + 0.114 * blended[:, :, 2])[:, :, None]
+        warm = luma + (blended - luma) * 1.12
+        warm = warm * np.array([1.03, 1.00, 0.96], dtype=np.float32)
+        warm = np.where(warm > 234.0, 234.0 + (warm - 234.0) * 0.50, warm)
+        out = np.clip(warm, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
+    if mode == "gold_foil_emboss":
+        # 1920s Art Deco lacquered shadow depth + gilded champagne-gold highlight luster + fine cotton tooth
+        luma = (0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2])[:, :, None]
+        # Deepen obsidian blacks while adding warm metallic sheen to bright gold/champagne speculars
+        contrasted = np.clip((arr - 122.0) * 1.12 + 120.0, 0.0, 255.0)
+        gold_mask = np.clip((luma - 155.0) / 100.0, 0.0, 1.0)
+        gold_tint = np.array([1.07, 1.02, 0.88], dtype=np.float32)
+        gilded = contrasted * (1.0 - gold_mask * 0.45) + (contrasted * gold_tint) * (gold_mask * 0.45)
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        sheen = (np.sin((xx + yy) * 0.035) * 4.5) * gold_mask[:, :, 0]
+        grain = rng.normal(0.0, 2.2, size=(h, w, 1)).astype(np.float32)
+        out = np.clip(gilded + sheen[:, :, None] + grain, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
+    if mode == "charcoal_vellum":
+        # Raw compressed charcoal & white chalk tonal grade on warm tan laid vellum paper
+        gray = np.asarray(src.convert("L"), dtype=np.float32) / 255.0
+        curved = np.clip((gray - 0.48) * 1.38 + 0.50, 0.0, 1.0)
+        charcoal_rgb = np.array([26.0, 23.0, 21.0], dtype=np.float32)
+        vellum_rgb = np.array([224.0, 212.0, 190.0], dtype=np.float32)
+        chalk_rgb = np.array([248.0, 244.0, 236.0], dtype=np.float32)
+        low_t = np.clip(curved / 0.72, 0.0, 1.0)[:, :, None]
+        hi_t = np.clip((curved - 0.72) / 0.28, 0.0, 1.0)[:, :, None]
+        mapped = np.where(
+            curved[:, :, None] < 0.72,
+            charcoal_rgb + (vellum_rgb - charcoal_rgb) * low_t,
+            vellum_rgb + (chalk_rgb - vellum_rgb) * hi_t,
+        )
+        # Subtle laid paper tooth (fine horizontal laid lines + fibrous grain)
+        yy = np.arange(h, dtype=np.float32)[:, None]
+        laid = np.sin(yy * 1.35) * 2.2
+        tooth = rng.normal(0.0, 3.6, size=(h, w, 1)).astype(np.float32)
+        out = np.clip(mapped + laid[:, :, None] + tooth, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
+    if mode == "vhs_chromatic_bloom":
+        # Subtle RGB chromatic lens dispersion + magenta/cyan highlight bloom + fine VHS scanlines
+        r_ch = np.pad(arr[:, :, 0], ((0, 0), (2, 0)), mode="edge")[:, :-2]
+        b_ch = np.pad(arr[:, :, 2], ((0, 0), (0, 2)), mode="edge")[:, 2:]
+        chroma = arr.copy()
+        chroma[:, :, 0] = arr[:, :, 0] * 0.72 + r_ch * 0.28
+        chroma[:, :, 2] = arr[:, :, 2] * 0.72 + b_ch * 0.28
+        luma = (0.299 * chroma[:, :, 0] + 0.587 * chroma[:, :, 1] + 0.114 * chroma[:, :, 2])[:, :, None]
+        hi_u8 = np.clip(np.rint(chroma * np.clip((luma - 158.0) / 97.0, 0.0, 1.0)), 0, 255).astype(np.uint8)
+        hi_img = Image.fromarray(hi_u8, mode="RGB")
+        try:
+            bloom_img = hi_img.filter(ImageFilter.GaussianBlur(radius=6))
+            try:
+                bloom = np.asarray(bloom_img, dtype=np.float32) * np.array([1.10, 0.90, 1.12], dtype=np.float32)
+            finally:
+                bloom_img.close()
+        finally:
+            hi_img.close()
+        screened = (1.0 - (1.0 - chroma / 255.0) * (1.0 - np.clip(bloom / 255.0, 0.0, 1.0) * 0.28)) * 255.0
+        yy = np.arange(h, dtype=np.float32)[:, None]
+        scanline = (1.0 - 0.045 * ((yy % 3.0) == 0.0).astype(np.float32))[:, :, None]
+        out = np.clip(screened * scanline, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
+    if mode == "gilded_parchment":
+        # Aged cream calfskin vellum fiber tooth + warm iron-gall ink shadows + gilt-gold highlight sheen
+        luma = (0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2])[:, :, None]
+        warm = arr * np.array([1.03, 1.005, 0.925], dtype=np.float32)
+        gold_mask = np.clip((luma - 175.0) / 80.0, 0.0, 1.0)
+        gilt = warm * (1.0 - gold_mask * 0.35) + (warm * np.array([1.06, 1.01, 0.85], dtype=np.float32)) * (gold_mask * 0.35)
+        coarse_h = max(2, h // 6)
+        coarse_w = max(2, w // 6)
+        mottle = rng.normal(0.0, 1.0, size=(coarse_h, coarse_w)).astype(np.float32)
+        m_img = Image.fromarray(np.clip(mottle * 28.0 + 128.0, 0, 255).astype(np.uint8), mode="L").resize(
+            (w, h), Image.Resampling.BILINEAR
+        )
+        try:
+            vellum_field = (np.asarray(m_img, dtype=np.float32) - 128.0) / 128.0
+        finally:
+            m_img.close()
+        grain = rng.normal(0.0, 2.2, size=(h, w, 1)).astype(np.float32)
+        out = np.clip(gilt * (1.0 + vellum_field[:, :, None] * 0.045) + grain, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
+    return src
+
+
 def _clamp_hex_grayscale(hex_color: str, fallback: str = "#141414") -> str:
     s = str(hex_color or "").strip().lstrip("#")
     if len(s) == 3:
@@ -215,6 +522,45 @@ def _clamp_hex_grayscale(hex_color: str, fallback: str = "#141414") -> str:
         return fallback
     lum = max(0, min(255, int(round(0.299 * r + 0.587 * g + 0.114 * b))))
     return f"#{lum:02X}{lum:02X}{lum:02X}"
+
+
+_BORDER_STYLE_AUTO_FINISH: dict[str, str] = {
+    "riso_offset": "risograph_overprint",
+    "vintage_ink": "vintage_ben_day",
+    "woodblock_double": "ukiyoe_washi",
+    "european_clean": "ukiyoe_washi",
+    "nouveau_gilded": "ukiyoe_washi",
+    "pixel_bevel": "pixel_crisp",
+    "gallery_matte": "gouache_canvas",
+    "shadowbox_cut": "gouache_canvas",
+    "brush_raw": "sumie_ink_wash",
+    "stained_glass_lead": "cathedral_glow",
+    "cyanotype_grid": "cyanotype_print",
+    "woodcut_carved": "woodcut_relief",
+    "clay_diorama": "miniature_tiltshift",
+    "art_deco_gilded": "gold_foil_emboss",
+    "charcoal_deckle": "charcoal_vellum",
+    "vaporwave_chrome": "vhs_chromatic_bloom",
+    "codex_filigree": "gilded_parchment",
+}
+
+
+def _resolve_effective_print_finish(
+    chrome: dict[str, Any],
+    *,
+    render_mode: str = "color",
+) -> str:
+    raw = str(chrome.get("print_finish") or "none").strip().lower()
+    is_bw = str(render_mode or "color").strip().lower() == "bw_manga"
+    if raw == "auto":
+        if is_bw:
+            bstyle = str(chrome.get("border_style") or "").strip().lower()
+            return "sumie_ink_wash" if bstyle == "brush_raw" else "bw_screentone"
+        bstyle = str(chrome.get("border_style") or "").strip().lower()
+        return _BORDER_STYLE_AUTO_FINISH.get(bstyle, "none")
+    if is_bw:
+        return "sumie_ink_wash" if raw == "sumie_ink_wash" else "bw_screentone"
+    return raw
 
 
 def _normalize_page_chrome(
@@ -247,6 +593,7 @@ def _normalize_page_chrome(
     else:
         raw_gutter = str(cfg.get("gutter_color") or GUTTER_COLOR)
         cfg["gutter_color"] = GUTTER_COLOR if raw_gutter.upper() == GUTTER_COLOR.upper() else raw_gutter
+    cfg["print_finish"] = _resolve_effective_print_finish(cfg, render_mode=render_mode)
     return cfg
 
 
@@ -353,6 +700,145 @@ def _draw_panel_border_chrome(
                     fill=accent,
                     width=1,
                 )
+    elif bstyle == "european_clean":
+        # Crisp Franco-Belgian Ligne Claire uniform hairline frame with delicate matte gap
+        draw.polygon(poly, outline=bcolor, width=2)
+        inner = expand_polygon(poly, -4)
+        draw.polygon(inner, outline=bcolor, width=1)
+    elif bstyle == "woodblock_double":
+        # Traditional Ukiyo-e double-ruled ink border with subtle vermilion/accent corner seals
+        draw.polygon(poly, outline=bcolor, width=max(4, bwidth))
+        inner = expand_polygon(poly, -6)
+        draw.polygon(inner, outline=accent, width=2)
+        for px, py in expand_polygon(poly, -3):
+            draw.rectangle([px - 3, py - 3, px + 3, py + 3], fill=accent)
+    elif bstyle == "riso_offset":
+        # Risograph misregistered dual-ink offset border
+        shifted = [(px + 3, py + 3) for px, py in poly]
+        draw.polygon(shifted, outline=accent, width=max(2, bwidth - 1))
+        draw.polygon(poly, outline=bcolor, width=max(2, bwidth - 1))
+    elif bstyle == "vintage_ink":
+        # Silver-Age / pulp print frame with outer heavy rule + offset corner ticks
+        draw.polygon(poly, outline=bcolor, width=max(4, bwidth))
+        inner = expand_polygon(poly, -4)
+        draw.polygon(inner, outline=accent, width=1)
+        mid = expand_polygon(poly, 2)
+        n = len(mid)
+        for i in range(n):
+            p0 = mid[i]
+            p1 = mid[(i + 1) % n]
+            mx, my = (p0[0] + p1[0]) // 2, (p0[1] + p1[1]) // 2
+            draw.ellipse([mx - 2, my - 2, mx + 2, my + 2], fill=bcolor)
+    elif bstyle == "gallery_matte":
+        # Museum / gouache gallery frame with clean inner reveal rule
+        draw.polygon(expand_polygon(poly, 2), outline=accent, width=2)
+        draw.polygon(poly, outline=bcolor, width=max(3, bwidth))
+        draw.polygon(expand_polygon(poly, -6), outline=bcolor, width=1)
+    elif bstyle == "brush_raw":
+        # Expressive sumi-e hand-brushed double stroke with subtle tapered ink breaks
+        draw.polygon(poly, outline=bcolor, width=max(5, bwidth + 1))
+        n = len(poly)
+        for i in range(n):
+            p0 = poly[i]
+            p1 = poly[(i + 1) % n]
+            dx = p1[0] - p0[0]
+            dy = p1[1] - p0[1]
+            off_x = -2 if (i % 2 == 0) else 2
+            off_y = 2 if (i % 2 == 0) else -2
+            draw.line(
+                [
+                    (int(p0[0] + dx * 0.08 + off_x), int(p0[1] + dy * 0.08 + off_y)),
+                    (int(p0[0] + dx * 0.92 + off_x), int(p0[1] + dy * 0.92 + off_y)),
+                ],
+                fill=bcolor,
+                width=2,
+            )
+    elif bstyle == "nouveau_gilded":
+        # Alphonse Mucha Art Nouveau double gilded frame with botanical corner medallions
+        draw.polygon(poly, outline=bcolor, width=max(4, bwidth))
+        inner = expand_polygon(poly, -5)
+        draw.polygon(inner, outline=accent, width=2)
+        inner2 = expand_polygon(poly, -9)
+        draw.polygon(inner2, outline=bcolor, width=1)
+        for px, py in expand_polygon(poly, -4):
+            draw.ellipse([px - 5, py - 5, px + 5, py + 5], fill=accent, outline=bcolor, width=1)
+    elif bstyle == "pixel_bevel":
+        # 16-bit retro RPG stepped double-bevel frame with bright corner pixel studs
+        draw.polygon(poly, outline=bcolor, width=max(4, bwidth))
+        inner = expand_polygon(poly, -4)
+        draw.polygon(inner, outline=accent, width=2)
+        for px, py in expand_polygon(poly, -2):
+            draw.rectangle([px - 4, py - 4, px + 4, py + 4], fill=accent)
+            draw.rectangle([px - 2, py - 2, px + 2, py + 2], fill=bcolor)
+    elif bstyle == "shadowbox_cut":
+        # Recessed layered papercut shadowbox frame with interior drop-depth reveal
+        draw.polygon(expand_polygon(poly, 2), outline=bcolor, width=max(3, bwidth))
+        draw.polygon(poly, outline=accent, width=2)
+        inner = expand_polygon(poly, -5)
+        draw.polygon(inner, outline=bcolor, width=2)
+    elif bstyle == "stained_glass_lead":
+        # Heavy cathedral lead came border with stained jewel inner rule & diamond corner clasps
+        draw.polygon(poly, outline=bcolor, width=max(6, bwidth + 2))
+        inner = expand_polygon(poly, -5)
+        draw.polygon(inner, outline=accent, width=2)
+        draw.polygon(expand_polygon(poly, -8), outline=bcolor, width=2)
+        for px, py in expand_polygon(poly, -3):
+            diamond = [(px, py - 6), (px + 6, py), (px, py + 6), (px - 6, py)]
+            draw.polygon(diamond, fill=accent, outline=bcolor, width=1)
+    elif bstyle == "cyanotype_grid":
+        # Technical blueprint drafting frame with crisp corner registration crosshairs
+        draw.polygon(poly, outline=bcolor, width=max(2, min(4, bwidth)))
+        inner = expand_polygon(poly, -4)
+        draw.polygon(inner, outline=accent, width=1)
+        for px, py in expand_polygon(poly, 2):
+            draw.line([(px - 7, py), (px + 7, py)], fill=accent, width=1)
+            draw.line([(px, py - 7), (px, py + 7)], fill=accent, width=1)
+    elif bstyle == "woodcut_carved":
+        # Raw expressionist hand-carved relief block border with jagged gouge offsets
+        draw.polygon(poly, outline=bcolor, width=max(5, bwidth + 2))
+        draw.polygon(expand_polygon(poly, -4), outline=accent, width=1)
+        draw.polygon([(x + 2, y - 2) for x, y in poly], outline=bcolor, width=2)
+        for px, py in expand_polygon(poly, -2):
+            draw.polygon([(px - 6, py - 2), (px + 6, py + 2), (px + 2, py + 6), (px - 2, py - 6)], fill=bcolor)
+    elif bstyle == "clay_diorama":
+        # Sculpted miniature stop-motion diorama stage bevel with warm terracotta highlight trim
+        draw.polygon(expand_polygon(poly, 2), outline=bcolor, width=max(4, bwidth + 1))
+        draw.polygon(poly, outline=accent, width=2)
+        draw.polygon(expand_polygon(poly, -4), outline=bcolor, width=2)
+    elif bstyle == "art_deco_gilded":
+        # 1920s Metropolis stepped gold-foil Art Deco border with geometric corner fan notches
+        draw.polygon(poly, outline=bcolor, width=max(4, bwidth))
+        draw.polygon(expand_polygon(poly, -4), outline=accent, width=2)
+        draw.polygon(expand_polygon(poly, -8), outline=bcolor, width=1)
+        for px, py in expand_polygon(poly, -3):
+            draw.rectangle([px - 6, py - 6, px + 6, py + 6], outline=accent, width=2)
+            draw.rectangle([px - 2, py - 2, px + 2, py + 2], fill=accent)
+    elif bstyle == "charcoal_deckle":
+        # Raw hand-drawn sketchbook charcoal rule with soft double-pass deckle offset
+        draw.polygon(poly, outline=bcolor, width=max(3, bwidth))
+        draw.polygon([(x + 1, y + 1) for x, y in expand_polygon(poly, -3)], outline=bcolor, width=1)
+        draw.polygon([(x - 1, y - 1) for x, y in expand_polygon(poly, -5)], outline=accent, width=1)
+    elif bstyle == "vaporwave_chrome":
+        # Electric magenta/cyan double-prism synthwave chrome bezel (clamped monochrome in bw_manga)
+        _acc = accent.lstrip("#")
+        _is_gray_acc = (
+            len(_acc) == 6
+            and _acc[0:2].lower() == _acc[2:4].lower() == _acc[4:6].lower()
+        )
+        chrome_sec = accent if _is_gray_acc else "#22D3EE"
+        draw.polygon(poly, outline=bcolor, width=max(4, bwidth))
+        draw.polygon(expand_polygon(poly, -3), outline=accent, width=2)
+        draw.polygon(expand_polygon(poly, -6), outline=chrome_sec, width=1)
+        for px, py in expand_polygon(poly, -3):
+            draw.rectangle([px - 4, py - 4, px + 4, py + 4], fill=chrome_sec, outline=accent, width=1)
+    elif bstyle == "codex_filigree":
+        # Illuminated manuscript deep forest ink rule with gilt inner frame & diamond clasps
+        draw.polygon(poly, outline=bcolor, width=max(4, bwidth))
+        draw.polygon(expand_polygon(poly, -4), outline=accent, width=2)
+        draw.polygon(expand_polygon(poly, -8), outline=bcolor, width=1)
+        for px, py in expand_polygon(poly, -4):
+            diamond = [(px, py - 6), (px + 6, py), (px, py + 6), (px - 6, py)]
+            draw.polygon(diamond, fill=accent, outline=bcolor, width=1)
     else:
         draw.polygon(poly, outline=bcolor, width=bwidth)
 
@@ -362,6 +848,7 @@ def _fit_panel_for_slot(
     panel_data: dict[str, Any] | Slot,
     *,
     render_mode: str = "color",
+    print_finish: str = "none",
 ) -> tuple[Image.Image, tuple[float, float, float, float], bool]:
     pdata = normalize_panel_data(panel_data)
     x0, y0, x1, y1 = slot["bbox"]
@@ -394,8 +881,15 @@ def _fit_panel_for_slot(
     else:
         fitted = Image.new("RGB", (bw, bh), color="#1e272e")
 
+    finish_mode = str(print_finish or "none").strip().lower()
+    seed_key = str(pdata.get("panel_id") or slot.get("slot_id") or "")
     if str(render_mode or "color").strip().lower() == "bw_manga":
-        graded = apply_bw_manga_panel_grade(fitted)
+        eff_bw = "sumie_ink_wash" if finish_mode == "sumie_ink_wash" else "bw_screentone"
+        graded = apply_style_print_finish(fitted, eff_bw, seed_key=seed_key)
+        fitted.close()
+        fitted = graded
+    elif has_image and finish_mode not in ("", "none", "auto"):
+        graded = apply_style_print_finish(fitted, finish_mode, seed_key=seed_key)
         fitted.close()
         fitted = graded
 
@@ -449,7 +943,12 @@ def render_koma_panel_onto_canvas(
     without aspect-ratio distortion, returning the fitted slot RGB image.
     """
     chrome = _normalize_page_chrome(page_chrome, render_mode=render_mode)
-    fitted, crop_window, _ = _fit_panel_for_slot(slot, panel_data, render_mode=render_mode)
+    fitted, crop_window, _ = _fit_panel_for_slot(
+        slot,
+        panel_data,
+        render_mode=render_mode,
+        print_finish=str(chrome.get("print_finish") or "none"),
+    )
     if crop_window_out is not None:
         crop_window_out.append(crop_window)
     _paste_fitted_panel_onto_canvas(canvas, slot, fitted, chrome=chrome)
@@ -1258,20 +1757,32 @@ def render_koma_page(
                 fill="#D4D4D4" if is_bw_manga else "#00cec9",
             )
 
-        # Fit all active panels first so page-level tone harmonization can run across the batch
+        # Fit raw panels first so page-level tone harmonization runs BEFORE physical print finishing
+        eff_print_finish = str(chrome.get("print_finish") or "none")
+        has_image_by_idx: dict[int, bool] = {}
         for idx, (slot, p_data) in enumerate(zip(slots, panels, strict=False)):
             if slot.get("is_inset", False) and hide_inset:
                 continue
             fitted_im, cw, has_image = _fit_panel_for_slot(
-                slot, p_data, render_mode=render_mode
+                slot,
+                p_data,
+                render_mode="color" if not is_bw_manga else render_mode,
+                print_finish=eff_print_finish if is_bw_manga else "none",
             )
             fitted_by_idx[idx] = fitted_im
             crop_windows_by_idx[idx] = cw
+            has_image_by_idx[idx] = has_image
             if has_image:
                 harmonize_indices.append(idx)
 
         tone_harmonized = False
-        if harmonize_tones and not is_bw_manga and len(harmonize_indices) >= 2:
+        is_monochrome_finish = eff_print_finish in ("bw_screentone", "sumie_ink_wash")
+        if (
+            harmonize_tones
+            and not is_bw_manga
+            and not is_monochrome_finish
+            and len(harmonize_indices) >= 2
+        ):
             harm_inputs = [fitted_by_idx[i] for i in harmonize_indices]
             harm_slot_ids = [str(slots[i].get("slot_id") or "") for i in harmonize_indices]
             harmonized_list = harmonize_page_panel_tones(harm_inputs, slot_ids=harm_slot_ids)
@@ -1281,6 +1792,21 @@ def render_koma_page(
                 if old_im is not new_im:
                     old_im.close()
             tone_harmonized = True
+
+        # Apply physical print/paper/press finishing AFTER tone harmonization so finishes stay crisp & exact
+        if not is_bw_manga and eff_print_finish not in ("", "none", "auto"):
+            for idx, (slot, p_data) in enumerate(zip(slots, panels, strict=False)):
+                if idx not in fitted_by_idx or not has_image_by_idx.get(idx):
+                    continue
+                pdata_norm = normalize_panel_data(p_data)
+                seed_key = str(pdata_norm.get("panel_id") or slot.get("slot_id") or "")
+                old_im = fitted_by_idx[idx]
+                finished_im = apply_style_print_finish(
+                    old_im, eff_print_finish, seed_key=seed_key
+                )
+                fitted_by_idx[idx] = finished_im
+                if old_im is not finished_im:
+                    old_im.close()
 
         # Pass 1A: Base non-inset panels
         for idx, slot in enumerate(slots):
@@ -1427,6 +1953,7 @@ def render_koma_page(
             metadata_out["panel_lettering"] = panel_lettering_out
             metadata_out["page_chrome"] = chrome
             metadata_out["tone_harmonized"] = tone_harmonized
+            metadata_out["print_finish"] = eff_print_finish
 
         return out_str
     finally:

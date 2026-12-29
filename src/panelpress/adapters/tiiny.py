@@ -47,6 +47,8 @@ TIINY_ZIMAGE_MODEL = "Tongyi-MAI/Z-Image-Turbo"
 TIINY_CHARSHEET_MODEL = "YeiYeiArt/Z-Image-Turbo-CharacterDesignSheet"
 TIINY_QWEN_IMAGE_MODEL = "abenzerps/Qwen-Image-2.1-Uncensored-Quantized"
 TIINY_TTS_VOICEDESIGN_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+TIINY_TTS_CLONE_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+TIINY_OCR_MODEL = "PaddlePaddle/PP-OCRv6-Medium"
 
 TIINY_PROTECTED_TOKENS: tuple[str, ...] = (
     "embed",
@@ -1295,6 +1297,8 @@ def synthesize_tiiny_speech(
     model: str = TIINY_TTS_VOICEDESIGN_MODEL,
     instruct: str | None = None,
     voice: str | None = None,
+    ref_audio: str | Path | None = None,
+    ref_text: str = "",
     response_format: str = "wav",
     priority: str = "interactive",
     timeout: float = 120.0,
@@ -1304,17 +1308,22 @@ def synthesize_tiiny_speech(
     caller: str | None = None,
 ) -> dict[str, Any]:
     """
-    Synthesize speech via Tiiny `POST /v1/audio/speech` using Qwen3-VoiceDesign (or another store TTS).
+    Synthesize speech via Tiiny `POST /v1/audio/speech` using Qwen3-VoiceDesign or
+    Qwen3-TTS-12Hz-1.7B-Base zero-shot voice cloning when `ref_audio` is provided.
     Never sends OpenAI's `'alloy'` placeholder voice.
     """
     clean_text = (text or "").strip()
     if not clean_text:
         raise ValueError("Speech text cannot be empty.")
 
-    clean_model = (model or TIINY_TTS_VOICEDESIGN_MODEL).strip()
+    is_clone = bool(ref_audio)
+    clean_model = (model or "").strip()
     if clean_model.startswith("tiiny:"):
         clean_model = clean_model.split(":", 1)[1].strip()
-    if not clean_model:
+    if is_clone:
+        if not clean_model or clean_model == "default" or "voicedesign" in clean_model.lower():
+            clean_model = TIINY_TTS_CLONE_MODEL
+    elif not clean_model or clean_model == "default":
         clean_model = TIINY_TTS_VOICEDESIGN_MODEL
 
     clean_fmt = (response_format or "wav").strip().lower() or "wav"
@@ -1333,14 +1342,32 @@ def synthesize_tiiny_speech(
         "input": clean_text,
         "response_format": clean_fmt,
     }
-    clean_voice = (voice or "").strip()
-    if clean_voice and clean_voice.lower() != "alloy" and "voicedesign" not in clean_model.lower():
-        payload["voice"] = clean_voice
-    if "voicedesign" in clean_model.lower() or (instruct and instruct.strip()):
-        payload["instruct"] = (
-            (instruct or "").strip()
-            or "A clear, expressive, natural storytelling voice."
-        )
+    if is_clone:
+        ref_path = Path(str(ref_audio)).expanduser()
+        if not ref_path.is_file():
+            raise FileNotFoundError(f"Voice clone reference audio not found: {ref_path}")
+        raw_ref = ref_path.read_bytes()
+        ext_low = ref_path.suffix.lower()
+        ref_mime = {
+            ".wav": "audio/wav",
+            ".mp3": "audio/mpeg",
+            ".ogg": "audio/ogg",
+            ".flac": "audio/flac",
+            ".m4a": "audio/mp4",
+        }.get(ext_low, "audio/wav")
+        payload["ref_audio"] = f"data:{ref_mime};base64,{base64.b64encode(raw_ref).decode('ascii')}"
+        clean_ref_text = str(ref_text or "").strip()
+        if clean_ref_text:
+            payload["ref_text"] = clean_ref_text
+    else:
+        clean_voice = (voice or "").strip()
+        if clean_voice and clean_voice.lower() != "alloy" and "voicedesign" not in clean_model.lower():
+            payload["voice"] = clean_voice
+        if "voicedesign" in clean_model.lower() or (instruct and instruct.strip()):
+            payload["instruct"] = (
+                (instruct or "").strip()
+                or "A clear, expressive, natural storytelling voice."
+            )
 
     url = tiiny_lane_url(base_url, "/v1/audio/speech", priority=priority, caller=caller)
     headers = tiiny_headers(priority=priority, caller=caller, api_key=api_key, json_content=True)
@@ -1389,6 +1416,105 @@ def synthesize_tiiny_speech(
         "mime_type": mime_map.get(clean_fmt, "application/octet-stream"),
         "duration_sec": duration_sec,
         "model": clean_model,
+        "voice_cloned": is_clone,
+    }
+
+
+def ocr_tiiny_image(
+    base_url: str,
+    image_path: Path | str,
+    *,
+    model: str = TIINY_OCR_MODEL,
+    priority: str = "interactive",
+    timeout: float = 25.0,
+    api_key: str | None = None,
+    caller: str | None = None,
+) -> dict[str, Any]:
+    """
+    Run PaddlePaddle/PP-OCRv6-Medium OCR via Tiiny `POST /v1/ocr` on a panel image
+    to detect unwanted baked-in subtitles, speech bubbles, or garbled text.
+    """
+    src = Path(image_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"OCR image not found: {src}")
+
+    with Image.open(src) as im:
+        rgb = im.convert("RGB")
+        try:
+            img_w, img_h = rgb.size
+            buf = io.BytesIO()
+            rgb.save(buf, format="PNG")
+            img_b64 = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+        finally:
+            rgb.close()
+
+    clean_model = (model or TIINY_OCR_MODEL).strip() or TIINY_OCR_MODEL
+    payload = {
+        "model": clean_model,
+        "image": img_b64,
+        # Disable PP-DocLayoutV3 document-block segmentation so full-bleed comic panels
+        # are never classified as `type="image"` with `ocr_skipped=true`.
+        "use_layout": False,
+    }
+    url = tiiny_lane_url(base_url, "/v1/ocr", priority=priority, caller=caller)
+    headers = tiiny_headers(priority=priority, caller=caller, api_key=api_key, json_content=True)
+
+    raw_bytes = _http_bytes("POST", url, payload=payload, headers=headers, timeout=timeout)
+    data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    items = data.get("data") if isinstance(data, dict) else None
+    first = items[0] if isinstance(items, list) and items and isinstance(items[0], dict) else {}
+    raw_lines = first.get("lines") if isinstance(first.get("lines"), list) else []
+
+    parsed_lines: list[dict[str, Any]] = []
+    for ln in raw_lines:
+        if not isinstance(ln, dict):
+            continue
+        if str(ln.get("type") or "").strip().lower() == "image":
+            continue
+        txt = str(ln.get("text") or "").strip()
+        if not txt:
+            continue
+        try:
+            score = float(ln.get("score") or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        box = ln.get("box")
+        if not (isinstance(box, (list, tuple)) and len(box) == 4):
+            poly = ln.get("poly")
+            if isinstance(poly, (list, tuple)) and len(poly) >= 3:
+                try:
+                    xs = [float(pt[0]) for pt in poly if isinstance(pt, (list, tuple)) and len(pt) >= 2]
+                    ys = [float(pt[1]) for pt in poly if isinstance(pt, (list, tuple)) and len(pt) >= 2]
+                    if xs and ys:
+                        box = [min(xs), min(ys), max(xs), max(ys)]
+                except (TypeError, ValueError):
+                    box = None
+        norm_box: tuple[float, float, float, float] | None = None
+        if isinstance(box, (list, tuple)) and len(box) == 4 and img_w > 0 and img_h > 0:
+            try:
+                bx0 = max(0.0, min(1.0, float(box[0]) / float(img_w)))
+                by0 = max(0.0, min(1.0, float(box[1]) / float(img_h)))
+                bx1 = max(0.0, min(1.0, float(box[2]) / float(img_w)))
+                by1 = max(0.0, min(1.0, float(box[3]) / float(img_h)))
+                if bx1 > bx0 and by1 > by0:
+                    norm_box = (round(bx0, 4), round(by0, 4), round(bx1, 4), round(by1, 4))
+            except (TypeError, ValueError):
+                norm_box = None
+        parsed_lines.append(
+            {
+                "text": txt,
+                "score": round(score, 4),
+                "box": list(box) if isinstance(box, (list, tuple)) else None,
+                "norm_box": norm_box,
+            }
+        )
+
+    return {
+        "model": str(data.get("model") or clean_model) if isinstance(data, dict) else clean_model,
+        "text": str(first.get("text") or "").strip(),
+        "lines": parsed_lines,
+        "width": img_w,
+        "height": img_h,
     }
 
 
@@ -1820,15 +1946,24 @@ def generate_tiiny_image(
     if isinstance(item0, dict) and item0.get("b64_json"):
         raw_bytes = base64.b64decode(item0["b64_json"])
     elif isinstance(item0, dict) and item0.get("url"):
-        img_url = str(item0["url"])
+        img_url = str(item0["url"]).strip()
         if img_url.startswith("/"):
             img_url = f"{base_url.rstrip('/')}{img_url}"
-        req = urllib.request.Request(
-            img_url,
-            headers=tiiny_headers(priority=priority, caller=caller, api_key=api_key, json_content=False),
+        parsed_img = urllib.parse.urlparse(img_url)
+        if parsed_img.scheme.lower() not in {"http", "https"} or not parsed_img.netloc:
+            raise ValueError(f"Refusing to fetch image from non-HTTP(S) URL scheme: {parsed_img.scheme!r}")
+        origin_netloc = urllib.parse.urlparse(base_url).netloc.lower()
+        dl_headers = (
+            tiiny_headers(priority=priority, caller=caller, api_key=api_key, json_content=False)
+            if origin_netloc and parsed_img.netloc.lower() == origin_netloc
+            else {}
         )
+        req = urllib.request.Request(img_url, headers=dl_headers)
+        max_image_bytes = 50 * 1024 * 1024
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw_bytes = resp.read()
+            raw_bytes = resp.read(max_image_bytes + 1)
+        if len(raw_bytes) > max_image_bytes:
+            raise RuntimeError("Tiiny image download exceeded 50 MiB limit.")
 
     if not raw_bytes:
         raise RuntimeError("Tiiny image response returned empty image bytes.")
@@ -2543,6 +2678,8 @@ class TiinyAdapter:
         model: str | None = None,
         instruct: str | None = None,
         voice: str | None = None,
+        ref_audio: str | Path | None = None,
+        ref_text: str = "",
         response_format: str = "wav",
         priority: Literal["interactive", "background"] = "interactive",
         timeout: float = 120.0,
@@ -2584,7 +2721,14 @@ class TiinyAdapter:
         target_model = str(model or "").strip()
         if target_model.startswith("tiiny:"):
             target_model = target_model.split(":", 1)[1].strip()
-        if not target_model or target_model == "default":
+        if ref_audio:
+            if not target_model or target_model == "default" or "voicedesign" in target_model.lower():
+                base_cand = next(
+                    (m for m in (running_tts + tts_models) if "base" in m.lower() and "tts" in m.lower()),
+                    None,
+                )
+                target_model = base_cand or TIINY_TTS_CLONE_MODEL
+        elif not target_model or target_model == "default":
             if running_tts:
                 target_model = running_tts[0]
             elif tts_models:
@@ -2598,11 +2742,61 @@ class TiinyAdapter:
             model=target_model,
             instruct=instruct,
             voice=voice,
+            ref_audio=ref_audio,
+            ref_text=ref_text,
             response_format=response_format,
             priority=priority,
             timeout=timeout,
             ensure_loaded=True,
             npu_cap=engine.npu_cap_pct,
+            api_key=api_key,
+            caller=caller,
+        )
+
+    def ocr_image(
+        self,
+        engine: EngineConfig,
+        image_path: Path | str,
+        *,
+        model: str | None = None,
+        priority: Literal["interactive", "background"] = "interactive",
+        timeout: float = 25.0,
+    ) -> dict[str, Any]:
+        """Run OCR on a panel image using a resident Tiiny PP-OCR model without evicting LLMs."""
+        urls = self._urls_for_engine(engine)
+        api_key = self._api_key_for_engine(engine)
+        caller = self._caller_for_engine(engine)
+
+        info = discover_tiiny(
+            urls=urls,
+            timeout=3.0,
+            include_catalog=False,
+            api_key=api_key,
+            npu_cap=engine.npu_cap_pct,
+            caller=caller,
+        )
+        if not info.get("up") or not info.get("url"):
+            raise RuntimeError(
+                f"Tiiny NPU unreachable for OCR: {info.get('reason') or engine.endpoint}"
+            )
+
+        base_url = str(info["url"])
+        running = list(info.get("running_models") or [])
+        target_model = str(model or "").strip()
+        if not target_model:
+            ocr_running = [
+                m for m in running if any(tok in m.lower() for tok in ("ocr", "paddle"))
+            ]
+            if not ocr_running:
+                raise RuntimeError("No resident OCR model running on Tiiny NPU.")
+            target_model = ocr_running[0]
+
+        return ocr_tiiny_image(
+            base_url,
+            image_path,
+            model=target_model,
+            priority=priority,
+            timeout=timeout,
             api_key=api_key,
             caller=caller,
         )

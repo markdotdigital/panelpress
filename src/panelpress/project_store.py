@@ -573,6 +573,7 @@ class ProjectStore:
                 "default_image_engine_id",
                 "default_writer_engine_id",
                 "default_tts_engine_id",
+                "default_music_theme",
                 "cast_sheet_engine_id",
                 "cast_sheet_model",
                 "cast",
@@ -633,7 +634,13 @@ class ProjectStore:
             raise ValueError(f"Invalid cast id {profile_id!r}")
 
         nullable_fields = frozenset(
-            {"lora_name", "voice_ref_audio_path", "sheet_engine_id", "sheet_model"}
+            {
+                "lora_name",
+                "voice_ref_audio_path",
+                "voice_engine_id",
+                "sheet_engine_id",
+                "sheet_model",
+            }
         )
         non_nullable_fields = frozenset(
             {
@@ -644,6 +651,10 @@ class ProjectStore:
                 "default_wardrobe",
                 "accessories",
                 "voice_description",
+                "voice_id",
+                "voice_speed",
+                "voice_exaggeration",
+                "voice_cfg_weight",
                 "voice_ref_text",
                 "archetype",
                 "personality",
@@ -926,6 +937,18 @@ class ProjectStore:
                                         else state_note
                                     )
 
+                        if member.voice_ref_audio_path:
+                            rebased_vref = self._copy_safe_asset(
+                                member.voice_ref_audio_path,
+                                src_dir=src_dir,
+                                dst_dir=dst_dir,
+                                target_subdir="audio/voice_refs",
+                                copied_by_src=copied_by_src,
+                            )
+                            cloned_member.voice_ref_audio_path = rebased_vref
+                            if rebased_vref is None:
+                                cloned_member.voice_ref_text = ""
+
                         cloned_cast[cid] = cloned_member
 
                     cloned_locations: dict[str, LocationProfile] = {}
@@ -982,6 +1005,7 @@ class ProjectStore:
                         default_image_engine_id=source.default_image_engine_id,
                         default_writer_engine_id=source.default_writer_engine_id,
                         default_tts_engine_id=source.default_tts_engine_id,
+                        default_music_theme=source.default_music_theme,
                         cast_sheet_engine_id=source.cast_sheet_engine_id,
                         cast_sheet_model=source.cast_sheet_model,
                         cast=cloned_cast,

@@ -4,7 +4,10 @@ export const B5_WIDTH = 1280;
 export const B5_HEIGHT = 1816;
 
 export function clamp(val: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, val));
+  const lo = Math.min(min, max);
+  const hi = Math.max(min, max);
+  if (!Number.isFinite(val)) return lo;
+  return Math.max(lo, Math.min(hi, val));
 }
 
 export function round4(val: number): number {
@@ -256,20 +259,26 @@ export function resizeNormRect(
   minW = 0.12,
   minH = 0.08
 ): NormRect {
+  const dx = Number.isFinite(dxNorm) ? dxNorm : 0;
+  const dy = Number.isFinite(dyNorm) ? dyNorm : 0;
   let [x0, y0, x1, y1] = startRect;
   if (corner === "nw" || corner === "sw") {
-    x0 = clamp(startRect[0] + dxNorm, 0, startRect[2] - minW);
+    const upper = Math.max(0, Math.min(startRect[2], startRect[2] - minW));
+    x0 = clamp(startRect[0] + dx, 0, upper);
   }
   if (corner === "ne" || corner === "se") {
-    x1 = clamp(startRect[2] + dxNorm, startRect[0] + minW, 1);
+    const lower = Math.min(1, Math.max(startRect[0], startRect[0] + minW));
+    x1 = clamp(startRect[2] + dx, lower, 1);
   }
   if (corner === "nw" || corner === "ne") {
-    y0 = clamp(startRect[1] + dyNorm, 0, startRect[3] - minH);
+    const upper = Math.max(0, Math.min(startRect[3], startRect[3] - minH));
+    y0 = clamp(startRect[1] + dy, 0, upper);
   }
   if (corner === "sw" || corner === "se") {
-    y1 = clamp(startRect[3] + dyNorm, startRect[1] + minH, 1);
+    const lower = Math.min(1, Math.max(startRect[1], startRect[1] + minH));
+    y1 = clamp(startRect[3] + dy, lower, 1);
   }
-  return [round4(x0), round4(y0), round4(x1), round4(y1)];
+  return [round4(clamp(x0, 0, 1)), round4(clamp(y0, 0, 1)), round4(clamp(x1, 0, 1)), round4(clamp(y1, 0, 1))];
 }
 
 export function nudgeNormRect(rect: NormRect, dx: number, dy: number): NormRect {
@@ -302,6 +311,44 @@ export function computeBalloonTailPolygon(rect: NormRect, tailTarget: NormPoint)
   const by2 = clamp(cy - perpY * halfBase, rect[1] + 0.01, rect[3] - 0.01);
 
   return `${round4(bx1 * 100)},${round4(by1 * 100)} ${round4(bx2 * 100)},${round4(by2 * 100)} ${round4(tx * 100)},${round4(ty * 100)}`;
+}
+
+/**
+ * Computes an SVG percentage polygon string (in 0..100 viewBox space) for a pinched
+ * comic double-balloon bridge neck connecting two linked balloons.
+ */
+export function computeBalloonBridgePolygon(rectA: NormRect, rectB: NormRect): string {
+  const ax = (rectA[0] + rectA[2]) / 2;
+  const ay = (rectA[1] + rectA[3]) / 2;
+  const bx = (rectB[0] + rectB[2]) / 2;
+  const by = (rectB[1] + rectB[3]) / 2;
+  const dx = bx - ax;
+  const dy = by - ay;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 0.005) return "";
+  const ux = dx / dist;
+  const uy = dy / dist;
+  const px = -uy;
+  const py = ux;
+
+  const midX = (ax + bx) / 2;
+  const midY = (ay + by) / 2;
+  const endHalf = clamp(
+    Math.min(rectA[2] - rectA[0], rectA[3] - rectA[1], rectB[2] - rectB[0], rectB[3] - rectB[1]) * 0.14,
+    0.012,
+    0.032
+  );
+  const waistHalf = endHalf * 0.65;
+
+  const pts: Array<[number, number]> = [
+    [ax + px * endHalf, ay + py * endHalf],
+    [midX + px * waistHalf, midY + py * waistHalf],
+    [bx + px * endHalf, by + py * endHalf],
+    [bx - px * endHalf, by - py * endHalf],
+    [midX - px * waistHalf, midY - py * waistHalf],
+    [ax - px * endHalf, ay - py * endHalf],
+  ];
+  return pts.map(([x, y]) => `${round4(x * 100)},${round4(y * 100)}`).join(" ");
 }
 
 /**

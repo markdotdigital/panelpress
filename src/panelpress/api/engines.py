@@ -257,6 +257,7 @@ def probe_engine(request: Request, engine_id: str) -> dict[str, Any]:
 
 @router.post("/api/engines/{engine_id}/reset-wedged", response_model=EngineResetWedgedResponse)
 def reset_engine_wedged(request: Request, engine_id: str) -> dict[str, Any]:
+    _enforce_engine_mutation_boundary(request)
     config_manager = request.app.state.config_manager
     registry = request.app.state.engine_registry
     sse_bus = request.app.state.sse_bus
@@ -663,6 +664,7 @@ def get_engine_models(
     include_video: bool = Query(default=False),
     refresh_catalog: bool = Query(default=False),
     genre: str | None = Query(default=None),
+    style_preset: str | None = Query(default=None),
     vram_gb: float | None = Query(default=None, ge=0.0),
 ) -> dict[str, Any]:
     config_manager = request.app.state.config_manager
@@ -689,7 +691,7 @@ def get_engine_models(
         include_catalog=include_catalog,
         include_video=include_video,
         refresh_catalog=refresh_catalog,
-        genre=genre,
+        genre=style_preset or genre,
         vram_gb=eff_vram,
     )
 
@@ -716,6 +718,7 @@ def load_engine_model_endpoint(
     engine_id: str,
     body: EngineModelLoadRequest,
 ) -> Any:
+    _enforce_engine_mutation_boundary(request)
     config_manager = request.app.state.config_manager
     registry = request.app.state.engine_registry
     sse_bus = request.app.state.sse_bus
@@ -749,6 +752,7 @@ def unload_engine_model_endpoint(
     engine_id: str,
     body: EngineModelUnloadRequest | None = Body(default=None),
 ) -> dict[str, Any]:
+    _enforce_engine_mutation_boundary(request)
     config_manager = request.app.state.config_manager
     registry = request.app.state.engine_registry
     sse_bus = request.app.state.sse_bus
@@ -786,6 +790,7 @@ def download_engine_model_endpoint(
     engine_id: str,
     body: EngineModelDownloadRequest,
 ) -> Any:
+    _enforce_engine_mutation_boundary(request)
     config_manager = request.app.state.config_manager
     registry = request.app.state.engine_registry
     sse_bus = request.app.state.sse_bus

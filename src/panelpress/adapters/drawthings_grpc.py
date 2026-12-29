@@ -1339,6 +1339,88 @@ PACK_MODEL_SPECS: dict[str, dict[str, Any]] = {
             "_community": False,
             "_companions": ("qwen_3_vl_4b_instruct_q8p.ckpt", "flux_1_vae_f16.ckpt"),
         },
+        "anima_turbo_1.0_q8p.ckpt": {
+            "name": "Anima Turbo 1.0 (8-bit)",
+            "file": "anima_turbo_1.0_q8p.ckpt",
+            "version": "cosmos2.5_2b",
+            "autoencoder": "qwen_image_vae_f16.ckpt",
+            "text_encoder": "qwen_3_0.6b_q8p.ckpt",
+            "clip_encoder": "anima_turbo_1.0_q8p.ckpt",
+            "default_scale": 16,
+            "hires_fix_scale": 32,
+            "upcast_attention": False,
+            "high_precision_autoencoder": False,
+            "padded_text_encoding_length": 512,
+            "prefix": "",
+            "objective": {"u": {"condition_scale": 1}},
+            "media_type": "image",
+            "_community": True,
+            "_companions": ("qwen_image_vae_f16.ckpt", "qwen_3_0.6b_q8p.ckpt"),
+        },
+        "anima_aesthetic_1.1_q8p.ckpt": {
+            "name": "Anima Aesthetic 1.1 (8-bit)",
+            "file": "anima_aesthetic_1.1_q8p.ckpt",
+            "version": "cosmos2.5_2b",
+            "autoencoder": "qwen_image_vae_f16.ckpt",
+            "text_encoder": "qwen_3_0.6b_q8p.ckpt",
+            "clip_encoder": "anima_aesthetic_1.1_q8p.ckpt",
+            "default_scale": 16,
+            "hires_fix_scale": 32,
+            "upcast_attention": False,
+            "high_precision_autoencoder": False,
+            "padded_text_encoding_length": 512,
+            "prefix": "",
+            "objective": {"u": {"condition_scale": 1}},
+            "media_type": "image",
+            "_community": True,
+            "_companions": ("qwen_image_vae_f16.ckpt", "qwen_3_0.6b_q8p.ckpt"),
+        },
+        "dreamshaper_xl_v2.1_turbo_q6p_q8p.ckpt": {
+            "name": "DreamShaper XL v2.1 Turbo (8-bit)",
+            "file": "dreamshaper_xl_v2.1_turbo_q6p_q8p.ckpt",
+            "version": "sdxl_base_v0.9",
+            "modifier": "none",
+            "autoencoder": "sdxl_vae_v1.0_f16.ckpt",
+            "clip_encoder": "dreamshaper_xl_v2.1_turbo_clip_vit_l14_f16.ckpt",
+            "text_encoder": "dreamshaper_xl_v2.1_turbo_open_clip_vit_bigg14_f16.ckpt",
+            "default_scale": 16,
+            "upcast_attention": False,
+            "prefix": "",
+            "media_type": "image",
+            "_community": True,
+            "_companions": (
+                "sdxl_vae_v1.0_f16.ckpt",
+                "dreamshaper_xl_v2.1_turbo_clip_vit_l14_f16.ckpt",
+                "dreamshaper_xl_v2.1_turbo_open_clip_vit_bigg14_f16.ckpt",
+            ),
+        },
+        "playground_v2.5_q6p_q8p.ckpt": {
+            "name": "Playground v2.5 (8-bit)",
+            "file": "playground_v2.5_q6p_q8p.ckpt",
+            "version": "sdxl_base_v0.9",
+            "modifier": "none",
+            "conditioning": "noise",
+            "autoencoder": "sdxl_vae_v1.0_f16.ckpt",
+            "clip_encoder": "clip_vit_l14_f16.ckpt",
+            "text_encoder": "open_clip_vit_bigg14_f16.ckpt",
+            "default_scale": 16,
+            "upcast_attention": False,
+            "prefix": "",
+            "objective": {"edm": {"sigma_data": 0.5}},
+            "noise_discretization": {
+                "edm": {"_0": {"sigma_min": 0.002, "sigma_data": 0.5, "sigma_max": 80}}
+            },
+            "latents_mean": [-1.6574, 1.886, -1.383, 2.5155],
+            "latents_std": [8.4927, 5.9022, 6.5498, 5.2299],
+            "latents_scaling_factor": 0.5,
+            "media_type": "image",
+            "_community": True,
+            "_companions": (
+                "sdxl_vae_v1.0_f16.ckpt",
+                "clip_vit_l14_f16.ckpt",
+                "open_clip_vit_bigg14_f16.ckpt",
+            ),
+        },
     },
     "loras": {
         "fooocus_inpaint_v2.6_lora_q8p.ckpt": {
@@ -1372,6 +1454,115 @@ PACK_MODEL_SPECS: dict[str, dict[str, Any]] = {
         "fix_hands_slider_lora_f16.ckpt": {
             "name": "Fix Hands Slider",
             "file": "fix_hands_slider_lora_f16.ckpt",
+            "version": "sdxl_base_v0.9",
+            "prefix": "",
+            "is_lo_ha": False,
+            "_community": True,
+            "_companions": (),
+        },
+        "pixel_art_xl_v1.1_lora_f16.ckpt": {
+            "name": "Pixel Art XL v1.1",
+            "file": "pixel_art_xl_v1.1_lora_f16.ckpt",
+            "version": "sdxl_base_v0.9",
+            "prefix": "",
+            "is_lo_ha": False,
+            "_community": True,
+            "_companions": (),
+        },
+        "papercut_sdxl_lora_f16.ckpt": {
+            "name": "Papercut SDXL",
+            "file": "papercut_sdxl_lora_f16.ckpt",
+            "version": "sdxl_base_v0.9",
+            "prefix": "papercut ",
+            "is_lo_ha": False,
+            "_community": True,
+            "_companions": (),
+        },
+        "ccxl_mucha_art_style_lora_f16.ckpt": {
+            "name": "CCXL-Mucha Art Style",
+            "file": "ccxl_mucha_art_style_lora_f16.ckpt",
+            "version": "sdxl_base_v0.9",
+            "prefix": "ccxl-mucha ",
+            "is_lo_ha": False,
+            "_community": True,
+            "_companions": (),
+        },
+        "qwen_edit_2509_relight_lora_f16.ckpt": {
+            "name": "Qwen Edit Relight",
+            "file": "qwen_edit_2509_relight_lora_f16.ckpt",
+            "version": "qwen_image",
+            "prefix": "",
+            "is_lo_ha": False,
+            "_community": True,
+            "_companions": (),
+        },
+        "qwen_edit_2509_multiple_angles_lora_f16.ckpt": {
+            "name": "Qwen Edit Multiple Angles",
+            "file": "qwen_edit_2509_multiple_angles_lora_f16.ckpt",
+            "version": "qwen_image",
+            "prefix": "",
+            "is_lo_ha": False,
+            "_community": True,
+            "_companions": (),
+        },
+        "qwen_edit_2509_fusion_lora_f16.ckpt": {
+            "name": "Qwen Edit 2509 Fusion",
+            "file": "qwen_edit_2509_fusion_lora_f16.ckpt",
+            "version": "qwen_image",
+            "prefix": "",
+            "is_lo_ha": False,
+            "_community": True,
+            "_companions": (),
+        },
+        "qwen_edit_2509_white_to_scene_lora_f16.ckpt": {
+            "name": "Qwen Edit 2509 White to Scene",
+            "file": "qwen_edit_2509_white_to_scene_lora_f16.ckpt",
+            "version": "qwen_image",
+            "prefix": "",
+            "is_lo_ha": False,
+            "_community": True,
+            "_companions": (),
+        },
+        "pony__people_s_works_v8_illusv_2.0_stable_lora_f16.ckpt": {
+            "name": "Pony People's Works v8 Illusv 2.0",
+            "file": "pony__people_s_works_v8_illusv_2.0_stable_lora_f16.ckpt",
+            "version": "sdxl_base_v0.9",
+            "prefix": "",
+            "is_lo_ha": False,
+            "_community": True,
+            "_companions": (),
+        },
+        "hyper_sdxl_8_step_lora_f16.ckpt": {
+            "name": "Hyper SDXL 8-Step",
+            "file": "hyper_sdxl_8_step_lora_f16.ckpt",
+            "version": "sdxl_base_v0.9",
+            "prefix": "",
+            "is_lo_ha": False,
+            "is_consistency_model": True,
+            "_community": True,
+            "_companions": (),
+        },
+        "smiling_slider_lora_f16.ckpt": {
+            "name": "Smiling Slider",
+            "file": "smiling_slider_lora_f16.ckpt",
+            "version": "sdxl_base_v0.9",
+            "prefix": "",
+            "is_lo_ha": False,
+            "_community": True,
+            "_companions": (),
+        },
+        "surprised_look_slider_lora_f16.ckpt": {
+            "name": "Surprised Look Slider",
+            "file": "surprised_look_slider_lora_f16.ckpt",
+            "version": "sdxl_base_v0.9",
+            "prefix": "",
+            "is_lo_ha": False,
+            "_community": True,
+            "_companions": (),
+        },
+        "age_slider_lora_f16.ckpt": {
+            "name": "Age Slider",
+            "file": "age_slider_lora_f16.ckpt",
             "version": "sdxl_base_v0.9",
             "prefix": "",
             "is_lo_ha": False,
@@ -2794,13 +2985,14 @@ def generate_on_drawthings_grpc(
         or "krea2" in chosen_low
         or chosen_ver == "krea_2"
     )
+    is_anima = "anima" in chosen_low or chosen_ver == "cosmos2.5_2b"
     is_qwen21_non_turbo = (
         ("qwen_image_2.1" in chosen_low or "qwen-image-2.1" in chosen_low)
         and "turbo" not in chosen_low
         and "lightning" not in chosen_low
     )
     if resolution_dependent_shift is None:
-        if is_ideogram46 or is_krea2:
+        if is_ideogram46 or is_krea2 or is_anima:
             eff_res_dep_shift = False
         elif is_qwen21_non_turbo:
             eff_res_dep_shift = True
@@ -2811,11 +3003,13 @@ def generate_on_drawthings_grpc(
     else:
         eff_res_dep_shift = bool(resolution_dependent_shift)
     if tiled_decoding is None:
-        eff_tiled_decoding = False if (is_ideogram46 or is_krea2) else True
+        eff_tiled_decoding = False if (is_ideogram46 or is_krea2 or is_anima) else True
     else:
         eff_tiled_decoding = bool(tiled_decoding)
-    eff_zero_neg = bool(is_ideogram46 or (is_krea2 and float(cfg_scale) <= 1.0))
-    eff_speed_up_guidance = False if (is_ideogram46 or is_krea2) else True
+    eff_zero_neg = bool(
+        is_ideogram46 or ((is_krea2 or is_anima) and float(cfg_scale) <= 1.0)
+    )
+    eff_speed_up_guidance = False if (is_ideogram46 or is_krea2 or is_anima) else True
 
     config_fbs = build_generation_configuration_fbs(
         width=width,

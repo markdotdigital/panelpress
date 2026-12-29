@@ -709,11 +709,27 @@ _CROWD_EXEMPTION_RE = re.compile(
 )
 
 
+_SKIN_CLONE_EXEMPT_STYLE_RE = re.compile(
+    r"\b(?:"
+    r"pixel\s*art|pixel_art|16[- ]?bit|8[- ]?bit|snes|nes\s+sprite|pixelated|"
+    r"stained[- ]?glass|stained_glass|vitrail|mosaic|"
+    r"cyanotype|blueprint|technical\s+manual|schematic|"
+    r"papercut|paper[- ]?cut|origami|shadowbox|"
+    r"ukiyo[- ]?e|woodblock|woodcut|linocut|risograph|sumi[- ]?e|"
+    r"art[- _]?deco|art[- _]?nouveau|gilded|gold[- ]?leaf|champagne\s+brass|"
+    r"botanical[- _]?illuminated|illuminated\s+codex|parchment|vellum|charcoal|"
+    r"claymation|stop[- ]?motion|polymer\s+clay"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
 def _evaluate_extra_face_clone_gate(
     slot: Slot | None,
     face_bboxes: list[tuple[float, float, float, float]] | None,
     *,
     face_detection_method: str | None = None,
+    style_preset: str | None = None,
 ) -> tuple[bool, int, int]:
     """
     Deterministic check for unexpected extra foreground faces (character clones) on bound slots.
@@ -734,9 +750,14 @@ def _evaluate_extra_face_clone_gate(
         *(str(c or "") for c in (slot.chunks or [])),
         str(slot.panel_id or ""),
         str(getattr(slot, "scene_description", "") or ""),
+        str(style_preset or ""),
     ]
     prompt_blob = " ".join(p for p in prompt_parts if p.strip())
     if prompt_blob and _CROWD_EXEMPTION_RE.search(prompt_blob):
+        return False, len(boxes), expected_count
+    # Noisy HSV skin-blob heuristics false-fire on blocky pixel sprites, glowing fire/stone,
+    # stained-glass tesserae, and craft cardstock; real Haar/YuNet/VLM face boxes still gate clones.
+    if face_detection_method == "skin_focal_cluster" and prompt_blob and _SKIN_CLONE_EXEMPT_STYLE_RE.search(prompt_blob):
         return False, len(boxes), expected_count
 
     areas = sorted(
@@ -759,6 +780,202 @@ def _evaluate_extra_face_clone_gate(
     return counted_faces > expected_count, counted_faces, expected_count
 
 
+_INTENTIONAL_SIGNAGE_RE = re.compile(
+    r"\b(?:sign\s+reading|neon\s+sign|street\s+sign|marquee|plaque|billboard|"
+    r"newspaper|headline|poster|banner\s+reading|book\s+cover|nameplate|"
+    r"license\s+plate|scoreboard|storefront\s+sign|menu\s+board|clock\s+face)\b",
+    re.IGNORECASE,
+)
+
+
+def _slot_expects_diegetic_signage(slot: Slot | None) -> bool:
+    if slot is None:
+        return False
+    blob = " ".join(str(c or "") for c in (slot.chunks or []))
+    return bool(_INTENTIONAL_SIGNAGE_RE.search(blob))
+
+
+_BLUEPRINT_SCHEMATIC_STYLE_RE = re.compile(
+    r"\b(?:blueprint|cyanotype|schematic|technical\s+manual|cutaway|diagram|cad|architectural\s+plan)\b",
+    re.IGNORECASE,
+)
+
+_HIGH_CONTRAST_PRINT_STYLE_RE = re.compile(
+    r"\b(?:woodcut|linocut|relief\s+print|block\s+print|engraving|charcoal|crosshatch|etching|sumi-e)\b",
+    re.IGNORECASE,
+)
+
+
+def _slot_is_blueprint_schematic(slot: Slot | None, style_preset: str | None = None) -> bool:
+    preset_low = str(style_preset or "").strip().lower()
+    if preset_low in {"blueprint_cyber_manual", "blueprint", "cyanotype"}:
+        return True
+    if slot is None:
+        return False
+    blob = " ".join(str(c or "") for c in (slot.chunks or []))
+    return bool(_BLUEPRINT_SCHEMATIC_STYLE_RE.search(blob))
+
+
+def _slot_is_high_contrast_carved_print(slot: Slot | None, style_preset: str | None = None) -> bool:
+    preset_low = str(style_preset or "").strip().lower()
+    if preset_low in {
+        "woodcut_linocut_noir",
+        "woodcut",
+        "linocut",
+        "chiaroscuro_charcoal_sketch",
+        "charcoal",
+        "sumie_brush_scroll",
+    }:
+        return True
+    if slot is None:
+        return False
+    blob = " ".join(str(c or "") for c in (slot.chunks or []))
+    return bool(_HIGH_CONTRAST_PRINT_STYLE_RE.search(blob))
+
+
+def _run_panel_ocr_audit(
+    *,
+    image_path: Path,
+    slot: Slot | None,
+    config_manager: ConfigManager | None,
+    engine_registry: EngineRegistry | None,
+    priority: Literal["interactive", "background"] = "interactive",
+    style_preset: str | None = None,
+) -> dict[str, Any]:
+    """Run optional resident Tiiny PP-OCRv6 baked-text/subtitle inspection on a raw panel."""
+    empty: dict[str, Any] = {
+        "ran": False,
+        "ocr_model": None,
+        "detected_texts": [],
+        "boxes": [],
+        "has_bottom_subtitle": False,
+        "has_baked_text": False,
+    }
+    if config_manager is None or engine_registry is None:
+        return empty
+    if is_tiiny_art_mode_active():
+        return empty
+
+    tiiny_engines = [
+        e for e in config_manager.load().engines if e.enabled and e.adapter == "tiiny_ai"
+    ]
+    if not tiiny_engines:
+        return empty
+
+    ocr_adapter = engine_registry.get_writer_adapter("tiiny_ai") or engine_registry.get_image_adapter("tiiny_ai")
+    if ocr_adapter is None or not hasattr(ocr_adapter, "ocr_image"):
+        return empty
+
+    res: dict[str, Any] | None = None
+    for eng in tiiny_engines:
+        try:
+            res = ocr_adapter.ocr_image(eng, image_path, priority=priority, timeout=20.0)
+            break
+        except Exception:
+            continue
+    if not isinstance(res, dict):
+        return empty
+
+    allows_signage = _slot_expects_diegetic_signage(slot)
+    is_blueprint_style = _slot_is_blueprint_schematic(slot, style_preset=style_preset)
+    is_carved_print_style = _slot_is_high_contrast_carved_print(slot, style_preset=style_preset)
+    img_w = max(1, int(res.get("width") or 1))
+    img_h = max(1, int(res.get("height") or 1))
+    detected_texts: list[str] = []
+    boxes: list[tuple[float, float, float, float]] = []
+    has_bottom_subtitle = False
+    has_baked_text = False
+
+    for line in list(res.get("lines") or []):
+        if not isinstance(line, dict):
+            continue
+        raw_txt = str(line.get("text") or "").strip()
+        alnum = re.sub(r"[^A-Za-z0-9\u3040-\u30ff\u4e00-\u9fff]+", "", raw_txt)
+        if len(alnum) < 2:
+            continue
+        try:
+            conf = float(line.get("score") or 0.0)
+        except (TypeError, ValueError):
+            conf = 0.0
+        norm_box = line.get("norm_box")
+        valid_box: tuple[float, float, float, float] | None = None
+        if isinstance(norm_box, (list, tuple)) and len(norm_box) == 4:
+            try:
+                bx0, by0, bx1, by1 = (float(norm_box[0]), float(norm_box[1]), float(norm_box[2]), float(norm_box[3]))
+                if 0.0 <= bx0 < bx1 <= 1.0 and 0.0 <= by0 < by1 <= 1.0:
+                    valid_box = (round(bx0, 4), round(by0, 4), round(bx1, 4), round(by1, 4))
+            except (TypeError, ValueError):
+                valid_box = None
+
+        norm_w = (valid_box[2] - valid_box[0]) if valid_box is not None else 0.0
+        norm_h = (valid_box[3] - valid_box[1]) if valid_box is not None else 0.0
+        px_aspect = ((norm_w * img_w) / max(1.0, norm_h * img_h)) if valid_box is not None else 0.0
+
+        # Reject tall vertical clothing-fold / crosshatch blobs (e.g. 2-letter 'WO' over 30% panel height)
+        is_tall_vertical_glyph_noise = bool(
+            valid_box is not None and norm_h >= 0.22 and px_aspect < 1.2 and len(alnum) <= 3
+        )
+        # On carved woodcut/charcoal prints, reject razor-thin bottom-edge corner gouge slivers (<=2.4% height at y0>=0.965)
+        is_carved_edge_sliver = bool(
+            is_carved_print_style
+            and valid_box is not None
+            and valid_box[1] >= 0.965
+            and norm_h <= 0.025
+            and norm_w <= 0.16
+            and (valid_box[0] >= 0.72 or valid_box[2] <= 0.28)
+        )
+        if is_tall_vertical_glyph_noise or is_carved_edge_sliver:
+            continue
+
+        is_bottom_band = bool(
+            valid_box is not None
+            and (valid_box[1] >= 0.72 or (valid_box[3] >= 0.84 and norm_w >= 0.14 and norm_h <= 0.22))
+        )
+        # Standard high-confidence bottom subtitles OR lower-confidence horizontal pseudo-glyph
+        # banners/subtitles (4+ glyphs spanning >=14% width with horizontal text-strip aspect >=2.0).
+        is_bottom_pseudo_strip = bool(
+            is_bottom_band
+            and len(alnum) >= 4
+            and conf >= 0.25
+            and norm_w >= 0.14
+            and px_aspect >= 2.0
+        )
+        if is_bottom_band and (conf >= 0.55 or is_bottom_pseudo_strip):
+            has_bottom_subtitle = True
+            has_baked_text = True
+            detected_texts.append(raw_txt)
+            if valid_box is not None:
+                boxes.append(valid_box)
+        elif not allows_signage and conf >= 0.62 and len(alnum) >= 3:
+            if is_blueprint_style:
+                # Blueprint/cyanotype drafting linework frequently produces short callout fragments
+                # (e.g. "FIG 1", "MK-IV", "A1", "04") or grid-line hallucinations; only flag genuine
+                # high-confidence multi-word prose blocks (>= 2 words, >= 8 alnum chars, conf >= 0.86).
+                word_tokens = [w for w in re.findall(r"[A-Za-z]{2,}", raw_txt)]
+                if not (conf >= 0.86 and len(alnum) >= 8 and len(word_tokens) >= 2):
+                    continue
+            elif is_carved_print_style:
+                # High-contrast woodcut/linocut/charcoal crosshatching occasionally produces short
+                # 2-4 char pseudo-glyph detections; require either >= 4 alnum chars with conf >= 0.80
+                # or multi-word text to avoid false-positive inpainting over clean carved art.
+                word_tokens = [w for w in re.findall(r"[A-Za-z]{2,}", raw_txt)]
+                if not ((conf >= 0.80 and len(alnum) >= 4) or (conf >= 0.72 and len(word_tokens) >= 2)):
+                    continue
+            has_baked_text = True
+            detected_texts.append(raw_txt)
+            if valid_box is not None:
+                boxes.append(valid_box)
+
+    return {
+        "ran": True,
+        "ocr_model": str(res.get("model") or "") or None,
+        "detected_texts": detected_texts[:12],
+        "boxes": boxes[:12],
+        "has_bottom_subtitle": has_bottom_subtitle,
+        "has_baked_text": has_baked_text,
+    }
+
+
 def audit_panel_image(
     *,
     image_path: Path,
@@ -773,6 +990,7 @@ def audit_panel_image(
     vlm_engine_id: str | None = None,
     priority: Literal["interactive", "background"] = "interactive",
     defer_vlm: bool = False,
+    use_ocr: bool = True,
 ) -> VlmQaReport:
     """Run deterministic CV checks + optional 6-point multimodal VLM QA audit."""
     cv = compute_image_cv_metrics(image_path, slot)
@@ -797,8 +1015,12 @@ def audit_panel_image(
     face_confidence = cv["face_confidence"]
     recommended_crop_center = cv["recommended_crop_center"]
 
+    proj_style_preset = getattr(project, "style_preset", None) if project is not None else None
     cv_clone_triggered, cv_counted_faces, cv_expected_faces = _evaluate_extra_face_clone_gate(
-        slot, all_face_bboxes, face_detection_method=face_method
+        slot,
+        all_face_bboxes,
+        face_detection_method=face_method,
+        style_preset=proj_style_preset,
     )
     if cv_clone_triggered:
         if "unexpected_extra_faces_cv" not in defects:
@@ -1130,7 +1352,10 @@ def audit_panel_image(
                     )
 
     post_clone_triggered, post_counted_faces, post_expected_faces = _evaluate_extra_face_clone_gate(
-        slot, all_face_bboxes, face_detection_method=face_method
+        slot,
+        all_face_bboxes,
+        face_detection_method=face_method,
+        style_preset=proj_style_preset,
     )
     if post_clone_triggered and "unexpected_extra_faces_cv" not in defects:
         defects.append("unexpected_extra_faces_cv")
@@ -1147,6 +1372,45 @@ def audit_panel_image(
                 "expected character(s); possible duplicate character or extra foreground figure."
             )
             notes = f"{notes} {clone_diag}".strip() if notes else clone_diag
+
+    ocr_baked_text_detected = False
+    ocr_detected_texts: list[str] = []
+    ocr_boxes: list[tuple[float, float, float, float]] = []
+    ocr_model: str | None = None
+
+    if use_ocr and not defer_vlm:
+        ocr_res = _run_panel_ocr_audit(
+            image_path=image_path,
+            slot=slot,
+            config_manager=config_manager,
+            engine_registry=engine_registry,
+            priority=priority,
+            style_preset=proj_style_preset,
+        )
+        if ocr_res.get("ran"):
+            ocr_model = ocr_res.get("ocr_model")
+            ocr_detected_texts = list(ocr_res.get("detected_texts") or [])
+            ocr_boxes = list(ocr_res.get("boxes") or [])
+            if ocr_res.get("has_bottom_subtitle"):
+                ocr_baked_text_detected = True
+                if "baked_subtitle_ocr" not in defects:
+                    defects.append("baked_subtitle_ocr")
+                passed = False
+                reroll_recommended = True
+                score = min(score, 58)
+                sample_txt = ", ".join(repr(t) for t in ocr_detected_texts[:3])
+                ocr_note = f"OCR ({ocr_model or 'PP-OCR'}) detected unwanted bottom subtitle text: {sample_txt}."
+                notes = f"{notes} {ocr_note}".strip() if notes else ocr_note
+            elif ocr_res.get("has_baked_text"):
+                ocr_baked_text_detected = True
+                if "baked_text_ocr" not in defects:
+                    defects.append("baked_text_ocr")
+                passed = False
+                reroll_recommended = True
+                score = min(score, 64)
+                sample_txt = ", ".join(repr(t) for t in ocr_detected_texts[:3])
+                ocr_note = f"OCR ({ocr_model or 'PP-OCR'}) detected baked-in panel text/gibberish: {sample_txt}."
+                notes = f"{notes} {ocr_note}".strip() if notes else ocr_note
 
     return VlmQaReport(
         passed=passed,
@@ -1173,6 +1437,10 @@ def audit_panel_image(
         face_detection_method=face_method,
         face_confidence=face_confidence,
         recommended_crop_center=recommended_crop_center,
+        ocr_baked_text_detected=ocr_baked_text_detected,
+        ocr_detected_texts=ocr_detected_texts,
+        ocr_boxes=ocr_boxes,
+        ocr_model=ocr_model,
         defects=defects,
         reroll_recommended=reroll_recommended,
         notes=notes,
@@ -1196,8 +1464,9 @@ def run_slot_qa(
     page, slot = project_store.resolve_slot(
         project, slot_id_or_panel_id, page_number=req.page_number
     )
+    target_rid = str(getattr(req, "render_id", None) or "").strip() or slot.active_render_id
     active_render = next(
-        (r for r in slot.renders if r.render_id == slot.active_render_id),
+        (r for r in slot.renders if r.render_id == target_rid),
         slot.renders[-1] if slot.renders else None,
     )
     if active_render is None:
@@ -2324,18 +2593,34 @@ def _build_autofix_patch_from_qa(
 
     defect_blob = " | ".join(list(report.defects or []) + [report.notes or ""]).lower()
 
-    if any(w in defect_blob for w in ("baked text", "signage", "garbled", "lettering", "text")):
-        if _add_neg(
+    if getattr(report, "ocr_baked_text_detected", False) or any(
+        w in defect_blob for w in ("baked text", "baked_text", "baked_subtitle", "subtitle", "signage", "garbled", "lettering", "text")
+    ):
+        _add_neg(
+            "subtitles",
+            "anime subtitles",
+            "english text",
+            "japanese text",
+            "bottom caption",
             "garbled text",
             "readable signage",
             "speech bubbles",
             "speech bubble",
             "comic text boxes",
-        ):
-            pass
+            "watermark",
+            "signature",
+        )
+        # Strip subtitle-inducing dialogue phrasing from action chunk on SDXL/Illustrious retries
+        if re.search(r"\bmid[- ]dialogue\b", chunks[2], flags=re.IGNORECASE):
+            chunks[2] = re.sub(
+                r"\bmid[- ]dialogue\b",
+                "expressive parted lips, silent dramatic intensity",
+                chunks[2],
+                flags=re.IGNORECASE,
+            )
         if "text-free" not in chunks[3].lower():
-            chunks[3] = f"{chunks[3].rstrip(', ')}, clean text-free blank signage".lstrip(", ")
-        applied.append("Suppressed baked signage & text artifacts")
+            chunks[3] = f"{chunks[3].rstrip(', ')}, clean text-free art with zero subtitles or captions".lstrip(", ")
+        applied.append("Suppressed baked signage, subtitles & text artifacts")
 
     if not report.finger_anatomy_ok or any(w in defect_blob for w in ("finger", "hand", "digit", "grip")):
         _add_neg("extra fingers", "fused fingers", "mutated hands", "deformed grip")

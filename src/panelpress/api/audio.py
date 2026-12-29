@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import wave
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query, Request, status
-from pydantic import BaseModel, Field
+import anyio
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile, status
+from pydantic import BaseModel, Field, field_validator
 
 from panelpress.api.errors import CENTRALIZED_VALUE_EXCEPTIONS
 from panelpress.api.responses import (
+    AudioCatalogResponse,
     AutoCastVoicesResponse,
+    CastVoiceRefResponse,
+    ExportAudioDramaResponse,
     PlaybackScriptResponse,
     PlaybackSynthesizeResponse,
     VoicePreviewResponse,
@@ -20,9 +32,15 @@ from panelpress.audio_service import (
     build_playback_script,
     ensure_ambient_bed_wav,
     ensure_sfx_stinger_wav,
+    export_audio_drama_mix,
+    get_audio_catalog,
+    parse_dialogue_stage_cues,
+    resolve_beat_tts_engine_id,
+    resolve_music_score_engine,
     synthesize_text_cached,
 )
 from panelpress.project_store import resolve_safe_repo_path, validate_slug
+from panelpress.score_synth import ensure_music_score_wav
 
 router = APIRouter()
 
@@ -49,6 +67,7 @@ class SynthesizeRequest(BaseModel):
     include_sfx: bool = True
     start_page: int = Field(default=1, ge=1)
     engine_id: str | None = None
+    music_theme: str | None = None
     force: bool = False
 
 
@@ -59,11 +78,72 @@ class VoicePreviewRequest(BaseModel):
     engine_id: str | None = None
     style: Literal["speech", "thought", "shout", "whisper"] = "speech"
     voice: str | None = None
+    speed: float | None = Field(default=None, ge=0.7, le=1.4)
     speaker: str = ""
+    exaggeration: float | None = Field(default=None, ge=0.25, le=2.0)
+    cfg_weight: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class AutoCastRequest(BaseModel):
     overwrite: bool = False
+
+
+class ExportAudioDramaRequest(BaseModel):
+    voice_mode: Literal["cast", "single"] = "cast"
+    include_sfx: bool = True
+    include_ambient: bool = True
+    include_music: bool = True
+    voice_gain: float = Field(default=1.0, ge=0.0, le=2.0)
+    sfx_gain: float = Field(default=0.78, ge=0.0, le=2.0)
+    ambient_gain: float = Field(default=0.24, ge=0.0, le=1.0)
+    music_gain: float = Field(default=0.22, ge=0.0, le=1.0)
+    music_theme: str | None = None
+    beat_gap_sec: float = Field(default=0.34, ge=0.05, le=2.0)
+    synthesize_missing: bool = True
+    engine_id: str | None = None
+    stereo: bool = True
+    reverb_amount: float = Field(default=0.18, ge=0.0, le=0.6)
+    page_numbers: list[int] | None = Field(default=None, max_length=64)
+
+    @field_validator("page_numbers")
+    @classmethod
+    def _check_page_numbers(cls, v: list[int] | None) -> list[int] | None:
+        if v is None:
+            return None
+        for pn in v:
+            if pn < 1:
+                raise ValueError("page_numbers entries must be >= 1")
+        return v
+
+
+_VOICE_REF_MAX_BYTES = 15 * 1024 * 1024
+_SAFE_CAST_FILE_RE = re.compile(r"[^a-zA-Z0-9_-]+")
+
+
+def _detect_voice_ref_audio_format(raw: bytes, filename: str | None) -> tuple[str, str]:
+    """Validate audio magic bytes and return canonical `(ext, mime)` or raise ValueError."""
+    if len(raw) < 12:
+        raise ValueError("Reference audio file is empty or too short (min 12 bytes).")
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
+        return ".wav", "audio/wav"
+    if raw[:4] == b"OggS":
+        return ".ogg", "audio/ogg"
+    if raw[:4] == b"fLaC":
+        return ".flac", "audio/flac"
+    if raw[:3] == b"ID3" or (raw[0] == 0xFF and (raw[1] & 0xE0) == 0xE0):
+        return ".mp3", "audio/mpeg"
+    if len(raw) >= 12 and raw[4:8] == b"ftyp":
+        return ".m4a", "audio/mp4"
+    ext = Path(str(filename or "")).suffix.lower()
+    raise ValueError(
+        f"Unsupported or unrecognized audio file {ext or '(unknown)'}; upload WAV, MP3, OGG, FLAC, or M4A."
+    )
+
+
+@router.get("/api/audio/catalog", response_model=AudioCatalogResponse)
+def get_audio_catalog_endpoint() -> dict[str, Any]:
+    """Return all supported foley SFX categories, ambient soundbeds, and procedural musical score themes."""
+    return {"ok": True, **get_audio_catalog()}
 
 
 @router.get("/api/projects/{slug}/playback/script", response_model=PlaybackScriptResponse)
@@ -75,6 +155,7 @@ def get_playback_script(
     include_sfx: bool = Query(default=True),
     start_page: int = Query(default=1, ge=1),
     engine_id: str | None = Query(default=None),
+    music_theme: str | None = Query(default=None),
 ) -> dict[str, Any]:
     store = request.app.state.project_store
     config_manager = request.app.state.config_manager
@@ -99,6 +180,7 @@ def get_playback_script(
         config_manager=config_manager,
         engine_registry=engine_registry,
         requested_engine_id=eff_engine_id,
+        music_theme=music_theme,
     )
 
 
@@ -135,6 +217,7 @@ def synthesize_playback_beats(
         )
 
     eff_engine_id = body.engine_id or project.default_tts_engine_id
+    music_score_engine = resolve_music_score_engine(config_manager)
     script = build_playback_script(
         project,
         pdir,
@@ -145,6 +228,7 @@ def synthesize_playback_beats(
         config_manager=config_manager,
         engine_registry=engine_registry,
         requested_engine_id=eff_engine_id,
+        music_theme=body.music_theme,
     )
     beat_map = {b["beat_id"]: b for b in script["beats"]}
 
@@ -169,6 +253,21 @@ def synthesize_playback_beats(
                 str(beat.get("ambient_mood") or "noir_interior"),
             )
             amb_url = amb_meta["audio_url"]
+        mus_url = beat.get("music_bed_url")
+        mus_file_ok = False
+        if isinstance(mus_url, str) and "/files/audio/" in mus_url:
+            mus_fname = mus_url.rsplit("/files/audio/", 1)[-1]
+            mus_path = pdir / "audio" / mus_fname
+            mus_file_ok = mus_path.is_file() and mus_path.stat().st_size >= 44
+        if not mus_url or not mus_file_ok:
+            mus_meta = ensure_music_score_wav(
+                project.slug,
+                pdir,
+                str(beat.get("music_theme") or "noir_detective"),
+                stereo=True,
+                music_engine=music_score_engine,
+            )
+            mus_url = mus_meta["audio_url"]
         if beat["kind"] == "sfx":
             synth = ensure_sfx_stinger_wav(
                 project_slug=project.slug,
@@ -182,6 +281,7 @@ def synthesize_playback_beats(
                     "beat_id": bid,
                     "location_id": beat.get("location_id"),
                     "ambient_bed_url": amb_url,
+                    "music_bed_url": mus_url,
                     **synth,
                 }
             )
@@ -195,6 +295,7 @@ def synthesize_playback_beats(
                     "audio_url": None,
                     "location_id": beat.get("location_id"),
                     "ambient_bed_url": amb_url,
+                    "music_bed_url": mus_url,
                     "duration_sec": float(beat.get("duration_sec") or 2.4),
                     "cached": True,
                     "fallback_mode": None,
@@ -209,6 +310,15 @@ def synthesize_playback_beats(
         if cast_member is not None and cast_member.voice_ref_audio_path:
             ref_audio_path = _resolve_safe_voice_ref_audio(cast_member.voice_ref_audio_path, pdir)
             ref_text = cast_member.voice_ref_text or ""
+        eff_speed = float(cast_member.voice_speed if cast_member is not None else 1.0) * float(
+            beat.get("prosody_speed_mult") or 1.0
+        )
+        beat_eng_id = resolve_beat_tts_engine_id(
+            project,
+            cast_member,
+            voice_mode=body.voice_mode,
+            requested_engine_id=body.engine_id,
+        )
         synth = synthesize_text_cached(
             project_slug=project.slug,
             project_dir=pdir,
@@ -216,9 +326,13 @@ def synthesize_playback_beats(
             instruct=beat["voice_instruct"],
             config_manager=config_manager,
             engine_registry=engine_registry,
-            requested_engine_id=eff_engine_id,
+            requested_engine_id=beat_eng_id,
             style=str(beat.get("style") or "speech"),
             speaker=str(beat.get("speaker") or ""),
+            voice=cast_member.voice_id if (cast_member is not None and cast_member.voice_id) else None,
+            speed=eff_speed,
+            exaggeration=float(cast_member.voice_exaggeration) if cast_member is not None else 0.5,
+            cfg_weight=float(cast_member.voice_cfg_weight) if cast_member is not None else 0.5,
             ref_audio=ref_audio_path,
             ref_text=ref_text,
             force=body.force,
@@ -228,6 +342,7 @@ def synthesize_playback_beats(
                 "beat_id": bid,
                 "location_id": beat.get("location_id"),
                 "ambient_bed_url": amb_url,
+                "music_bed_url": mus_url,
                 **synth,
             }
         )
@@ -239,6 +354,7 @@ def synthesize_playback_beats(
         "beat_id": primary["beat_id"],
         "audio_url": primary.get("audio_url"),
         "ambient_bed_url": primary.get("ambient_bed_url"),
+        "music_bed_url": primary.get("music_bed_url"),
         "cache_key": primary.get("cache_key"),
         "duration_sec": primary.get("duration_sec"),
         "cached": primary.get("cached"),
@@ -273,27 +389,47 @@ def preview_character_voice(
     speaker = body.speaker.strip()
     ref_audio_path = None
     ref_text = ""
+    eff_voice = body.voice
+    eff_speed = body.speed if body.speed is not None else 1.0
+    eff_exg = body.exaggeration
+    eff_cfg = body.cfg_weight
+    member_eng_id: str | None = None
     if body.cast_id and body.cast_id in project.cast:
         member = project.cast[body.cast_id]
         if not instruct:
             instruct = member.voice_description.strip()
         if not speaker:
             speaker = member.name.strip()
+        if not eff_voice and member.voice_id:
+            eff_voice = member.voice_id
+        if body.speed is None:
+            eff_speed = member.voice_speed
+        if eff_exg is None:
+            eff_exg = member.voice_exaggeration
+        if eff_cfg is None:
+            eff_cfg = member.voice_cfg_weight
+        member_eng_id = str(member.voice_engine_id or "").strip() or None
         if member.voice_ref_audio_path:
             ref_audio_path = _resolve_safe_voice_ref_audio(member.voice_ref_audio_path, pdir)
             ref_text = member.voice_ref_text or ""
+    spoken_text, eff_style, prosody_mult = parse_dialogue_stage_cues(
+        body.text, explicit_style=body.style
+    )
     try:
         return synthesize_text_cached(
             project_slug=project.slug,
             project_dir=pdir,
-            text=body.text,
+            text=spoken_text,
             instruct=instruct,
             config_manager=config_manager,
             engine_registry=engine_registry,
-            requested_engine_id=body.engine_id or project.default_tts_engine_id,
-            style=body.style,
+            requested_engine_id=body.engine_id or member_eng_id or project.default_tts_engine_id,
+            style=eff_style,
             speaker=speaker,
-            voice=body.voice,
+            voice=eff_voice,
+            speed=eff_speed * prosody_mult,
+            exaggeration=eff_exg,
+            cfg_weight=eff_cfg,
             ref_audio=ref_audio_path,
             ref_text=ref_text,
         )
@@ -332,3 +468,254 @@ def auto_cast_voices_endpoint(
         raise
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.post(
+    "/api/projects/{slug}/playback/export-mix",
+    response_model=ExportAudioDramaResponse,
+)
+def export_audio_drama_endpoint(
+    request: Request,
+    slug: str,
+    body: ExportAudioDramaRequest | None = None,
+) -> dict[str, Any]:
+    store = request.app.state.project_store
+    config_manager = request.app.state.config_manager
+    engine_registry = request.app.state.engine_registry
+    req = body or ExportAudioDramaRequest()
+    try:
+        clean_slug = validate_slug(slug)
+        return export_audio_drama_mix(
+            slug=clean_slug,
+            project_store=store,
+            config_manager=config_manager,
+            engine_registry=engine_registry,
+            voice_mode=req.voice_mode,
+            include_sfx=req.include_sfx,
+            include_ambient=req.include_ambient,
+            include_music=req.include_music,
+            voice_gain=req.voice_gain,
+            sfx_gain=req.sfx_gain,
+            ambient_gain=req.ambient_gain,
+            music_gain=req.music_gain,
+            music_theme=req.music_theme,
+            beat_gap_sec=req.beat_gap_sec,
+            synthesize_missing=req.synthesize_missing,
+            requested_engine_id=req.engine_id,
+            stereo=req.stereo,
+            reverb_amount=req.reverb_amount,
+            page_numbers=req.page_numbers,
+        )
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+def _validate_pcm_wav_bytes(raw: bytes) -> None:
+    try:
+        with wave.open(io.BytesIO(raw), "rb") as wf:
+            nch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            sr = wf.getframerate()
+            nf = wf.getnframes()
+    except Exception as exc:
+        raise ValueError(f"Invalid or corrupt WAV file: {exc}") from exc
+    if sw != 2 or nch not in (1, 2) or not (8000 <= sr <= 96000) or nf <= 0:
+        raise ValueError(
+            "WAV reference audio must be 16-bit PCM mono/stereo (8–96 kHz) with non-zero duration."
+        )
+    if nf > sr * 60:
+        raise ValueError("WAV reference audio exceeds maximum duration of 60 seconds.")
+
+
+def _maybe_transcode_voice_ref_to_wav(raw: bytes, ext: str, mime: str) -> tuple[bytes, str, str]:
+    """Normalize non-WAV reference audio uploads (MP3/OGG/FLAC/M4A) to 24kHz mono PCM WAV via ffmpeg."""
+    if ext == ".wav":
+        _validate_pcm_wav_bytes(raw)
+        return raw, ext, mime
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return raw, ext, mime
+    with tempfile.TemporaryDirectory(prefix="panelpress_vref_") as tmpd:
+        src_p = Path(tmpd) / f"input{ext}"
+        dst_p = Path(tmpd) / "output.wav"
+        src_p.write_bytes(raw)
+        try:
+            proc = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-nostdin",
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-t",
+                    "30",
+                    "-i",
+                    str(src_p),
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "24000",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(dst_p),
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=25,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError("Reference audio transcode timed out after 25s.") from exc
+        if proc.returncode != 0 or not dst_p.is_file() or dst_p.stat().st_size < 44:
+            detail = proc.stderr.decode("utf-8", errors="replace").strip()[:220]
+            raise ValueError(f"Failed to decode uploaded {ext} audio clip to WAV: {detail or 'invalid audio stream'}")
+        if dst_p.stat().st_size > _VOICE_REF_MAX_BYTES:
+            raise ValueError("Transcoded WAV reference audio exceeds maximum allowed size (15 MB).")
+        return dst_p.read_bytes(), ".wav", "audio/wav"
+
+
+@router.post(
+    "/api/projects/{slug}/cast/{profile_id}/voice-ref",
+    response_model=CastVoiceRefResponse,
+    response_model_by_alias=False,
+)
+async def upload_cast_voice_ref_audio(
+    request: Request,
+    slug: str,
+    profile_id: str,
+    file: UploadFile = File(...),
+    ref_text: str = Form(default=""),
+) -> dict[str, Any]:
+    """Upload a zero-shot voice-cloning reference audio clip (3-15s WAV/MP3/OGG/FLAC/M4A) for a cast member."""
+    store = request.app.state.project_store
+    try:
+        clean_slug = validate_slug(slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    form_data = await request.form()
+    ref_text_provided = "ref_text" in form_data
+
+    raw = await file.read(_VOICE_REF_MAX_BYTES + 1)
+    if len(raw) > _VOICE_REF_MAX_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"Voice reference audio exceeds maximum size of {_VOICE_REF_MAX_BYTES // (1024 * 1024)} MB.",
+        )
+    try:
+        ext, mime = _detect_voice_ref_audio_format(raw, file.filename)
+        raw, ext, mime = await anyio.to_thread.run_sync(_maybe_transcode_voice_ref_to_wav, raw, ext, mime)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    with store.get_lock(clean_slug):
+        try:
+            project = store.get_project(clean_slug)
+        except CENTRALIZED_VALUE_EXCEPTIONS:
+            raise
+        if profile_id not in project.cast:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Cast profile {profile_id!r} not found",
+            )
+        pdir = store.project_dir(clean_slug)
+        refs_dir = pdir / "audio" / "voice_refs"
+        refs_dir.mkdir(parents=True, exist_ok=True)
+        refs_dir_resolved = refs_dir.resolve()
+        raw_pid = profile_id.strip()
+        safe_stem = _SAFE_CAST_FILE_RE.sub("_", raw_pid) or "cast"
+        if safe_stem != raw_pid:
+            safe_stem = f"{safe_stem}_{hashlib.sha1(raw_pid.encode('utf-8')).hexdigest()[:6]}"
+        rel_path = f"audio/voice_refs/{safe_stem}_ref{ext}"
+        dest = refs_dir / f"{safe_stem}_ref{ext}"
+
+        # Clean up any previous ref file with a different extension for this cast profile
+        member = project.cast[profile_id]
+        old_rel = str(member.voice_ref_audio_path or "").strip()
+        if old_rel and old_rel != rel_path:
+            old_safe = resolve_safe_repo_path(old_rel, pdir)
+            if old_safe is not None and old_safe.is_file() and old_safe.resolve().parent == refs_dir_resolved:
+                old_safe.unlink(missing_ok=True)
+
+        fd, tmp_name = tempfile.mkstemp(prefix=".vref_", suffix=ext, dir=str(refs_dir))
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+            os.replace(tmp_name, dest)
+        except Exception:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
+
+        member.voice_ref_audio_path = rel_path
+        if ref_text_provided:
+            member.voice_ref_text = str(ref_text or "").strip()
+        saved = store.save_project(project)
+
+    return {
+        "ok": True,
+        "slug": clean_slug,
+        "cast_id": profile_id,
+        "voice_ref_audio_path": rel_path,
+        "voice_ref_audio_url": f"/api/projects/{clean_slug}/files/{rel_path}",
+        "voice_ref_text": saved.cast[profile_id].voice_ref_text,
+        "size_bytes": len(raw),
+        "content_type": mime,
+        "project": saved.model_dump(mode="json"),
+    }
+
+
+@router.delete(
+    "/api/projects/{slug}/cast/{profile_id}/voice-ref",
+    response_model=CastVoiceRefResponse,
+    response_model_by_alias=False,
+)
+def delete_cast_voice_ref_audio(
+    request: Request,
+    slug: str,
+    profile_id: str,
+) -> dict[str, Any]:
+    """Clear a cast member's zero-shot voice-cloning reference clip."""
+    store = request.app.state.project_store
+    try:
+        clean_slug = validate_slug(slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    with store.get_lock(clean_slug):
+        try:
+            project = store.get_project(clean_slug)
+        except CENTRALIZED_VALUE_EXCEPTIONS:
+            raise
+        if profile_id not in project.cast:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Cast profile {profile_id!r} not found",
+            )
+        pdir = store.project_dir(clean_slug)
+        refs_dir = (pdir / "audio" / "voice_refs").resolve()
+        member = project.cast[profile_id]
+        old_rel = str(member.voice_ref_audio_path or "").strip()
+        if old_rel:
+            old_safe = resolve_safe_repo_path(old_rel, pdir)
+            if old_safe is not None and old_safe.is_file() and old_safe.resolve().parent == refs_dir:
+                old_safe.unlink(missing_ok=True)
+        member.voice_ref_audio_path = None
+        member.voice_ref_text = ""
+        saved = store.save_project(project)
+
+    return {
+        "ok": True,
+        "slug": clean_slug,
+        "cast_id": profile_id,
+        "voice_ref_audio_path": None,
+        "voice_ref_audio_url": None,
+        "voice_ref_text": "",
+        "size_bytes": 0,
+        "content_type": None,
+        "project": saved.model_dump(mode="json"),
+    }

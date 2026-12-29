@@ -203,8 +203,8 @@ def test_config_engine_crud_writes_local_only(tmp_path: Path) -> None:
     assert hdata["ok"] is True
     assert hdata["schema_version"] == 1
     assert hdata["dot_status"] == "online"
-    assert len(hdata["koma_templates"]) == len(KOMA_TEMPLATES) == 16
-    assert len(hdata["template_aliases"]) == len(TEMPLATE_ALIASES) == 39
+    assert len(hdata["koma_templates"]) == len(KOMA_TEMPLATES) == 32
+    assert len(hdata["template_aliases"]) == len(TEMPLATE_ALIASES) == 73
 
     # POST new engine (auto-slugified id)
     resp = client.post(

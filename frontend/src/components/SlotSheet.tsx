@@ -21,6 +21,7 @@ import {
   ShieldCheck,
   Shirt,
   Sparkles,
+  Swords,
   Trash2,
   Users,
   X,
@@ -56,6 +57,7 @@ import {
   shortModelLabel,
 } from "../utils/slice3";
 import { DirectorChatPane, type DirectorChatPaneProps } from "./DirectorChatPane";
+import { StyleShootoutModal } from "./StyleShootoutModal";
 
 interface SlotSheetProps {
   slug: string;
@@ -69,6 +71,7 @@ interface SlotSheetProps {
   progress: RenderProgressState | undefined;
   cacheBust: number;
   isDesktop: boolean;
+  initialAdvancedOpen?: boolean;
   qaBusy?: boolean;
   project?: ProjectState | null;
   directorChatProps?: Omit<
@@ -121,6 +124,7 @@ interface SlotSheetProps {
       engineId?: string | null;
     }
   ) => Promise<void>;
+  onProjectUpdated?: (project: ProjectState) => void;
 }
 
 const CHUNK_LABELS = [
@@ -158,7 +162,10 @@ export function SlotSheet({
   onSelectTake,
   onRunSlotQa,
   onAutofixSlot,
+  onProjectUpdated,
+  initialAdvancedOpen = false,
 }: SlotSheetProps) {
+  const [shootoutOpen, setShootoutOpen] = useState(false);
   const [switchingTakeId, setSwitchingTakeId] = useState<string | null>(null);
   const [internalTab, setInternalTab] = useState<"inspect" | "director">(
     controlledTab ?? "inspect"
@@ -175,7 +182,7 @@ export function SlotSheet({
   const [aimingBalloonIdx, setAimingBalloonIdx] = useState<number | null>(null);
   const [receiptOpen, setReceiptOpen] = useState(false);
   const [copiedPromptKind, setCopiedPromptKind] = useState<null | "pos" | "neg">(null);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(initialAdvancedOpen);
   const [lockConfirmAction, setLockConfirmAction] = useState<
     null | "render" | "blueprint" | "reroll" | "qa_reroll"
   >(null);
@@ -224,6 +231,37 @@ export function SlotSheet({
     }
   }, [slot, pageNumber, dirty]);
 
+  useEffect(() => {
+    const targetEngId = draft?.engine_id ?? null;
+    if (
+      !targetEngId ||
+      targetEngId === defaultImageEngineId ||
+      targetEngId === "blueprint-local"
+    ) {
+      setOverrideInventory(null);
+      return;
+    }
+    let cancelled = false;
+    fetchEngineModels(targetEngId, { includeCatalog: false, includeVideo: false })
+      .then((res) => {
+        if (!cancelled) {
+          setOverrideInventory({
+            engineId: targetEngId,
+            models: res.models ?? [],
+            loras: res.loras ?? [],
+          });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setOverrideInventory(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [draft?.engine_id, defaultImageEngineId]);
+
   if (!slot || !draft) return null;
 
   const activeSlotKey = `${pageNumber}:${slot.slot_id}`;
@@ -255,37 +293,6 @@ export function SlotSheet({
     setDirty(true);
     setDraft((prev) => (prev ? updater(prev) : prev));
   };
-
-  useEffect(() => {
-    const targetEngId = draft?.engine_id ?? null;
-    if (
-      !targetEngId ||
-      targetEngId === defaultImageEngineId ||
-      targetEngId === "blueprint-local"
-    ) {
-      setOverrideInventory(null);
-      return;
-    }
-    let cancelled = false;
-    fetchEngineModels(targetEngId, { includeCatalog: false, includeVideo: false })
-      .then((res) => {
-        if (!cancelled) {
-          setOverrideInventory({
-            engineId: targetEngId,
-            models: res.models ?? [],
-            loras: res.loras ?? [],
-          });
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setOverrideInventory(null);
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [draft?.engine_id, defaultImageEngineId]);
 
   const effectiveEngineId = draft?.engine_id || defaultImageEngineId || "blueprint-local";
   const effectiveEngine = engines.find((e) => e.id === effectiveEngineId) ?? null;
@@ -1111,6 +1118,33 @@ export function SlotSheet({
             <span>{saving ? "..." : "Save"}</span>
           </button>
         </div>
+
+        {/* Interactive A/B Style & Model Shootout Lab */}
+        <button
+          type="button"
+          data-testid="slot-open-shootout-btn"
+          onClick={() => setShootoutOpen(true)}
+          className="w-full min-h-[34px] px-3 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-[#00CEC9]/35 text-[11px] font-medium text-[#E6E8EC] flex items-center justify-center gap-1.5 cursor-pointer"
+        >
+          <Swords className="w-3.5 h-3.5 text-[#00CEC9]" aria-hidden="true" />
+          <span>A/B Style &amp; Model Shootout Lab</span>
+        </button>
+
+        {shootoutOpen && (
+          <StyleShootoutModal
+            open={shootoutOpen}
+            onClose={() => setShootoutOpen(false)}
+            slug={slug}
+            pageNumber={pageNumber}
+            slot={draft}
+            currentStylePreset={project?.style_preset ?? null}
+            installedModels={activeModelsForSlot}
+            defaultEngineId={draft.engine_id || defaultImageEngineId}
+            onPromoted={(updatedProj) => {
+              onProjectUpdated?.(updatedProj);
+            }}
+          />
+        )}
 
         {/* Collapsible Last Render Receipt (Wave 1) */}
         {activeRender && (
@@ -2051,9 +2085,14 @@ export function SlotSheet({
                     type="button"
                     onClick={() => {
                       if (aimingBalloonIdx === idx) setAimingBalloonIdx(null);
+                      const removedId = b.id;
                       updateDraft((prev) => ({
                         ...prev,
-                        balloons: prev.balloons.filter((_, i) => i !== idx),
+                        balloons: prev.balloons
+                          .filter((_, i) => i !== idx)
+                          .map((item) =>
+                            item.linked_to === removedId ? { ...item, linked_to: null } : item
+                          ),
                       }));
                     }}
                     aria-label="Remove balloon"
@@ -2523,7 +2562,7 @@ export function SlotSheet({
                       <input
                         type="number"
                         step="0.05"
-                        min={0}
+                        min={-2}
                         max={2}
                         aria-label={`Weight for ${lItem.file}`}
                         value={lItem.weight}
@@ -2533,7 +2572,7 @@ export function SlotSheet({
                           updateDraft((prev) => ({
                             ...prev,
                             loras: (prev.loras ?? []).map((it, i) =>
-                              i === idx ? { ...it, weight: clamp(parsed, 0, 2) } : it
+                              i === idx ? { ...it, weight: clamp(parsed, -2, 2) } : it
                             ),
                           }));
                         }}
@@ -2554,6 +2593,132 @@ export function SlotSheet({
                       </button>
                     </div>
                   ))}
+
+                  {/* Quick SDXL Expression & Speed LoRA Sliders */}
+                  {(() => {
+                    const getLoraWeight = (file: string): number => {
+                      const found = (draft.loras ?? []).find(
+                        (it) => it.file.toLowerCase() === file.toLowerCase()
+                      );
+                      return found ? Number(found.weight) : 0;
+                    };
+                    const setSliderLora = (file: string, nextWeight: number) => {
+                      updateDraft((prev) => {
+                        const rest = (prev.loras ?? []).filter(
+                          (it) => it.file.toLowerCase() !== file.toLowerCase()
+                        );
+                        if (Math.abs(nextWeight) < 0.05) {
+                          return { ...prev, loras: rest };
+                        }
+                        return {
+                          ...prev,
+                          loras: [
+                            ...rest,
+                            {
+                              file,
+                              weight: Math.round(clamp(nextWeight, -2, 2) * 20) / 20,
+                              mode: "all",
+                            },
+                          ],
+                        };
+                      });
+                    };
+                    const smileW = getLoraWeight("smiling_slider_lora_f16.ckpt");
+                    const surpriseW = getLoraWeight("surprised_look_slider_lora_f16.ckpt");
+                    const ageW = getLoraWeight("age_slider_lora_f16.ckpt");
+                    const fixHandsOn = getLoraWeight("fix_hands_slider_lora_f16.ckpt") > 0;
+                    const hyperOn = getLoraWeight("hyper_sdxl_8_step_lora_f16.ckpt") > 0;
+                    return (
+                      <div
+                        data-testid="slot-expression-sliders"
+                        className="pt-2 mt-1 border-t border-white/[0.06] space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-semibold uppercase tracking-wide text-[#8C93A3]">
+                            SDXL Expression &amp; Speed Sliders
+                          </span>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              data-testid="slot-toggle-fix-hands"
+                              aria-pressed={fixHandsOn}
+                              onClick={() =>
+                                setSliderLora("fix_hands_slider_lora_f16.ckpt", fixHandsOn ? 0 : 0.85)
+                              }
+                              className={`px-2 py-0.5 rounded text-[10px] font-medium border cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00CEC9] ${
+                                fixHandsOn
+                                  ? "bg-[#00CEC9]/20 border-[#00CEC9]/60 text-[#00CEC9]"
+                                  : "bg-[#181B22] border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC]"
+                              }`}
+                            >
+                              Fix Hands
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="slot-toggle-hyper-8step"
+                              aria-pressed={hyperOn}
+                              onClick={() =>
+                                setSliderLora("hyper_sdxl_8_step_lora_f16.ckpt", hyperOn ? 0 : 0.8)
+                              }
+                              className={`px-2 py-0.5 rounded text-[10px] font-medium border cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400 ${
+                                hyperOn
+                                  ? "bg-amber-500/20 border-amber-400/60 text-amber-200"
+                                  : "bg-[#181B22] border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC]"
+                              }`}
+                            >
+                              Hyper 8-Step
+                            </button>
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-3 gap-2">
+                          {[
+                            {
+                              id: "smile",
+                              label: "Smile",
+                              file: "smiling_slider_lora_f16.ckpt",
+                              val: smileW,
+                            },
+                            {
+                              id: "surprise",
+                              label: "Surprise",
+                              file: "surprised_look_slider_lora_f16.ckpt",
+                              val: surpriseW,
+                            },
+                            {
+                              id: "age",
+                              label: "Age",
+                              file: "age_slider_lora_f16.ckpt",
+                              val: ageW,
+                            },
+                          ].map((sl) => (
+                            <div key={sl.id} className="space-y-0.5">
+                              <label
+                                htmlFor={`slot-expr-${sl.id}`}
+                                className="flex items-center justify-between text-[10px] text-[#8C93A3]"
+                              >
+                                <span>{sl.label}</span>
+                                <span className="font-mono text-[#E6E8EC]">
+                                  {sl.val > 0 ? `+${sl.val.toFixed(1)}` : sl.val.toFixed(1)}
+                                </span>
+                              </label>
+                              <input
+                                id={`slot-expr-${sl.id}`}
+                                data-testid={`slot-expr-${sl.id}`}
+                                type="range"
+                                min={-2}
+                                max={2}
+                                step={0.1}
+                                value={sl.val}
+                                aria-valuetext={`${sl.label} ${sl.val.toFixed(1)}`}
+                                onChange={(e) => setSliderLora(sl.file, Number(e.target.value))}
+                                className="w-full h-6 accent-[#00CEC9] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00CEC9]"
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   {project &&
                     draft.character_profile_ids.some((cid) =>

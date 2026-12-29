@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Eye,
@@ -29,11 +29,13 @@ import {
   autoCastVoices,
   type CastSheetPreviewResponse,
   type CastSheetQaResponse,
+  deleteCastVoiceRef,
   fetchEngineModels,
   patchProject,
   previewCastSheet,
   previewVoice,
   projectFileUrl,
+  uploadCastVoiceRef,
   upsertLocation,
 } from "../api/client";
 import { filterCompatibleLoras, filterImageCheckpoints } from "../utils/slice3";
@@ -228,6 +230,8 @@ export function CastBibleModal({
   const [previewByProfile, setPreviewByProfile] = useState<Record<string, CastSheetPreviewResponse>>({});
   const [previewBusyProfileId, setPreviewBusyProfileId] = useState<string | null>(null);
   const [previewErrorByProfile, setPreviewErrorByProfile] = useState<Record<string, string>>({});
+  const [voiceRefBusyProfileId, setVoiceRefBusyProfileId] = useState<string | null>(null);
+  const [voiceRefMsgByProfile, setVoiceRefMsgByProfile] = useState<Record<string, string>>({});
   const [sheetQaByProfile, setSheetQaByProfile] = useState<Record<string, CastSheetQaResponse>>({});
   const [sheetQaBusyProfileId, setSheetQaBusyProfileId] = useState<string | null>(null);
   const [sheetQaErrorByProfile, setSheetQaErrorByProfile] = useState<Record<string, string>>({});
@@ -362,11 +366,43 @@ export function CastBibleModal({
         latest_sheet_qa: live.latest_sheet_qa ?? m.latest_sheet_qa,
         sheet_engine_id: live.sheet_engine_id ?? m.sheet_engine_id,
         sheet_model: live.sheet_model ?? m.sheet_model,
+        voice_ref_audio_path:
+          m.voice_ref_audio_path !== undefined ? m.voice_ref_audio_path : live.voice_ref_audio_path,
         wardrobe_states: nextStates,
       };
     }
     return merged;
   };
+
+  const auditionAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  useEffect(() => {
+    if (!open && auditionAudioRef.current) {
+      auditionAudioRef.current.pause();
+      auditionAudioRef.current = null;
+    }
+    return () => {
+      if (auditionAudioRef.current) {
+        auditionAudioRef.current.pause();
+        auditionAudioRef.current = null;
+      }
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (typeof document !== "undefined" && document.querySelector("dialog[open]")) return;
+      if (lightboxSheet) {
+        setLightboxSheet(null);
+        return;
+      }
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose, lightboxSheet]);
 
   if (!open) return null;
 
@@ -1679,9 +1715,21 @@ export function CastBibleModal({
                                 text: sampleLine,
                                 instruct: (member.voice_description ?? "").trim(),
                                 cast_id: member.id,
+                                voice: (member.voice_id ?? "").trim() || null,
+                                voice_id: (member.voice_id ?? "").trim() || null,
+                                speed: member.voice_speed ?? 1.0,
+                                engine_id: (member.voice_engine_id ?? "").trim() || null,
+                                exaggeration: member.voice_exaggeration ?? 0.5,
+                                cfg_weight: member.voice_cfg_weight ?? 0.5,
                               });
                               if (res.audio_url && typeof Audio !== "undefined") {
-                                const audio = new Audio(`${res.audio_url}?cb=${Date.now()}`);
+                                if (auditionAudioRef.current) {
+                                  auditionAudioRef.current.pause();
+                                  auditionAudioRef.current = null;
+                                }
+                                const sep = res.audio_url.includes("?") ? "&" : "?";
+                                const audio = new Audio(`${res.audio_url}${sep}cb=${Date.now()}`);
+                                auditionAudioRef.current = audio;
                                 await audio.play();
                               } else if (
                                 typeof window !== "undefined" &&
@@ -1718,6 +1766,295 @@ export function CastBibleModal({
                         }
                         className="w-full min-h-[34px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
                       />
+                      <div className="mt-2 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div>
+                          <label
+                            htmlFor={`cast-voice-id-${member.id}`}
+                            className="block text-[10px] text-[#8C93A3] mb-0.5"
+                          >
+                            Voice ID (Timbre / Kokoro)
+                          </label>
+                          <input
+                            id={`cast-voice-id-${member.id}`}
+                            type="text"
+                            list="panelpress-tts-voice-ids"
+                            data-testid={`cast-voice-id-${member.id}`}
+                            placeholder="auto-assign (e.g. af_heart, am_michael)"
+                            value={member.voice_id ?? ""}
+                            onChange={(e) =>
+                              updateMemberField(member.id, {
+                                voice_id: e.target.value.trim() ? e.target.value : null,
+                              })
+                            }
+                            className="w-full min-h-[32px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                          />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor={`cast-voice-speed-${member.id}`}
+                            className="flex items-center justify-between text-[10px] text-[#8C93A3] mb-0.5"
+                          >
+                            <span>Voice Speed</span>
+                            <span className="font-mono text-[#E6E8EC]">
+                              {(member.voice_speed ?? 1.0).toFixed(2)}×
+                            </span>
+                          </label>
+                          <input
+                            id={`cast-voice-speed-${member.id}`}
+                            type="range"
+                            data-testid={`cast-voice-speed-${member.id}`}
+                            aria-valuetext={`${(member.voice_speed ?? 1.0).toFixed(2)}x speed`}
+                            min={0.7}
+                            max={1.4}
+                            step={0.05}
+                            value={member.voice_speed ?? 1.0}
+                            onChange={(e) =>
+                              updateMemberField(member.id, {
+                                voice_speed: Number(e.target.value),
+                              })
+                            }
+                            className="w-full h-8 accent-[#00CEC9] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00CEC9]"
+                          />
+                        </div>
+                        <div className="sm:col-span-2">
+                          <label
+                            htmlFor={`cast-voice-engine-${member.id}`}
+                            className="block text-[10px] text-[#8C93A3] mb-0.5"
+                          >
+                            Character TTS Engine (Chatterbox / Kokoro / VoiceDesign)
+                          </label>
+                          <select
+                            id={`cast-voice-engine-${member.id}`}
+                            data-testid={`cast-voice-engine-${member.id}`}
+                            value={member.voice_engine_id ?? ""}
+                            onChange={(e) =>
+                              updateMemberField(member.id, {
+                                voice_engine_id: e.target.value.trim() ? e.target.value : null,
+                              })
+                            }
+                            className="w-full min-h-[32px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                          >
+                            <option value="">Issue Default TTS Engine</option>
+                            {(engines ?? [])
+                              .filter((eng) => eng.enabled && (eng.role === "tts" || eng.role === "both"))
+                              .map((eng) => (
+                                <option key={eng.id} value={eng.id}>
+                                  {eng.name} ({eng.id})
+                                </option>
+                              ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label
+                            htmlFor={`cast-voice-exag-${member.id}`}
+                            className="flex items-center justify-between text-[10px] text-[#8C93A3] mb-0.5"
+                          >
+                            <span>Expressiveness (Exaggeration)</span>
+                            <span className="font-mono text-[#E6E8EC]">
+                              {(member.voice_exaggeration ?? 0.5).toFixed(2)}
+                            </span>
+                          </label>
+                          <input
+                            id={`cast-voice-exag-${member.id}`}
+                            type="range"
+                            data-testid={`cast-voice-exaggeration-${member.id}`}
+                            aria-valuetext={`${(member.voice_exaggeration ?? 0.5).toFixed(2)} expressiveness`}
+                            min={0.25}
+                            max={2.0}
+                            step={0.05}
+                            value={member.voice_exaggeration ?? 0.5}
+                            onChange={(e) =>
+                              updateMemberField(member.id, {
+                                voice_exaggeration: Number(e.target.value),
+                              })
+                            }
+                            className="w-full h-8 accent-[#00CEC9] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00CEC9]"
+                          />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor={`cast-voice-cfg-${member.id}`}
+                            className="flex items-center justify-between text-[10px] text-[#8C93A3] mb-0.5"
+                          >
+                            <span>Pace Adherence (CFG)</span>
+                            <span className="font-mono text-[#E6E8EC]">
+                              {(member.voice_cfg_weight ?? 0.5).toFixed(2)}
+                            </span>
+                          </label>
+                          <input
+                            id={`cast-voice-cfg-${member.id}`}
+                            type="range"
+                            data-testid={`cast-voice-cfg-${member.id}`}
+                            aria-valuetext={`${(member.voice_cfg_weight ?? 0.5).toFixed(2)} pace adherence`}
+                            min={0.0}
+                            max={1.0}
+                            step={0.05}
+                            value={member.voice_cfg_weight ?? 0.5}
+                            onChange={(e) =>
+                              updateMemberField(member.id, {
+                                voice_cfg_weight: Number(e.target.value),
+                              })
+                            }
+                            className="w-full h-8 accent-[#00CEC9] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00CEC9]"
+                          />
+                        </div>
+                        <div
+                          data-testid={`cast-voice-ref-panel-${member.id}`}
+                          className="sm:col-span-2 mt-1 p-2 rounded bg-[#0E1016] border border-white/[0.07] space-y-1.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[10px] font-medium text-[#C5CBD8]">
+                              Zero-Shot Voice Clone Reference Clip (WAV/MP3/OGG/M4A)
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <label
+                                htmlFor={`cast-voice-ref-input-${member.id}`}
+                                className={`px-2 py-1 rounded text-[10px] font-medium border cursor-pointer transition-colors ${
+                                  voiceRefBusyProfileId === member.id
+                                    ? "bg-white/5 border-white/10 text-[#8C93A3] opacity-60 pointer-events-none"
+                                    : "bg-[#00CEC9]/15 hover:bg-[#00CEC9]/25 border-[#00CEC9]/45 text-[#00CEC9]"
+                                }`}
+                              >
+                                {voiceRefBusyProfileId === member.id
+                                  ? "Uploading..."
+                                  : member.voice_ref_audio_path
+                                  ? "Replace Clip"
+                                  : "Upload Ref Clip"}
+                              </label>
+                              <input
+                                id={`cast-voice-ref-input-${member.id}`}
+                                data-testid={`cast-voice-ref-input-${member.id}`}
+                                type="file"
+                                accept=".wav,.mp3,.ogg,.flac,.m4a,audio/*"
+                                className="sr-only"
+                                onChange={async (e) => {
+                                  const f = e.target.files?.[0];
+                                  e.target.value = "";
+                                  if (!f) return;
+                                  setVoiceRefBusyProfileId(member.id);
+                                  setVoiceRefMsgByProfile((prev) => ({ ...prev, [member.id]: "" }));
+                                  try {
+                                    const res = await uploadCastVoiceRef(
+                                      project.slug,
+                                      member.id,
+                                      f,
+                                      member.voice_ref_text ?? ""
+                                    );
+                                    setDraftCast((prev) => {
+                                      const cur = prev[member.id];
+                                      if (!cur) return prev;
+                                      return {
+                                        ...prev,
+                                        [member.id]: {
+                                          ...cur,
+                                          voice_ref_audio_path: res.voice_ref_audio_path,
+                                          voice_ref_text: res.voice_ref_text,
+                                        },
+                                      };
+                                    });
+                                    onProjectUpdated?.(res.project);
+                                    setVoiceRefMsgByProfile((prev) => ({
+                                      ...prev,
+                                      [member.id]: `Uploaded ${(res.size_bytes / 1024).toFixed(1)} KB reference clip.`,
+                                    }));
+                                  } catch (err) {
+                                    setVoiceRefMsgByProfile((prev) => ({
+                                      ...prev,
+                                      [member.id]:
+                                        err instanceof Error ? err.message : "Voice ref upload failed",
+                                    }));
+                                  } finally {
+                                    setVoiceRefBusyProfileId(null);
+                                  }
+                                }}
+                              />
+                              {member.voice_ref_audio_path && (
+                                <button
+                                  type="button"
+                                  data-testid={`cast-voice-ref-delete-${member.id}`}
+                                  disabled={voiceRefBusyProfileId === member.id}
+                                  onClick={async () => {
+                                    setVoiceRefBusyProfileId(member.id);
+                                    try {
+                                      const res = await deleteCastVoiceRef(project.slug, member.id);
+                                      setDraftCast((prev) => {
+                                        const cur = prev[member.id];
+                                        if (!cur) return prev;
+                                        return {
+                                          ...prev,
+                                          [member.id]: {
+                                            ...cur,
+                                            voice_ref_audio_path: null,
+                                            voice_ref_text: "",
+                                          },
+                                        };
+                                      });
+                                      onProjectUpdated?.(res.project);
+                                      setVoiceRefMsgByProfile((prev) => ({
+                                        ...prev,
+                                        [member.id]: "Cleared voice reference clip.",
+                                      }));
+                                    } catch (err) {
+                                      setVoiceRefMsgByProfile((prev) => ({
+                                        ...prev,
+                                        [member.id]:
+                                          err instanceof Error ? err.message : "Failed to clear clip",
+                                      }));
+                                    } finally {
+                                      setVoiceRefBusyProfileId(null);
+                                    }
+                                  }}
+                                  className="px-2 py-1 rounded text-[10px] font-medium bg-[#E5484D]/15 hover:bg-[#E5484D]/25 border border-[#E5484D]/40 text-[#FCA5A5] cursor-pointer disabled:opacity-50"
+                                >
+                                  Clear
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          {member.voice_ref_audio_path && (
+                            <div className="space-y-1">
+                              <audio
+                                data-testid={`cast-voice-ref-player-${member.id}`}
+                                controls
+                                preload="metadata"
+                                src={projectFileUrl(project.slug, member.voice_ref_audio_path, cacheBust)}
+                                className="w-full h-8"
+                              />
+                              <p className="text-[10px] font-mono text-[#8C93A3] truncate">
+                                {member.voice_ref_audio_path}
+                              </p>
+                            </div>
+                          )}
+                          <div>
+                            <label
+                              htmlFor={`cast-voice-ref-text-${member.id}`}
+                              className="block text-[10px] text-[#8C93A3] mb-0.5"
+                            >
+                              Reference Clip Transcript (improves Qwen3-TTS Base voice cloning)
+                            </label>
+                            <input
+                              id={`cast-voice-ref-text-${member.id}`}
+                              data-testid={`cast-voice-ref-text-${member.id}`}
+                              type="text"
+                              placeholder="Exact words spoken in the 3-15s reference audio clip"
+                              value={member.voice_ref_text ?? ""}
+                              onChange={(e) =>
+                                updateMemberField(member.id, { voice_ref_text: e.target.value })
+                              }
+                              className="w-full min-h-[30px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                            />
+                          </div>
+                          {voiceRefMsgByProfile[member.id] && (
+                            <p
+                              role="status"
+                              aria-live="polite"
+                              className="text-[10px] text-[#00CEC9]"
+                            >
+                              {voiceRefMsgByProfile[member.id]}
+                            </p>
+                          )}
+                        </div>
+                      </div>
                     </div>
                     <details
                       data-testid={`cast-persona-section-${member.id}`}
@@ -2503,6 +2840,18 @@ export function CastBibleModal({
           />
         </div>
       )}
+      <datalist id="panelpress-tts-voice-ids">
+        <option value="af_heart" />
+        <option value="af_bella" />
+        <option value="af_nova" />
+        <option value="am_michael" />
+        <option value="am_echo" />
+        <option value="bm_george" />
+        <option value="bf_emma" />
+        <option value="warm" />
+        <option value="narrator" />
+        <option value="bright" />
+      </datalist>
     </div>
   );
 }

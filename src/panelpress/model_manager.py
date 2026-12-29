@@ -218,6 +218,31 @@ _RECOMMENDED_CHECKPOINT_SPECS: dict[str, tuple[int, tuple[str, ...], str]] = {
         ("photoreal", "cyberpunk", "fast_turbo"),
         "4-step fast FLUX.1 drafts",
     ),
+    "anima_turbo_1.0_q8p.ckpt": (
+        48,
+        ("anime", "graphic_novel", "fast_turbo"),
+        "Fast 2B Cosmos-based anime, retro OVA & stylized comic illustration",
+    ),
+    "anima_aesthetic_1.1_q8p.ckpt": (
+        53,
+        ("anime", "graphic_novel"),
+        "High-aesthetic 2B Cosmos-based anime & illustration",
+    ),
+    "animagine-xl-4.0-opt.safetensors": (
+        46,
+        ("anime", "bw_manga", "graphic_novel"),
+        "Top-scoring SDXL checkpoint for Ligne Claire, Ukiyo-e, Retro OVA & Sumi-e",
+    ),
+    "dreamshaper_xl_v2.1_turbo_q6p_q8p.ckpt": (
+        43,
+        ("graphic_novel", "photoreal", "cyberpunk", "fast_turbo"),
+        "Fast 8-step Western comic, stained-glass, fantasy & claymation SDXL Turbo",
+    ),
+    "playground_v2.5_q6p_q8p.ckpt": (
+        41,
+        ("graphic_novel", "photoreal", "anime"),
+        "High-aesthetic EDM diffusion for Art Deco, woodcut, claymation & painterly comic plates",
+    ),
 }
 
 # Curated recommended LoRAs: (rank_score, style_tags, recommended_for)
@@ -281,6 +306,61 @@ _RECOMMENDED_LORA_SPECS: dict[str, tuple[int, tuple[str, ...], str]] = {
         70,
         ("fast_turbo", "utility"),
         "Distilled turbo LoRA for FLUX.2 dev",
+    ),
+    "ccxl_mucha_art_style_lora_f16.ckpt": (
+        32,
+        ("graphic_novel", "anime"),
+        "Art Nouveau Mucha ornamental framing & ink linework (SDXL)",
+    ),
+    "papercut_sdxl_lora_f16.ckpt": (
+        36,
+        ("graphic_novel",),
+        "Layered cut-paper diorama storybook illustration (SDXL)",
+    ),
+    "pixel_art_xl_v1.1_lora_f16.ckpt": (
+        38,
+        ("graphic_novel", "cyberpunk"),
+        "Crisp 16-bit pixel-art comic panels (SDXL)",
+    ),
+    "ghibli_cartoon_art_lora_f16.ckpt": (
+        42,
+        ("anime", "graphic_novel"),
+        "Soft hand-painted Ghibli-inspired storybook cel look (FLUX.1)",
+    ),
+    "qwen_edit_2509_fusion_lora_f16.ckpt": (
+        22,
+        ("cast_adherence", "graphic_novel", "utility"),
+        "Multi-reference character & environment fusion (Qwen Image)",
+    ),
+    "qwen_edit_2509_white_to_scene_lora_f16.ckpt": (
+        24,
+        ("cast_adherence", "graphic_novel", "utility"),
+        "Places turnaround character sheets cleanly into comic scenes (Qwen Image)",
+    ),
+    "pony__people_s_works_v8_illusv_2.0_stable_lora_f16.ckpt": (
+        34,
+        ("anime", "graphic_novel"),
+        "High-detail painterly comic & anime linework boost (SDXL)",
+    ),
+    "hyper_sdxl_8_step_lora_f16.ckpt": (
+        44,
+        ("fast_turbo", "utility"),
+        "High-coherence 8-step SDXL acceleration LoRA",
+    ),
+    "smiling_slider_lora_f16.ckpt": (
+        62,
+        ("utility", "anime", "graphic_novel"),
+        "Fine facial smile/expression slider for SDXL characters",
+    ),
+    "surprised_look_slider_lora_f16.ckpt": (
+        63,
+        ("utility", "anime", "graphic_novel"),
+        "Expressive shock/surprise facial slider for SDXL characters",
+    ),
+    "age_slider_lora_f16.ckpt": (
+        64,
+        ("utility", "anime", "graphic_novel"),
+        "Character age variation slider for SDXL",
     ),
 }
 
@@ -385,7 +465,7 @@ CURATED_DRAWTHINGS_CATALOG: list[dict[str, Any]] = [
         "file": "qwen_image_2.1_turbo_q8p.ckpt",
         "name": "Qwen Image 2.1 Turbo (Q8p)",
         "family": "qwen",
-        "version": "qwen_image",
+        "version": "qwen_image_2.1",
         "asset_kind": "checkpoint",
         "size_gb": 10.5,
         "ram_gb": 18.0,
@@ -601,7 +681,9 @@ def _normalize_arch_group(
         if spec.arch_group in {"sdxl_anime", "sdxl_general", "sdxl"}:
             return "sdxl"
         return spec.arch_group
-    if ver in {"qwen_image", "qwen_image_2.1"} or "qwen" in fam or "qwen" in low:
+    if ver == "qwen_image_2.1" or "qwen_image_2.1" in low or "qwen-image-2.1" in low:
+        return "qwen_image_2.1"
+    if ver == "qwen_image" or "qwen" in fam or "qwen" in low:
         return "qwen_image"
     if ver in {"flux3_5b"} or "flux_3" in low or "flux-3" in low:
         return "flux3"
@@ -766,11 +848,11 @@ def annotate_model_catalog_entry(
         else:
             tier = "modern"
             if asset_kind == "lora":
-                base_rank = 210 if arch_group in {"qwen_image", "sdxl", "flux1"} else 280
+                base_rank = 210 if arch_group in {"qwen_image", "qwen_image_2.1", "sdxl", "flux1"} else 280
                 if any(tok in low_f for tok in ("lightning", "turbo", "dmd2", "hand", "inpaint")):
                     base_rank -= 25
             else:
-                if arch_group == "qwen_image":
+                if arch_group in {"qwen_image", "qwen_image_2.1"}:
                     base_rank = 200
                 elif arch_group in {"flux3", "ideogram", "krea", "minimax", "ernie"}:
                     base_rank = 210
@@ -929,8 +1011,10 @@ def classify_model_family(filename: str, version: str = "") -> str:
             return "qwen"
         if spec.family in {"illustrious", "pony", "noobai", "sdxl"}:
             return "sdxl"
-        if spec.family in {"z_image", "ideogram", "krea", "minimax", "ernie", "hidream"}:
+        if spec.family in {"z_image", "ideogram", "krea", "minimax", "ernie", "hidream", "anima"}:
             return spec.family
+    if "anima" in low or "cosmos2.5" in low:
+        return "anima"
     if "kontext" in low:
         return "kontext"
     if "qwen" in low:
@@ -2121,6 +2205,14 @@ def unload_engine_model(
         if req.model
         else None
     )
+    if engine.guard_policy is not None and engine.guard_policy.require_human_approval:
+        _enforce_protected_node_for_model_op(
+            engine,
+            registry=registry,
+            sse_bus=sse_bus,
+            model_name=target_model or engine.default_model or "active_model",
+            panel_id=f"model_unload:{target_model or 'active'}",
+        )
     unload_mode = "cleared_selection_only"
     note = ""
     unloaded_items: list[str] = []
@@ -2795,3 +2887,43 @@ def download_engine_model(
     )
     res["asset_kind"] = matched_kind
     return sanitize_for_json(res)
+
+
+def recommend_models_for_style(
+    engine: EngineConfig,
+    style_preset: str | None,
+    *,
+    registry: EngineRegistry,
+    vram_gb: float | None = None,
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    """Rank installed models on `engine` for a canonical style preset or genre alias."""
+    from panelpress.style_presets import resolve_style_preset
+
+    resolved = resolve_style_preset(style_preset)
+    genre_key = str(resolved["id"]) if resolved is not None else str(style_preset or "").strip()
+    if not genre_key:
+        return []
+    listed = list_engine_models(
+        engine,
+        registry=registry,
+        include_catalog=False,
+        include_video=False,
+        genre=genre_key,
+        vram_gb=vram_gb,
+    )
+    installed_files = [
+        str(m.get("file") or "").strip()
+        for m in (listed.get("models") or [])
+        if isinstance(m, dict) and m.get("installed") and m.get("file")
+    ]
+    recs = recommend_models(
+        genre=genre_key,
+        vram_gb=vram_gb,
+        runtime=engine.adapter,
+        installed_models=installed_files,
+        asset_kind="checkpoint",
+        include_uninstalled=False,
+        limit=max(1, int(limit)),
+    )
+    return [r.model_dump(mode="json") for r in recs]

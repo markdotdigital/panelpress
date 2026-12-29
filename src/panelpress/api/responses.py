@@ -644,6 +644,19 @@ class PageCriticResponse(BaseModel):
     page: Page
 
 
+class PageAutoPolishResponse(BaseModel):
+    ok: bool = True
+    page_number: int
+    before_score: int
+    after_score: int
+    fixes_applied: list[FlexibleModel] = Field(default_factory=list)
+    snapshot_id: str | None = None
+    composite_path: str
+    composite_url: str
+    critic_report: PageCriticReport
+    page: Page
+
+
 class SlotCropResponse(BaseModel):
     ok: bool = True
     page_number: int
@@ -792,6 +805,9 @@ class JobStatusResponse(BaseModel):
     location_id: str | None = None
     engine_id: str | None = None
     elapsed_s: float = 0.0
+    progress_pct: float = 0.0
+    stage: str = "queued"
+    detail: str = ""
     approval_needed: bool = False
     result: FlexibleModel | None = None
     error: str | None = None
@@ -990,7 +1006,9 @@ class PlaybackScriptResponse(BaseModel):
     spoken_count: int
     cached_count: int
     estimated_duration_sec: float
+    default_music_theme: str | None = None
     ambient_beds: dict[str, FlexibleModel | str] = Field(default_factory=dict)
+    music_beds: dict[str, FlexibleModel | str] = Field(default_factory=dict)
     beats: list[FlexibleModel] = Field(default_factory=list)
 
 
@@ -1002,6 +1020,7 @@ class PlaybackSynthesizeResponse(BaseModel):
     beat_id: str
     audio_url: str | None = None
     ambient_bed_url: str | None = None
+    music_bed_url: str | None = None
     cache_key: str | None = None
     duration_sec: float | None = None
     cached: bool | None = None
@@ -1036,7 +1055,224 @@ class AutoCastVoicesResponse(BaseModel):
     slug: str
     narrator_voice_description: str = ""
     cast_voices: dict[str, str] = Field(default_factory=dict)
+    cast_voice_ids: dict[str, str] = Field(default_factory=dict)
     model: str | None = None
+    project: ProjectState
+
+
+class ExportAudioDramaResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    slug: str
+    audio_path: str
+    audio_url: str
+    duration_sec: float
+    beat_count: int
+    spoken_count: int
+    sfx_count: int
+    sample_rate: int = 24000
+    channels: int = 2
+    stereo: bool = True
+    reverb_amount: float = 0.18
+    include_music: bool = False
+    music_gain: float = 0.0
+    music_theme: str | None = None
+    spatial_panned_beats: int = 0
+    page_numbers: list[int] | None = None
+    warnings: list[str] = Field(default_factory=list)
+
+
+class ExportMotionComicResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    slug: str
+    video_path: str
+    video_url: str
+    poster_path: str | None = None
+    poster_url: str | None = None
+    srt_path: str | None = None
+    srt_url: str | None = None
+    vtt_path: str | None = None
+    vtt_url: str | None = None
+    subtitle_cue_count: int = 0
+    page_numbers: list[int] | None = None
+    audio_path: str
+    audio_url: str
+    duration_sec: float
+    width: int
+    height: int
+    fps: int
+    frame_count: int
+    size_bytes: int
+    aspect_ratio: str
+    burn_subtitles: bool = False
+    include_title_card: bool = False
+    title_card_sec: float = 0.0
+    beat_count: int
+    spoken_count: int
+    sfx_count: int
+    stereo: bool = True
+    reverb_amount: float = 0.18
+    include_music: bool = False
+    music_gain: float = 0.0
+    music_theme: str | None = None
+    warnings: list[str] = Field(default_factory=list)
+
+
+class ExportEpisodeReelResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    slug: str
+    chapter_slugs: list[str] = Field(default_factory=list)
+    chapter_count: int
+    chapters: list[FlexibleModel] = Field(default_factory=list)
+    video_path: str
+    video_url: str
+    poster_path: str | None = None
+    poster_url: str | None = None
+    srt_path: str | None = None
+    srt_url: str | None = None
+    vtt_path: str | None = None
+    vtt_url: str | None = None
+    subtitle_cue_count: int = 0
+    duration_sec: float
+    width: int
+    height: int
+    fps: int
+    size_bytes: int
+    aspect_ratio: str
+    include_chapter_bumpers: bool = True
+    include_music: bool = True
+
+
+class AudioCatalogResponse(BaseModel):
+    ok: bool = True
+    sfx_categories: list[str] = Field(default_factory=list)
+    ambient_beds: list[str] = Field(default_factory=list)
+    music_themes: list[FlexibleModel] = Field(default_factory=list)
+
+
+class StoryboardBuildResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    slug: str
+    dry_run: bool = False
+    applied_style_preset: str | None = None
+    pages_storyboarded: int
+    pages: list[FlexibleModel] = Field(default_factory=list)
+    project: ProjectState | None = None
+
+
+class IssueAutoPolishResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    slug: str
+    pages_polished: int
+    page_numbers: list[int] = Field(default_factory=list)
+    total_fixes: int = 0
+    total_ocr_fixes: int = 0
+    all_passed: bool = False
+    min_score: int = 0
+    avg_score: float = 0.0
+    pages: list[FlexibleModel] = Field(default_factory=list)
+    project: ProjectState
+
+
+class ExportAllIssueResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    slug: str
+    page_count: int
+    formats_exported: list[str] = Field(default_factory=list)
+    pdf: dict[str, Any] | None = None
+    cbz: dict[str, Any] | None = None
+    webtoon: dict[str, Any] | None = None
+    continuity: dict[str, Any] | None = None
+    audio_drama: dict[str, Any] | None = None
+    motion_comic: dict[str, Any] | None = None
+    warnings: list[str] = Field(default_factory=list)
+    project: ProjectState
+
+
+class ProjectDiagnosticsResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    slug: str
+    title: str
+    subtitle: str = ""
+    render_mode: str = "color"
+    reading_direction: str = "ltr"
+    style_preset: str | None = None
+    autonomy_level: int = 2
+    telemetry_enabled: bool = True
+    readiness_score: int = 0
+    status: str = "draft"
+    cast_sheets: str = "0/0"
+    location_sheets: str = "0/0"
+    slots_rendered: str = "0/0"
+    slots_qa_passed: str = "0/0"
+    ocr_warning_count: int = 0
+    cast: dict[str, Any] = Field(default_factory=dict)
+    locations: dict[str, Any] = Field(default_factory=dict)
+    pages: list[FlexibleModel] = Field(default_factory=list)
+    continuity: dict[str, Any] = Field(default_factory=dict)
+    audio: dict[str, Any] | None = None
+    active_jobs: list[FlexibleModel] = Field(default_factory=list)
+    exports: dict[str, Any] = Field(default_factory=dict)
+    issues_total: int = 0
+    issues: list[FlexibleModel] = Field(default_factory=list)
+
+
+class SlotShootoutResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    slug: str
+    page_number: int
+    slot_id: str
+    panel_id: str
+    shared_seed: int
+    candidate_count: int
+    succeeded_count: int
+    recommended_winner_render_id: str | None = None
+    candidates: list[FlexibleModel] = Field(default_factory=list)
+    slot: Slot
+    project: ProjectState
+
+
+class SlotShootoutPromoteResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    slug: str
+    page_number: int
+    slot_id: str
+    render: PanelRender
+    applied_style_preset: str | None = None
+    pinned_model: str | None = None
+    composite_url: str
+    slot: Slot
+    project: ProjectState
+
+
+class CastVoiceRefResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    slug: str
+    cast_id: str
+    voice_ref_audio_path: str | None = None
+    voice_ref_audio_url: str | None = None
+    voice_ref_text: str = ""
+    size_bytes: int = 0
+    content_type: str | None = None
     project: ProjectState
 
 

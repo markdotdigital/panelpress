@@ -19,7 +19,12 @@ from panelpress.compositor.fonts import get_comic_font, get_title_font
 from panelpress.compositor.lettering import render_panel_lettering
 from panelpress.models import Page, ProjectState, Slot
 from panelpress.project_store import resolve_safe_repo_path
-from panelpress.templates_meta import KOMA_TEMPLATES, resolve_template_id, resolve_template_name
+from panelpress.templates_meta import (
+    KOMA_TEMPLATES,
+    is_hidden_cover_inset_slot,
+    resolve_template_id,
+    resolve_template_name,
+)
 
 _HEX_BG_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
@@ -76,7 +81,7 @@ def _iter_page_slots(page: Page | dict[str, Any]) -> list[tuple[str, Slot | dict
         return [
             (page.slots[sid].panel_id or f"p{page.page_number}_{sid}", page.slots[sid])
             for sid in slot_ids
-            if sid in page.slots
+            if sid in page.slots and not is_hidden_cover_inset_slot(page, sid)
         ]
 
     p_num = int(page.get("page_number") or 1)
@@ -84,10 +89,13 @@ def _iter_page_slots(page: Page | dict[str, Any]) -> list[tuple[str, Slot | dict
         out: list[tuple[str, Slot | dict[str, Any]]] = []
         for idx, p in enumerate(page["panels"], start=1):
             if isinstance(p, Slot):
+                sid_chk = p.slot_id
                 pid = p.panel_id or f"p{p_num}_{p.slot_id}"
             else:
-                sid = str(p.get("slot_id") or f"s{idx}")
-                pid = str(p.get("panel_id") or f"p{p_num}_{sid}")
+                sid_chk = str(p.get("slot_id") or f"s{idx}")
+                pid = str(p.get("panel_id") or f"p{p_num}_{sid_chk}")
+            if is_hidden_cover_inset_slot(page, sid_chk):
+                continue
             out.append((pid, p))
         return out
 
@@ -96,7 +104,7 @@ def _iter_page_slots(page: Page | dict[str, Any]) -> list[tuple[str, Slot | dict
         slot_ids = KOMA_TEMPLATES[tpl_id]["slot_ids"]
         out = []
         for sid in slot_ids:
-            if sid in page["slots"]:
+            if sid in page["slots"] and not is_hidden_cover_inset_slot(page, sid):
                 s_obj = page["slots"][sid]
                 if isinstance(s_obj, Slot):
                     pid = s_obj.panel_id or f"p{p_num}_{sid}"
@@ -510,6 +518,7 @@ def _render_webtoon_panel_block(
             reading_direction=project.reading_direction,
             render_mode=project.render_mode,
             accent_color=project.page_chrome.header_accent_color,
+            cast_names={cid: m.name for cid, m in project.cast.items()},
         )
     finally:
         panel_im.close()
@@ -567,7 +576,11 @@ def export_project_webtoon(
     blocks: list[Image.Image] = []
     try:
         if mode == "pages":
-            for p_path in composited_page_paths:
+            for idx, p_path in enumerate(composited_page_paths):
+                if not include_covers and idx < len(pages):
+                    tpl_meta = KOMA_TEMPLATES.get(resolve_template_id(pages[idx].template_id), {})
+                    if tpl_meta.get("cover_role") in ("front", "back"):
+                        continue
                 with Image.open(p_path) as im:
                     rgb = im.convert("RGB")
                     new_h = max(1, int(round(rgb.height * (width / float(max(1, rgb.width))))))
@@ -577,9 +590,7 @@ def export_project_webtoon(
             for idx, page in enumerate(pages):
                 tpl_meta = KOMA_TEMPLATES.get(resolve_template_id(page.template_id), {})
                 cover_role = tpl_meta.get("cover_role")
-                if cover_role == "back":
-                    continue
-                if cover_role == "front":
+                if cover_role in ("front", "back"):
                     if include_covers and idx < len(composited_page_paths) and Path(composited_page_paths[idx]).is_file():
                         with Image.open(composited_page_paths[idx]) as cov_im:
                             rgb = cov_im.convert("RGB")
