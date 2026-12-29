@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import {
   EnginesDrawer,
   OPEN_DIFFUSERS_WORKER_MODELS,
+  resolveAdapterSelectionDefaults,
   resolveOpenDiffusersPreset,
 } from "../components/EnginesDrawer";
 import { TelemetryDrawer } from "../components/TelemetryDrawer";
@@ -118,7 +119,24 @@ describe("Wave 14: Studio Cockpit, Open Diffusers Preset & Enhanced Episode Reel
     // Protected Node human-only invariant: guard stays enabled by default
     expect(preset.showGuard).toBe(true);
     expect(preset.requireApproval).toBe(true);
+    expect(preset.rejectLargeLlmGb).toBe(0);
     expect(preset.maxLeaseMinutes).toBe(240);
+
+    // Deduplicates engine ID when open-diffusers-worker already exists
+    const deduped = resolveOpenDiffusersPreset(undefined, [
+      "open-diffusers-worker",
+      "open-diffusers-worker-2",
+    ]);
+    expect(deduped.id).toBe("open-diffusers-worker-3");
+
+    // Switching adapter away from Open Diffusers preset clears localhost endpoint & HF model ID
+    const switchedToFal = resolveAdapterSelectionDefaults("fal_ai", {
+      endpoint: preset.endpoint,
+      apiKeyEnv: preset.apiKeyEnv,
+      defaultModel: preset.defaultModel,
+    });
+    expect(switchedToFal.endpoint).toBe("https://queue.fal.run");
+    expect(switchedToFal.defaultModel).toBe("fal-ai/flux-pro/kontext");
 
     const sanaPreset = resolveOpenDiffusersPreset(
       "Efficient-Large-Model/SANA1.5_1.6B_1024px_diffusers"
@@ -171,6 +189,18 @@ describe("Wave 14: Studio Cockpit, Open Diffusers Preset & Enhanced Episode Reel
             ts: "2026-12-29T13:41:00Z",
             data: { stage: "encoding_mp4", progress_pct: 64 },
           },
+          {
+            id: "ev_3",
+            event: "page.critic_completed",
+            ts: "2026-12-29T13:41:05Z",
+            data: { page_number: 1, score: 96, passed: true },
+          },
+          {
+            id: "ev_4",
+            event: "render.signpost",
+            ts: "2026-12-29T13:41:10Z",
+            data: { slot_id: "s2", step: 8, total_steps: 20 },
+          },
         ]}
         onClearLiveEvents={vi.fn()}
       />
@@ -179,6 +209,8 @@ describe("Wave 14: Studio Cockpit, Open Diffusers Preset & Enhanced Episode Reel
     expect(htmlLive).toContain('data-testid="cockpit-live-event-row"');
     expect(htmlLive).toContain("video.export.progress");
     expect(htmlLive).toContain("64%");
+    expect(htmlLive).toContain("Score 96");
+    expect(htmlLive).toContain("step 8/20");
 
     const topBarHtml = renderToStaticMarkup(
       <TopBar

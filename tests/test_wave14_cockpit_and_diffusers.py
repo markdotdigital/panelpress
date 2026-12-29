@@ -35,6 +35,7 @@ from panelpress.models import (
     PageCriticIssue,
     PageCriticReport,
     PanelRender,
+    SfxItem,
     VlmQaReport,
 )
 
@@ -253,6 +254,105 @@ def test_wave14_diagnostics_endpoint_draft_attention_ready_and_edge_cases(
         assert r_empty.json()["location_sheets"] == "0/0"
 
 
+def test_wave14_diagnostics_regressions_sfx_order_and_ocr_gate(tmp_path: Path) -> None:
+    """Regression coverage for:
+    1) audio.sfx_cue_count counts kind=='sfx' beats (not nonexistent sfx_cues key),
+    2) slot_unrendered severity is order-independent (s1 unrendered + s2 rendered -> s1 is error),
+    3) OCR warning or failed QA prevents status=='ready' even when readiness_score >= 90,
+    4) exports.video_export_items exposes reel + .srt/.vtt sidecars and issues_total."""
+    app = create_app(
+        config_path=tmp_path / "studio.yaml",
+        local_config_path=tmp_path / "studio.local.yaml",
+        projects_dir=tmp_path / "projects",
+    )
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                "/api/projects",
+                json={
+                    "slug": "wave14-reg-demo",
+                    "title": "Regression Test",
+                    "initial_template": "vertical_drop_3panel",
+                    "page_count": 1,
+                    "include_covers": False,
+                },
+            ).status_code
+            == 201
+        )
+        store = app.state.project_store
+        pdir = store.project_dir("wave14-reg-demo")
+        _seed_test_image(pdir / "renders" / "r2.png")
+
+        # 1. s1 unrendered, s2 rendered -> s1 must still be severity=='error' (order-independent!)
+        proj = store.get_project("wave14-reg-demo")
+        proj.pages[0].slots["s2"].renders.append(
+            PanelRender(
+                render_id="r2",
+                image_path="renders/r2.png",
+                width=512,
+                height=512,
+                seed=2,
+                engine_id="blueprint-local",
+                qa_report=VlmQaReport(passed=True, score=96, ocr_baked_text_detected=False),
+            )
+        )
+        proj.pages[0].slots["s2"].active_render_id = "r2"
+        proj.pages[0].slots["s2"].sfx.append(SfxItem(text="CRACK!"))
+        proj.pages[0].slots["s2"].sfx.append(SfxItem(text="ZAP!"))
+        store.save_project(proj)
+
+        d_partial = client.get("/api/projects/wave14-reg-demo/diagnostics").json()
+        s1_issue = next(
+            it for it in d_partial["issues"] if it["code"] == "slot_unrendered" and it["slot_id"] == "s1"
+        )
+        assert s1_issue["severity"] == "error"
+        assert d_partial["audio"]["sfx_cue_count"] == 2
+        assert d_partial["issues_total"] == len(d_partial["issues"])
+
+        # 2. All 3 slots rendered & composited (score would be 95/100) BUT s1 has OCR warning ->
+        #    MUST remain needs_attention, NEVER ready!
+        _seed_test_image(pdir / "renders" / "r1.png")
+        _seed_test_image(pdir / "renders" / "r3.png")
+        _seed_test_image(pdir / "pages" / "page_001.png")
+        (pdir / "exports").mkdir(parents=True, exist_ok=True)
+        (pdir / "exports" / "wave14-reg-demo_episode_reel_landscape.mp4").write_bytes(b"ftypmp42")
+        (pdir / "exports" / "wave14-reg-demo_episode_reel_landscape.vtt").write_text("WEBVTT\n\n")
+        (pdir / "exports" / "wave14-reg-demo_episode_reel_landscape.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nHi\n")
+
+        proj = store.get_project("wave14-reg-demo")
+        for sid, rid, has_ocr in (("s1", "r1", True), ("s3", "r3", False)):
+            proj.pages[0].slots[sid].renders.append(
+                PanelRender(
+                    render_id=rid,
+                    image_path=f"renders/{rid}.png",
+                    width=512,
+                    height=512,
+                    seed=7,
+                    engine_id="blueprint-local",
+                    qa_report=VlmQaReport(
+                        passed=True,
+                        score=92,
+                        ocr_baked_text_detected=has_ocr,
+                        ocr_detected_texts=["RE"] if has_ocr else [],
+                    ),
+                )
+            )
+            proj.pages[0].slots[sid].active_render_id = rid
+        proj.pages[0].composite_path = "pages/page_001.png"
+        proj.pages[0].critic_report = PageCriticReport(passed=True, score=94, issues=[])
+        store.save_project(proj)
+
+        d_ocr = client.get("/api/projects/wave14-reg-demo/diagnostics").json()
+        assert d_ocr["readiness_score"] >= 90
+        assert d_ocr["ocr_warning_count"] == 1
+        assert d_ocr["status"] == "needs_attention"
+        items = d_ocr["exports"]["video_export_items"]
+        assert len(items) == 1
+        assert items[0]["is_reel"] is True
+        assert items[0]["vtt_url"].endswith(".vtt")
+        assert items[0]["srt_url"].endswith(".srt")
+
+
 def test_wave14_mcp_get_project_diagnostics_parity(tmp_path: Path) -> None:
     app = create_app(
         config_path=tmp_path / "studio.yaml",
@@ -464,3 +564,145 @@ def test_wave14_diffusers_worker_sana_quantize_and_from_pipe_conversion(
     assert not orphan_blob.exists()
     assert not (cache_dir / "xet").exists()
     assert kept_blob.exists()
+
+
+def test_wave14_diffusers_worker_sharded_blobs_quantized_vae_and_warm_preserve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify real-world CUDA fixes caught on RunPod A40:
+    1) Sharded hub/blobs/<2hex>/<hash> eviction deletes orphan blobs inside a shared 2-hex shard
+       WITHOUT deleting sibling referenced blobs or .huggingface-shared-blobs marker.
+    2) Quantized pipeline without cpu_offload moves unquantized VAE to CUDA while skipping quantized modules.
+    3) Unsupported inpaint mode via from_pipe ValueError fails fast WITHOUT evicting the warm t2i pipeline.
+    4) /dev/shm noexec detection sets USE_HUB_KERNELS=NO."""
+    assert TorchDiffusersBackend._is_noexec_path(Path("/dev/shm/hf_cache")) is True
+
+    moved: list[str] = []
+
+    class _FakeSubmodule:
+        def __init__(self, name: str, *, quantized: bool = False) -> None:
+            self.name = name
+            self.is_loaded_in_4bit = quantized
+            self.device = "cuda" if quantized else "cpu"
+
+        def parameters(self) -> list[Any]:
+            return []
+
+        def to(self, dev: str) -> _FakeSubmodule:
+            if self.is_loaded_in_4bit:
+                raise ValueError(".to is not supported for 4-bit models")
+            self.device = dev
+            moved.append(f"{self.name}->{dev}")
+            return self
+
+    class _FakeQuantPipe:
+        def __init__(self) -> None:
+            self.transformer = _FakeSubmodule("transformer", quantized=True)
+            self.text_encoder = _FakeSubmodule("text_encoder", quantized=True)
+            self.vae = _FakeSubmodule("vae", quantized=False)
+            self.components = {
+                "transformer": self.transformer,
+                "text_encoder": self.text_encoder,
+                "vae": self.vae,
+            }
+
+        def to(self, dev: str) -> _FakeQuantPipe:
+            raise ValueError(".to is not supported for 4-bit models")
+
+    class _FakeSanaLoader:
+        @classmethod
+        def from_pretrained(cls, model_id: str, **kwargs: Any) -> _FakeQuantPipe:
+            return _FakeQuantPipe()
+
+    class _FakeAutoInpaintReject:
+        @classmethod
+        def from_pipe(cls, pipe: Any) -> Any:
+            raise ValueError("AutoPipeline can't find a pipeline linked to SanaPipeline")
+
+        @classmethod
+        def from_pretrained(cls, model_id: str, **kwargs: Any) -> Any:
+            raise AssertionError("Should fail fast without evicting or calling from_pretrained")
+
+    class _FakePQC:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+    fake_diffusers = types.ModuleType("diffusers")
+    fake_diffusers.SanaPipeline = _FakeSanaLoader  # type: ignore[attr-defined]
+    fake_diffusers.AutoPipelineForInpainting = _FakeAutoInpaintReject  # type: ignore[attr-defined]
+    fake_diffusers.PipelineQuantizationConfig = _FakePQC  # type: ignore[attr-defined]
+    fake_diffusers.DiffusionPipeline = _FakeSanaLoader  # type: ignore[attr-defined]
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.bfloat16 = "bf16"  # type: ignore[attr-defined]
+    fake_torch.float16 = "fp16"  # type: ignore[attr-defined]
+    fake_torch.float32 = "fp32"  # type: ignore[attr-defined]
+    fake_torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        is_available=lambda: True,
+        empty_cache=lambda: None,
+        ipc_collect=lambda: None,
+    )
+    fake_torch.backends = types.SimpleNamespace(mps=None)  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "diffusers", fake_diffusers)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    cache_dir = tmp_path / "hf_sharded_cache"
+    backend = TorchDiffusersBackend(
+        default_model="Efficient-Large-Model/SANA1.5_1.6B_1024px_diffusers",
+        cache_dir=cache_dir,
+        device="cuda",
+        quantization="nf4",
+        cpu_offload=False,
+        evict_cache_on_swap=True,
+        min_cache_free_gb=0.0,
+    )
+
+    # 1. Quantized pipeline without cpu_offload moves ONLY unquantized VAE to cuda
+    pipe, dev, _ = backend._load_pipeline_locked(
+        "Efficient-Large-Model/SANA1.5_1.6B_1024px_diffusers", "t2i"
+    )
+    assert dev == "cuda"
+    assert pipe.vae.device == "cuda"
+    assert moved == ["vae->cuda"]
+
+    # 2. Unsupported inpaint raises ValueError WITHOUT evicting warm t2i pipeline
+    with pytest.raises(ValueError, match="does not support inpaint mode"):
+        backend._load_pipeline_locked(
+            "Efficient-Large-Model/SANA1.5_1.6B_1024px_diffusers", "inpaint"
+        )
+    assert backend._pipeline is pipe
+    assert backend._loaded_model_id == "Efficient-Large-Model/SANA1.5_1.6B_1024px_diffusers"
+
+    # 3. Sharded hub/blobs/<2hex>/<sha> eviction preserves sibling referenced blob & marker!
+    hub_root = cache_dir / "hub"
+    shared_blobs = hub_root / "blobs"
+    shard_01 = shared_blobs / "01"
+    shard_ff = shared_blobs / "ff"
+    shard_01.mkdir(parents=True, exist_ok=True)
+    shard_ff.mkdir(parents=True, exist_ok=True)
+    marker = shared_blobs / ".huggingface-shared-blobs"
+    marker.write_text("v1")
+
+    orphan_same_shard = shard_01 / "01aaaa_orphan"
+    orphan_same_shard.write_bytes(b"orphan1")
+    kept_same_shard = shard_01 / "01bbbb_kept"
+    kept_same_shard.write_bytes(b"kept1")
+    orphan_own_shard = shard_ff / "ffcccc_orphan"
+    orphan_own_shard.write_bytes(b"orphan2")
+
+    old_snap = hub_root / "models--org--evict-me" / "snapshots" / "rev1"
+    old_snap.mkdir(parents=True, exist_ok=True)
+    (old_snap / "a.bin").symlink_to(orphan_same_shard)
+    (old_snap / "b.bin").symlink_to(orphan_own_shard)
+
+    kept_snap = hub_root / "models--org--keep-me" / "snapshots" / "rev1"
+    kept_snap.mkdir(parents=True, exist_ok=True)
+    (kept_snap / "k.bin").symlink_to(kept_same_shard)
+
+    backend._evict_model_cache_locked("org/evict-me")
+    assert marker.is_file(), ".huggingface-shared-blobs marker must be preserved"
+    assert kept_same_shard.is_file(), "Sibling referenced blob in shared 2-hex shard must survive"
+    assert not orphan_same_shard.exists()
+    assert not orphan_own_shard.exists()
+    assert not shard_ff.exists(), "Empty shard directory should be pruned"

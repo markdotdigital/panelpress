@@ -39,6 +39,7 @@ interface TelemetryDrawerProps {
   onClearLiveEvents?: () => void;
   onJumpToPage?: (pageNumber: number, slotId?: string) => void;
   onAutoPolishPage?: (pageNumber: number) => void;
+  onIssueAction?: (hint: string) => void;
 }
 
 const COCKPIT_TABS: ReadonlyArray<{ id: CockpitTab; label: string }> = [
@@ -67,11 +68,23 @@ function summarizeChips(ev: Record<string, unknown>): Array<{ label: string; war
   }
   if (typeof ev.seed === "number") chips.push({ label: `seed ${ev.seed}` });
   if (typeof ev.stage === "string" && ev.stage) chips.push({ label: ev.stage });
+  if (typeof ev.kind === "string" && ev.kind) chips.push({ label: ev.kind });
+  if (typeof ev.step === "number" && typeof ev.total_steps === "number" && ev.total_steps > 0) {
+    chips.push({ label: `step ${ev.step}/${ev.total_steps}` });
+  }
   if (typeof ev.progress_pct === "number") chips.push({ label: `${Math.round(ev.progress_pct)}%` });
+  if (typeof ev.duration_sec === "number" && ev.duration_sec > 0) {
+    chips.push({ label: `${ev.duration_sec.toFixed(1)}s` });
+  }
   if (typeof ev.qa_score === "number") {
     chips.push({
       label: `QA ${ev.qa_score}${ev.qa_passed === false ? " FAIL" : ""}`,
       warn: ev.qa_passed === false,
+    });
+  } else if (typeof ev.score === "number") {
+    chips.push({
+      label: `Score ${ev.score}${ev.passed === false ? " FAIL" : ""}`,
+      warn: ev.passed === false,
     });
   }
   if (typeof ev.steps === "number") chips.push({ label: `${ev.steps} steps` });
@@ -97,6 +110,7 @@ export function TelemetryDrawer({
   onClearLiveEvents,
   onJumpToPage,
   onAutoPolishPage,
+  onIssueAction,
 }: TelemetryDrawerProps) {
   const tabIdPrefix = useId();
   const [activeTab, setActiveTab] = useState<CockpitTab>(initialTab);
@@ -111,13 +125,22 @@ export function TelemetryDrawer({
   const [diagLoading, setDiagLoading] = useState(false);
   const [diagError, setDiagError] = useState<string | null>(null);
   const [cancellingJobId, setCancellingJobId] = useState<string | null>(null);
+  const diagReqSeqRef = useRef(0);
   const tabRefs = useRef<Record<CockpitTab, HTMLButtonElement | null>>({
     activity: null,
     diagnostics: null,
     live: null,
   });
 
-  const effectiveSlug = scope === "project" && activeProject ? activeProject.slug : null;
+  const activeSlug = activeProject?.slug ?? null;
+  const effectiveSlug = scope === "project" && activeSlug ? activeSlug : null;
+
+  // Never display stale diagnostics from a previously opened project
+  useEffect(() => {
+    diagReqSeqRef.current += 1;
+    setDiagnostics(null);
+    setDiagError(null);
+  }, [activeSlug]);
 
   useEffect(() => {
     if (open) {
@@ -153,25 +176,31 @@ export function TelemetryDrawer({
   }, [effectiveSlug]);
 
   const loadDiagnostics = useCallback(async () => {
-    if (!activeProject) {
+    if (!activeSlug) {
       setDiagnostics(null);
       return;
     }
+    const reqSeq = ++diagReqSeqRef.current;
+    const reqSlug = activeSlug;
     setDiagLoading(true);
     setDiagError(null);
     try {
-      const res = await fetchProjectDiagnostics(activeProject.slug);
-      if (res && typeof res.readiness_score === "number") {
+      const res = await fetchProjectDiagnostics(reqSlug);
+      if (diagReqSeqRef.current !== reqSeq) return;
+      if (res && typeof res.readiness_score === "number" && res.slug === reqSlug) {
         setDiagnostics(res);
       } else {
         setDiagnostics(null);
       }
     } catch (err) {
+      if (diagReqSeqRef.current !== reqSeq) return;
       setDiagError(err instanceof Error ? err.message : "Failed to load issue diagnostics");
     } finally {
-      setDiagLoading(false);
+      if (diagReqSeqRef.current === reqSeq) {
+        setDiagLoading(false);
+      }
     }
-  }, [activeProject]);
+  }, [activeSlug]);
 
   useEffect(() => {
     if (!open) return;
@@ -181,15 +210,53 @@ export function TelemetryDrawer({
     }
     if (activeTab === "activity") {
       void loadEvents();
-    } else if (activeProject) {
+    }
+    if (activeSlug) {
       void loadDiagnostics();
     }
-  }, [open, activeProject, scope, activeTab, loadEvents, loadDiagnostics]);
+  }, [open, activeProject, activeSlug, scope, activeTab, loadEvents, loadDiagnostics]);
+
+  // Auto-refresh diagnostics & active jobs when mutating SSE events arrive while drawer is open
+  const latestLiveEventId = liveEvents[0]?.id ?? null;
+  const latestLiveEventType = liveEvents[0]?.event ?? "";
+  useEffect(() => {
+    if (!open || !activeSlug || !latestLiveEventId) return;
+    const shouldRefresh =
+      latestLiveEventType === "render.completed" ||
+      latestLiveEventType === "render.failed" ||
+      latestLiveEventType === "page.composited" ||
+      latestLiveEventType === "page.critic_completed" ||
+      latestLiveEventType === "cast_sheet.generated" ||
+      latestLiveEventType === "location_sheet.generated" ||
+      latestLiveEventType === "video.export.progress" ||
+      latestLiveEventType === "video.export.completed" ||
+      latestLiveEventType === "slot.shootout.completed" ||
+      latestLiveEventType.startsWith("chapter.");
+    if (!shouldRefresh) return;
+    const timer = window.setTimeout(() => {
+      void loadDiagnostics();
+    }, 450);
+    return () => window.clearTimeout(timer);
+  }, [open, activeSlug, latestLiveEventId, latestLiveEventType, loadDiagnostics]);
+
+  const activeDiagnostics =
+    diagnostics && activeSlug && diagnostics.slug === activeSlug ? diagnostics : null;
+  const activeRunningJobs = (activeDiagnostics?.active_jobs ?? []).filter(
+    (j) => j.status === "running"
+  );
+
+  // Auto-poll background job progress while viewing Live Stream with running jobs
+  useEffect(() => {
+    if (!open || activeTab !== "live" || !activeSlug || activeRunningJobs.length === 0) return;
+    const id = window.setInterval(() => {
+      void loadDiagnostics();
+    }, 2500);
+    return () => window.clearInterval(id);
+  }, [open, activeTab, activeSlug, activeRunningJobs.length, loadDiagnostics]);
 
   if (!open) return null;
 
   const telemetryOn = activeProject ? activeProject.telemetry_enabled !== false : false;
-  const activeRunningJobs = (diagnostics?.active_jobs ?? []).filter((j) => j.status === "running");
 
   const handleClear = async () => {
     if (!activeProject) return;
@@ -235,16 +302,16 @@ export function TelemetryDrawer({
             <h2 className="text-sm font-semibold text-[#E6E8EC] truncate">
               Studio Cockpit &amp; Telemetry
             </h2>
-            {diagnostics && activeProject && (
+            {activeDiagnostics && activeProject && (
               <span
                 data-testid="cockpit-header-score"
                 className={`px-1.5 py-0.5 rounded border text-[10px] font-mono font-semibold ${
-                  diagnostics.status === "ready"
+                  activeDiagnostics.status === "ready"
                     ? "bg-emerald-500/15 border-emerald-400/40 text-emerald-300"
                     : "bg-amber-500/15 border-amber-400/40 text-amber-200"
                 }`}
               >
-                {diagnostics.readiness_score}/100
+                {activeDiagnostics.readiness_score}/100
               </span>
             )}
           </div>
@@ -298,17 +365,17 @@ export function TelemetryDrawer({
                     {events.length}
                   </span>
                 )}
-                {tab.id === "diagnostics" && diagnostics && (
+                {tab.id === "diagnostics" && activeDiagnostics && (
                   <span
                     className={`px-1.5 py-0.2 rounded text-[10px] font-mono border ${
-                      diagnostics.issues.some((i) => i.severity === "error")
+                      activeDiagnostics.issues.some((i) => i.severity === "error")
                         ? "bg-[#E5484D]/20 border-[#E5484D]/45 text-[#E5484D]"
-                        : diagnostics.issues.some((i) => i.severity === "warning")
+                        : activeDiagnostics.issues.some((i) => i.severity === "warning")
                         ? "bg-amber-500/15 border-amber-400/40 text-amber-200"
                         : "bg-emerald-500/15 border-emerald-400/35 text-emerald-300"
                     }`}
                   >
-                    {diagnostics.issues.length}
+                    {activeDiagnostics.issues_total ?? activeDiagnostics.issues.length}
                   </span>
                 )}
                 {tab.id === "live" && (
@@ -506,25 +573,25 @@ export function TelemetryDrawer({
                   <span
                     data-testid="cockpit-readiness-score"
                     className={`px-2.5 py-1 rounded-lg border text-sm font-mono font-bold ${
-                      diagnostics?.status === "ready"
+                      activeDiagnostics?.status === "ready"
                         ? "bg-emerald-500/15 border-emerald-400/45 text-emerald-300"
-                        : diagnostics?.status === "needs_attention"
+                        : activeDiagnostics?.status === "needs_attention"
                         ? "bg-amber-500/15 border-amber-400/45 text-amber-200"
                         : "bg-[#181B22] border-white/[0.1] text-[#C5CBD8]"
                     }`}
                   >
-                    {diagnostics ? `${diagnostics.readiness_score}/100` : "—"}
+                    {activeDiagnostics ? `${activeDiagnostics.readiness_score}/100` : "—"}
                   </span>
                   <div className="min-w-0">
                     <h3 className="text-xs font-semibold text-[#E6E8EC] truncate">
-                      {diagnostics?.title || activeProject.title}
+                      {activeDiagnostics?.title || activeProject.title}
                     </h3>
                     <div className="text-[10px] text-[#8C93A3] font-mono">
                       Status:{" "}
                       <span className="uppercase text-[#E6E8EC]">
-                        {diagnostics?.status?.replace(/_/g, " ") || "loading"}
+                        {activeDiagnostics?.status?.replace(/_/g, " ") || "loading"}
                       </span>
-                      {diagnostics?.style_preset ? ` · ${diagnostics.style_preset}` : ""}
+                      {activeDiagnostics?.style_preset ? ` · ${activeDiagnostics.style_preset}` : ""}
                     </div>
                   </div>
                 </div>
@@ -544,44 +611,47 @@ export function TelemetryDrawer({
               </div>
 
               {diagError && (
-                <div className="p-2.5 rounded-lg bg-[#E5484D]/15 border border-[#E5484D]/50 text-xs text-[#E6E8EC]">
+                <div role="alert" className="p-2.5 rounded-lg bg-[#E5484D]/15 border border-[#E5484D]/50 text-xs text-[#E6E8EC]">
                   {diagError}
                 </div>
               )}
 
-              {diagnostics && (
+              {activeDiagnostics && (
                 <>
                   {/* 4 KPI Summary Cards */}
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                     <div className="p-2 rounded-xl bg-[#181B22] border border-white/[0.08]">
                       <div className="text-[10px] text-[#8C93A3]">Cast Sheets</div>
                       <div className="text-sm font-mono font-semibold text-[#E6E8EC]">
-                        {diagnostics.cast_sheets}
+                        {activeDiagnostics.cast_sheets}
                       </div>
                     </div>
                     <div className="p-2 rounded-xl bg-[#181B22] border border-white/[0.08]">
                       <div className="text-[10px] text-[#8C93A3]">Locations</div>
                       <div className="text-sm font-mono font-semibold text-[#E6E8EC]">
-                        {diagnostics.location_sheets}
+                        {activeDiagnostics.location_sheets}
                       </div>
                     </div>
                     <div className="p-2 rounded-xl bg-[#181B22] border border-white/[0.08]">
                       <div className="text-[10px] text-[#8C93A3]">Rendered / QA</div>
                       <div className="text-sm font-mono font-semibold text-[#E6E8EC]">
-                        {diagnostics.slots_rendered}
+                        {activeDiagnostics.slots_rendered}
                       </div>
                       <div className="text-[9.5px] font-mono text-[#8C93A3]">
-                        QA {diagnostics.slots_qa_passed} · OCR {diagnostics.ocr_warning_count}
+                        QA {activeDiagnostics.slots_qa_passed} · OCR {activeDiagnostics.ocr_warning_count}
                       </div>
                     </div>
                     <div className="p-2 rounded-xl bg-[#181B22] border border-white/[0.08]">
                       <div className="text-[10px] text-[#8C93A3]">Audio Ready</div>
                       <div className="text-sm font-mono font-semibold text-[#00CEC9]">
-                        {diagnostics.audio ? `${Math.round(diagnostics.audio.ready_pct)}%` : "n/a"}
+                        {activeDiagnostics.audio ? `${Math.round(activeDiagnostics.audio.ready_pct)}%` : "n/a"}
                       </div>
-                      {diagnostics.audio && (
+                      {activeDiagnostics.audio && (
                         <div className="text-[9.5px] font-mono text-[#8C93A3]">
-                          {diagnostics.audio.cached_count}/{diagnostics.audio.spoken_count} cues
+                          {activeDiagnostics.audio.cached_count}/{activeDiagnostics.audio.spoken_count} cues
+                          {activeDiagnostics.audio.sfx_cue_count > 0
+                            ? ` · ${activeDiagnostics.audio.sfx_cue_count} SFX`
+                            : ""}
                         </div>
                       )}
                     </div>
@@ -594,18 +664,18 @@ export function TelemetryDrawer({
                   >
                     <div className="flex items-center justify-between">
                       <h4 className="text-[11px] font-semibold uppercase tracking-wider text-[#8C93A3]">
-                        Actionable Checks ({diagnostics.issues.length})
+                        Actionable Checks ({activeDiagnostics.issues_total ?? activeDiagnostics.issues.length})
                       </h4>
-                      {diagnostics.issues.length === 0 && (
+                      {activeDiagnostics.issues.length === 0 && (
                         <span className="text-[11px] text-emerald-300 flex items-center gap-1">
                           <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
                           <span>All clear</span>
                         </span>
                       )}
                     </div>
-                    {diagnostics.issues.length > 0 && (
+                    {activeDiagnostics.issues.length > 0 && (
                       <ul className="space-y-1.5">
-                        {diagnostics.issues.map((issue, idx) => (
+                        {activeDiagnostics.issues.map((issue, idx) => (
                           <li
                             key={`${issue.code}-${issue.page_number ?? 0}-${issue.slot_id ?? ""}-${idx}`}
                             className={`p-2 rounded-lg border text-[11px] flex items-center justify-between gap-2 ${
@@ -638,9 +708,29 @@ export function TelemetryDrawer({
                                   className="min-h-[28px] px-2 rounded bg-[#12141A] hover:bg-[#1F232C] border border-white/[0.1] text-[10px] font-medium text-[#E6E8EC] flex items-center gap-1 cursor-pointer"
                                 >
                                   <ExternalLink className="w-2.5 h-2.5" aria-hidden="true" />
-                                  <span>p{issue.page_number}</span>
+                                  <span>
+                                    p{issue.page_number}
+                                    {issue.slot_id ? ` ${issue.slot_id.toUpperCase()}` : ""}
+                                  </span>
                                 </button>
                               )}
+                              {issue.page_number == null &&
+                                onIssueAction &&
+                                (issue.action_hint === "cast_bible" ||
+                                  issue.action_hint === "location_bible" ||
+                                  issue.action_hint === "watch_mode") && (
+                                  <button
+                                    type="button"
+                                    data-testid={`cockpit-action-${issue.action_hint}-${idx}`}
+                                    onClick={() => onIssueAction(issue.action_hint!)}
+                                    className="min-h-[28px] px-2 rounded bg-[#12141A] hover:bg-[#1F232C] border border-white/[0.1] text-[10px] font-medium text-[#00CEC9] flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <ExternalLink className="w-2.5 h-2.5" aria-hidden="true" />
+                                    <span>
+                                      {issue.action_hint === "watch_mode" ? "Watch" : "Bible"}
+                                    </span>
+                                  </button>
+                                )}
                               {issue.action_hint === "auto_polish" &&
                                 issue.page_number != null &&
                                 onAutoPolishPage && (
@@ -659,6 +749,11 @@ export function TelemetryDrawer({
                         ))}
                       </ul>
                     )}
+                    {(activeDiagnostics.issues_total ?? 0) > activeDiagnostics.issues.length && (
+                      <p className="text-[10px] text-[#8C93A3] font-mono">
+                        Showing top {activeDiagnostics.issues.length} of {activeDiagnostics.issues_total} checks.
+                      </p>
+                    )}
                   </div>
 
                   {/* Per-Page Health Matrix */}
@@ -667,9 +762,12 @@ export function TelemetryDrawer({
                     className="rounded-xl bg-[#181B22] border border-white/[0.08] p-2.5 space-y-2 overflow-x-auto"
                   >
                     <h4 className="text-[11px] font-semibold uppercase tracking-wider text-[#8C93A3]">
-                      Page Health Matrix ({diagnostics.pages.length})
+                      Page Health Matrix ({activeDiagnostics.pages.length})
                     </h4>
                     <table className="w-full text-left border-collapse text-[11px]">
+                      <caption className="sr-only">
+                        Per-page render, critic score, and OCR baked-text health
+                      </caption>
                       <thead>
                         <tr className="border-b border-white/[0.08] text-[10px] text-[#8C93A3]">
                           <th scope="col" className="py-1 pr-2 font-medium">Page</th>
@@ -680,7 +778,7 @@ export function TelemetryDrawer({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-white/[0.05]">
-                        {diagnostics.pages.map((pg) => (
+                        {activeDiagnostics.pages.map((pg) => (
                           <tr key={pg.page_number} className="text-[#E6E8EC]">
                             <td className="py-1.5 pr-2 font-mono">
                               <span className="font-semibold">p{pg.page_number}</span>
@@ -744,42 +842,42 @@ export function TelemetryDrawer({
                       Continuity &amp; Export Readiness
                     </h4>
                     <div className="flex flex-wrap gap-1.5 font-mono text-[10px]">
-                      {diagnostics.continuity.current_time_of_day && (
+                      {activeDiagnostics.continuity.current_time_of_day && (
                         <span className="px-2 py-0.5 rounded bg-[#0B0C0F] border border-white/[0.08] text-[#E6E8EC]">
-                          Time: {diagnostics.continuity.current_time_of_day}
+                          Time: {activeDiagnostics.continuity.current_time_of_day}
                         </span>
                       )}
-                      {diagnostics.continuity.weather && (
+                      {activeDiagnostics.continuity.weather && (
                         <span className="px-2 py-0.5 rounded bg-[#0B0C0F] border border-white/[0.08] text-[#E6E8EC]">
-                          Weather: {diagnostics.continuity.weather}
+                          Weather: {activeDiagnostics.continuity.weather}
                         </span>
                       )}
                       <span className="px-2 py-0.5 rounded bg-[#0B0C0F] border border-white/[0.08] text-[#A6ADBC]">
-                        Facts: {diagnostics.continuity.plot_facts_count}
+                        Facts: {activeDiagnostics.continuity.plot_facts_count}
                       </span>
                       <span className="px-2 py-0.5 rounded bg-[#0B0C0F] border border-white/[0.08] text-[#A6ADBC]">
-                        Outline Beats: {diagnostics.continuity.chapter_outline_count}
+                        Outline Beats: {activeDiagnostics.continuity.chapter_outline_count}
                       </span>
                     </div>
-                    {diagnostics.continuity.plot_facts.length > 0 && (
+                    {activeDiagnostics.continuity.plot_facts.length > 0 && (
                       <ul className="list-disc pl-4 space-y-0.5 text-[10.5px] text-[#C5CBD8]">
-                        {diagnostics.continuity.plot_facts.slice(-4).map((fact, idx) => (
+                        {activeDiagnostics.continuity.plot_facts.slice(-4).map((fact, idx) => (
                           <li key={idx}>{fact}</li>
                         ))}
                       </ul>
                     )}
                     <div className="flex flex-wrap gap-1.5 pt-1 border-t border-white/[0.06] text-[10px] font-mono">
                       {[
-                        { label: "PDF", ok: Boolean(diagnostics.exports.pdf_path) },
-                        { label: "CBZ", ok: Boolean(diagnostics.exports.cbz_path) },
-                        { label: "Webtoon", ok: Boolean(diagnostics.exports.webtoon_zip_path) },
+                        { label: "PDF", ok: Boolean(activeDiagnostics.exports.pdf_path) },
+                        { label: "CBZ", ok: Boolean(activeDiagnostics.exports.cbz_path) },
+                        { label: "Webtoon", ok: Boolean(activeDiagnostics.exports.webtoon_zip_path) },
                         {
                           label: "Continuity Sheet",
-                          ok: Boolean(diagnostics.exports.continuity_sheet_path),
+                          ok: Boolean(activeDiagnostics.exports.continuity_sheet_path),
                         },
                         {
-                          label: `MP4 (${diagnostics.exports.video_exports_count})`,
-                          ok: diagnostics.exports.video_exports_count > 0,
+                          label: `MP4 (${activeDiagnostics.exports.video_exports_count})`,
+                          ok: activeDiagnostics.exports.video_exports_count > 0,
                         },
                       ].map((exp) => (
                         <span
@@ -850,19 +948,25 @@ export function TelemetryDrawer({
             </div>
           </div>
 
+          {diagError && (
+            <div role="alert" className="p-2.5 rounded-lg bg-[#E5484D]/15 border border-[#E5484D]/50 text-xs text-[#E6E8EC]">
+              {diagError}
+            </div>
+          )}
+
           {/* Active & Recent Background Jobs */}
           <div
             data-testid="cockpit-active-jobs"
             className="rounded-xl bg-[#181B22] border border-white/[0.08] p-2.5 space-y-2"
           >
             <h3 className="text-[11px] font-semibold uppercase tracking-wider text-[#8C93A3]">
-              Background &amp; MCP Jobs ({diagnostics?.active_jobs?.length ?? 0})
+              Background &amp; MCP Jobs ({activeDiagnostics?.active_jobs?.length ?? 0})
             </h3>
-            {!diagnostics?.active_jobs?.length ? (
+            {!activeDiagnostics?.active_jobs?.length ? (
               <p className="text-[11px] text-[#8C93A3]">No active or recent background jobs.</p>
             ) : (
               <ul className="space-y-2">
-                {diagnostics.active_jobs.map((job) => (
+                {activeDiagnostics.active_jobs.map((job) => (
                   <li
                     key={job.job_id}
                     className="p-2 rounded-lg bg-[#0B0C0F] border border-white/[0.08] space-y-1 text-[11px]"
@@ -895,9 +999,14 @@ export function TelemetryDrawer({
                           disabled={cancellingJobId === job.job_id}
                           onClick={async () => {
                             setCancellingJobId(job.job_id);
+                            setDiagError(null);
                             try {
                               await cancelBackgroundJob(job.job_id);
                               await loadDiagnostics();
+                            } catch (err) {
+                              setDiagError(
+                                err instanceof Error ? err.message : "Failed to cancel background job"
+                              );
                             } finally {
                               setCancellingJobId(null);
                             }

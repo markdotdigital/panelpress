@@ -49,6 +49,7 @@ import {
   exportEpisodeReel,
   exportMotionComicVideo,
   fetchJobStatus,
+  fetchProjectDiagnostics,
   getPlaybackScript,
   projectFileUrl,
   synthesizePlaybackBeats,
@@ -535,6 +536,39 @@ export function ComicPlayerModal({
     setExportReelMeta(null);
     setExportReelError(null);
   }, [project.slug]);
+
+  // Auto-hydrate latest saved Episode Reel (if already stitched in exports/) for immediate inline playback
+  useEffect(() => {
+    if (!open || !project.slug) return;
+    let cancelled = false;
+    void fetchProjectDiagnostics(project.slug)
+      .then((diag) => {
+        if (cancelled) return;
+        const items = diag?.exports?.video_export_items ?? [];
+        const reels = items
+          .filter((it) => it.is_reel && Boolean(it.url))
+          .sort((a, b) => (b.mtime ?? 0) - (a.mtime ?? 0));
+        if (reels.length === 0) return;
+        const latest = reels[0];
+        const bust = Math.round((latest.mtime || Date.now() / 1000) * 1000);
+        setExportReelUrl((prev) => prev ?? appendCacheBust(latest.url, bust));
+        if (latest.srt_url) {
+          setExportReelSrtUrl((prev) => prev ?? appendCacheBust(latest.srt_url!, bust));
+        }
+        if (latest.vtt_url) {
+          setExportReelVttUrl((prev) => prev ?? appendCacheBust(latest.vtt_url!, bust));
+        }
+        setExportReelMeta(
+          (prev) => prev ?? `Saved · ${(latest.size_bytes / (1024 * 1024)).toFixed(1)}MB`
+        );
+      })
+      .catch(() => {
+        // Non-fatal: reel preview still populates on demand when user clicks Stitch
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, project.slug]);
   const [autoAdvance, setAutoAdvance] = useState(true);
   const [speed, setSpeed] = useState(1.0);
   const [muted, setMuted] = useState(false);
@@ -2700,12 +2734,13 @@ export function ComicPlayerModal({
                       }
                       if (finalRes && reelPollActiveRef.current) {
                         const bust = Date.now();
-                        const vUrl = finalRes.video_url.includes("?")
-                          ? `${finalRes.video_url}&t=${bust}`
-                          : `${finalRes.video_url}?t=${bust}`;
-                        setExportReelUrl(vUrl);
-                        setExportReelSrtUrl(finalRes.srt_url ? `${finalRes.srt_url}?t=${bust}` : null);
-                        setExportReelVttUrl(finalRes.vtt_url ? `${finalRes.vtt_url}?t=${bust}` : null);
+                        setExportReelUrl(appendCacheBust(finalRes.video_url, bust));
+                        setExportReelSrtUrl(
+                          finalRes.srt_url ? appendCacheBust(finalRes.srt_url, bust) : null
+                        );
+                        setExportReelVttUrl(
+                          finalRes.vtt_url ? appendCacheBust(finalRes.vtt_url, bust) : null
+                        );
                         setExportReelMeta(
                           `${finalRes.chapter_count}ch · ${finalRes.duration_sec.toFixed(1)}s · ${(finalRes.size_bytes / (1024 * 1024)).toFixed(1)}MB`
                         );
@@ -2761,6 +2796,7 @@ export function ComicPlayerModal({
               {exportReelUrl && (
                 <div className="space-y-1.5">
                   <video
+                    key={exportReelUrl}
                     data-testid="episode-reel-video-preview"
                     controls
                     playsInline
@@ -2770,6 +2806,7 @@ export function ComicPlayerModal({
                   >
                     {exportReelVttUrl && (
                       <track
+                        key={exportReelVttUrl}
                         kind="captions"
                         src={exportReelVttUrl}
                         srcLang="en"

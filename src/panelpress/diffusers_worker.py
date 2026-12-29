@@ -266,7 +266,43 @@ class TorchDiffusersBackend:
             self._cache_dir.mkdir(parents=True, exist_ok=True)
             os.environ["HF_HOME"] = str(self._cache_dir)
             os.environ["HF_HUB_CACHE"] = str(self._cache_dir / "hub")
+            os.environ["HF_XET_CACHE"] = str(self._cache_dir / "xet")
             os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+            if self._is_noexec_path(self._cache_dir):
+                # Containers mount /dev/shm with noexec; prevent transformers/kernels
+                # from attempting dlopen() on downloaded .so kernels in cache_dir.
+                os.environ.setdefault("USE_HUB_KERNELS", "NO")
+
+    @staticmethod
+    def _is_noexec_path(path: Path) -> bool:
+        try:
+            resolved = str(path.resolve())
+        except OSError:
+            resolved = str(path)
+        if resolved == "/dev/shm" or resolved.startswith("/dev/shm/"):
+            return True
+        mounts_file = Path("/proc/mounts")
+        if mounts_file.is_file():
+            best_mp = ""
+            best_opts = ""
+            try:
+                for line in mounts_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    parts = line.split()
+                    if len(parts) < 4:
+                        continue
+                    mp, opts = parts[1], parts[3]
+                    if (
+                        resolved == mp
+                        or resolved.startswith(mp.rstrip("/") + "/")
+                        or mp == "/"
+                    ) and len(mp) > len(best_mp):
+                        best_mp = mp
+                        best_opts = opts
+            except OSError:
+                return False
+            if "noexec" in best_opts.split(","):
+                return True
+        return False
 
     def list_models(self) -> list[str]:
         return list(self._allowed_models)
@@ -292,11 +328,14 @@ class TorchDiffusersBackend:
             shutil.rmtree(cache_path, ignore_errors=True)
         if self._cache_dir is None:
             return
-        # Prune unreferenced shared blobs (modern huggingface_hub / hf_xet stores
-        # deduplicated weight files in hub/blobs/ and xet/ outside models--<org>--<repo>)
+        # Prune unreferenced shared blobs (huggingface_hub >= 2.x / hf_xet stores
+        # deduplicated weight files in sharded hub/blobs/<2hex>/<sha> and xet/
+        # outside models--<org>--<repo>). Walk leaf files only so shard dirs
+        # containing blobs referenced by other cached models stay intact.
         hub_root = (self._cache_dir / "hub").resolve()
         shared_blobs = hub_root / "blobs"
         if shared_blobs.is_dir():
+            shared_blobs_resolved = shared_blobs.resolve()
             referenced: set[Path] = set()
             for model_dir in hub_root.glob("models--*"):
                 if not model_dir.is_dir():
@@ -307,17 +346,27 @@ class TorchDiffusersBackend:
                             referenced.add(entry.resolve())
                     except OSError:
                         continue
-            for blob in shared_blobs.iterdir():
+            for blob in list(shared_blobs.rglob("*")):
                 try:
+                    if not blob.is_file() or blob.name == ".huggingface-shared-blobs":
+                        continue
                     resolved = blob.resolve()
-                    if not resolved.is_relative_to(shared_blobs.resolve()):
+                    if not resolved.is_relative_to(shared_blobs_resolved):
                         continue
                     if resolved in referenced:
                         continue
-                    if blob.is_dir():
-                        shutil.rmtree(blob, ignore_errors=True)
-                    else:
-                        blob.unlink(missing_ok=True)
+                    blob.unlink(missing_ok=True)
+                except OSError:
+                    continue
+            # Clean up now-empty 2-hex shard subdirectories
+            for subdir in sorted(
+                (p for p in shared_blobs.rglob("*") if p.is_dir()),
+                key=lambda p: len(p.parts),
+                reverse=True,
+            ):
+                try:
+                    if subdir.resolve().is_relative_to(shared_blobs_resolved):
+                        subdir.rmdir()
                 except OSError:
                     continue
         xet_dir = (self._cache_dir / "xet").resolve()
@@ -421,6 +470,34 @@ class TorchDiffusersBackend:
             components_to_quantize=["transformer", "unet", "text_encoder", "text_encoder_2"],
         )
 
+    @staticmethod
+    def _move_unquantized_components_to_device(pipe: Any, dev: str) -> None:
+        """Move non-quantized sub-modules (especially `vae`) to `dev` without calling `.to()` on bnb modules."""
+        comp_map = getattr(pipe, "components", None)
+        candidates: list[Any] = (
+            list(comp_map.values())
+            if isinstance(comp_map, dict)
+            else [
+                getattr(pipe, attr, None)
+                for attr in ("vae", "text_encoder", "text_encoder_2", "text_encoder_3", "image_encoder")
+            ]
+        )
+        for comp in candidates:
+            if comp is None or not hasattr(comp, "to") or not hasattr(comp, "parameters"):
+                continue
+            if (
+                getattr(comp, "is_loaded_in_4bit", False)
+                or getattr(comp, "is_loaded_in_8bit", False)
+                or getattr(comp, "hf_quantizer", None) is not None
+                or getattr(comp, "quantization_method", None) is not None
+            ):
+                continue
+            try:
+                comp.to(dev)
+            except ValueError:
+                # bitsandbytes raises ValueError if .to() is attempted on a quantized module
+                continue
+
     def _load_pipeline_locked(self, model_id: str, mode: str) -> tuple[Any, str, Any]:
         import diffusers
         import torch
@@ -445,14 +522,23 @@ class TorchDiffusersBackend:
                     self._loaded_mode = mode
                     self._pipeline_name = type(converted_pipe).__name__
                     return converted_pipe, dev, torch
+                except ValueError as exc:
+                    # Architecture doesn't support this mode — fail fast WITHOUT evicting the warm pipeline.
+                    raise ValueError(
+                        f"Model {model_id!r} does not support {mode} mode via Diffusers AutoPipeline: {exc}"
+                    ) from exc
                 except Exception:
-                    # Fall through to clean eviction + full from_pretrained
+                    # Non-capability error: fall through to clean eviction + full from_pretrained
                     pass
 
         prev_model_id = self._loaded_model_id
         self._evict_locked()
         if prev_model_id and prev_model_id != model_id:
             self._evict_model_cache_locked(prev_model_id)
+        was_cached_before = bool(
+            (existing_cache := self._hub_model_cache_dir(model_id)) is not None
+            and existing_cache.is_dir()
+        )
         self._check_cache_headroom_locked(model_id)
 
         load_kwargs: dict[str, Any] = {"torch_dtype": dt}
@@ -464,47 +550,58 @@ class TorchDiffusersBackend:
 
         low = model_id.lower()
         pipe: Any = None
-        if mode == "inpaint":
-            auto_inpaint = getattr(diffusers, "AutoPipelineForInpainting", None)
-            if auto_inpaint is None:
-                raise ValueError(f"Installed diffusers package does not expose AutoPipelineForInpainting for {model_id!r}")
-            try:
-                pipe = auto_inpaint.from_pretrained(model_id, **load_kwargs)
-            except ValueError as exc:
-                raise ValueError(
-                    f"Model {model_id!r} does not support inpaint mode via Diffusers AutoPipeline: {exc}"
-                ) from exc
-        elif mode == "img2img":
-            auto_i2i = getattr(diffusers, "AutoPipelineForImage2Image", None)
-            if auto_i2i is None:
-                raise ValueError(f"Installed diffusers package does not expose AutoPipelineForImage2Image for {model_id!r}")
-            try:
-                pipe = auto_i2i.from_pretrained(model_id, **load_kwargs)
-            except ValueError as exc:
-                raise ValueError(
-                    f"Model {model_id!r} does not support img2img mode via Diffusers AutoPipeline: {exc}"
-                ) from exc
+        try:
+            if mode == "inpaint":
+                auto_inpaint = getattr(diffusers, "AutoPipelineForInpainting", None)
+                if auto_inpaint is None:
+                    raise ValueError(
+                        f"Installed diffusers package does not expose AutoPipelineForInpainting for {model_id!r}"
+                    )
+                try:
+                    pipe = auto_inpaint.from_pretrained(model_id, **load_kwargs)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Model {model_id!r} does not support inpaint mode via Diffusers AutoPipeline: {exc}"
+                    ) from exc
+            elif mode == "img2img":
+                auto_i2i = getattr(diffusers, "AutoPipelineForImage2Image", None)
+                if auto_i2i is None:
+                    raise ValueError(
+                        f"Installed diffusers package does not expose AutoPipelineForImage2Image for {model_id!r}"
+                    )
+                try:
+                    pipe = auto_i2i.from_pretrained(model_id, **load_kwargs)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Model {model_id!r} does not support img2img mode via Diffusers AutoPipeline: {exc}"
+                    ) from exc
 
-        if pipe is None:
-            if "lumina-image-2" in low and hasattr(diffusers, "Lumina2Pipeline"):
-                pipe = diffusers.Lumina2Pipeline.from_pretrained(model_id, **load_kwargs)
-            elif "sana" in low and "sprint" in low and hasattr(diffusers, "SanaSprintPipeline"):
-                pipe = diffusers.SanaSprintPipeline.from_pretrained(model_id, **load_kwargs)
-            elif "sana" in low and hasattr(diffusers, "SanaPipeline"):
-                pipe = diffusers.SanaPipeline.from_pretrained(model_id, **load_kwargs)
-            elif "chroma" in low and hasattr(diffusers, "ChromaPipeline"):
-                pipe = diffusers.ChromaPipeline.from_pretrained(model_id, **load_kwargs)
-            elif "pixart-sigma" in low and hasattr(diffusers, "PixArtSigmaPipeline"):
-                pipe = diffusers.PixArtSigmaPipeline.from_pretrained(model_id, **load_kwargs)
-            elif "stable-diffusion-3" in low and hasattr(diffusers, "StableDiffusion3Pipeline"):
-                pipe = diffusers.StableDiffusion3Pipeline.from_pretrained(model_id, **load_kwargs)
+            if pipe is None:
+                if "lumina-image-2" in low and hasattr(diffusers, "Lumina2Pipeline"):
+                    pipe = diffusers.Lumina2Pipeline.from_pretrained(model_id, **load_kwargs)
+                elif "sana" in low and "sprint" in low and hasattr(diffusers, "SanaSprintPipeline"):
+                    pipe = diffusers.SanaSprintPipeline.from_pretrained(model_id, **load_kwargs)
+                elif "sana" in low and hasattr(diffusers, "SanaPipeline"):
+                    pipe = diffusers.SanaPipeline.from_pretrained(model_id, **load_kwargs)
+                elif "chroma" in low and hasattr(diffusers, "ChromaPipeline"):
+                    pipe = diffusers.ChromaPipeline.from_pretrained(model_id, **load_kwargs)
+                elif "pixart-sigma" in low and hasattr(diffusers, "PixArtSigmaPipeline"):
+                    pipe = diffusers.PixArtSigmaPipeline.from_pretrained(model_id, **load_kwargs)
+                elif "stable-diffusion-3" in low and hasattr(diffusers, "StableDiffusion3Pipeline"):
+                    pipe = diffusers.StableDiffusion3Pipeline.from_pretrained(model_id, **load_kwargs)
+                else:
+                    pipe = diffusers.DiffusionPipeline.from_pretrained(model_id, **load_kwargs)
+
+            if self._cpu_offload and dev == "cuda" and hasattr(pipe, "enable_model_cpu_offload"):
+                pipe.enable_model_cpu_offload()
+            elif q_cfg is None:
+                pipe = pipe.to(dev)
             else:
-                pipe = diffusers.DiffusionPipeline.from_pretrained(model_id, **load_kwargs)
-
-        if self._cpu_offload and dev == "cuda" and hasattr(pipe, "enable_model_cpu_offload"):
-            pipe.enable_model_cpu_offload()
-        elif q_cfg is None:
-            pipe = pipe.to(dev)
+                self._move_unquantized_components_to_device(pipe, dev)
+        except Exception:
+            if not was_cached_before:
+                self._evict_model_cache_locked(model_id)
+            raise
         if hasattr(pipe, "enable_attention_slicing") and dev == "cuda":
             try:
                 pipe.enable_attention_slicing("auto")
@@ -573,11 +670,19 @@ class TorchDiffusersBackend:
                 if "strength" in sig_params:
                     kwargs["strength"] = max(0.05, min(1.0, float(req.strength)))
                 if mode == "inpaint" and req.mask_image is not None and "mask_image" in sig_params:
-                    kwargs["mask_image"] = ImageOps.fit(
+                    fitted_mask = ImageOps.fit(
                         req.mask_image.convert("L"),
                         (req.width, req.height),
                         method=Image.Resampling.NEAREST,
                     )
+                    fitted_active = int(np.count_nonzero(np.asarray(fitted_mask, dtype=np.uint8) > 127))
+                    if fitted_active < 100:
+                        fitted_mask.close()
+                        raise ValueError(
+                            f"Fail-fast Directive 5: mask contains only {fitted_active} active pixels "
+                            f"after fitting to {req.width}x{req.height} (< 100 required)"
+                        )
+                    kwargs["mask_image"] = fitted_mask
 
             with torch.inference_mode():
                 result = pipe(**kwargs)
@@ -607,7 +712,7 @@ class TorchDiffusersBackend:
                     "device": dev,
                     "pipeline": self._pipeline_name,
                     "mode": mode,
-                    "quantization": self._quantization,
+                    "quantization": self._quantization if dev == "cuda" else "none",
                     "steps": kwargs["num_inference_steps"],
                     "guidance_scale": cfg,
                 },

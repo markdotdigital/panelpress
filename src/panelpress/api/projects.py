@@ -362,6 +362,7 @@ def get_project_diagnostics_endpoint(request: Request, slug: str) -> dict[str, A
         p_ocr_slots: list[dict[str, Any]] = []
         p_balloons = 0
         p_sfx = 0
+        page_has_any_render = any(bool(sl.active_render_id) for sl in page.slots.values())
 
         for sid, slot in page.slots.items():
             total_slots += 1
@@ -393,7 +394,12 @@ def get_project_diagnostics_endpoint(request: Request, slug: str) -> dict[str, A
                                 "action_hint": "inspect_slot",
                             }
                         )
-                    if qa.ocr_baked_text_detected:
+                    has_ocr_baked = bool(
+                        qa.ocr_baked_text_detected
+                        or "baked_subtitle_ocr" in (qa.defects or [])
+                        or "baked_text_ocr" in (qa.defects or [])
+                    )
+                    if has_ocr_baked:
                         ocr_warning_count += 1
                         detected_preview = ", ".join(qa.ocr_detected_texts[:3]) or "text"
                         p_ocr_slots.append(
@@ -415,7 +421,7 @@ def get_project_diagnostics_endpoint(request: Request, slug: str) -> dict[str, A
             else:
                 issues.append(
                     {
-                        "severity": "error" if p_rendered > 0 else "info",
+                        "severity": "error" if page_has_any_render else "info",
                         "code": "slot_unrendered",
                         "page_number": page.page_number,
                         "slot_id": sid,
@@ -441,9 +447,9 @@ def get_project_diagnostics_endpoint(request: Request, slug: str) -> dict[str, A
         critic = page.critic_report
         critic_score = critic.score if critic is not None else None
         critic_passed = critic.passed if critic is not None else None
-        if critic is None or (critic.passed and critic.score >= 80):
+        if composited and (critic is None or (critic.passed and critic.score >= 80)):
             critic_ok_pages += 1
-        else:
+        elif critic is not None and (not critic.passed or critic.score < 80):
             issues.append(
                 {
                     "severity": "error" if not critic.passed else "warning",
@@ -486,7 +492,9 @@ def get_project_diagnostics_endpoint(request: Request, slug: str) -> dict[str, A
         )
         spoken_count = int(pb.get("spoken_count") or 0)
         cached_count = int(pb.get("cached_count") or 0)
-        sfx_cue_count = sum(len(b.get("sfx_cues") or []) for b in (pb.get("beats") or []))
+        sfx_cue_count = sum(
+            1 for b in (pb.get("beats") or []) if isinstance(b, dict) and b.get("kind") == "sfx"
+        )
         ready_pct = (
             round((cached_count / float(spoken_count)) * 100.0, 1)
             if spoken_count > 0
@@ -512,12 +520,44 @@ def get_project_diagnostics_endpoint(request: Request, slug: str) -> dict[str, A
         audio_diag = None
 
     video_exports: list[str] = []
+    video_export_items: list[dict[str, Any]] = []
     try:
         exports_dir = store.project_dir(clean_slug) / "exports"
         if exports_dir.is_dir():
-            video_exports = sorted(p.name for p in exports_dir.glob("*.mp4"))
+            mp4_files = sorted(exports_dir.glob("*.mp4"), key=lambda p: p.name)
+            video_exports = [p.name for p in mp4_files]
+            for mp4_p in mp4_files:
+                try:
+                    st_info = mp4_p.stat()
+                    sz = int(st_info.st_size)
+                    mtime = float(st_info.st_mtime)
+                except OSError:
+                    sz = 0
+                    mtime = 0.0
+                srt_p = mp4_p.with_suffix(".srt")
+                vtt_p = mp4_p.with_suffix(".vtt")
+                video_export_items.append(
+                    {
+                        "filename": mp4_p.name,
+                        "url": f"/api/projects/{clean_slug}/files/exports/{mp4_p.name}",
+                        "srt_url": (
+                            f"/api/projects/{clean_slug}/files/exports/{srt_p.name}"
+                            if srt_p.is_file()
+                            else None
+                        ),
+                        "vtt_url": (
+                            f"/api/projects/{clean_slug}/files/exports/{vtt_p.name}"
+                            if vtt_p.is_file()
+                            else None
+                        ),
+                        "is_reel": "_episode_reel_" in mp4_p.name,
+                        "size_bytes": sz,
+                        "mtime": mtime,
+                    }
+                )
     except OSError:
         video_exports = []
+        video_export_items = []
 
     active_jobs = get_job_manager(request).list_for_slug(
         clean_slug, include_recent=True, limit=12
@@ -546,7 +586,14 @@ def get_project_diagnostics_endpoint(request: Request, slug: str) -> dict[str, A
     )
 
     has_error_issue = any(it.get("severity") == "error" for it in issues)
-    if readiness_score >= 90 and not has_error_issue and rendered_slots == total_slots and total_slots > 0:
+    if (
+        readiness_score >= 90
+        and not has_error_issue
+        and ocr_warning_count == 0
+        and qa_failed_slots == 0
+        and rendered_slots == total_slots
+        and total_slots > 0
+    ):
         diag_status = "ready"
     elif rendered_slots > 0:
         diag_status = "needs_attention"
@@ -556,6 +603,7 @@ def get_project_diagnostics_endpoint(request: Request, slug: str) -> dict[str, A
     # Sort issues: errors first, then warnings, then info
     sev_rank = {"error": 0, "warning": 1, "info": 2}
     issues.sort(key=lambda it: (sev_rank.get(str(it.get("severity")), 9), it.get("page_number") or 0))
+    issues_total = len(issues)
 
     cont = project.continuity
     return {
@@ -606,8 +654,10 @@ def get_project_diagnostics_endpoint(request: Request, slug: str) -> dict[str, A
             "webtoon_zip_path": project.webtoon_zip_path,
             "continuity_sheet_path": project.continuity_sheet_path,
             "video_exports": video_exports,
+            "video_export_items": video_export_items,
             "video_exports_count": len(video_exports),
         },
+        "issues_total": issues_total,
         "issues": issues[:25],
     }
 

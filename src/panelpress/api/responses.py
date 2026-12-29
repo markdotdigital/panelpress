@@ -1085,6 +1085,7 @@ class ProjectDiagnosticsResponse(BaseModel):
     audio: dict[str, Any] | None = None
     active_jobs: list[FlexibleModel] = Field(default_factory=list)
     exports: dict[str, Any] = Field(default_factory=dict)
+    issues_total: int = 0
     issues: list[FlexibleModel] = Field(default_factory=list)
 
 

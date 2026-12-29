@@ -779,6 +779,8 @@ export function useProjectStream(
         "video.export.completed",
         "slot.shootout.progress",
         "slot.shootout.completed",
+        "showrunner.cancelled",
+        "engine.memory_handoff",
       ] as const) {
         es.addEventListener(extraEv, (ev) => {
           parseAndAccept(ev as MessageEvent);

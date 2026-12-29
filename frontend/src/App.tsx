@@ -3241,8 +3241,17 @@ export function App() {
           setActivePageNumber(pageNumber);
           if (slotId) {
             setActiveSlotId(slotId);
+            setSlotSheetOpen(true);
           }
           setActivityDrawerOpen(false);
+        }}
+        onIssueAction={(hint) => {
+          setActivityDrawerOpen(false);
+          if (hint === "cast_bible" || hint === "location_bible") {
+            setCastModalOpen(true);
+          } else if (hint === "watch_mode") {
+            setPlayerModalOpen(true);
+          }
         }}
         onAutoPolishPage={(pageNumber) => {
           setStudioView("canvas");

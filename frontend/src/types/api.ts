@@ -1548,8 +1548,18 @@ export interface ProjectDiagnosticsResponse {
     webtoon_zip_path: string | null;
     continuity_sheet_path: string | null;
     video_exports: string[];
+    video_export_items?: Array<{
+      filename: string;
+      url: string;
+      srt_url: string | null;
+      vtt_url: string | null;
+      is_reel: boolean;
+      size_bytes: number;
+      mtime: number;
+    }>;
     video_exports_count: number;
   };
+  issues_total?: number;
   issues: ProjectDiagnosticIssue[];
 }
 

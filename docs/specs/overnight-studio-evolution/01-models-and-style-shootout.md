@@ -133,3 +133,15 @@ Ran a fifth zero-disk ephemeral cloud GPU burst (1x NVIDIA A40 48 GB, `volumeInG
   - Hot-swapped to `StableDiffusionXLPipeline` (`8,704 MiB` VRAM, `6.57s` warm `832x1024` cast sheets for Showcase #15 `kira` & `vex`).
   - Executed **live Directive-5 masked inpainting** on Showcase #13 `s1` (`12,028` active mask pixels over the `'RE'` sleeve patch, `strength=0.90`): in-memory `AutoPipelineForInpainting.from_pipe()` converted to `StableDiffusionXLInpaintPipeline` with zero disk reload (`6.07s` GPU / `8.13s` wall, `8,437.8 MiB` VRAM; `inside_mask_mae=41.36` vs `outside_mask_mae=7.69`), seamlessly replacing the sleeve patch with solid magenta jacket folds.
 - **Production Cache-Eviction Catch:** Live `/dev/shm/hf_cache/hub` inspection revealed that modern `huggingface_hub` / `hf_xet` stores deduplicated weight payloads under shared `hub/blobs/` (`16 GiB`) and `xet/` while `models--<org>--<repo>` only holds symlinks (`1.6 MiB`). Hardened `TorchDiffusersBackend._evict_model_cache_locked()` to prune unreferenced shared `hub/blobs/` entries (preserving any blobs still linked by remaining `models--*` snapshots) and `xet/` chunks on swap.
+
+## 10. Round 7 Live CUDA Hardening Proof — NF4 Quantization, `noexec` `/dev/shm` & Sharded Blob Eviction
+
+Verified `src/panelpress/diffusers_worker.py` live on an ephemeral NVIDIA A40 pod (`torch 2.16.0+cu132`, `diffusers 0.44.0`, `huggingface_hub 2.8.0`, `bitsandbytes 0.51.0`, `24 GiB` `/dev/shm` mounted `noexec`, `$0.06` spend, terminated immediately to `Active Pods: 0`):
+
+- **`noexec` `/dev/shm` Hub Kernels Fix:** Detected `noexec` cache mounts automatically and set `USE_HUB_KERNELS=NO` + `HF_XET_CACHE=<cache_dir>/xet`, preventing `transformers`/`kernels` from crashing on `dlopen()` of downloaded `.so` kernels inside `/dev/shm`.
+- **Live BitsAndBytes NF4 Quantization (`--quantize nf4`, `cpu_offload=False` & `True`):**
+  - Fixed device mismatch crash (`vae` left on CPU when `--quantize nf4` ran without `--cpu-offload`) via `_move_unquantized_components_to_device()`.
+  - **`SANA 1.5 1.6B` NF4 (`cpu_offload=False`):** `6,417.6 MiB` peak VRAM (`6.3 GiB`, down from `10.1 GiB` unquantized); with `--cpu-offload`: **`2,394.3 MiB` (~`2.3 GiB` VRAM)**.
+  - **`Animagine XL 4.0` NF4 (`cpu_offload=False`):** **`3,236.0 MiB` (`3.16 GiB`, down from `8.5 GiB` unquantized)**; live `from_pipe` NF4 masked inpainting completed in **`1.12s`** at `3,236.2 MiB` VRAM.
+- **Live Sharded `hub/blobs/<2hex>/<sha>` Cache Eviction Proof:** Fixed `_evict_model_cache_locked()` to walk leaf files recursively (preserving `.huggingface-shared-blobs` and sibling blobs referenced by remaining snapshots in shared 2-hex shard directories). Swapping `SANA 1.5` (`9.73 GB`) -> `Animagine XL 4.0` (`6.94 GB`) kept `/dev/shm` at **`6.94 GB used / 18.06 GB free`** instead of accumulating `~16.7 GB`.
+- **Warm Pipeline Preservation on Unsupported Mode:** Requesting `inpaint` on `SANA 1.5` now fails fast with HTTP `422` (`ValueError`) without evicting the loaded `SanaPipeline` from VRAM.

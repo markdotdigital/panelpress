@@ -226,9 +226,19 @@ export function resolveAdapterSelectionDefaults(
     if (defaultModel.trim() === "gemini-2.5-flash-image") defaultModel = "";
   }
   if (next !== "openai_image") {
-    if (endpoint.trim() === "https://api.openai.com/v1") endpoint = "";
+    if (
+      endpoint.trim() === "https://api.openai.com/v1" ||
+      endpoint.trim() === "http://127.0.0.1:8000/v1"
+    ) {
+      endpoint = "";
+    }
     if (apiKeyEnv.trim() === "OPENAI_API_KEY") apiKeyEnv = "";
-    if (defaultModel.trim() === "gpt-image-1") defaultModel = "";
+    if (
+      defaultModel.trim() === "gpt-image-1" ||
+      OPEN_DIFFUSERS_WORKER_MODELS.some((m) => m.id === defaultModel.trim())
+    ) {
+      defaultModel = "";
+    }
   }
   if (next !== "runpod_serverless") {
     if (endpoint.trim() === "https://api.runpod.ai/v2") endpoint = "";
@@ -345,7 +355,10 @@ export const OPEN_DIFFUSERS_WORKER_MODELS: ReadonlyArray<{
   },
 ];
 
-export function resolveOpenDiffusersPreset(modelId?: string): {
+export function resolveOpenDiffusersPreset(
+  modelId?: string,
+  existingEngineIds?: ReadonlyArray<string>
+): {
   adapter: AdapterType;
   role: EngineRole;
   name: string;
@@ -359,13 +372,21 @@ export function resolveOpenDiffusersPreset(modelId?: string): {
   requireLidOpen: boolean;
   minFreeGb: number;
   safetyMarginGb: number;
+  rejectLargeLlmGb: number;
   maxLeaseMinutes: number;
 } {
+  const existingSet = new Set(existingEngineIds ?? []);
+  let candidateId = "open-diffusers-worker";
+  let suffix = 2;
+  while (existingSet.has(candidateId)) {
+    candidateId = `open-diffusers-worker-${suffix}`;
+    suffix += 1;
+  }
   return {
     adapter: "openai_image",
     role: "image",
-    name: "Open Diffusers Worker",
-    id: "open-diffusers-worker",
+    name: candidateId === "open-diffusers-worker" ? "Open Diffusers Worker" : `Open Diffusers Worker ${suffix - 1}`,
+    id: candidateId,
     endpoint: "http://127.0.0.1:8000/v1",
     apiKeyEnv: "",
     defaultModel: (modelId && modelId.trim()) || OPEN_DIFFUSERS_WORKER_MODELS[0].id,
@@ -375,6 +396,7 @@ export function resolveOpenDiffusersPreset(modelId?: string): {
     requireLidOpen: false,
     minFreeGb: 0,
     safetyMarginGb: 0,
+    rejectLargeLlmGb: 0,
     maxLeaseMinutes: 240,
   };
 }
@@ -628,20 +650,28 @@ export function EnginesDrawer({
   };
 
   const applyOpenDiffusersPreset = (modelId?: string) => {
-    const preset = resolveOpenDiffusersPreset(modelId);
+    const preset = resolveOpenDiffusersPreset(
+      modelId,
+      engines.map((e) => e.id)
+    );
     setAdapter(preset.adapter);
     setRole(preset.role);
     setName(preset.name);
     setId(preset.id);
     setEndpoint(preset.endpoint);
+    setSecretEnv("");
     setApiKeyEnv(preset.apiKeyEnv);
     setDefaultModel(preset.defaultModel);
+    setNodeAgentUrl("");
+    setHeadroomUrl("");
+    setShowDeviceLimits(false);
     setShowGuard(preset.showGuard);
     setRequireApproval(preset.requireApproval);
     setRequireAc(preset.requireAc);
     setRequireLidOpen(preset.requireLidOpen);
     setMinFreeGb(preset.minFreeGb);
     setSafetyMarginGb(preset.safetyMarginGb);
+    setRejectLargeLlmGb(preset.rejectLargeLlmGb);
     setMaxLeaseMinutes(preset.maxLeaseMinutes);
     setError(null);
   };
