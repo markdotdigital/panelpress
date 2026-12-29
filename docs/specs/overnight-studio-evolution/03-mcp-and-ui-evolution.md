@@ -1,56 +1,41 @@
 # Agentic MCP Expansion & Studio UI/UX Evolution (03)
 
-## 1. MCP Server Upgrade (52 → 60 Tools + Resources + Prompts)
+## 1. MCP Server Upgrade (52 → 70 Tools + 5 Resources + 4 Prompts)
 
-PanelPress's built-in Model Context Protocol server (`src/panelpress/mcp_server.py` and `src/panelpress/api/mcp.py`) was expanded while strictly preserving the Protected Node human-only security boundary (zero engine CRUD or approval tools exposed).
+PanelPress's built-in Streamable HTTP and stdio Model Context Protocol server (`src/panelpress/mcp_server.py`, `src/panelpress/api/mcp.py`) grew by 18 high-leverage tools while strictly upholding the Protected Node human-only security boundary (zero engine CRUD or approval tools exposed):
 
-### 8 New Tools (60 Total)
-- **Catalog & Discovery (placed above `validate_slug` guard):**
-  - `list_styles()` — returns all 20 presets (also exposed via REST alias `GET /api/styles`).
-  - `get_craft_recipes(style_preset?)` — returns camera, shot framing, and lighting guidance.
-  - `list_engine_models(engine_id, style_preset?)` — lists installed models ranked for a style preset.
-- **Direct Authoring, Rendering & Diagnostics:**
-  - `apply_style_preset(slug, style_preset)` — applies palette, chrome border, fonts, and SFX defaults across a project.
-  - `render_page(slug, page_number, ...)` — renders unlocked slots on a page and composites.
-  - `preview_voice(slug, voice_id?, text, speed?)` — auditions voices against the active TTS backend.
-  - `export_audio_drama(slug, ...)` — masters and writes `exports/{slug}_audio_drama.wav`.
-  - `get_project_diagnostics(slug)` — summarizes render coverage, locks, QA warnings, voice assignments, and export readiness.
+### 18 New Tools Added (70 Total)
+- **Catalog, Craft & Audio Discovery:** `list_styles`, `get_craft_recipes`, `list_engine_models`, `list_audio_catalog`.
+- **Direct Authoring, Storyboarding & Expressions:** `apply_style_preset`, `script_to_storyboard` (shared `storyboard_service.py` with screenplay parser, Cast Bible linking, `dry_run` parity), `apply_slot_expression_preset`.
+- **Rendering, A/B Shootouts & Self-Healing QA:** `render_page`, `run_slot_shootout`, `promote_shootout_winner`, `auto_polish_page` (with `heal_ocr_baked_text` + `async_mode`), `auto_polish_issue`.
+- **Audio, Video & Multi-Format Issue Bundling:** `preview_voice` (with `speed`/`exaggeration`/`cfg_weight`), `export_audio_drama`, `export_motion_comic_video` (with title card & `.srt`/`.vtt`), `export_episode_reel`, `export_all_issue_formats`, `get_project_diagnostics` (backed by unified `GET /api/projects/{slug}/diagnostics`).
 
 ### MCP Resources & Prompts
-- **Resources (`resources/list`, `resources/templates/list`, `resources/read`):**
-  - `panelpress://catalog/styles`
-  - `panelpress://catalog/templates`
-  - `panelpress://catalog/craft`
-  - `panelpress://projects`
-  - Resource template: `panelpress://projects/{slug}` (returns `-32002` when missing)
-- **Prompts (`prompts/list`, `prompts/get`):**
-  - `create_comic_issue`
-  - `visual_style_shootout`
-  - `audit_and_polish_issue`
-  - `produce_audio_drama`
+- **5 Static Resources + 1 Template:** `panelpress://catalog/styles`, `panelpress://catalog/templates`, `panelpress://catalog/craft`, `panelpress://catalog/audio`, `panelpress://projects`, and `panelpress://projects/{slug}`.
+- **4 Prompts:** `create_comic_issue`, `visual_style_shootout`, `audit_and_polish_issue`, `produce_audio_drama`.
+- Verified live over both Streamable HTTP (`/mcp`) and stdio bridge (`panelpress mcp --url ...`), with dynamic `/llms.txt` and aligned `skills/panelpress/SKILL.md`.
 
-Updated `/mcp` discovery payload (`tools_count: 60`, `resources_count: 4`, `prompts_count: 4`), `build_llms_txt()`, `README.md`, and `skills/panelpress/SKILL.md`.
+## 2. Studio UI/UX Evolution (Waves 7–15)
 
-## 2. Wave 7 Studio UI/UX Evolution
+Built using **Modern Web Guidance** across native `<dialog closedby="any">`, labeled sliders with `aria-valuetext`, semantic tables with `<caption>`, accessible tablists, styled `<progress class="studio-progress">`, WCAG Focus Not Obscured footer stacking, and `prefers-reduced-motion`-safe animations, compiled into the Node-free static bundle (`src/panelpress/static/`):
 
-Implemented with **Modern Web Guidance** (`dialog`, `slider`, and `accessibility` guides): native `<dialog>` with `showModal()`, labeled `<input type="range">` controls with `aria-valuetext` and `:focus-visible` outlines, `role="img"` + `<title>` on non-decorative SVGs, and `prefers-reduced-motion`-safe animation (`motion-safe:animate-pulse`).
+### New Studio Components
+- **`StylePresetGallery.tsx`:** 31-card visual style gallery with category tabs (`All`, `Color`, `B&W / Manga`, `Print & Retro`, `Painterly`), swatch bars, `print_finish` & `Auto-LoRA` badges, and 1-click apply.
+- **`TemplateMiniPreview.tsx`:** Proportional B5 SVG (`viewBox="0 0 1280 1816"`) layout previews for all 32 Koma-Wari templates with highlighted floating insets and cover badges.
+- **`StyleShootoutModal.tsx`:** Native `<dialog>` interactive A/B Style & Model Shootout Lab comparing 2–4 image-only checkpoints/styles with shared seeds, live `<progress>`, CV + OCR QA badges, and 1-click **Promote** / **Promote + Apply Style**.
+- **`StoryboardWizardModal.tsx`:** Native `<dialog>` Script-to-Storyboard Wizard with live `dry_run` SVG template previews, multi-dialogue beat previews, style picker, and 1-click issue scaffolding (accessible on both desktop & mobile TopBar).
+- **`KeyboardShortcutsModal.tsx`:** Native `<dialog>` shortcut guide (`?`, `←`/`→`, `1`/`2`/`3`, `Space`, `C`).
 
-### New Components
-- **`frontend/src/components/StylePresetGallery.tsx`**: Visual 20-card style picker with category filter tabs (`All`, `Color`, `B&W / Manga`, `Print & Retro`, `Painterly`), mini swatch bar (`header_bg_color`, `header_accent_color`, `border_color`, `paper_tint_hint`), border-style/color/RTL badges, and 1-click apply.
-- **`frontend/src/components/TemplateMiniPreview.tsx`**: Lightweight proportional B5 SVG (`viewBox="0 0 1280 1816"`) layout preview rendering slot polygons/rects with highlighted amber strokes on floating insets and cover badge cues.
-- **`frontend/src/components/KeyboardShortcutsModal.tsx`**: Native `<dialog>` modal opened via `?`, closed via `Esc` or backdrop light-dismiss, documenting `?`, `←`/`→`, `1`/`2`/`3`, `Space`, and `C`.
+### Major Upgrades to Core Studio Surfaces
+- **2-Page Comic Issue Spread Reader (`ComicPlayerModal.tsx` + `TopBar.tsx`):** TopBar **Read** button opens directly in `"spread"` mode with realistic center book-spine shadow, true LTR & RTL leaf ordering (`[P3 | P2]` + `ArrowLeft` advancing forward in RTL), unblocked bottom `spread-scrubber` (`FC`, `2–3`, `4–5`, `P6`, `BC`, `Fit`), scroll-safe `1.5×` zoom, and automatic `< 640px` **single-page mobile flipbook** adaptation.
+- **4-Channel Watch Mixer, Async Motion Comic MP4 & Episode Reel Player (`ComicPlayerModal.tsx`):** Independent Voices, SFX, Ambient, and Music Score faders (10-theme picker + live speech ducking), live Web Audio `StereoPannerNode`, animated title-card toggle, `16:9`/`9:16`/`1:1` framing + burned subtitles + `.srt`/`.vtt` downloads, async `<progress>` + Cancel, and Multi-Chapter Episode Reel sequencing (`#1/#2` Up/Down reorder, bumper slider, auto-hydrated inline `<video controls>` + WebVTT `<track kind="captions">`).
+- **3-Tab Unified Studio Cockpit (`TelemetryDrawer.tsx` + `useProjectStream.ts`):** `Activity Log` (default), `Diagnostics` (readiness score `0–100`, 4 KPI cards, semantic Page Health Matrix table, 1-click jump to page/slot/Bible/Watch Mode, async **Polish Issue** & **Export All Formats** with multimedia toggle and cache-busted links for PDF/CBZ/Webtoon/Continuity/WAV/MP4), and `Live Stream` (SSE ring buffer + running background job Cancel).
+- **Direct-Manipulation Lettering & Print-Finish Preview (`B5Canvas.tsx`, `CanvasToolbar.tsx`, `SlotSheet.tsx`):** 25-step Letter Mode Undo/Redo stack (`Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z`) committing lazily on real movement, Connected Double Balloon SVG bridges & `Link → #N` selector, Curved SFX slider (`[-1.0, 1.0]`) + responsive `<textPath>` arch preview, debounced **Finish** toolbar popover (16 print finishes, 24 borders, width slider), hidden cover inset exclusion, and per-slot Expression Slider LoRA presets.
+- **Cast Bible Voice Studio & 1-Click Open Diffusers Preset (`CastBibleModal.tsx`, `EnginesDrawer.tsx`):** Per-character TTS Engine selector, `Voice ID` datalist, `Speed` / `Exaggeration` / `CFG Weight` sliders, zero-shot voice reference audio upload/preview/delete (`<audio>`), and 1-click **Open Diffusers Worker** preset with model chips (`SANA 1.5`, `Lumina 2.0`, `Animagine XL 4.0`, `Chroma1-HD`) strictly preserving human-only Protected Node guard defaults.
 
-### Upgraded Existing Components (100% Existing `data-testid` Compatibility Preserved)
-- **`ProjectModal.tsx`**: Synced all 20 backend presets verbatim (`gutter_color: "#F4F5F8"` invariant preserved), expanded `BORDER_STYLE_OPTIONS` to 13, and embedded `<StylePresetGallery />` in both New Project and Metadata tabs.
-- **`PageStrip.tsx`**: Retained `template-switcher-select` `<select>` alongside a new filterable visual SVG template grid (`All`, `1–3`, `4–5`, `6+`, `Covers`).
-- **`ComicPlayerModal.tsx`**: Added 3-channel mixer (`Voice`, `SFX`, `Ambient` — preserving `AMBIENT_BED_VOLUME = 0.1` default), clickable color-coded Beat Timeline Scrubber (`watch-timeline-scrubber`), **"Export Audio Drama (.wav)"** button (`export-audio-drama-btn`) with direct download link, and kinetic SFX pulse badge (`motion-safe:animate-pulse`).
-- **`CastBibleModal.tsx`**: Added per-character `Voice ID` input with `<datalist>` suggestions for local Kokoro/Timbre voices and `Voice Speed` slider (`0.70×–1.40×`), wired to cast save and `previewVoice()`.
-- **`B5Canvas.tsx`**: Added Letter Mode inline controls for `sfx_style` (6 styles), `angle` (`-45°..45°`), and `scale` (`0.5×..2.0×`) with live CSS transform/glow/outline preview.
-- **`App.tsx`**: Added global keyboard shortcuts (`?`, `←`/`→`, `1`/`2`/`3`, `Space`, `C`) safely ignoring `INPUT`, `TEXTAREA`, `SELECT`, `contentEditable`, and modifier-key chords.
-- **`types/api.ts` & `api/client.ts`**: Extended TypeScript types for all 24 templates, 13 borders, `SfxStyle`/transforms, `voice_id`/`voice_speed`, style SFX/paper hints, `exportAudioDrama()`, and extended `previewVoice()`.
+## 3. Verification & Real Headless Chrome CDP Audits
 
-## 3. UI Verification & Live Browser Audit Status
-
-- **Vitest + Production Build:** `15/15` test files (`134/134` tests including 6 new tests in `StudioEvolutionWave7.test.tsx`), `tsc --noEmit` clean, Vite bundle built into `src/panelpress/static/` (`assets/index-Dp99Bgu7.js`, `assets/index-CgckKfhe.css`, aligned with `ExportAudioDramaResponse` in `ccb8bf5`).
-- **Live Server Verification:** Deployed container serves `HTTP 200` for `/`, `/assets/index-Dp99Bgu7.js`, `/assets/index-CgckKfhe.css`, `/api/health` (`24` templates), `/api/styles` (`20` styles), and `/mcp` (`60` tools, `4` resources, `4` prompts).
-- **Interactive Browser Subagent Note:** The automated Chrome DevTools subagent encountered a local macOS sandbox permission error reading `~/Library/Application Support/Google/Chrome/DevToolsActivePort` (`EPERM: operation not permitted`). No sandbox bypass was attempted. Recommended follow-up for Mark: verify the new modals interactively once in Chrome at desktop & mobile widths (or grant remote-debugging access if desired for future headless UI audits).
+- **Automated Frontend Gates (`HEAD 86d9e96`):** `tsc --noEmit` clean (`0` errors), **`21/21` Vitest test files (`166/166` tests)** including stateful DOM interaction suites, Vite production bundle (`index-CsXrQTI-.js`, `index-DJOmo1Ty.css`) verified inside Node-free Docker image.
+- **Live Interactive Headless Chrome CDP Audits (Desktop `1440×900` + Mobile `390×844`):**
+  - Verified live across `issue01-glass-observatory` (LTR), `issue02-crimson-lantern-scroll` (RTL), `issue03-azure-zephyr-cipher` (LTR), and `issue04-ashen-reliquary` (LTR), plus Showcases #11–#15.
+  - Confirmed 2-Page Spread Reader LTR & RTL leaf ordering (`ArrowLeft` advancing forward in RTL), unblocked `spread-scrubber`, scroll-safe `1.5×` zoom, mobile single-page flipbook (`0px` horizontal overflow across all tested viewports), Cockpit async **Polish Issue** & **Export All Formats**, `StyleShootoutModal`, `StoryboardWizardModal`, Letter Mode pointer drag + Undo/Redo, `EnginesDrawer` Open Diffusers preset + adapter-switch reset, and auto-hydrated inline `<video readyState: 4>` + 14 live WebVTT `<track>` cues — **`0` console errors, `0` uncaught page errors, `0` HTTP `>= 400` failures**.

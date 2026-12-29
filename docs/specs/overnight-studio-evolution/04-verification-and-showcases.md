@@ -1,95 +1,54 @@
-# Verification Receipts & Live Showcase Issues (04)
+# Verification Receipts & Early Single-Page Showcases (04)
 
-## 1. Live Showcase Issues Produced End-to-End
+## 1. `AGENTS.md` §5 Required Verification Gates (Final Code-Freeze Baseline `86d9e96`)
 
-Three full showcase issues were generated live against the rebuilt PanelPress container using real Draw Things rendering (Apple Silicon), real local TTS synthesis (24-voice OpenAI-compatible backend), VLM-hybrid Page Critic review, Audio Drama WAV mastering, and 300 DPI Tankobon PDF export.
+All four mandatory repository merge gates passed cleanly on the final code commit (`86d9e96`, clean working tree, code frozen throughout the subsequent 4-Issue Anthology sprint):
 
-### Showcase 1 — *The Brass Meridian* (`showcase-ligne-claire-clocktower`)
-- **Driver:** REST API
-- **Style & Chrome:** `ligne_claire_euro` · `european_clean` · LTR
-- **Templates:** P1 `l_shape_anchor_4panel` (4 slots) · P2 `panorama_and_beats_5panel` (5 slots)
-- **Model:** `flux_3_klein_q8p.ckpt` (`16` steps, `CFG 1.0`, `DDIM Trailing`)
-- **Voices:** `bm_george` (Inspector Henri) & `af_bella` (Clara)
-- **Quality & Critic:**
-  - All 9/9 slots passed local QA (`92/100`). P2 `s2` was re-rolled once (`seed=9912`) to eliminate two tiny baked-in gibberish speech bubbles.
-  - **P1 Critic (`vlm_hybrid`):** `passed=True`, **`100/100`**, `0` issues.
-  - **P2 Critic (`vlm_hybrid`):** `passed=False`, **`92/100`**, 1 issue flagged: `awkward_or_misspelled_sfx`. *(Visual QA confirmed both composite PNGs are spotless; `passed=False` reflects the single VLM SFX phrasing flag.)*
-- **Artifacts:**
-  - `page_001.png` (`3,695,301` bytes) · `page_002.png` (`4,019,556` bytes)
-  - `showcase-ligne-claire-clocktower.pdf`: `1,042,906` bytes, `2` pages, `MediaBox [0 0 307.2 435.84]`, **`300.00 × 300.00` DPI** (from `1280×1816` RGB)
-  - `showcase-ligne-claire-clocktower_audio_drama.wav`: `1,305,684` bytes, `24000 Hz`, mono, 16-bit PCM, `652,820` frames, **`27.201s`** (`10` beats: `7` spoken + `3` SFX, `warnings=[]`)
-
-### Showcase 2 — *Crimson Lantern Bridge* (`showcase-ukiyoe-storm-bridge`)
-- **Driver:** REST API
-- **Style & Chrome:** `ukiyoe_woodblock` · `woodblock_double` · RTL
-- **Templates:** P1 `full_bleed_splash_1panel` (1 slot) · P2 `diagonal_shonen_clash_5panel` (5 slots)
-- **Model:** `anima_turbo_1.0_q8p.ckpt` (`10` steps, `CFG 1.0`, `Euler A Trailing`, **`16.3–29.7s`/panel** on Apple Silicon after `cee7937`)
-- **Voices:** `am_michael` & `af_heart`
-- **Quality & Critic:**
-  - All 6/6 slots passed local QA (`92/100`). Lettering was polished with zero panel re-renders (`SPLASH!` contrast fix, `SHING!` aligned to katana edge, `KABOOM!` centered inside wave crest).
-  - **P1 Critic (`vlm_hybrid`):** `passed=True`, **`68/100`**, 4 warnings: `CLIPPED_SFX`, `BALLOON_TAIL_OVERLAP`, `CAPTION_LEGIBILITY`, `SPLASH_BALLOON_PLACEMENT`. *(Notable cross-page VLM variance: the critic flagged page 2 details while auditing page 1's single splash.)*
-  - **P2 Critic (`vlm_hybrid`):** `passed=True`, **`84/100`**, 2 warnings: `SFX_CLIP`, `BALLOON_TAIL_AMBIGUITY`.
-- **Artifacts:**
-  - `page_001.png` (`3,104,316` bytes) · `page_002.png` (`3,091,624` bytes)
-  - `showcase-ukiyoe-storm-bridge.pdf`: `751,368` bytes, `2` pages, `MediaBox [0 0 307.2 435.84]`, **`300.00 × 300.00` DPI** (from `1280×1816` RGB)
-  - `showcase-ukiyoe-storm-bridge_audio_drama.wav`: `810,574` bytes, `24000 Hz`, mono, 16-bit PCM, `405,265` frames, **`16.886s`** (`7` beats: `4` spoken + `3` SFX, `warnings=[]`)
-
-### Showcase 3 — *Midnight Express* (`showcase-risograph-neon-express`)
-- **Driver:** **60-tool MCP HTTP server** end-to-end (`resources/read panelpress://catalog/styles`, `prompts/get`, `apply_style_preset`, `update_page_slots`, `render_slot`, `composite_page`, `run_page_critic`, `get_project_diagnostics`, `export_audio_drama`, `export_issue`)
-- **Style & Chrome:** `risograph_zine` · `riso_offset` · LTR
-- **Template:** P1 `spotlight_center_5panel` (5 slots)
-- **Model:** `qwen_image_2.1_turbo_q8p.ckpt` (`8` steps, `CFG 1.0`, `DDIM Trailing`, `70.2–98.4s`/panel)
-- **Voices:** `af_nova` & `am_echo`
-- **Quality & Critic:**
-  - MCP `get_project_diagnostics` reported `slots_rendered: "5/5"`, `slots_qa_passed: "5/5"`, `composited: true`, `critic_passed: true`, `critic_score: 52` (`exports.pdf_path: null` only because `export_issue` ran after diagnostics).
-  - **P1 Critic (`vlm_hybrid`):** `passed=True`, **`52/100`**, 6 warnings: `STYLE_MISMATCH`, `PALETTE_DRIFT`, `BALLOON_GUTTER_OVERLAP`, `BALLOON_TAIL_AMBIGUITY`, `HAIR_LENGTH_INCONSISTENCY`, `SFX_PLACEMENT`.
-  - **Honest Visual Finding:** `qwen_image_2.1_turbo_q8p.ckpt` rendered the center spotlight (`s3`) in crisp cel-anime style while perimeter portraits (`s2`, `s5`) leaned photorealistic because individual slot prompts did not pin identical medium anchors; `s3`'s balloon also crowds the gutter and `ZZZT!` floats high in `s4`. This is a valuable prompt-templating insight for future multi-slot risograph generation.
-- **Artifacts:**
-  - `page_001.png` (`3,718,173` bytes)
-  - `showcase-risograph-neon-express.pdf`: `409,991` bytes, `1` page, `MediaBox [0 0 307.2 435.84]`, **`300.00 × 300.00` DPI** (from `1280×1816` RGB)
-  - `showcase-risograph-neon-express_audio_drama.wav`: `815,592` bytes, `24000 Hz`, mono, 16-bit PCM, `407,774` frames, **`16.991s`** (`6` beats: `4` spoken + `2` SFX, `warnings=[]`)
-
-### Cross-Showcase Audio & Print Summary
-
-| Showcase | Pages | Template(s) | Model | PDF Bytes | PDF DPI | WAV Duration | Beats (Spoken / SFX) | Warnings |
-| :--- | ---: | :--- | :--- | ---: | :--- | ---: | :--- | ---: |
-| *The Brass Meridian* | 2 | `l_shape_anchor_4panel`, `panorama_and_beats_5panel` | `flux_3_klein_q8p.ckpt` | 1,042,906 | `300.00 × 300.00` | `27.201s` | 10 (`7` / `3`) | `0` |
-| *Crimson Lantern Bridge* | 2 | `full_bleed_splash_1panel`, `diagonal_shonen_clash_5panel` | `anima_turbo_1.0_q8p.ckpt` | 751,368 | `300.00 × 300.00` | `16.886s` | 7 (`4` / `3`) | `0` |
-| *Midnight Express* | 1 | `spotlight_center_5panel` | `qwen_image_2.1_turbo_q8p.ckpt` | 409,991 | `300.00 × 300.00` | `16.991s` | 6 (`4` / `2`) | `0` |
-
-## 2. `AGENTS.md` §5 Required Verification Gates
-
-All four repository merge gates passed after the final code/test fixes (`a32901e`, `ccb8bf5`, `52028f9`):
-
-| Gate Command | Result | Duration / Notes |
+| Gate Command | Final Result (`86d9e96`) | Notes |
 | :--- | :--- | :--- |
-| `uv run ruff check src tests` | **PASSED** (`All checks passed!`) | Clean lint across `src/` and `tests/` |
-| `PANELPRESS_E2E_STRICT=1 uv run pytest -v` | **PASSED** (`873 passed, 0 failed, 0 skipped`) | `369.48s`; 1 Starlette httpx deprecation warning |
-| `uv run python -O -m pytest tests/test_core_store.py tests/test_koma_compositor.py tests/test_drawthings_grpc.py tests/test_tiiny_adapter.py tests/test_protected_node_gate.py tests/test_tier5_adversarial.py` | **PASSED** (`123 passed, 0 failed`) | `83.29s`; invariants enforced without `assert` |
-| `npm --prefix frontend run typecheck && npm --prefix frontend test && npm --prefix frontend run build` | **PASSED** (`0` TS errors, `15/15` Vitest files / `134/134` tests, Vite build `index-Dp99Bgu7.js`) | `989ms` production bundle into `src/panelpress/static/` |
+| `uv run ruff check src tests` | **PASSED** (`All checks passed!`) | 0 lint errors across `src/` and `tests/` |
+| `PANELPRESS_E2E_STRICT=1 uv run pytest -v` | **PASSED** (`946 passed, 0 failed, 0 skipped`) | `7m 12s`; grew from `873 → 946` (+73 deep Wave 8–15 regression tests, 0 skips) |
+| `uv run python -O -m pytest tests/test_core_store.py tests/test_koma_compositor.py tests/test_drawthings_grpc.py tests/test_tiiny_adapter.py tests/test_protected_node_gate.py tests/test_tier5_adversarial.py` | **PASSED** (`123 passed, 0 failed`) | `1m 25s`; all Directive-5 and security invariants enforced without `assert` |
+| `npm --prefix frontend run typecheck && npm --prefix frontend test && npm --prefix frontend run build` | **PASSED** (`0` TS errors, `21/21` Vitest files / `166/166` tests, Vite bundle `index-CsXrQTI-.js`) | Node-free runtime `Dockerfile` verified (`! command -v node` exit `0`) |
 
-### Live Container Deployment & Smoke Verification
-Rebuilt (`docker build -t panelpress:latest`) and restarted cleanly with `ccb8bf5` active (preserving persistent volumes and human approval lease state):
-- `GET /` → `HTTP 200` (serves `/assets/index-Dp99Bgu7.js` and `/assets/index-CgckKfhe.css`)
-- `GET /assets/index-Dp99Bgu7.js` → `HTTP 200`
-- `GET /api/health` → `ok: true`, `24` templates, `51` template aliases
-- `GET /api/styles` → `ok: true`, `20` presets (all retaining `"gutter_color": "#F4F5F8"`)
-- `GET /mcp` → `ok: true`, `tools_count: 60`, `resources_count: 4`, `prompts_count: 4` (zero engine CRUD/approval tools)
-- `GET /api/engines` → local Draw Things online with `anima_turbo_1.0_q8p.ckpt` and existing 24h human lease intact (`approved: true`, `granted_by: "human_ui"`, `~22.9h` remaining); local TTS online with `24` voices; local NPU online.
+## 2. Critical Bugs Caught & Hardened by the Two-Pass Loop (Waves 8–15)
 
-### Bug Caught Live & Resolved Before Close-Out
-- **`ExportAudioDramaResponse` schema mismatch (`ccb8bf5`):** Live showcase testing caught that `frontend/src/types/api.ts` and `ComicPlayerModal.tsx` expected `output_path`/`download_url`/`bytes` instead of the real backend payload (`audio_path`, `audio_url`, `spoken_count`, `sfx_count`, `duration_sec`, `beat_count`, `sample_rate`, `warnings`). Fixed, rebuilt, re-verified via Vitest + Vite, and redeployed live.
-- **MCP Resource URI doc alignment (`52028f9`):** Updated `skills/panelpress/SKILL.md` to match the exact registered URIs (`panelpress://catalog/styles`, `panelpress://catalog/templates`, `panelpress://catalog/craft`, `panelpress://projects`, `panelpress://projects/{slug}`).
-- **Stale test count assertions & clean-room scrub (`a32901e`):** Updated 4 assertions to match `20` styles / `24` templates / `51` aliases and scrubbed personal engine ID examples in `mcp_server.py` and `test_voices_and_audio_mix.py`.
+Every implementation wave underwent an independent adversarial hardening pass against live inference, live TTS, live CUDA pods, and headless Chrome CDP. High-impact root causes caught and permanently regression-tested:
 
-## 3. Clean-Room Hygiene, Cloud Spend & Disk Safety
+1. **Negated-Photoreal Trap (`b1f0250`):** Stylized `visual_dna` ending in `"NOT photorealistic"` matched `"photoreal" in style_haystack`, causing modern DiT models to ban 2D lineart in negative prompts.
+2. **`max_refs=0` Cast Bible DNA Loss (`b1f0250`):** Models without reference-image support (`anima_*`, `krea_2*`, `z_image*`) dropped `canonical_hair_lock` DNA and hallucinated reference-portrait instructions.
+3. **Tiiny `PP-OCRv6` Silent Comic Skip (`1c3c54b`):** Default `PP-DocLayoutV3` classified full-bleed comic panels as `"type": "image", "ocr_skipped": true`; passing `"use_layout": False` immediately unlocked live baked-subtitle detection (`0.76–0.98` confidence, `0` false positives on clean panels).
+4. **Motion Comic Tall-Panel Clipping & Subpixel Jitter (`1c3c54b`):** Replaced padded-stage integer crop with subpixel `Image.Transform.AFFINE` directly on `1280×1816` page stages (~70% less RAM, zero clipping, zero Ken Burns stair-step jitter).
+5. **Watch Mode Per-Character Engine Override (`fa95031`):** Sending project default `engine_id` in Watch Mode had masked per-character `voice_engine_id` (`chatterbox`); fixed via shared `resolve_beat_tts_engine_id()`.
+6. **NPU Zero-Shot Voice Cloning & Auto-Polish Field Drift (`fbdf80b`):** Wired `Qwen/Qwen3-TTS-12Hz-1.7B-Base` base64 `ref_audio`/`ref_text` forwarding + ffmpeg 24 kHz mono WAV transcoding, fixed `heal_ocr_text → heal_ocr_baked_text` UI payload mismatch, and synced `sfx_lexicon.py` with `sfx_synth.py` v3.
+7. **Episode Reel Clobbering Standalone Exports & 5.5× Audio Crossfade Click (`6754fd9`):** Isolated intermediate Episode Reel staging in a temp directory, probed exact segment durations for drift-free `.srt`/`.vtt`, and added outgoing tail fade-outs on music/ambient transitions.
+8. **Live CUDA NF4 `vae.decode()`, `noexec` `/dev/shm` & Sharded `hub/blobs/<2hex>` Eviction (`71aa603`):** Caught and fixed all three live on an NVIDIA A40 (`SANA 1.5 NF4` down to `6.4 GiB` / `2.4 GiB` offloaded; `Animagine XL 4.0 NF4` down to `3.2 GiB` with `1.12s` live masked inpainting; full `9.73 GB` sharded cache reclaimed on swap).
+9. **Spread Reader Scrubber Overlap, Mobile Flipbook & Hidden Cover Inset Parity (`86d9e96`):** Moved `spread-scrubber` cleanly above `player-watch-hud`, added `< 640px` single-page mobile flipbook, fixed `1.5×` zoom left-clipping, fixed Qwen4 `<think>` empty-JSON critic guard, and aligned hidden cover inset handling across Canvas, Render Page, Chapter Runner, Webtoon, and Diagnostics.
 
-- **Clean-room scan (`git diff main`):** Clean — zero committed private mesh IPs (`100.x.y.z`), zero personal machine hostnames, zero credentials/tokens, zero local scratch file links.
-- **Cloud GPU teardown (`runpod-e2ee status`):** `Balance: $8.68 | Burn Rate: $0.000/hr | Active Pods: 0` (total billed: **`$0.07`**, cap was `$3.50`).
-- **Workstation disk floor (`df -h /System/Volumes/Data`):** **`29 GiB` free** (well above the `15 GiB` safety floor).
+## 3. Early Single- & Two-Page Showcases (#01–#15)
 
-## 4. Recommended Next Iterations for Mark
-1. **Interactive Chrome spot-check:** Open the Studio UI once in desktop & mobile Chrome to visually click through `StylePresetGallery`, `TemplateMiniPreview`, the 3-channel Watch mixer + `export-audio-drama-btn`, `CastBibleModal` voice controls, and `?` shortcuts modal (automated headless Chrome hit macOS `EPERM` on `DevToolsActivePort`).
-2. **Pin medium anchors for Qwen multi-slot pages:** When generating multi-slot `risograph_zine` pages on `qwen_image_2.1_turbo_q8p.ckpt`, inject explicit shared negative/medium anchors (`"NOT photorealistic, flat 3-ink screenprint"`) across all slots to eliminate the Showcase 3 center-vs-perimeter style split.
-3. **Optional Anima Aesthetic 1.1 test:** `anima_aesthetic_1.1_q8p.ckpt` is already registered in `PACK_MODEL_SPECS` and `model_registry.yaml`; downloading it when extra SSD headroom is available unlocks higher-detail non-turbo `32`-step renders.
-4. **Optional external `sfx_endpoint`:** Wire a dedicated GPU audio host to `extra.sfx_endpoint` if specific hero scenes ever warrant AudioLDM2/ElevenLabs foley over the `~5.2 ms`/cue offline `sfx_synth.py` v2 default.
+Before pivoting to complete 7-page comic *issues* (documented in `05-multi-genre-comic-anthology.md`), 15 live single- and two-page feature showcases validated each wave end-to-end on real hardware:
+
+| # | Slug | Style & Model | Key Capability Proven | Final Critic / Outcome |
+| :-: | :--- | :--- | :--- | :--- |
+| 01 | `showcase-ligne-claire-clocktower` | `ligne_claire_euro` · `flux_3_klein_q8p.ckpt` | 2p REST, 300 DPI PDF, 27.2s WAV | P1 `100` PASS, P2 `92` |
+| 02 | `showcase-ukiyoe-storm-bridge` | `ukiyoe_woodblock` (RTL) · `anima_turbo_1.0_q8p.ckpt` | Anima `cosmos2.5_2b` (`16–30s`/panel) + VLM cross-page fix | P1 **`100` PASS** (up from `68`), P2 `84` PASS |
+| 03 | `showcase-risograph-neon-express` | `risograph_zine` · `qwen_image_2.1_turbo_q8p.ckpt` | Full 60-tool MCP HTTP driver | P1 `52` PASS (drove Wave 8 Style-Lock fix) |
+| 04 | `showcase-mucha-astrolabe` | `art_nouveau_mucha` · `nova_anime_xl` + `anima_aesthetic_1.1` | Auto-LoRA + `nouveau_gilded` + Stereo WAV + 16:9 MP4 | P2 **`100` PASS** (up from `68` after `b1f0250`) |
+| 05 | `showcase-pixel-dungeon-courier` | `pixel_art_16bit` · `nova_anime_xl` + `pixel_art` LoRA | Auto-LoRA + SDXL `1boy`/`solo` fix + stage-cue bubbles + 16:9 & 9:16 MP4 | `s1`/`s3` `92` QA PASS; dashed whisper & starburst shout |
+| 06 | `showcase-papercut-lantern-fox` | `papercut_diorama` · `nova_anime_xl` + `papercut` LoRA | Auto-LoRA + unclipped `AFFINE` 16:9 MP4 + Tiiny OCR hit | **`92` PASS** first try |
+| 07 | `showcase-stained-glass-vigil` | `stained_glass_gothic` · `dreamshaper_xl_v2.1_turbo` | Mixed-engine Chatterbox + Kokoro + Async 16:9 Title-Card MP4 | `76` PASS (`16.07s` MP4) |
+| 08 | `showcase-cyanotype-aegis` | `blueprint_cyber_manual` · Live 3-candidate A/B Shootout | Async A/B Shootout + 1-click promote + OCR self-heal + 9:16 Title-Card MP4 | `21.35s` 9:16 MP4 |
+| 09 | `showcase-woodcut-clockwork-noir` | `woodcut_linocut_noir` · `playground_v2.5_q6p_q8p.ckpt` | Woodcut relief finish + calibrated carved-print OCR | **`100/100 PASS`** (0 issues) |
+| 10 | `showcase-claymation-tea-automaton` | `claymation_stopmotion` · `playground_v2.5_q6p_q8p.ckpt` | Live NPU `Qwen3-TTS` zero-shot clone (`bramble`) + SFX v3 `SHIMMER!` | **`100/100 PASS`** (0 issues) |
+| 11 | `showcase-art-deco-gilded-noir` | `art_deco_gilded_noir` · `playground_v2.5_q6p_q8p.ckpt` | Storyboard API + `art_deco_jazz` score + gilded skin-clone exemption | **`84/100 PASS`** (0 errors) |
+| 12 | `showcase-charcoal-vellum-vigil` | `chiaroscuro_charcoal_sketch` · `playground_v2.5_q6p_q8p.ckpt` | `cinema_anamorphic_4tier` ultra-wide balloon clearance + `quiet_melancholy` | **`100/100 PASS`** (0 issues) |
+| 13 | `showcase-vaporwave-chrome-odyssey` | `vaporwave_dreamscape` · `Lumina-Image-2.0` + `Animagine XL 4.0` inpaint | Centered `radial_impact_5panel` + live GPU inpaint heal (`'RE'` patch erased) | **`100/100 PASS`** (0 issues) |
+| 14 | `showcase-botanical-gilded-codex` | `botanical_illuminated_codex` · `Lumina-Image-2.0` | `golden_spiral_5panel` + connected balloons + curved SFX | **`100/100 PASS`** (0 issues) |
+| 15 | `showcase-neon-duel-voices` | `cyberpunk_2d_comic` · `SANA 1.5 1.6B` + `Animagine XL 4.0` Bibles | Mixed Chatterbox + NPU zero-shot clone + Studio Cockpit Diagnostics | **`100/100 PASS` · `100/100 READY`** |
+
+## 4. Clean-Room Hygiene, Cloud Spend & Workstation Safety
+
+- **Clean-room scan (`git diff main` & `docs/specs/overnight-studio-evolution/`):** Clean — zero committed private mesh IPs (`100.x.y.z`), zero personal machine hostnames, zero credentials/tokens, zero local scratch file links.
+- **Cloud GPU teardown (`runpod-e2ee status`):** **`Balance: $7.53 | Burn Rate: $0.000/hr | Active Pods: 0`** (total billed across 15+ hours, 6 cloud labs, and 3 full anthology issues: **`$1.22`**).
+- **Workstation disk headroom (`df -h /System/Volumes/Data`):** **`28 GiB` free** (well above the `15 GiB` safety floor).
