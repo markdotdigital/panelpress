@@ -43,6 +43,7 @@ from panelpress.adapters.qwen3_tts import (
 )
 from panelpress.adapters.registry import EngineRegistry
 from panelpress.adapters.tiiny import (
+    TIINY_TTS_CLONE_MODEL,
     TIINY_TTS_VOICEDESIGN_MODEL,
     TiinyAdapter,
     TiinyBusyError,
@@ -423,9 +424,30 @@ def audio_cache_key(
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
+def _voice_ref_cache_fingerprint(
+    ref_audio: str | Path | None,
+    ref_text: str = "",
+) -> str:
+    """Stable content + transcript fingerprint so replacing a ref clip invalidates cached TTS."""
+    ref_path = Path(str(ref_audio))
+    h = hashlib.sha256()
+    h.update(ref_path.name.encode("utf-8"))
+    try:
+        if ref_path.is_file():
+            h.update(ref_path.read_bytes())
+    except OSError:
+        pass
+    clean_rt = str(ref_text or "").strip()
+    if clean_rt:
+        h.update(b"|rt=")
+        h.update(clean_rt.encode("utf-8"))
+    return f"{ref_path.name}:{h.hexdigest()[:10]}"
+
+
 def _qwen3_cache_model_id(
     base_model: str | None,
     ref_audio: str | Path | None = None,
+    ref_text: str = "",
 ) -> tuple[str, str]:
     """Return `(display_model, cache_model_id)` consistent between playback script & synthesis cache."""
     is_clone = bool(ref_audio)
@@ -434,8 +456,29 @@ def _qwen3_cache_model_id(
         base_model,
         is_clone=is_clone,
     )
-    clone_tag = f":clone:{Path(str(ref_audio)).name}" if is_clone else ""
+    clone_tag = f":clone:{_voice_ref_cache_fingerprint(ref_audio, ref_text)}" if is_clone else ""
     return resolved_model, f"{resolved_model}{clone_tag}"
+
+
+def _tiiny_cache_model_id(
+    ref_audio: str | Path | None = None,
+    ref_text: str = "",
+) -> tuple[str, str]:
+    """Return `(display_model, cache_model_id)` for Tiiny VoiceDesign vs Qwen3-TTS Base voice clone."""
+    if ref_audio:
+        fp = _voice_ref_cache_fingerprint(ref_audio, ref_text)
+        return TIINY_TTS_CLONE_MODEL, f"{TIINY_TTS_CLONE_MODEL}:clone:{fp}"
+    return TIINY_TTS_VOICEDESIGN_MODEL, TIINY_TTS_VOICEDESIGN_MODEL
+
+
+def build_page_range_suffix(selected_pages: list[int] | None) -> str:
+    """Build a collision-free filename suffix for a selected subset of page numbers."""
+    if not isinstance(selected_pages, list) or not selected_pages:
+        return ""
+    if len(selected_pages) <= 6:
+        return f"_p{'-'.join(str(p) for p in selected_pages)}"
+    digest = hashlib.sha256(",".join(str(p) for p in selected_pages).encode("utf-8")).hexdigest()[:6]
+    return f"_p{'-'.join(str(p) for p in selected_pages[:4])}_n{len(selected_pages)}_{digest}"
 
 
 def _atomic_write_bytes(target_path: Path, data: bytes) -> None:
@@ -1038,12 +1081,14 @@ def synthesize_ambient_bed_wav(
         step_sec = dur / float(len(melody))
         for idx, freq in enumerate(melody):
             onset = int(round(idx * step_sec * sr))
-            span = min(n - onset, int(round(step_sec * 1.4 * sr)))
+            span = int(round(step_sec * 1.4 * sr))
             if span <= 8:
                 continue
             tt = np.arange(span, dtype=np.float64) / float(sr)
             note = (0.34 * np.sin(2.0 * np.pi * freq * tt) + 0.12 * np.sin(2.0 * np.pi * (freq * 2.0) * tt)) * np.exp(-tt * 6.5)
-            chimes[onset : onset + span] += note
+            # Wrap decaying tail cyclically around loop boundary for seamless looping
+            indices = (onset + np.arange(span, dtype=np.int64)) % n
+            np.add.at(chimes, indices, note)
         sig = chimes + room * 0.55
     elif category == "blueprint_telemetry":
         # Precision drafting-lab hum + soft periodic radar/oscilloscope harmonic telemetry pulses
@@ -1606,10 +1651,19 @@ def build_playback_script(
                     if (member is not None and member.voice_ref_audio_path)
                     else None
                 )
-                _, cache_model = _qwen3_cache_model_id(beat_model, safe_ref)
+                _, cache_model = _qwen3_cache_model_id(
+                    beat_model, safe_ref, ref_text=member.voice_ref_text if member else ""
+                )
             else:
                 voice_id = None
-                cache_model = beat_model
+                safe_ref = (
+                    resolve_safe_repo_path(member.voice_ref_audio_path, project_dir)
+                    if (member is not None and member.voice_ref_audio_path)
+                    else None
+                )
+                _, cache_model = _tiiny_cache_model_id(
+                    safe_ref, ref_text=member.voice_ref_text if member else ""
+                )
             raw_speed = float(member.voice_speed if member is not None else 1.0) * float(prosody_mult)
             char_exg = float(member.voice_exaggeration) if member is not None else 0.5
             char_cfg = float(member.voice_cfg_weight) if member is not None else 0.5
@@ -2142,11 +2196,10 @@ def synthesize_text_cached(
     elif tier == "qwen3_tts":
         voice_id = voice
         base_qwen = eng.default_model if eng and eng.default_model else QWEN3_TTS_DEFAULT_VOICEDESIGN_MODEL
-        display_model, cache_model_id = _qwen3_cache_model_id(base_qwen, ref_audio)
+        display_model, cache_model_id = _qwen3_cache_model_id(base_qwen, ref_audio, ref_text=ref_text)
     else:
         voice_id = None
-        cache_model_id = TIINY_TTS_VOICEDESIGN_MODEL
-        display_model = TIINY_TTS_VOICEDESIGN_MODEL
+        display_model, cache_model_id = _tiiny_cache_model_id(ref_audio, ref_text=ref_text)
 
     key = audio_cache_key(
         cache_model_id,
@@ -2243,14 +2296,16 @@ def synthesize_text_cached(
             )
             eff_voice = str(res.get("voice") or voice_id or "") or None
         else:
-            res = adapter.synthesize_speech(
-                eng,
-                clean_text,
-                model=display_model,
-                instruct=_sanitize_voicedesign_instruct(clean_instruct),
-                response_format="wav",
-            )
-            eff_voice = None
+            tiiny_kwargs: dict[str, Any] = {
+                "model": display_model,
+                "instruct": _sanitize_voicedesign_instruct(clean_instruct),
+                "response_format": "wav",
+            }
+            if ref_audio:
+                tiiny_kwargs["ref_audio"] = ref_audio
+                tiiny_kwargs["ref_text"] = ref_text
+            res = adapter.synthesize_speech(eng, clean_text, **tiiny_kwargs)
+            eff_voice = "voice_clone" if ref_audio else None
         raw_audio = bytes(res["audio_bytes"])
         processed_audio = apply_voice_style_dsp(raw_audio, norm_style, radio_fx=is_radio)
         _atomic_write_bytes(target_path, processed_audio)
@@ -2273,7 +2328,7 @@ def synthesize_text_cached(
             try:
                 if fb_kokoro_eng.adapter == "qwen3_tts":
                     fb_base = fb_kokoro_eng.default_model or QWEN3_TTS_DEFAULT_VOICEDESIGN_MODEL
-                    fb_model, fb_cache_model = _qwen3_cache_model_id(fb_base, ref_audio)
+                    fb_model, fb_cache_model = _qwen3_cache_model_id(fb_base, ref_audio, ref_text=ref_text)
                     fb_key = audio_cache_key(
                         fb_cache_model, clean_instruct, clean_text, style=norm_style, speed=speed
                     )
@@ -2879,11 +2934,7 @@ def export_audio_drama_mix(
             master = _apply_edge_fades(master, sr, fade_in_sec=0.02, fade_out_sec=0.12)
             n_frames = int(master.size)
 
-    page_suffix = (
-        f"_p{'-'.join(str(p) for p in selected_pages[:6])}"
-        if selected_pages is not None
-        else ""
-    )
+    page_suffix = build_page_range_suffix(selected_pages)
     out_rel = f"exports/{project.slug}_audio_drama{page_suffix}.wav"
     out_path = exports_dir / f"{project.slug}_audio_drama{page_suffix}.wav"
     _atomic_write_bytes(out_path, _encode_pcm16_wav(master, sample_rate=sr, nchannels=nch))

@@ -20,11 +20,15 @@ from panelpress.adapters.drawthings_grpc import (
     PACK_MODEL_SPECS,
     build_generation_configuration_fbs,
 )
+from panelpress.adapters.tiiny import TIINY_TTS_CLONE_MODEL, TiinyAdapter
 from panelpress.app import create_app
 from panelpress.audio_service import (
     _CANONICAL_AMBIENT_CATEGORIES,
     _categorize_ambient_mood,
+    build_page_range_suffix,
+    build_playback_script,
     synthesize_ambient_bed_wav,
+    synthesize_text_cached,
 )
 from panelpress.compositor.koma import apply_style_print_finish, render_koma_page
 from panelpress.compositor.video_export import (
@@ -34,8 +38,9 @@ from panelpress.compositor.video_export import (
 )
 from panelpress.mcp_server import MCP_TOOLS, PanelPressMCPServer
 from panelpress.model_registry import get_model_registry
-from panelpress.models import LoraSpec, Slot
+from panelpress.models import EngineConfig, LoraSpec, PanelRender, Slot
 from panelpress.qa_service import _run_panel_ocr_audit
+from panelpress.sfx_lexicon import is_canonical_sfx
 from panelpress.sfx_synth import (
     SFX_CATEGORIES,
     categorize_sfx_detailed,
@@ -136,12 +141,13 @@ def test_29_styles_14_finishes_22_borders_30_templates_render_cleanly(tmp_path: 
             json={
                 "slug": "wave11-styles-test",
                 "title": "Gilded Metropolis",
-                "template_id": "golden_spiral_5panel",
+                "initial_template": "golden_spiral_5panel",
                 "style_preset": "art_deco_gilded_noir",
             },
         )
         assert r.status_code in (200, 201), r.text
         proj = app.state.project_store.get_project("wave11-styles-test")
+        assert proj.pages[0].template_id == "golden_spiral_5panel"
         assert proj.page_chrome.border_style == "art_deco_gilded"
         assert proj.page_chrome.print_finish == "gold_foil_emboss"
         assert proj.page_chrome.gutter_color.upper() == "#F4F5F8"
@@ -411,7 +417,7 @@ def test_tall_narrow_slot_balloon_placement_and_bipolar_slider_lora_flatbuffer(t
             json={
                 "slug": "tall-balloon-test",
                 "title": "Narrow Column",
-                "template_id": "dramatic_reveal_triptych_3panel",
+                "initial_template": "dramatic_reveal_triptych_3panel",
             },
         )
         pdir = app.state.project_store.project_dir("tall-balloon-test")
@@ -441,6 +447,20 @@ def test_tall_narrow_slot_balloon_placement_and_bipolar_slider_lora_flatbuffer(t
         )
         assert r_tall.status_code == 200, r_tall.text
         proj = app.state.project_store.get_project("tall-balloon-test")
+        assert proj.pages[0].template_id == "dramatic_reveal_triptych_3panel"
+        proj.pages[0].slots["s1"].renders = [
+            PanelRender(
+                render_id="ren_tall_01",
+                image_path="panels/p1_s1.png",
+                width=512,
+                height=1280,
+                seed=12345,
+                engine_id="blueprint-local",
+                model="test-model",
+            )
+        ]
+        proj.pages[0].slots["s1"].active_render_id = "ren_tall_01"
+        app.state.project_store.save_project(proj)
         out_png = tmp_path / "triptych_page.png"
         meta: dict[str, Any] = {}
         render_koma_page(
@@ -452,6 +472,15 @@ def test_tall_narrow_slot_balloon_placement_and_bipolar_slider_lora_flatbuffer(t
         )
         with Image.open(out_png) as rendered:
             assert rendered.size == (1280, 1816)
+        s1_entry = next(
+            (e for e in (meta.get("panel_lettering") or []) if e.get("slot_id") == "s1"),
+            {},
+        )
+        s1_balloons = s1_entry.get("resolved_balloons") or []
+        assert len(s1_balloons) == 1
+        bx0, by0, bx1, by1 = s1_balloons[0]["local_bbox"]
+        assert (bx1 - bx0) >= 180.0, f"Tall narrow balloon stayed cramped: width={bx1 - bx0}"
+        assert (by1 - by0) < (bx1 - bx0) * 1.4, f"Tall narrow balloon became vertical pillar: {(bx1 - bx0)}x{(by1 - by0)}"
 
 
 def test_mcp_66_tools_script_to_storyboard_and_expression_preset(tmp_path: Path) -> None:
@@ -550,7 +579,312 @@ def test_mcp_66_tools_script_to_storyboard_and_expression_preset(tmp_path: Path)
             by_file2 = {item["file"]: item["weight"] for item in expr2_data["loras"]}
             assert "smiling_slider_lora_f16.ckpt" not in by_file2
             assert by_file2["age_slider_lora_f16.ckpt"] == -0.8
+
+            # Edge cases for script_to_storyboard:
+            # 1) All-empty scenes fail fast
+            empty_sb = await server.call_tool(
+                "script_to_storyboard",
+                {"slug": "mcp-w11-story", "scenes": [{"title": "Blank", "beats": []}]},
+            )
+            assert empty_sb.get("isError") is True
+
+            # 2) More beats than chosen template's slot count fails fast cleanly (not 404)
+            over_sb = await server.call_tool(
+                "script_to_storyboard",
+                {
+                    "slug": "mcp-w11-story",
+                    "scenes": [
+                        {
+                            "title": "Too Many Beats",
+                            "template_id": "turning_point_4panel",
+                            "beats": [{"description": f"Beat {i}"} for i in range(5)],
+                        }
+                    ],
+                },
+            )
+            assert over_sb.get("isError") is True
+
+            # 3) Leading empty scene still reuses blank Page 1 + style synonyms normalize cleanly
+            await server.call_tool(
+                "create_project",
+                {"slug": "mcp-w11-edge", "title": "Edge Storyboard", "template_id": "turning_point_4panel"},
+            )
+            edge_sb = await server.call_tool(
+                "script_to_storyboard",
+                {
+                    "slug": "mcp-w11-edge",
+                    "scenes": [
+                        {"title": "Empty Lead", "beats": []},
+                        {
+                            "title": "Real Opening",
+                            "beats": [
+                                {"description": "Hero enters", "speaker": "Cole", "dialogue": "Stop!", "dialogue_style": "yell"},
+                                {"description": "Door slams"},
+                            ],
+                        },
+                    ],
+                },
+            )
+            edge_data = json.loads(edge_sb["content"][0]["text"])
+            assert edge_data["ok"] is True, edge_data
+            assert edge_data["pages"][0]["page_number"] == 1
+            p_edge = app.state.project_store.get_project("mcp-w11-edge")
+            assert p_edge.pages[0].slots["s1"].balloons[0].style == "shout"
         finally:
             await server.aclose()
 
     asyncio.run(_run())
+
+
+def test_wave11_review_regressions_sfx_woodcut_ocr_tiiny_clone_and_subtitles(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    # 1. SFX v3 lexicon sync: SHIMMER & APPLAUSE are canonical and NOT rewritten to CRACK!
+    for w in ("SHIMMER!", "APPLAUSE!", "ARCANE!", "PORTAL!", "CHEER!", "SPARKLE!"):
+        assert is_canonical_sfx(w), f"{w} should be canonical SFX"
+
+    # 2. Woodcut/charcoal OCR calibration suppresses tall-vertical fold & corner gouge slivers
+    img_path = tmp_path / "woodcut.png"
+    Image.new("RGB", (896, 832), color=(240, 236, 224)).save(img_path)
+
+    class _FakeTiinyOCR:
+        def __init__(self, lines: list[dict[str, Any]]) -> None:
+            self._lines = lines
+
+        def ocr_image(self, engine: Any, image_path: Path, **kwargs: Any) -> dict[str, Any]:
+            return {"model": "pp-ocrv6-medium", "width": 896, "height": 832, "lines": self._lines}
+
+    class _FakeCfgMgr:
+        def load(self) -> Any:
+            class _Eng:
+                enabled = True
+                adapter = "tiiny_ai"
+
+            class _Cfg:
+                engines = [_Eng()]
+
+            return _Cfg()
+
+    class _FakeReg:
+        def __init__(self, adp: Any) -> None:
+            self._adp = adp
+
+        def get_writer_adapter(self, name: str) -> Any:
+            return self._adp
+
+        def get_image_adapter(self, name: str) -> Any:
+            return self._adp
+
+    wc_slot = Slot(slot_id="s2", panel_id="p1_s2", chunks=["woodcut relief print clockmaker", "", "", ""])
+    wc_clean = _run_panel_ocr_audit(
+        image_path=img_path,
+        slot=wc_slot,
+        config_manager=_FakeCfgMgr(),  # type: ignore[arg-type]
+        engine_registry=_FakeReg(
+            _FakeTiinyOCR(
+                [
+                    {"text": "drrorandom", "score": 0.61, "norm_box": (0.8672, 0.982, 0.9743, 0.9952)},
+                    {"text": "WO", "score": 0.72, "norm_box": (0.0768, 0.6975, 0.2669, 0.9944)},
+                ]
+            )
+        ),  # type: ignore[arg-type]
+        style_preset="woodcut_linocut_noir",
+    )
+    assert wc_clean["has_bottom_subtitle"] is False
+    assert wc_clean["has_baked_text"] is False
+
+    # Real bottom subtitle on woodcut is STILL detected
+    wc_real = _run_panel_ocr_audit(
+        image_path=img_path,
+        slot=wc_slot,
+        config_manager=_FakeCfgMgr(),  # type: ignore[arg-type]
+        engine_registry=_FakeReg(
+            _FakeTiinyOCR(
+                [{"text": "MIDNIGHT NEVER ENDS", "score": 0.89, "norm_box": (0.18, 0.85, 0.82, 0.92)}]
+            )
+        ),  # type: ignore[arg-type]
+        style_preset="woodcut_linocut_noir",
+    )
+    assert wc_real["has_bottom_subtitle"] is True
+    assert wc_real["has_baked_text"] is True
+
+    # 3. Subtitle sidecars: no double-offset on missing end_sec, sanitize '-->' & overlap
+    srt, vtt, cnt = build_subtitle_sidecars(
+        [
+            {"kind": "balloon", "speaker": "A", "text": "One --> Two\nLine2", "start_sec": 1.0},
+            {"kind": "balloon", "speaker": "B", "text": "Next line", "start_sec": 1.5, "speech_end_sec": 3.0},
+        ],
+        time_offset_sec=2.0,
+    )
+    assert cnt == 2
+    assert "00:00:03,000 --> 00:00:03,490" in srt  # clamped cleanly before second cue at 3.5s
+    assert "00:00:03,500 --> 00:00:05,000" in srt
+    assert "One -> Two Line2" in vtt
+
+    # Collision-free page range suffixes for >6 pages
+    assert build_page_range_suffix([1, 2, 3, 4, 5, 6]) != build_page_range_suffix([1, 2, 3, 4, 5, 6, 7])
+
+    # 4. Tiiny zero-shot voice cloning routes to Qwen3-TTS-12Hz-1.7B-Base with data URI & cache invalidation
+    app = _make_test_app(tmp_path)
+    tiiny_eng = EngineConfig(
+        id="local-tiiny",
+        name="Local Tiiny",
+        role="both",
+        adapter="tiiny_ai",
+        endpoint="http://127.0.0.1:18843",
+        enabled=True,
+    )
+    app.state.config_manager.upsert_engine(tiiny_eng)
+    adp = TiinyAdapter()
+    app.state.engine_registry.register_writer_adapter("tiiny_ai", adp)
+
+    captured_payloads: list[dict[str, Any]] = []
+    fake_out_wav = _make_tiny_wav_bytes(0.2, sr=24000)
+
+    def _fake_discover(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "up": True,
+            "url": "http://127.0.0.1:18843",
+            "tts_models": [TIINY_TTS_CLONE_MODEL],
+            "running_tts_models": [TIINY_TTS_CLONE_MODEL],
+        }
+
+    def _fake_http_bytes(method: str, url: str, *, payload: Any = None, **kwargs: Any) -> bytes:
+        captured_payloads.append(dict(payload or {}))
+        return fake_out_wav
+
+    monkeypatch.setattr("panelpress.adapters.tiiny.discover_tiiny", _fake_discover)
+    monkeypatch.setattr("panelpress.adapters.tiiny.ensure_tiiny_model_loaded", lambda *a, **k: True)
+    monkeypatch.setattr("panelpress.adapters.tiiny._http_bytes", _fake_http_bytes)
+
+    with TestClient(app) as client:
+        client.post(
+            "/api/projects",
+            json={
+                "slug": "tiiny-clone-e2e",
+                "title": "Clone Issue",
+                "template_id": "turning_point_4panel",
+                "default_tts_engine_id": "local-tiiny",
+            },
+        )
+        client.put(
+            "/api/projects/tiiny-clone-e2e/cast/bramble",
+            json={"name": "Bramble", "voice_engine_id": "local-tiiny"},
+        )
+        wav1 = _make_tiny_wav_bytes(0.25, sr=16000)
+        up1 = client.post(
+            "/api/projects/tiiny-clone-e2e/cast/bramble/voice-ref",
+            files={"file": ("b1.wav", wav1, "audio/wav")},
+            data={"ref_text": "First reference phrase."},
+        )
+        assert up1.status_code == 200, up1.text
+        client.patch(
+            "/api/projects/tiiny-clone-e2e/pages/1",
+            json={
+                "slots": {
+                    "s1": {
+                        "balloons": [{"speaker": "Bramble", "text": "Hello from cloned Tiiny!"}],
+                        "sfx": [{"text": "SHIMMER!"}],
+                    }
+                }
+            },
+        )
+        pdir = app.state.project_store.project_dir("tiiny-clone-e2e")
+        proj = app.state.project_store.get_project("tiiny-clone-e2e")
+        script1 = build_playback_script(
+            proj,
+            pdir,
+            config_manager=app.state.config_manager,
+            engine_registry=app.state.engine_registry,
+            requested_engine_id="local-tiiny",
+        )
+        bal_beat1 = next(b for b in script1["beats"] if b["kind"] == "balloon")
+        synth1 = synthesize_text_cached(
+            project_slug="tiiny-clone-e2e",
+            project_dir=pdir,
+            text=bal_beat1["text"],
+            instruct=bal_beat1["voice_instruct"],
+            config_manager=app.state.config_manager,
+            engine_registry=app.state.engine_registry,
+            requested_engine_id="local-tiiny",
+            ref_audio=pdir / "audio" / "voice_refs" / "bramble_ref.wav",
+            ref_text="First reference phrase.",
+        )
+        assert synth1["cache_key"] == bal_beat1["cache_key"]
+        assert synth1["model"] == TIINY_TTS_CLONE_MODEL
+        assert len(captured_payloads) == 1
+        assert captured_payloads[0]["model"] == TIINY_TTS_CLONE_MODEL
+        assert str(captured_payloads[0]["ref_audio"]).startswith("data:audio/wav;base64,")
+        assert captured_payloads[0]["ref_text"] == "First reference phrase."
+        assert "instruct" not in captured_payloads[0]
+
+        # Replacing clip with different bytes MUST invalidate the cache key!
+        wav2 = _make_tiny_wav_bytes(0.45, sr=16000)
+        up2 = client.post(
+            "/api/projects/tiiny-clone-e2e/cast/bramble/voice-ref",
+            files={"file": ("b2.wav", wav2, "audio/wav")},
+            data={"ref_text": ""},
+        )
+        assert up2.status_code == 200
+        assert up2.json()["voice_ref_text"] == ""
+        proj2 = app.state.project_store.get_project("tiiny-clone-e2e")
+        script2 = build_playback_script(
+            proj2,
+            pdir,
+            config_manager=app.state.config_manager,
+            engine_registry=app.state.engine_registry,
+            requested_engine_id="local-tiiny",
+        )
+        bal_beat2 = next(b for b in script2["beats"] if b["kind"] == "balloon")
+        assert bal_beat2["cache_key"] != bal_beat1["cache_key"]
+        assert bal_beat2["cached"] is False
+
+        # Non-WAV upload (real OGG encoded via ffmpeg) auto-transcodes to 24kHz mono PCM WAV
+        import shutil
+        import subprocess
+
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin:
+            src_wav = tmp_path / "src_transcode.wav"
+            dst_ogg = tmp_path / "src_transcode.ogg"
+            src_wav.write_bytes(wav2)
+            proc = subprocess.run(
+                [ffmpeg_bin, "-y", "-loglevel", "error", "-i", str(src_wav), "-c:a", "libopus", str(dst_ogg)],
+                capture_output=True,
+                check=False,
+            )
+            if proc.returncode == 0 and dst_ogg.is_file():
+                up_ogg = client.post(
+                    "/api/projects/tiiny-clone-e2e/cast/bramble/voice-ref",
+                    files={"file": ("voice.ogg", dst_ogg.read_bytes(), "audio/ogg")},
+                    data={"ref_text": "Transcoded OGG clip."},
+                )
+                assert up_ogg.status_code == 200, up_ogg.text
+                ob = up_ogg.json()
+                assert ob["voice_ref_audio_path"] == "audio/voice_refs/bramble_ref.wav"
+                assert ob["content_type"] == "audio/wav"
+                fetched = client.get(ob["voice_ref_audio_url"])
+                assert fetched.status_code == 200
+                assert fetched.content[:4] == b"RIFF"
+
+        # Series clone copies voice_ref_audio_path file cleanly into Issue #2!
+        clone_resp = client.post(
+            "/api/projects/tiiny-clone-e2e/clone-chapter",
+            json={"title": "Clone Issue #2"},
+        )
+        assert clone_resp.status_code in (200, 201), clone_resp.text
+        cloned_slug = clone_resp.json()["project"]["slug"]
+        c_proj = app.state.project_store.get_project(cloned_slug)
+        c_pdir = app.state.project_store.project_dir(cloned_slug)
+        assert c_proj.cast["bramble"].voice_ref_audio_path is not None
+        assert (c_pdir / c_proj.cast["bramble"].voice_ref_audio_path).is_file()
+
+        # Auto-Polish preserves SHIMMER! instead of rewriting to CRACK!
+        pol = client.post(
+            "/api/projects/tiiny-clone-e2e/pages/1/auto-polish",
+            json={"use_vlm": False, "heal_ocr_baked_text": False},
+        )
+        assert pol.status_code == 200, pol.text
+        p_after = app.state.project_store.get_project("tiiny-clone-e2e")
+        assert p_after.pages[0].slots["s1"].sfx[0].text == "SHIMMER!"

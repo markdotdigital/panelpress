@@ -384,6 +384,7 @@ export function ComicPlayerModal({
   const [exportVideoSrtUrl, setExportVideoSrtUrl] = useState<string | null>(null);
   const [exportVideoVttUrl, setExportVideoVttUrl] = useState<string | null>(null);
   const [exportVideoCueCount, setExportVideoCueCount] = useState<number>(0);
+  const [exportVideoPageSuffix, setExportVideoPageSuffix] = useState<string>("");
   const [exportVideoAspect, setExportVideoAspect] = useState<MotionAspectRatio>("landscape");
   const [exportVideoMeta, setExportVideoMeta] = useState<string | null>(null);
   const [exportVideoDims, setExportVideoDims] = useState<{ w: number; h: number }>({ w: 1280, h: 720 });
@@ -410,6 +411,7 @@ export function ComicPlayerModal({
     setExportVideoSrtUrl(null);
     setExportVideoVttUrl(null);
     setExportVideoCueCount(0);
+    setExportVideoPageSuffix("");
     setExportVideoMeta(null);
     setExportVideoError(null);
   }, [project.slug]);
@@ -2101,6 +2103,10 @@ export function ComicPlayerModal({
                       rawVtt ? (rawVtt.includes("?") ? `${rawVtt}&t=${bust}` : `${rawVtt}?t=${bust}`) : null
                     );
                     setExportVideoCueCount(Number(res.subtitle_cue_count ?? 0));
+                    const selPages = Array.isArray(res.page_numbers) ? res.page_numbers : null;
+                    setExportVideoPageSuffix(
+                      selPages && selPages.length > 0 ? `_p${selPages.slice(0, 6).join("-")}` : ""
+                    );
                     const effAr =
                       res.aspect_ratio === "portrait" || res.aspect_ratio === "square"
                         ? res.aspect_ratio
@@ -2240,7 +2246,7 @@ export function ComicPlayerModal({
                 <a
                   data-testid="export-motion-comic-link"
                   href={exportVideoUrl}
-                  download={`${project.slug}_motion_comic_${exportVideoAspect}.mp4`}
+                  download={`${project.slug}_motion_comic_${exportVideoAspect}${exportVideoPageSuffix}.mp4`}
                   className="w-full min-h-[32px] px-2.5 rounded-lg bg-emerald-500/15 border border-emerald-400/40 text-[10px] text-emerald-200 flex items-center justify-between gap-2"
                 >
                   <span className="truncate font-medium">Download Motion Comic MP4</span>
@@ -2252,7 +2258,7 @@ export function ComicPlayerModal({
                       <a
                         data-testid="export-motion-comic-srt-link"
                         href={exportVideoSrtUrl}
-                        download={`${project.slug}_motion_comic_${exportVideoAspect}.srt`}
+                        download={`${project.slug}_motion_comic_${exportVideoAspect}${exportVideoPageSuffix}.srt`}
                         className="flex-1 min-h-[28px] px-2 rounded bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.1] text-[10px] text-[#C5CBD8] flex items-center justify-center gap-1 font-mono"
                       >
                         <span>Subtitles (.srt)</span>
@@ -2263,7 +2269,7 @@ export function ComicPlayerModal({
                       <a
                         data-testid="export-motion-comic-vtt-link"
                         href={exportVideoVttUrl}
-                        download={`${project.slug}_motion_comic_${exportVideoAspect}.vtt`}
+                        download={`${project.slug}_motion_comic_${exportVideoAspect}${exportVideoPageSuffix}.vtt`}
                         className="flex-1 min-h-[28px] px-2 rounded bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.1] text-[10px] text-[#C5CBD8] flex items-center justify-center gap-1 font-mono"
                       >
                         <span>WebVTT (.vtt)</span>

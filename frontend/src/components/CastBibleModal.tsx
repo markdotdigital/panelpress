@@ -366,6 +366,8 @@ export function CastBibleModal({
         latest_sheet_qa: live.latest_sheet_qa ?? m.latest_sheet_qa,
         sheet_engine_id: live.sheet_engine_id ?? m.sheet_engine_id,
         sheet_model: live.sheet_model ?? m.sheet_model,
+        voice_ref_audio_path:
+          m.voice_ref_audio_path !== undefined ? m.voice_ref_audio_path : live.voice_ref_audio_path,
         wardrobe_states: nextStates,
       };
     }
@@ -1914,9 +1916,17 @@ export function CastBibleModal({
                                       f,
                                       member.voice_ref_text ?? ""
                                     );
-                                    updateMemberField(member.id, {
-                                      voice_ref_audio_path: res.voice_ref_audio_path,
-                                      voice_ref_text: res.voice_ref_text,
+                                    setDraftCast((prev) => {
+                                      const cur = prev[member.id];
+                                      if (!cur) return prev;
+                                      return {
+                                        ...prev,
+                                        [member.id]: {
+                                          ...cur,
+                                          voice_ref_audio_path: res.voice_ref_audio_path,
+                                          voice_ref_text: res.voice_ref_text,
+                                        },
+                                      };
                                     });
                                     onProjectUpdated?.(res.project);
                                     setVoiceRefMsgByProfile((prev) => ({
@@ -1943,9 +1953,17 @@ export function CastBibleModal({
                                     setVoiceRefBusyProfileId(member.id);
                                     try {
                                       const res = await deleteCastVoiceRef(project.slug, member.id);
-                                      updateMemberField(member.id, {
-                                        voice_ref_audio_path: null,
-                                        voice_ref_text: "",
+                                      setDraftCast((prev) => {
+                                        const cur = prev[member.id];
+                                        if (!cur) return prev;
+                                        return {
+                                          ...prev,
+                                          [member.id]: {
+                                            ...cur,
+                                            voice_ref_audio_path: null,
+                                            voice_ref_text: "",
+                                          },
+                                        };
                                       });
                                       onProjectUpdated?.(res.project);
                                       setVoiceRefMsgByProfile((prev) => ({

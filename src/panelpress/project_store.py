@@ -936,6 +936,18 @@ class ProjectStore:
                                         else state_note
                                     )
 
+                        if member.voice_ref_audio_path:
+                            rebased_vref = self._copy_safe_asset(
+                                member.voice_ref_audio_path,
+                                src_dir=src_dir,
+                                dst_dir=dst_dir,
+                                target_subdir="audio/voice_refs",
+                                copied_by_src=copied_by_src,
+                            )
+                            cloned_member.voice_ref_audio_path = rebased_vref
+                            if rebased_vref is None:
+                                cloned_member.voice_ref_text = ""
+
                         cloned_cast[cid] = cloned_member
 
                     cloned_locations: dict[str, LocationProfile] = {}

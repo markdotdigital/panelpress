@@ -125,17 +125,29 @@ def build_subtitle_sidecars(
             clean_txt, _, _ = parse_dialogue_stage_cues(raw_txt, explicit_style="speech")
         else:
             clean_txt = raw_txt
+        clean_txt = " ".join(clean_txt.replace("-->", "->").splitlines()).strip()
         if not clean_txt:
             continue
-        speaker = str(beat.get("speaker") or "").strip()
+        speaker = " ".join(str(beat.get("speaker") or "").replace("-->", "->").splitlines()).strip()
         prefix = (
             f"{speaker.upper()}: "
             if speaker and speaker.lower() not in ("narrator", "visual beat", "caption", "system")
             else ""
         )
-        start_s = max(0.0, float(beat.get("start_sec") or 0.0) + offset)
-        end_raw = float(beat.get("speech_end_sec") or beat.get("end_sec") or (start_s + 1.0)) + offset
+        base_start = max(0.0, float(beat.get("start_sec") or 0.0))
+        start_s = base_start + offset
+        raw_end_val = beat.get("speech_end_sec")
+        if not raw_end_val:
+            raw_end_val = beat.get("end_sec")
+        end_raw = (float(raw_end_val) if raw_end_val else (base_start + 1.0)) + offset
         end_s = max(start_s + 0.15, end_raw)
+        if cues and start_s < cues[-1][1]:
+            prev_st, _, prev_line = cues[-1]
+            clamped_prev_end = max(prev_st + 0.05, start_s - 0.01)
+            cues[-1] = (prev_st, clamped_prev_end, prev_line)
+            if start_s < clamped_prev_end:
+                start_s = clamped_prev_end
+                end_s = max(start_s + 0.15, end_s)
         cues.append((start_s, end_s, f"{prefix}{clean_txt}"))
 
     srt_blocks: list[str] = []
@@ -668,7 +680,7 @@ def export_motion_comic_video(
     exports_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Master the Spatial Stereo Audio Drama WAV + exact beat timing ledger
-    from panelpress.audio_service import export_audio_drama_mix
+    from panelpress.audio_service import build_page_range_suffix, export_audio_drama_mix
 
     audio_meta = export_audio_drama_mix(
         slug=slug,
@@ -697,10 +709,14 @@ def export_motion_comic_video(
     title_frames = int(round(eff_title_sec * eff_fps)) if eff_title_sec > 0.0 else 0
     exact_title_sec = (title_frames / float(eff_fps)) if title_frames > 0 else 0.0
     total_dur = audio_dur + exact_title_sec
+    selected_pages = audio_meta.get("page_numbers")
     timings: list[dict[str, Any]] = list(audio_meta.get("beat_timings") or [])
     if not timings:
-        # Fallback: hold page 1 for the audio duration
-        first_pn = project.pages[0].page_number if project.pages else 1
+        # Fallback: hold the first requested page (or page 1) for the audio duration
+        if isinstance(selected_pages, list) and selected_pages:
+            first_pn = int(selected_pages[0])
+        else:
+            first_pn = project.pages[0].page_number if project.pages else 1
         timings = [
             {
                 "beat_id": "b_0001",
@@ -726,12 +742,7 @@ def export_motion_comic_video(
         timings[-1] = dict(timings[-1])
         timings[-1]["end_sec"] = audio_dur
 
-    selected_pages = audio_meta.get("page_numbers")
-    page_suffix = (
-        f"_p{'-'.join(str(p) for p in selected_pages[:6])}"
-        if isinstance(selected_pages, list) and selected_pages
-        else ""
-    )
+    page_suffix = build_page_range_suffix(selected_pages)
     comic_frames = max(1, int(math.ceil(audio_dur * eff_fps)))
     total_frames = title_frames + comic_frames
     out_rel = f"exports/{project.slug}_motion_comic_{preset}{page_suffix}.mp4"

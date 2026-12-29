@@ -2716,25 +2716,62 @@ class PanelPressMCPServer:
                     return "asymmetric_6panel_grid"
                 return "cinematic_9panel_grid" if beat_n >= 7 else "establishing_5panel"
 
-            storyboard_pages: list[dict[str, Any]] = []
-            next_new_page_num = max(
-                [int(p.get("page_number") or 0) for p in pages_list] + [0]
-            ) + 1
+            from panelpress.templates_meta import KOMA_TEMPLATES, resolve_template_id
+
+            valid_scenes: list[tuple[int, dict[str, Any], list[dict[str, Any]], str, list[str]]] = []
             for idx, raw_scene in enumerate(raw_scenes[:12]):
                 if not isinstance(raw_scene, dict):
                     continue
                 beats = [b for b in (raw_scene.get("beats") or []) if isinstance(b, dict)]
                 if not beats:
                     continue
-                tpl_id = _pick_tpl(
+                raw_tpl = _pick_tpl(
                     len(beats),
                     str(raw_scene.get("pacing") or ""),
                     str(raw_scene.get("template_id") or "").strip(),
                 )
+                tpl_id = resolve_template_id(raw_tpl)
+                tpl_meta = KOMA_TEMPLATES.get(tpl_id)
+                if not isinstance(tpl_meta, dict):
+                    raise ValueError(f"Unknown template_id {raw_tpl!r} in scene {idx + 1}")
+                tpl_slot_ids = list(tpl_meta.get("slot_ids") or [])
+                if len(beats) > len(tpl_slot_ids):
+                    raise ValueError(
+                        f"Scene {idx + 1} has {len(beats)} beat(s), exceeding template "
+                        f"{tpl_id!r}'s {len(tpl_slot_ids)} slot(s) ({tpl_slot_ids}). "
+                        "Split into multiple scenes or pick a larger template (up to 9 panels)."
+                    )
+                valid_scenes.append((idx, raw_scene, beats, tpl_id, tpl_slot_ids))
+
+            if not valid_scenes:
+                raise ValueError("scenes must include at least one scene with non-empty beats")
+
+            _STYLE_SYNONYMS = {
+                "speech": "speech",
+                "dialogue": "speech",
+                "normal": "speech",
+                "thought": "thought",
+                "thinking": "thought",
+                "internal": "thought",
+                "whisper": "whisper",
+                "quiet": "whisper",
+                "hushed": "whisper",
+                "shout": "shout",
+                "yell": "shout",
+                "scream": "shout",
+            }
+
+            storyboard_pages: list[dict[str, Any]] = []
+            reused_p1 = False
+            next_new_page_num = max(
+                [int(p.get("page_number") or 0) for p in pages_list] + [0]
+            ) + 1
+            for idx, raw_scene, beats, tpl_id, tpl_slot_ids in valid_scenes:
                 scene_title = str(raw_scene.get("title") or f"Scene {idx + 1}").strip()
                 scene_loc = str(raw_scene.get("location_id") or "").strip() or None
 
-                if idx == 0 and can_reuse_p1:
+                if not reused_p1 and can_reuse_p1:
+                    reused_p1 = True
                     page_num = int(pages_list[0].get("page_number") or 1)
                 else:
                     page_num = next_new_page_num
@@ -2751,8 +2788,8 @@ class PanelPressMCPServer:
                     page_num = int(created_page.get("page_number") or page_num)
 
                 slots_payload: dict[str, dict[str, Any]] = {}
-                for b_idx, beat in enumerate(beats, start=1):
-                    sid = f"s{b_idx}"
+                for b_idx, beat in enumerate(beats):
+                    sid = tpl_slot_ids[b_idx]
                     desc = str(beat.get("description") or "").strip()
                     chunks = [
                         str(beat.get("subject_pose") or desc or "Expressive comic story beat").strip(),
@@ -2765,15 +2802,18 @@ class PanelPressMCPServer:
                         for c in (beat.get("cast_ids") or [])
                         if str(c).strip()
                     ]
-                    panel_type = str(beat.get("panel_type") or ("character" if cast_ids else "environment")).strip()
+                    raw_pt = str(beat.get("panel_type") or ("character" if cast_ids else "environment")).strip().lower()
+                    panel_type = raw_pt if raw_pt in {"character", "environment"} else ("character" if cast_ids else "environment")
                     balloons: list[dict[str, Any]] = []
                     dlg = str(beat.get("dialogue") or "").strip()
                     if dlg:
+                        raw_dstyle = str(beat.get("dialogue_style") or "speech").strip().lower()
+                        norm_dstyle = _STYLE_SYNONYMS.get(raw_dstyle, "speech")
                         balloons.append(
                             {
                                 "speaker": str(beat.get("speaker") or (cast_ids[0] if cast_ids else "Hero")).strip(),
                                 "text": dlg,
-                                "style": str(beat.get("dialogue_style") or "speech").strip().lower(),
+                                "style": norm_dstyle,
                                 "position": "auto",
                             }
                         )

@@ -1,5 +1,6 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
+import { autoPolishPage } from "../api/client";
 import { StylePresetGallery } from "../components/StylePresetGallery";
 import { DEFAULT_STYLE_PRESETS } from "../components/ProjectModal";
 import { SlotSheet } from "../components/SlotSheet";
@@ -329,5 +330,31 @@ describe("Wave 11 Studio UI/UX upgrades", () => {
     expect(html).toContain('data-testid="video-scope-current"');
     expect(html).toContain("All (2p)");
     expect(html).toContain("Page 1");
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("sends canonical heal_ocr_baked_text field in autoPolishPage client call", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: true, status: "running", job_id: "pjob_123" }), {
+        status: 202,
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+    const res = await autoPolishPage("demo-slug", 2, {
+      use_vlm: false,
+      heal_ocr_baked_text: true,
+      save_snapshot: true,
+      async_mode: true,
+    });
+    expect(res.job_id).toBe("pjob_123");
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const [, init] = fetchSpy.mock.calls[0];
+    const parsed = JSON.parse(String((init as RequestInit)?.body ?? "{}"));
+    expect(parsed.heal_ocr_baked_text).toBe(true);
+    expect(parsed.async_mode).toBe(true);
+    expect("heal_ocr_text" in parsed).toBe(false);
   });
 });

@@ -620,6 +620,7 @@ def _execute_auto_polish_page(
                         slot=sl_snap,
                         config_manager=cfg_mgr,
                         engine_registry=eng_reg,
+                        style_preset=init_proj.style_preset,
                     )
                     if ocr_scan.get("ran") and (
                         ocr_scan.get("has_bottom_subtitle") or ocr_scan.get("has_baked_text")

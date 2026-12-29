@@ -156,11 +156,14 @@ export function App() {
   const [pageBatch, setPageBatch] = useState<PageRenderBatchState | null>(null);
   const [autoPolishJob, setAutoPolishJob] = useState<{
     jobId: string;
+    slug: string;
     pageNumber: number;
     progressPct: number | null;
     detail: string;
   } | null>(null);
   const autoPolishPollActiveRef = useRef(false);
+  const activeSlugRef = useRef<string | null>(null);
+  activeSlugRef.current = project?.slug ?? null;
   const [failedBatch, setFailedBatch] = useState<{
     pageNumber: number;
     slotIds: string[];
@@ -1476,6 +1479,7 @@ export function App() {
     if (!project || !activePage) return;
     const targetSlug = project.slug;
     const targetPageNum = activePage.page_number;
+    const fallbackEngineId = project.default_image_engine_id ?? "protected-node";
     setBusyAction("auto_polish");
     autoPolishPollActiveRef.current = true;
     const finishPolish = async (res: PageAutoPolishResponse | Record<string, unknown>) => {
@@ -1483,14 +1487,19 @@ export function App() {
         page_number?: number;
         before_score?: number;
         after_score?: number;
-        fixes_applied?: unknown[];
-        ocr_healed_slots?: unknown[];
+        fixes_applied?: Array<{ action?: string }>;
       };
-      bumpCacheBust();
-      await loadProjectBySlug(targetSlug);
-      const fixCount = typed.fixes_applied?.length ?? 0;
-      const ocrCount = typed.ocr_healed_slots?.length ?? 0;
-      const totalChanges = fixCount + ocrCount;
+      if (activeSlugRef.current === targetSlug) {
+        bumpCacheBust();
+        await loadProjectBySlug(targetSlug);
+      }
+      const fixes = Array.isArray(typed.fixes_applied) ? typed.fixes_applied : [];
+      const totalChanges = fixes.length;
+      const ocrCount = fixes.filter(
+        (f) =>
+          f &&
+          (f.action === "heal_baked_text_inpaint" || f.action === "heal_baked_text_reroll")
+      ).length;
       const suffix = ocrCount > 0 ? ` (${ocrCount} OCR healed)` : "";
       pushToast(
         totalChanges > 0 ? "success" : "info",
@@ -1502,7 +1511,7 @@ export function App() {
     try {
       const initial = await api.autoPolishPage(targetSlug, targetPageNum, {
         use_vlm: false,
-        heal_ocr_text: true,
+        heal_ocr_baked_text: true,
         save_snapshot: true,
         async_mode: true,
       });
@@ -1511,15 +1520,17 @@ export function App() {
         const jid = initial.job_id;
         setAutoPolishJob({
           jobId: jid,
+          slug: targetSlug,
           pageNumber: targetPageNum,
           progressPct: 10,
           detail: `Polishing Page ${targetPageNum}...`,
         });
-        while (autoPolishPollActiveRef.current) {
+        while (autoPolishPollActiveRef.current && activeSlugRef.current === targetSlug) {
           const st = await api.fetchJobStatus<Record<string, unknown>>(jid);
-          if (!autoPolishPollActiveRef.current) break;
+          if (!autoPolishPollActiveRef.current || activeSlugRef.current !== targetSlug) break;
           setAutoPolishJob({
             jobId: jid,
+            slug: targetSlug,
             pageNumber: targetPageNum,
             progressPct: typeof st.progress_pct === "number" ? st.progress_pct : null,
             detail: st.detail || st.stage || `Polishing Page ${targetPageNum}...`,
@@ -1528,8 +1539,10 @@ export function App() {
             if (st.result) {
               await finishPolish(st.result);
             } else {
-              bumpCacheBust();
-              await loadProjectBySlug(targetSlug);
+              if (activeSlugRef.current === targetSlug) {
+                bumpCacheBust();
+                await loadProjectBySlug(targetSlug);
+              }
               pushToast("success", `Auto-Polished Page ${targetPageNum}.`);
             }
             break;
@@ -1539,7 +1552,15 @@ export function App() {
             break;
           }
           if (st.status === "approval_needed" || st.approval_needed) {
-            pushToast("error", st.error || "Engine approval required for OCR inpaint healing.");
+            const alert = buildApprovalAlertFrom202(
+              st as unknown as Record<string, unknown>,
+              fallbackEngineId
+            );
+            setApprovalAlert(alert);
+            pushToast(
+              "warning",
+              st.error || `Approval needed for ${alert.engine_id} to heal OCR baked text.`
+            );
             break;
           }
           if (st.status === "failed" || st.status !== "running") {
@@ -2871,7 +2892,11 @@ export function App() {
                   <button
                     type="button"
                     data-testid="cancel-auto-polish-btn"
-                    onClick={() => void api.cancelBackgroundJob(autoPolishJob.jobId)}
+                    onClick={() => {
+                      void api.cancelBackgroundJob(autoPolishJob.jobId).catch((err) => {
+                        handleApiError(err, "Failed to cancel Auto-Polish");
+                      });
+                    }}
                     className="px-2.5 py-1 rounded bg-[#E5484D]/20 hover:bg-[#E5484D]/35 border border-[#E5484D]/50 text-[10px] font-medium text-[#E6E8EC] cursor-pointer shrink-0"
                   >
                     Cancel

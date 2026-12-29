@@ -495,8 +495,9 @@ export async function autoPolishPage(
   body?: {
     use_vlm?: boolean;
     save_snapshot?: boolean;
-    heal_ocr_text?: boolean;
-    engine_id?: string | null;
+    heal_ocr_baked_text?: boolean;
+    ocr_heal_engine_id?: string | null;
+    override_locked?: boolean;
     async_mode?: boolean;
   }
 ): Promise<PageAutoPolishResponse & Partial<AsyncJobQueuedResponse>> {

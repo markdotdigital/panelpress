@@ -797,6 +797,11 @@ _BLUEPRINT_SCHEMATIC_STYLE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_HIGH_CONTRAST_PRINT_STYLE_RE = re.compile(
+    r"\b(?:woodcut|linocut|relief\s+print|block\s+print|engraving|charcoal|crosshatch|etching|sumi-e)\b",
+    re.IGNORECASE,
+)
+
 
 def _slot_is_blueprint_schematic(slot: Slot | None, style_preset: str | None = None) -> bool:
     preset_low = str(style_preset or "").strip().lower()
@@ -806,6 +811,23 @@ def _slot_is_blueprint_schematic(slot: Slot | None, style_preset: str | None = N
         return False
     blob = " ".join(str(c or "") for c in (slot.chunks or []))
     return bool(_BLUEPRINT_SCHEMATIC_STYLE_RE.search(blob))
+
+
+def _slot_is_high_contrast_carved_print(slot: Slot | None, style_preset: str | None = None) -> bool:
+    preset_low = str(style_preset or "").strip().lower()
+    if preset_low in {
+        "woodcut_linocut_noir",
+        "woodcut",
+        "linocut",
+        "chiaroscuro_charcoal_sketch",
+        "charcoal",
+        "sumie_brush_scroll",
+    }:
+        return True
+    if slot is None:
+        return False
+    blob = " ".join(str(c or "") for c in (slot.chunks or []))
+    return bool(_HIGH_CONTRAST_PRINT_STYLE_RE.search(blob))
 
 
 def _run_panel_ocr_audit(
@@ -853,6 +875,7 @@ def _run_panel_ocr_audit(
 
     allows_signage = _slot_expects_diegetic_signage(slot)
     is_blueprint_style = _slot_is_blueprint_schematic(slot, style_preset=style_preset)
+    is_carved_print_style = _slot_is_high_contrast_carved_print(slot, style_preset=style_preset)
     img_w = max(1, int(res.get("width") or 1))
     img_h = max(1, int(res.get("height") or 1))
     detected_texts: list[str] = []
@@ -885,9 +908,25 @@ def _run_panel_ocr_audit(
         norm_h = (valid_box[3] - valid_box[1]) if valid_box is not None else 0.0
         px_aspect = ((norm_w * img_w) / max(1.0, norm_h * img_h)) if valid_box is not None else 0.0
 
+        # Reject tall vertical clothing-fold / crosshatch blobs (e.g. 2-letter 'WO' over 30% panel height)
+        is_tall_vertical_glyph_noise = bool(
+            valid_box is not None and norm_h >= 0.22 and px_aspect < 1.2 and len(alnum) <= 3
+        )
+        # On carved woodcut/charcoal prints, reject razor-thin bottom-edge corner gouge slivers (<=2.4% height at y0>=0.965)
+        is_carved_edge_sliver = bool(
+            is_carved_print_style
+            and valid_box is not None
+            and valid_box[1] >= 0.965
+            and norm_h <= 0.025
+            and norm_w <= 0.16
+            and (valid_box[0] >= 0.72 or valid_box[2] <= 0.28)
+        )
+        if is_tall_vertical_glyph_noise or is_carved_edge_sliver:
+            continue
+
         is_bottom_band = bool(
             valid_box is not None
-            and (valid_box[1] >= 0.72 or (valid_box[3] >= 0.84 and norm_w >= 0.14))
+            and (valid_box[1] >= 0.72 or (valid_box[3] >= 0.84 and norm_w >= 0.14 and norm_h <= 0.22))
         )
         # Standard high-confidence bottom subtitles OR lower-confidence horizontal pseudo-glyph
         # banners/subtitles (4+ glyphs spanning >=14% width with horizontal text-strip aspect >=2.0).
@@ -911,6 +950,13 @@ def _run_panel_ocr_audit(
                 # high-confidence multi-word prose blocks (>= 2 words, >= 8 alnum chars, conf >= 0.86).
                 word_tokens = [w for w in re.findall(r"[A-Za-z]{2,}", raw_txt)]
                 if not (conf >= 0.86 and len(alnum) >= 8 and len(word_tokens) >= 2):
+                    continue
+            elif is_carved_print_style:
+                # High-contrast woodcut/linocut/charcoal crosshatching occasionally produces short
+                # 2-4 char pseudo-glyph detections; require either >= 4 alnum chars with conf >= 0.80
+                # or multi-word text to avoid false-positive inpainting over clean carved art.
+                word_tokens = [w for w in re.findall(r"[A-Za-z]{2,}", raw_txt)]
+                if not ((conf >= 0.80 and len(alnum) >= 4) or (conf >= 0.72 and len(word_tokens) >= 2)):
                     continue
             has_baked_text = True
             detected_texts.append(raw_txt)

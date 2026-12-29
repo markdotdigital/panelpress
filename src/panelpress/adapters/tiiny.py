@@ -47,6 +47,7 @@ TIINY_ZIMAGE_MODEL = "Tongyi-MAI/Z-Image-Turbo"
 TIINY_CHARSHEET_MODEL = "YeiYeiArt/Z-Image-Turbo-CharacterDesignSheet"
 TIINY_QWEN_IMAGE_MODEL = "abenzerps/Qwen-Image-2.1-Uncensored-Quantized"
 TIINY_TTS_VOICEDESIGN_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+TIINY_TTS_CLONE_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
 TIINY_OCR_MODEL = "PaddlePaddle/PP-OCRv6-Medium"
 
 TIINY_PROTECTED_TOKENS: tuple[str, ...] = (
@@ -1296,6 +1297,8 @@ def synthesize_tiiny_speech(
     model: str = TIINY_TTS_VOICEDESIGN_MODEL,
     instruct: str | None = None,
     voice: str | None = None,
+    ref_audio: str | Path | None = None,
+    ref_text: str = "",
     response_format: str = "wav",
     priority: str = "interactive",
     timeout: float = 120.0,
@@ -1305,17 +1308,22 @@ def synthesize_tiiny_speech(
     caller: str | None = None,
 ) -> dict[str, Any]:
     """
-    Synthesize speech via Tiiny `POST /v1/audio/speech` using Qwen3-VoiceDesign (or another store TTS).
+    Synthesize speech via Tiiny `POST /v1/audio/speech` using Qwen3-VoiceDesign or
+    Qwen3-TTS-12Hz-1.7B-Base zero-shot voice cloning when `ref_audio` is provided.
     Never sends OpenAI's `'alloy'` placeholder voice.
     """
     clean_text = (text or "").strip()
     if not clean_text:
         raise ValueError("Speech text cannot be empty.")
 
-    clean_model = (model or TIINY_TTS_VOICEDESIGN_MODEL).strip()
+    is_clone = bool(ref_audio)
+    clean_model = (model or "").strip()
     if clean_model.startswith("tiiny:"):
         clean_model = clean_model.split(":", 1)[1].strip()
-    if not clean_model:
+    if is_clone:
+        if not clean_model or clean_model == "default" or "voicedesign" in clean_model.lower():
+            clean_model = TIINY_TTS_CLONE_MODEL
+    elif not clean_model or clean_model == "default":
         clean_model = TIINY_TTS_VOICEDESIGN_MODEL
 
     clean_fmt = (response_format or "wav").strip().lower() or "wav"
@@ -1334,14 +1342,32 @@ def synthesize_tiiny_speech(
         "input": clean_text,
         "response_format": clean_fmt,
     }
-    clean_voice = (voice or "").strip()
-    if clean_voice and clean_voice.lower() != "alloy" and "voicedesign" not in clean_model.lower():
-        payload["voice"] = clean_voice
-    if "voicedesign" in clean_model.lower() or (instruct and instruct.strip()):
-        payload["instruct"] = (
-            (instruct or "").strip()
-            or "A clear, expressive, natural storytelling voice."
-        )
+    if is_clone:
+        ref_path = Path(str(ref_audio)).expanduser()
+        if not ref_path.is_file():
+            raise FileNotFoundError(f"Voice clone reference audio not found: {ref_path}")
+        raw_ref = ref_path.read_bytes()
+        ext_low = ref_path.suffix.lower()
+        ref_mime = {
+            ".wav": "audio/wav",
+            ".mp3": "audio/mpeg",
+            ".ogg": "audio/ogg",
+            ".flac": "audio/flac",
+            ".m4a": "audio/mp4",
+        }.get(ext_low, "audio/wav")
+        payload["ref_audio"] = f"data:{ref_mime};base64,{base64.b64encode(raw_ref).decode('ascii')}"
+        clean_ref_text = str(ref_text or "").strip()
+        if clean_ref_text:
+            payload["ref_text"] = clean_ref_text
+    else:
+        clean_voice = (voice or "").strip()
+        if clean_voice and clean_voice.lower() != "alloy" and "voicedesign" not in clean_model.lower():
+            payload["voice"] = clean_voice
+        if "voicedesign" in clean_model.lower() or (instruct and instruct.strip()):
+            payload["instruct"] = (
+                (instruct or "").strip()
+                or "A clear, expressive, natural storytelling voice."
+            )
 
     url = tiiny_lane_url(base_url, "/v1/audio/speech", priority=priority, caller=caller)
     headers = tiiny_headers(priority=priority, caller=caller, api_key=api_key, json_content=True)
@@ -1390,6 +1416,7 @@ def synthesize_tiiny_speech(
         "mime_type": mime_map.get(clean_fmt, "application/octet-stream"),
         "duration_sec": duration_sec,
         "model": clean_model,
+        "voice_cloned": is_clone,
     }
 
 
@@ -2642,6 +2669,8 @@ class TiinyAdapter:
         model: str | None = None,
         instruct: str | None = None,
         voice: str | None = None,
+        ref_audio: str | Path | None = None,
+        ref_text: str = "",
         response_format: str = "wav",
         priority: Literal["interactive", "background"] = "interactive",
         timeout: float = 120.0,
@@ -2683,7 +2712,14 @@ class TiinyAdapter:
         target_model = str(model or "").strip()
         if target_model.startswith("tiiny:"):
             target_model = target_model.split(":", 1)[1].strip()
-        if not target_model or target_model == "default":
+        if ref_audio:
+            if not target_model or target_model == "default" or "voicedesign" in target_model.lower():
+                base_cand = next(
+                    (m for m in (running_tts + tts_models) if "base" in m.lower() and "tts" in m.lower()),
+                    None,
+                )
+                target_model = base_cand or TIINY_TTS_CLONE_MODEL
+        elif not target_model or target_model == "default":
             if running_tts:
                 target_model = running_tts[0]
             elif tts_models:
@@ -2697,6 +2733,8 @@ class TiinyAdapter:
             model=target_model,
             instruct=instruct,
             voice=voice,
+            ref_audio=ref_audio,
+            ref_text=ref_text,
             response_format=response_format,
             priority=priority,
             timeout=timeout,

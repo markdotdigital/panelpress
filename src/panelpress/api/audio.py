@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any, Literal
@@ -456,6 +458,43 @@ def export_audio_drama_endpoint(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
+def _maybe_transcode_voice_ref_to_wav(raw: bytes, ext: str, mime: str) -> tuple[bytes, str, str]:
+    """Normalize non-WAV reference audio uploads (MP3/OGG/FLAC/M4A) to 24kHz mono PCM WAV via ffmpeg."""
+    if ext == ".wav":
+        return raw, ext, mime
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return raw, ext, mime
+    with tempfile.TemporaryDirectory(prefix="panelpress_vref_") as tmpd:
+        src_p = Path(tmpd) / f"input{ext}"
+        dst_p = Path(tmpd) / "output.wav"
+        src_p.write_bytes(raw)
+        proc = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                str(src_p),
+                "-ac",
+                "1",
+                "-ar",
+                "24000",
+                "-c:a",
+                "pcm_s16le",
+                str(dst_p),
+            ],
+            capture_output=True,
+            timeout=25,
+            check=False,
+        )
+        if proc.returncode != 0 or not dst_p.is_file() or dst_p.stat().st_size < 44:
+            detail = proc.stderr.decode("utf-8", errors="replace").strip()[:220]
+            raise ValueError(f"Failed to decode uploaded {ext} audio clip to WAV: {detail or 'invalid audio stream'}")
+        return dst_p.read_bytes(), ".wav", "audio/wav"
+
+
 @router.post(
     "/api/projects/{slug}/cast/{profile_id}/voice-ref",
     response_model=CastVoiceRefResponse,
@@ -475,6 +514,9 @@ async def upload_cast_voice_ref_audio(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
+    form_data = await request.form()
+    ref_text_provided = "ref_text" in form_data
+
     raw = await file.read(_VOICE_REF_MAX_BYTES + 1)
     if len(raw) > _VOICE_REF_MAX_BYTES:
         raise HTTPException(
@@ -483,6 +525,7 @@ async def upload_cast_voice_ref_audio(
         )
     try:
         ext, mime = _detect_voice_ref_audio_format(raw, file.filename)
+        raw, ext, mime = _maybe_transcode_voice_ref_to_wav(raw, ext, mime)
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -502,6 +545,7 @@ async def upload_cast_voice_ref_audio(
         pdir = store.project_dir(clean_slug)
         refs_dir = pdir / "audio" / "voice_refs"
         refs_dir.mkdir(parents=True, exist_ok=True)
+        refs_dir_resolved = refs_dir.resolve()
         safe_stem = _SAFE_CAST_FILE_RE.sub("_", profile_id.strip()) or "cast"
         rel_path = f"audio/voice_refs/{safe_stem}_ref{ext}"
         dest = refs_dir / f"{safe_stem}_ref{ext}"
@@ -511,7 +555,7 @@ async def upload_cast_voice_ref_audio(
         old_rel = str(member.voice_ref_audio_path or "").strip()
         if old_rel and old_rel != rel_path:
             old_safe = resolve_safe_repo_path(old_rel, pdir)
-            if old_safe is not None and old_safe.is_file() and old_safe.parent == refs_dir:
+            if old_safe is not None and old_safe.is_file() and old_safe.resolve().parent == refs_dir_resolved:
                 old_safe.unlink(missing_ok=True)
 
         fd, tmp_name = tempfile.mkstemp(prefix=".vref_", suffix=ext, dir=str(refs_dir))
@@ -524,9 +568,8 @@ async def upload_cast_voice_ref_audio(
             raise
 
         member.voice_ref_audio_path = rel_path
-        clean_ref_text = str(ref_text or "").strip()
-        if clean_ref_text:
-            member.voice_ref_text = clean_ref_text
+        if ref_text_provided:
+            member.voice_ref_text = str(ref_text or "").strip()
         saved = store.save_project(project)
 
     return {
