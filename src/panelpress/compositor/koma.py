@@ -463,6 +463,50 @@ def apply_style_print_finish(
         out = np.clip(mapped + laid[:, :, None] + tooth, 0.0, 255.0)
         return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
 
+    if mode == "vhs_chromatic_bloom":
+        # Subtle RGB chromatic lens dispersion + magenta/cyan highlight bloom + fine VHS scanlines
+        r_ch = np.pad(arr[:, :, 0], ((0, 0), (2, 0)), mode="edge")[:, :-2]
+        b_ch = np.pad(arr[:, :, 2], ((0, 0), (0, 2)), mode="edge")[:, 2:]
+        chroma = arr.copy()
+        chroma[:, :, 0] = arr[:, :, 0] * 0.72 + r_ch * 0.28
+        chroma[:, :, 2] = arr[:, :, 2] * 0.72 + b_ch * 0.28
+        luma = (0.299 * chroma[:, :, 0] + 0.587 * chroma[:, :, 1] + 0.114 * chroma[:, :, 2])[:, :, None]
+        hi_u8 = np.clip(np.rint(chroma * np.clip((luma - 158.0) / 97.0, 0.0, 1.0)), 0, 255).astype(np.uint8)
+        hi_img = Image.fromarray(hi_u8, mode="RGB")
+        try:
+            bloom_img = hi_img.filter(ImageFilter.GaussianBlur(radius=6))
+            try:
+                bloom = np.asarray(bloom_img, dtype=np.float32) * np.array([1.10, 0.90, 1.12], dtype=np.float32)
+            finally:
+                bloom_img.close()
+        finally:
+            hi_img.close()
+        screened = (1.0 - (1.0 - chroma / 255.0) * (1.0 - np.clip(bloom / 255.0, 0.0, 1.0) * 0.28)) * 255.0
+        yy = np.arange(h, dtype=np.float32)[:, None]
+        scanline = (1.0 - 0.045 * ((yy % 3.0) == 0.0).astype(np.float32))[:, :, None]
+        out = np.clip(screened * scanline, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
+    if mode == "gilded_parchment":
+        # Aged cream calfskin vellum fiber tooth + warm iron-gall ink shadows + gilt-gold highlight sheen
+        luma = (0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2])[:, :, None]
+        warm = arr * np.array([1.03, 1.005, 0.925], dtype=np.float32)
+        gold_mask = np.clip((luma - 175.0) / 80.0, 0.0, 1.0)
+        gilt = warm * (1.0 - gold_mask * 0.35) + (warm * np.array([1.06, 1.01, 0.85], dtype=np.float32)) * (gold_mask * 0.35)
+        coarse_h = max(2, h // 6)
+        coarse_w = max(2, w // 6)
+        mottle = rng.normal(0.0, 1.0, size=(coarse_h, coarse_w)).astype(np.float32)
+        m_img = Image.fromarray(np.clip(mottle * 28.0 + 128.0, 0, 255).astype(np.uint8), mode="L").resize(
+            (w, h), Image.Resampling.BILINEAR
+        )
+        try:
+            vellum_field = (np.asarray(m_img, dtype=np.float32) - 128.0) / 128.0
+        finally:
+            m_img.close()
+        grain = rng.normal(0.0, 2.2, size=(h, w, 1)).astype(np.float32)
+        out = np.clip(gilt * (1.0 + vellum_field[:, :, None] * 0.045) + grain, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
     return src
 
 
@@ -496,6 +540,8 @@ _BORDER_STYLE_AUTO_FINISH: dict[str, str] = {
     "clay_diorama": "miniature_tiltshift",
     "art_deco_gilded": "gold_foil_emboss",
     "charcoal_deckle": "charcoal_vellum",
+    "vaporwave_chrome": "vhs_chromatic_bloom",
+    "codex_filigree": "gilded_parchment",
 }
 
 
@@ -772,6 +818,21 @@ def _draw_panel_border_chrome(
         draw.polygon(poly, outline=bcolor, width=max(3, bwidth))
         draw.polygon([(x + 1, y + 1) for x, y in expand_polygon(poly, -3)], outline=bcolor, width=1)
         draw.polygon([(x - 1, y - 1) for x, y in expand_polygon(poly, -5)], outline=accent, width=1)
+    elif bstyle == "vaporwave_chrome":
+        # Electric magenta/cyan double-prism synthwave chrome bezel
+        draw.polygon(poly, outline=bcolor, width=max(4, bwidth))
+        draw.polygon(expand_polygon(poly, -3), outline=accent, width=2)
+        draw.polygon(expand_polygon(poly, -6), outline="#22D3EE", width=1)
+        for px, py in expand_polygon(poly, -3):
+            draw.rectangle([px - 4, py - 4, px + 4, py + 4], fill="#22D3EE", outline=accent, width=1)
+    elif bstyle == "codex_filigree":
+        # Illuminated manuscript deep forest ink rule with gilt inner frame & diamond clasps
+        draw.polygon(poly, outline=bcolor, width=max(4, bwidth))
+        draw.polygon(expand_polygon(poly, -4), outline=accent, width=2)
+        draw.polygon(expand_polygon(poly, -8), outline=bcolor, width=1)
+        for px, py in expand_polygon(poly, -4):
+            diamond = [(px, py - 6), (px + 6, py), (px, py + 6), (px - 6, py)]
+            draw.polygon(diamond, fill=accent, outline=bcolor, width=1)
     else:
         draw.polygon(poly, outline=bcolor, width=bwidth)
 

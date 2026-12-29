@@ -78,3 +78,32 @@ Benchmarked across the same 6 canonical comic cues (`KABOOM`, `SHATTER`, `SHING`
 - Added all 7 new style keys to `_CANONICAL_GENRE_FALLBACKS` in `src/panelpress/model_registry.py`.
 - Added `classify_model_family()` `"anima"` support and `recommend_models_for_style()` in `src/panelpress/model_manager.py`.
 - Added `?style_preset=` query parameter alias alongside `?genre=` on `GET /api/engines/{engine_id}/models` in `src/panelpress/api/engines.py`.
+
+## 7. Round 5 Ephemeral Cloud GPU Lab (`Alpha-VLLM/Lumina-Image-2.0` + `facebook/musicgen-small` vs `score_synth.py`)
+
+Ran a third zero-disk ephemeral cloud GPU burst (`runpod-e2ee`, 1x NVIDIA A40 48 GB, `volumeInGb=0`, `/dev/shm` only, immediate teardown verified `Active Pods: 0`):
+
+### 7.1 `Alpha-VLLM/Lumina-Image-2.0` (2.6B Gemma-2 Flow-Matching DiT, Apache 2.0)
+
+| Shot (`832x1024`, 30 steps, CFG 4.0) | Latency | Visual Verdict |
+| :--- | ---: | :--- |
+| `01_lumina_art_deco_noir` | `11.59s` | **10/10** — Towering 1920s Metropolis gold-and-obsidian lobby arches, crisp silhouette detective, zero baked text |
+| `02_lumina_charcoal_vellum` | `11.19s` | **10/10** — Tactile compressed charcoal & white chalk crosshatching on warm tan vellum with glowing lantern |
+| `03_lumina_vaporwave_dreamscape` | `11.19s` | **10/10** — Electric magenta sunset, cyan geometric grid, marble colonnade & chrome rail with clean lineart |
+| `04_lumina_botanical_codex` | `11.18s` | **10/10** — Authentic medieval gilt-vellum filigree border, emerald moon-fern & iron-gall ink naturalist |
+
+- **Load Time:** `27.08s` (`HF_XET_HIGH_PERFORMANCE=1` into `/dev/shm`) | **Avg Render:** `11.29s` | **Peak VRAM:** `12,113.2 MiB` (`~11.8 GiB`).
+- Registered `lumina_image_2_0` in `src/panelpress/data/model_registry.yaml` with calibrated genre weights across `art_deco_gilded_noir` (98), `botanical_illuminated_codex` (98), `chiaroscuro_charcoal_sketch` (97), and `vaporwave_dreamscape` (97).
+
+### 7.2 Neural Underscore (`facebook/musicgen-small`) vs Procedural Adaptive Score (`score_synth.py` v1)
+
+| Metric | `score_synth.py` v1 (Pure NumPy CPU) | `facebook/musicgen-small` (NVIDIA A40) |
+| :--- | :--- | :--- |
+| **Cold Start** | `0.00s` | `7.89s` |
+| **Per-Track Latency** | **`8.8–39.9 ms`** (`20.9 ms` avg across 10 themes) | `4.26–5.49s` (`4.79s` avg across 3 cues) |
+| **Speedup Ratio** | **~229× faster** | 1× |
+| **VRAM Required** | `0 MiB` | `1,270.3 MiB` |
+| **Audio Format** | `24 kHz` Stereo, **8.0s** exact cyclic seamless loop | `32 kHz` Mono, `5.06s` (requires loop crossfade) |
+| **RMS / Peak** | Pre-mastered `0.095` RMS / `<= 0.48` peak | Raw `0.135–0.176` RMS / `0.60–0.65` peak |
+
+**Architectural Decision:** Ship `score_synth.py` v1 (10 genre-mapped stereo underscore themes) as the instant zero-VRAM default 4th channel in Watch Mode, Audio Drama WAV, and Motion Comic MP4 (sidechain-ducked beneath speech), while supporting an opt-in external neural music HTTP hook (`extra.music_endpoint`) for dedicated GPU MusicGen deployments.

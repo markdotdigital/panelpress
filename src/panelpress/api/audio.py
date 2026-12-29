@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from panelpress.api.errors import CENTRALIZED_VALUE_EXCEPTIONS
 from panelpress.api.responses import (
+    AudioCatalogResponse,
     AutoCastVoicesResponse,
     CastVoiceRefResponse,
     ExportAudioDramaResponse,
@@ -28,11 +29,13 @@ from panelpress.audio_service import (
     ensure_ambient_bed_wav,
     ensure_sfx_stinger_wav,
     export_audio_drama_mix,
+    get_audio_catalog,
     parse_dialogue_stage_cues,
     resolve_beat_tts_engine_id,
     synthesize_text_cached,
 )
 from panelpress.project_store import resolve_safe_repo_path, validate_slug
+from panelpress.score_synth import ensure_music_score_wav
 
 router = APIRouter()
 
@@ -83,9 +86,12 @@ class ExportAudioDramaRequest(BaseModel):
     voice_mode: Literal["cast", "single"] = "cast"
     include_sfx: bool = True
     include_ambient: bool = True
+    include_music: bool = True
     voice_gain: float = Field(default=1.0, ge=0.0, le=2.0)
     sfx_gain: float = Field(default=0.78, ge=0.0, le=2.0)
     ambient_gain: float = Field(default=0.24, ge=0.0, le=1.0)
+    music_gain: float = Field(default=0.22, ge=0.0, le=1.0)
+    music_theme: str | None = None
     beat_gap_sec: float = Field(default=0.34, ge=0.05, le=2.0)
     synthesize_missing: bool = True
     engine_id: str | None = None
@@ -118,6 +124,12 @@ def _detect_voice_ref_audio_format(raw: bytes, filename: str | None) -> tuple[st
     )
 
 
+@router.get("/api/audio/catalog", response_model=AudioCatalogResponse)
+def get_audio_catalog_endpoint() -> dict[str, Any]:
+    """Return all supported foley SFX categories, ambient soundbeds, and procedural musical score themes."""
+    return {"ok": True, **get_audio_catalog()}
+
+
 @router.get("/api/projects/{slug}/playback/script", response_model=PlaybackScriptResponse)
 def get_playback_script(
     request: Request,
@@ -127,6 +139,7 @@ def get_playback_script(
     include_sfx: bool = Query(default=True),
     start_page: int = Query(default=1, ge=1),
     engine_id: str | None = Query(default=None),
+    music_theme: str | None = Query(default=None),
 ) -> dict[str, Any]:
     store = request.app.state.project_store
     config_manager = request.app.state.config_manager
@@ -151,6 +164,7 @@ def get_playback_script(
         config_manager=config_manager,
         engine_registry=engine_registry,
         requested_engine_id=eff_engine_id,
+        music_theme=music_theme,
     )
 
 
@@ -221,6 +235,15 @@ def synthesize_playback_beats(
                 str(beat.get("ambient_mood") or "noir_interior"),
             )
             amb_url = amb_meta["audio_url"]
+        mus_url = beat.get("music_bed_url")
+        if not mus_url:
+            mus_meta = ensure_music_score_wav(
+                project.slug,
+                pdir,
+                str(beat.get("music_theme") or "noir_detective"),
+                stereo=True,
+            )
+            mus_url = mus_meta["audio_url"]
         if beat["kind"] == "sfx":
             synth = ensure_sfx_stinger_wav(
                 project_slug=project.slug,
@@ -234,6 +257,7 @@ def synthesize_playback_beats(
                     "beat_id": bid,
                     "location_id": beat.get("location_id"),
                     "ambient_bed_url": amb_url,
+                    "music_bed_url": mus_url,
                     **synth,
                 }
             )
@@ -247,6 +271,7 @@ def synthesize_playback_beats(
                     "audio_url": None,
                     "location_id": beat.get("location_id"),
                     "ambient_bed_url": amb_url,
+                    "music_bed_url": mus_url,
                     "duration_sec": float(beat.get("duration_sec") or 2.4),
                     "cached": True,
                     "fallback_mode": None,
@@ -293,6 +318,7 @@ def synthesize_playback_beats(
                 "beat_id": bid,
                 "location_id": beat.get("location_id"),
                 "ambient_bed_url": amb_url,
+                "music_bed_url": mus_url,
                 **synth,
             }
         )
@@ -442,9 +468,12 @@ def export_audio_drama_endpoint(
             voice_mode=req.voice_mode,
             include_sfx=req.include_sfx,
             include_ambient=req.include_ambient,
+            include_music=req.include_music,
             voice_gain=req.voice_gain,
             sfx_gain=req.sfx_gain,
             ambient_gain=req.ambient_gain,
+            music_gain=req.music_gain,
+            music_theme=req.music_theme,
             beat_gap_sec=req.beat_gap_sec,
             synthesize_missing=req.synthesize_missing,
             requested_engine_id=req.engine_id,

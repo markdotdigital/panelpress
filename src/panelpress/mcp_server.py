@@ -1174,6 +1174,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "include_sfx": {"type": "boolean", "description": "Include SFX stinger beats (default true)."},
             "start_page": {"type": "integer", "description": "1-based starting page (default 1)."},
             "engine_id": {"type": "string", "description": "Optional TTS engine override."},
+            "music_theme": {"type": "string", "description": "Optional musical underscore theme override (see list_audio_catalog)."},
         },
         required=["slug"],
         read_only=True,
@@ -1307,9 +1308,12 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "voice_mode": {"type": "string", "enum": ["cast", "single"], "description": "Use cast voices or a single narrator."},
             "include_sfx": {"type": "boolean", "description": "Include procedural/external foley SFX (default true)."},
             "include_ambient": {"type": "boolean", "description": "Include crossfaded sidechain-ducked ambient beds (default true)."},
+            "include_music": {"type": "boolean", "description": "Include adaptive procedural musical scene score sidechain-ducked under speech (default true)."},
             "voice_gain": {"type": "number", "description": "Voice mix gain 0.0-2.0 (default 1.0)."},
             "sfx_gain": {"type": "number", "description": "SFX mix gain 0.0-2.0 (default 0.78)."},
             "ambient_gain": {"type": "number", "description": "Ambient bed gain 0.0-1.0 (default 0.24)."},
+            "music_gain": {"type": "number", "description": "Musical underscore gain 0.0-1.0 (default 0.22)."},
+            "music_theme": {"type": "string", "description": "Optional explicit musical score theme (see list_audio_catalog; auto-inferred from style if omitted)."},
             "stereo": {"type": "boolean", "description": "Render true spatial stereo WAV panned by panel/balloon position (default true)."},
             "reverb_amount": {"type": "number", "description": "Scene-aware room acoustics early-reflection amount 0.0-0.6 (default 0.18)."},
             "page_numbers": {
@@ -1341,6 +1345,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "voice_mode": {"type": "string", "enum": ["cast", "single"], "description": "Use cast voices or a single narrator."},
             "include_sfx": {"type": "boolean", "description": "Include foley SFX cues (default true)."},
             "include_ambient": {"type": "boolean", "description": "Include crossfaded sidechain-ducked ambient beds (default true)."},
+            "include_music": {"type": "boolean", "description": "Include adaptive procedural musical score sidechain-ducked beneath speech (default true)."},
+            "music_gain": {"type": "number", "description": "Musical score gain 0.0-1.0 (default 0.22)."},
+            "music_theme": {"type": "string", "description": "Optional musical underscore theme override (see list_audio_catalog)."},
             "stereo": {"type": "boolean", "description": "Render spatial stereo audio track (default true)."},
             "reverb_amount": {"type": "number", "description": "Room acoustics reverb 0.0-0.6 (default 0.18)."},
             "page_numbers": {
@@ -1400,7 +1407,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "script_to_storyboard",
-        "Compile a structured multi-scene script outline into Koma-Wari pages in one call, auto-selecting cinematic templates by beat count and pacing, and populating visual chunks, balloons, captions, SFX, and cast locks.",
+        "Compile structured multi-scene beats or raw screenplay text into Koma-Wari pages in one call, auto-selecting cinematic templates by beat count and pacing, and populating visual chunks, balloons, captions, SFX, and cast locks.",
         {
             "slug": {"type": "string", "description": "Target project slug."},
             "scenes": {
@@ -1410,13 +1417,21 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "description": "Ordered scene/page entries: {title?, template_id?, pacing?, location_id?, beats: [{description, subject_pose?, wardrobe_props?, lighting_mood?, medium_camera?, speaker?, dialogue?, dialogue_style?, caption?, sfx?, cast_ids?, panel_type?, shot_scale?}]}.",
                 "items": {"type": "object"},
             },
+            "script_text": {
+                "type": "string",
+                "description": "Optional raw screenplay / beat-sheet text (e.g. 'SCENE 1: Rooftop [pacing: action]\\n- Beat | KIRA: \"Go!\" [SFX: WHOOSH]') used when scenes is omitted.",
+            },
             "style_preset": {"type": "string", "description": "Optional style preset ID to apply before storyboarding."},
             "replace_existing_empty": {
                 "type": "boolean",
                 "description": "Reuse Page 1 if it has no rendered panels or dialogue yet (default true).",
             },
+            "dry_run": {
+                "type": "boolean",
+                "description": "Preview planned template assignments without mutating the project (default false).",
+            },
         },
-        required=["slug", "scenes"],
+        required=["slug"],
         read_only=False,
         destructive=False,
         idempotent=False,
@@ -1438,6 +1453,40 @@ MCP_TOOLS: list[dict[str, Any]] = [
         },
         required=["slug", "slot_id"],
         read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "export_episode_reel",
+        "Stitch multiple chapters/issues into one continuous H.264/AAC Motion Comic Episode Reel MP4 with animated chapter bumpers and unified time-shifted .srt/.vtt subtitles.",
+        {
+            "slug": {"type": "string", "description": "Primary project slug where the stitched Episode Reel will be saved under exports/."},
+            "chapter_slugs": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Ordered list of 1..12 project slugs to stitch (auto-discovers matching series_id chapters if omitted).",
+            },
+            "aspect_ratio": {"type": "string", "enum": ["landscape", "portrait", "square"], "description": "Output framing (default landscape 1280x720)."},
+            "fps": {"type": "integer", "description": "Frame rate 12-30 (default 24)."},
+            "burn_subtitles": {"type": "boolean", "description": "Burn lower-third cinema subtitles (default false)."},
+            "include_chapter_bumpers": {"type": "boolean", "description": "Insert animated CHAPTER 01/02 divider cards between chapters (default true)."},
+            "bumper_sec": {"type": "number", "description": "Bumper duration in seconds 0.8-5.0 (default 2.0)."},
+            "include_music": {"type": "boolean", "description": "Include adaptive procedural musical score (default true)."},
+            "music_theme": {"type": "string", "description": "Optional musical underscore theme override."},
+            "engine_id": {"type": "string", "description": "Optional TTS engine override."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=True,
+    ),
+    _tool_spec(
+        "list_audio_catalog",
+        "List all PanelPress foley SFX categories, loopable ambient soundbeds, and adaptive procedural musical score themes (with recommended comic style mappings).",
+        {},
+        read_only=True,
         destructive=False,
         idempotent=True,
         open_world=False,
@@ -1473,6 +1522,12 @@ MCP_RESOURCES: list[dict[str, Any]] = [
         "uri": "panelpress://catalog/craft",
         "name": "Comic Craft Recipes",
         "description": "Empirical camera, lighting/color, dialogue pacing, and page-rhythm recipes.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "panelpress://catalog/audio",
+        "name": "Audio & Musical Score Catalog",
+        "description": "All 20 physical-modeling foley SFX categories, 16 ambient soundbeds, and 10 adaptive musical score themes.",
         "mimeType": "application/json",
     },
     {
@@ -1842,6 +1897,10 @@ class PanelPressMCPServer:
 
         if name == "list_styles":
             _, data, is_err = await self._request_json(client, "GET", "/api/style-presets")
+            return _text_result(data, is_error=is_err)
+
+        if name == "list_audio_catalog":
+            _, data, is_err = await self._request_json(client, "GET", "/api/audio/catalog")
             return _text_result(data, is_error=is_err)
 
         if name == "get_craft_recipes":
@@ -2621,6 +2680,13 @@ class PanelPressMCPServer:
             )
             return _text_result(data, is_error=is_err)
 
+        if name == "export_episode_reel":
+            payload = {k: v for k, v in args.items() if k != "slug" and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/export/episode-reel", json_body=payload
+            )
+            return _text_result(data, is_error=is_err)
+
         if name == "run_slot_shootout":
             slot_id = str(args.get("slot_id") or "").strip()
             if not slot_id:
@@ -2647,227 +2713,15 @@ class PanelPressMCPServer:
             return _text_result(data, is_error=is_err)
 
         if name == "script_to_storyboard":
-            raw_scenes = args.get("scenes")
-            if not isinstance(raw_scenes, list) or not raw_scenes:
-                raise ValueError("scenes must be a non-empty list of scene objects")
-            if args.get("style_preset"):
-                _, sp_data, sp_err = await self._request_json(
-                    client,
-                    "PATCH",
-                    f"/api/projects/{slug}",
-                    json_body={"style_preset": str(args["style_preset"]).strip()},
-                )
-                if sp_err:
-                    return _text_result(sp_data, is_error=True)
-
-            _, proj_data, p_err = await self._request_json(client, "GET", f"/api/projects/{slug}")
-            if p_err or not isinstance(proj_data, dict):
-                return _text_result(proj_data, is_error=True)
-            proj_obj = proj_data.get("project") if isinstance(proj_data.get("project"), dict) else proj_data
-            pages_list = list(proj_obj.get("pages") or [])
-            replace_empty = bool(args.get("replace_existing_empty", True))
-            can_reuse_p1 = False
-            if replace_empty and len(pages_list) == 1:
-                p1_slots = list((pages_list[0].get("slots") or {}).values())
-                has_content = any(
-                    s.get("active_render_id")
-                    or any(str(c or "").strip() for c in (s.get("chunks") or []))
-                    or bool(s.get("balloons"))
-                    or bool(s.get("captions"))
-                    for s in p1_slots
-                )
-                can_reuse_p1 = not has_content
-
-            def _pick_tpl(beat_n: int, pacing: str, explicit_tpl: str) -> str:
-                if explicit_tpl:
-                    return explicit_tpl
-                p_low = pacing.lower()
-                if beat_n <= 1:
-                    return "full_bleed_splash_1panel"
-                if beat_n == 2:
-                    return "splash_hero_2beat"
-                if beat_n == 3:
-                    if "reveal" in p_low or "triptych" in p_low:
-                        return "dramatic_reveal_triptych_3panel"
-                    if "spotlight" in p_low or "character" in p_low:
-                        return "character_spotlight_3panel"
-                    return "widescreen_3tier_cinema"
-                if beat_n == 4:
-                    if "flashback" in p_low or "memory" in p_low:
-                        return "cinematic_flashback_4panel"
-                    if "action" in p_low or "fight" in p_low or "slash" in p_low:
-                        return "manga_action_slash_4panel"
-                    if "quiet" in p_low or "slow" in p_low:
-                        return "silent_decompression_4panel"
-                    return "turning_point_4panel"
-                if beat_n == 5:
-                    if "spiral" in p_low or "reveal" in p_low:
-                        return "golden_spiral_5panel"
-                    if "dialogue" in p_low or "duel" in p_low:
-                        return "dialogue_duel_5panel"
-                    if "action" in p_low or "clash" in p_low:
-                        return "diagonal_shonen_clash_5panel"
-                    return "establishing_5panel"
-                if beat_n == 6:
-                    if "action" in p_low or "climax" in p_low or "shatter" in p_low:
-                        return "kinetic_shatter_6panel"
-                    if "parallel" in p_low or "split" in p_low:
-                        return "dual_parallel_split_6panel"
-                    return "asymmetric_6panel_grid"
-                return "cinematic_9panel_grid" if beat_n >= 7 else "establishing_5panel"
-
-            from panelpress.templates_meta import KOMA_TEMPLATES, resolve_template_id
-
-            valid_scenes: list[tuple[int, dict[str, Any], list[dict[str, Any]], str, list[str]]] = []
-            for idx, raw_scene in enumerate(raw_scenes[:12]):
-                if not isinstance(raw_scene, dict):
-                    continue
-                beats = [b for b in (raw_scene.get("beats") or []) if isinstance(b, dict)]
-                if not beats:
-                    continue
-                raw_tpl = _pick_tpl(
-                    len(beats),
-                    str(raw_scene.get("pacing") or ""),
-                    str(raw_scene.get("template_id") or "").strip(),
-                )
-                tpl_id = resolve_template_id(raw_tpl)
-                tpl_meta = KOMA_TEMPLATES.get(tpl_id)
-                if not isinstance(tpl_meta, dict):
-                    raise ValueError(f"Unknown template_id {raw_tpl!r} in scene {idx + 1}")
-                tpl_slot_ids = list(tpl_meta.get("slot_ids") or [])
-                if len(beats) > len(tpl_slot_ids):
-                    raise ValueError(
-                        f"Scene {idx + 1} has {len(beats)} beat(s), exceeding template "
-                        f"{tpl_id!r}'s {len(tpl_slot_ids)} slot(s) ({tpl_slot_ids}). "
-                        "Split into multiple scenes or pick a larger template (up to 9 panels)."
-                    )
-                valid_scenes.append((idx, raw_scene, beats, tpl_id, tpl_slot_ids))
-
-            if not valid_scenes:
-                raise ValueError("scenes must include at least one scene with non-empty beats")
-
-            _STYLE_SYNONYMS = {
-                "speech": "speech",
-                "dialogue": "speech",
-                "normal": "speech",
-                "thought": "thought",
-                "thinking": "thought",
-                "internal": "thought",
-                "whisper": "whisper",
-                "quiet": "whisper",
-                "hushed": "whisper",
-                "shout": "shout",
-                "yell": "shout",
-                "scream": "shout",
-            }
-
-            storyboard_pages: list[dict[str, Any]] = []
-            reused_p1 = False
-            next_new_page_num = max(
-                [int(p.get("page_number") or 0) for p in pages_list] + [0]
-            ) + 1
-            for idx, raw_scene, beats, tpl_id, tpl_slot_ids in valid_scenes:
-                scene_title = str(raw_scene.get("title") or f"Scene {idx + 1}").strip()
-                scene_loc = str(raw_scene.get("location_id") or "").strip() or None
-
-                if not reused_p1 and can_reuse_p1:
-                    reused_p1 = True
-                    page_num = int(pages_list[0].get("page_number") or 1)
-                else:
-                    page_num = next_new_page_num
-                    next_new_page_num += 1
-                    _, add_data, add_err = await self._request_json(
-                        client,
-                        "POST",
-                        f"/api/projects/{slug}/pages/{page_num}",
-                        json_body={"template_id": tpl_id, "scene_header": scene_title},
-                    )
-                    if add_err or not isinstance(add_data, dict):
-                        return _text_result(add_data, is_error=True)
-                    created_page = add_data.get("page") if isinstance(add_data.get("page"), dict) else {}
-                    page_num = int(created_page.get("page_number") or page_num)
-
-                slots_payload: dict[str, dict[str, Any]] = {}
-                for b_idx, beat in enumerate(beats):
-                    sid = tpl_slot_ids[b_idx]
-                    desc = str(beat.get("description") or "").strip()
-                    chunks = [
-                        str(beat.get("subject_pose") or desc or "Expressive comic story beat").strip(),
-                        str(beat.get("wardrobe_props") or "").strip(),
-                        str(beat.get("lighting_mood") or "dramatic cinematic lighting").strip(),
-                        str(beat.get("medium_camera") or "clean editorial graphic novel framing").strip(),
-                    ]
-                    cast_ids = [
-                        str(c).strip()
-                        for c in (beat.get("cast_ids") or [])
-                        if str(c).strip()
-                    ]
-                    raw_pt = str(beat.get("panel_type") or ("character" if cast_ids else "environment")).strip().lower()
-                    panel_type = raw_pt if raw_pt in {"character", "environment"} else ("character" if cast_ids else "environment")
-                    balloons: list[dict[str, Any]] = []
-                    dlg = str(beat.get("dialogue") or "").strip()
-                    if dlg:
-                        raw_dstyle = str(beat.get("dialogue_style") or "speech").strip().lower()
-                        norm_dstyle = _STYLE_SYNONYMS.get(raw_dstyle, "speech")
-                        balloons.append(
-                            {
-                                "speaker": str(beat.get("speaker") or (cast_ids[0] if cast_ids else "Hero")).strip(),
-                                "text": dlg,
-                                "style": norm_dstyle,
-                                "position": "auto",
-                            }
-                        )
-                    captions: list[dict[str, Any]] = []
-                    cap = str(beat.get("caption") or "").strip()
-                    if cap:
-                        captions.append({"text": cap, "position": "top"})
-                    sfx_items: list[dict[str, Any]] = []
-                    raw_sfx = str(beat.get("sfx") or "").strip()
-                    if raw_sfx:
-                        sfx_items.append({"text": raw_sfx, "position": "auto"})
-                    slot_entry: dict[str, Any] = {
-                        "panel_type": panel_type,
-                        "chunks": chunks,
-                        "character_profile_ids": cast_ids,
-                        "balloons": balloons,
-                        "captions": captions,
-                        "sfx": sfx_items,
-                    }
-                    if beat.get("shot_scale"):
-                        slot_entry["shot_scale"] = str(beat["shot_scale"]).strip()
-                    if beat.get("location_id") or scene_loc:
-                        slot_entry["location_id"] = str(beat.get("location_id") or scene_loc).strip()
-                    slots_payload[sid] = slot_entry
-
-                _, upd_data, upd_err = await self._request_json(
-                    client,
-                    "PATCH",
-                    f"/api/projects/{slug}/pages/{page_num}",
-                    json_body={
-                        "template_id": tpl_id,
-                        "scene_header": scene_title,
-                        "slots": slots_payload,
-                    },
-                )
-                if upd_err:
-                    return _text_result(upd_data, is_error=True)
-                storyboard_pages.append(
-                    {
-                        "page_number": page_num,
-                        "template_id": tpl_id,
-                        "scene_header": scene_title,
-                        "slot_count": len(slots_payload),
-                    }
-                )
-
-            return _text_result(
-                {
-                    "ok": True,
-                    "slug": slug,
-                    "pages_storyboarded": len(storyboard_pages),
-                    "pages": storyboard_pages,
-                }
+            payload = {k: v for k, v in args.items() if k != "slug" and v is not None}
+            if not payload.get("scenes") and not str(payload.get("script_text") or "").strip():
+                raise ValueError("scenes or script_text is required")
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/storyboard", json_body=payload
             )
+            if not is_err and isinstance(data, dict) and "project" in data:
+                data = {k: v for k, v in data.items() if k != "project"}
+            return _text_result(data, is_error=is_err)
 
         if name == "apply_slot_expression_preset":
             slot_id = str(args.get("slot_id") or "").strip()
@@ -3031,6 +2885,9 @@ class PanelPressMCPServer:
             return None if is_err else {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(payload, indent=2)}]}
         if uri == "panelpress://catalog/craft":
             _, data, is_err = await self._request_json(client, "GET", "/api/craft/recipes")
+            return None if is_err else {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(data, indent=2)}]}
+        if uri == "panelpress://catalog/audio":
+            _, data, is_err = await self._request_json(client, "GET", "/api/audio/catalog")
             return None if is_err else {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(data, indent=2)}]}
         if uri == "panelpress://projects":
             _, data, is_err = await self._request_json(client, "GET", "/api/projects")

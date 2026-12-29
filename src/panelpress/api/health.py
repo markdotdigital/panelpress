@@ -91,6 +91,10 @@ def get_health(
             "subtitle_sidecars": True,
             "voice_clone_ref_upload": True,
             "script_to_storyboard": True,
+            "adaptive_music_score": True,
+            "episode_reel_stitcher": True,
+            "saliency_balloon_placement": True,
+            "storyboard_wizard": True,
             "series_clone": True,
         },
     }

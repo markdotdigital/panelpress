@@ -51,6 +51,8 @@ KomaTemplateId = Literal[
     "kinetic_shatter_6panel",
     "golden_spiral_5panel",
     "cinematic_flashback_4panel",
+    "cinema_anamorphic_4tier",
+    "radial_impact_5panel",
 ]
 
 PanelType = Literal["character", "environment"]
@@ -897,6 +899,8 @@ PageChromeBorderStyle = Literal[
     "clay_diorama",
     "art_deco_gilded",
     "charcoal_deckle",
+    "vaporwave_chrome",
+    "codex_filigree",
 ]
 
 PrintFinishMode = Literal[
@@ -916,6 +920,8 @@ PrintFinishMode = Literal[
     "miniature_tiltshift",
     "gold_foil_emboss",
     "charcoal_vellum",
+    "vhs_chromatic_bloom",
+    "gilded_parchment",
 ]
 
 

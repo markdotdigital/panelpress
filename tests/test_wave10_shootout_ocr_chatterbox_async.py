@@ -104,9 +104,9 @@ def _make_app(tmp_path: Path, extra_engines_yaml: str = "") -> tuple[TestClient,
 
 
 def test_wave10_styles_finishes_borders_and_templates(tmp_path: Path) -> None:
-    assert len(GENRE_STYLE_PRESETS) == 29
-    assert len(KOMA_TEMPLATES) == 30
-    assert len(TEMPLATE_ALIASES) == 67
+    assert len(GENRE_STYLE_PRESETS) == 31
+    assert len(KOMA_TEMPLATES) == 32
+    assert len(TEMPLATE_ALIASES) == 73
 
     wc = resolve_style_preset("linocut")
     cl = resolve_style_preset("claymation")
@@ -565,7 +565,7 @@ def test_async_motion_comic_mp4_with_title_card_and_sse(tmp_path: Path) -> None:
 
 
 def test_ab_style_model_shootout_lab_and_mcp_tools(tmp_path: Path) -> None:
-    assert len(MCP_TOOLS) == 66
+    assert len(MCP_TOOLS) == 68
     tool_names = {t["name"] for t in MCP_TOOLS}
     assert "run_slot_shootout" in tool_names
     assert "promote_shootout_winner" in tool_names

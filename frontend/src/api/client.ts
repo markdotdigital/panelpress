@@ -8,6 +8,7 @@ import type {
   ApprovalRequiredPayload,
   ApprovalScope,
   ApprovalState,
+  AudioCatalogResponse,
   AutoCastVoicesResponse,
   AutonomyLevel,
   CastMember,
@@ -26,6 +27,8 @@ import type {
   EngineRole,
   ExportAudioDramaRequest,
   ExportAudioDramaResponse,
+  ExportEpisodeReelRequest,
+  ExportEpisodeReelResponse,
   ExportMotionComicRequest,
   ExportMotionComicResponse,
   AsyncJobQueuedResponse,
@@ -59,6 +62,8 @@ import type {
   SlotAutofixResponse,
   SlotQaRequest,
   SlotQaResponse,
+  StoryboardBuildRequest,
+  StoryboardBuildResponse,
   StylePresetInfo,
   SynthesizeBeatResult,
   TelemetryRecentResponse,
@@ -1320,6 +1325,25 @@ export async function clearRecentTelemetry(
   return data;
 }
 
+export async function fetchAudioCatalog(): Promise<AudioCatalogResponse> {
+  const { data } = await requestJson<AudioCatalogResponse>("/api/audio/catalog");
+  return data;
+}
+
+export async function buildStoryboard(
+  slug: string,
+  payload: StoryboardBuildRequest
+): Promise<StoryboardBuildResponse> {
+  const { data } = await requestJson<StoryboardBuildResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/storyboard`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+  return data;
+}
+
 export async function getPlaybackScript(
   slug: string,
   opts?: {
@@ -1328,6 +1352,7 @@ export async function getPlaybackScript(
     includeSfx?: boolean;
     startPage?: number;
     engineId?: string | null;
+    musicTheme?: string | null;
   }
 ): Promise<PlaybackScriptResponse> {
   const params = new URLSearchParams();
@@ -1336,6 +1361,7 @@ export async function getPlaybackScript(
   if (opts?.includeSfx !== undefined) params.set("include_sfx", String(opts.includeSfx));
   if (opts?.startPage !== undefined) params.set("start_page", String(opts.startPage));
   if (opts?.engineId) params.set("engine_id", opts.engineId);
+  if (opts?.musicTheme) params.set("music_theme", opts.musicTheme);
   const qs = params.toString();
   const { data } = await requestJson<PlaybackScriptResponse>(
     `/api/projects/${encodeURIComponent(slug)}/playback/script${qs ? `?${qs}` : ""}`
@@ -1454,6 +1480,20 @@ export async function exportMotionComicVideo(
 ): Promise<ExportMotionComicResponse & Partial<AsyncJobQueuedResponse>> {
   const { data } = await requestJson<ExportMotionComicResponse & Partial<AsyncJobQueuedResponse>>(
     `/api/projects/${encodeURIComponent(slug)}/export/video`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+  return data;
+}
+
+export async function exportEpisodeReel(
+  slug: string,
+  payload: ExportEpisodeReelRequest = {}
+): Promise<ExportEpisodeReelResponse & Partial<AsyncJobQueuedResponse>> {
+  const { data } = await requestJson<ExportEpisodeReelResponse & Partial<AsyncJobQueuedResponse>>(
+    `/api/projects/${encodeURIComponent(slug)}/export/episode-reel`,
     {
       method: "POST",
       body: JSON.stringify(payload),

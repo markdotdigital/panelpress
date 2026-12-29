@@ -109,9 +109,9 @@ def test_playground_v25_edm_spec_registry_and_knobs() -> None:
 
 
 def test_29_styles_14_finishes_22_borders_30_templates_render_cleanly(tmp_path: Path) -> None:
-    assert len(GENRE_STYLE_PRESETS) == 29
-    assert len(KOMA_TEMPLATES) == 30
-    assert len(TEMPLATE_ALIASES) == 67
+    assert len(GENRE_STYLE_PRESETS) == 31
+    assert len(KOMA_TEMPLATES) == 32
+    assert len(TEMPLATE_ALIASES) == 73
 
     deco = resolve_style_preset("art_deco")
     charcoal = resolve_style_preset("charcoal")
@@ -484,7 +484,7 @@ def test_tall_narrow_slot_balloon_placement_and_bipolar_slider_lora_flatbuffer(t
 
 
 def test_mcp_66_tools_script_to_storyboard_and_expression_preset(tmp_path: Path) -> None:
-    assert len(MCP_TOOLS) == 66
+    assert len(MCP_TOOLS) == 68
     tool_names = {t["name"] for t in MCP_TOOLS}
     assert "script_to_storyboard" in tool_names
     assert "apply_slot_expression_preset" in tool_names

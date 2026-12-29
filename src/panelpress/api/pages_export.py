@@ -21,6 +21,7 @@ from panelpress.api.responses import (
     AsyncJobOrApprovalResponse,
     ExportCbzResponse,
     ExportContinuityResponse,
+    ExportEpisodeReelResponse,
     ExportMotionComicResponse,
     ExportPdfResponse,
     ExportWebtoonResponse,
@@ -41,6 +42,7 @@ from panelpress.compositor.export import (
 from panelpress.compositor.koma import render_koma_page
 from panelpress.compositor.video_export import (
     MotionComicExportError,
+    export_episode_reel_video,
     export_motion_comic_video,
     resolve_ffmpeg_binary,
 )
@@ -131,15 +133,45 @@ class ExportMotionComicBody(BaseModel):
     voice_mode: Literal["cast", "single"] = "cast"
     include_sfx: bool = True
     include_ambient: bool = True
+    include_music: bool = True
     voice_gain: float = Field(default=1.0, ge=0.0, le=2.0)
     sfx_gain: float = Field(default=0.78, ge=0.0, le=2.0)
     ambient_gain: float = Field(default=0.24, ge=0.0, le=1.0)
+    music_gain: float = Field(default=0.22, ge=0.0, le=1.0)
+    music_theme: str | None = None
     beat_gap_sec: float = Field(default=0.34, ge=0.05, le=2.0)
     synthesize_missing: bool = True
     engine_id: str | None = None
     stereo: bool = True
     reverb_amount: float = Field(default=0.18, ge=0.0, le=0.6)
     page_numbers: list[int] | None = Field(default=None, max_length=64)
+    async_mode: bool = False
+
+
+class ExportEpisodeReelBody(BaseModel):
+    chapter_slugs: list[str] | None = Field(default=None, max_length=12)
+    aspect_ratio: Literal["landscape", "portrait", "square"] = "landscape"
+    fps: int = Field(default=24, ge=12, le=30)
+    burn_subtitles: bool = False
+    spotlight_dim: float = Field(default=0.34, ge=0.0, le=0.7)
+    ken_burns_zoom: float = Field(default=0.06, ge=0.0, le=0.18)
+    sfx_shake: bool = True
+    include_chapter_bumpers: bool = True
+    bumper_sec: float = Field(default=2.0, ge=0.8, le=5.0)
+    voice_mode: Literal["cast", "single"] = "cast"
+    include_sfx: bool = True
+    include_ambient: bool = True
+    include_music: bool = True
+    voice_gain: float = Field(default=1.0, ge=0.0, le=2.0)
+    sfx_gain: float = Field(default=0.78, ge=0.0, le=2.0)
+    ambient_gain: float = Field(default=0.24, ge=0.0, le=1.0)
+    music_gain: float = Field(default=0.22, ge=0.0, le=1.0)
+    music_theme: str | None = None
+    beat_gap_sec: float = Field(default=0.34, ge=0.05, le=2.0)
+    synthesize_missing: bool = True
+    engine_id: str | None = None
+    stereo: bool = True
+    reverb_amount: float = Field(default=0.18, ge=0.0, le=0.6)
     async_mode: bool = False
 
 
@@ -1726,9 +1758,12 @@ def export_motion_comic(
                 voice_mode=req.voice_mode,
                 include_sfx=req.include_sfx,
                 include_ambient=req.include_ambient,
+                include_music=req.include_music,
                 voice_gain=req.voice_gain,
                 sfx_gain=req.sfx_gain,
                 ambient_gain=req.ambient_gain,
+                music_gain=req.music_gain,
+                music_theme=req.music_theme,
                 beat_gap_sec=req.beat_gap_sec,
                 synthesize_missing=req.synthesize_missing,
                 requested_engine_id=req.engine_id,
@@ -1791,15 +1826,180 @@ def export_motion_comic(
             voice_mode=req.voice_mode,
             include_sfx=req.include_sfx,
             include_ambient=req.include_ambient,
+            include_music=req.include_music,
             voice_gain=req.voice_gain,
             sfx_gain=req.sfx_gain,
             ambient_gain=req.ambient_gain,
+            music_gain=req.music_gain,
+            music_theme=req.music_theme,
             beat_gap_sec=req.beat_gap_sec,
             synthesize_missing=req.synthesize_missing,
             requested_engine_id=req.engine_id,
             stereo=req.stereo,
             reverb_amount=req.reverb_amount,
             page_numbers=req.page_numbers,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except MotionComicExportError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
+
+
+@router.post(
+    "/api/projects/{slug}/export/episode-reel",
+    response_model=ExportEpisodeReelResponse,
+    response_model_by_alias=False,
+    responses={202: {"model": AsyncJobOrApprovalResponse}},
+)
+def export_episode_reel(
+    request: Request,
+    slug: str,
+    body: ExportEpisodeReelBody | None = Body(default=None),
+) -> Any:
+    """Stitch multiple PanelPress chapters into a unified H.264/AAC Episode Reel MP4 + unified subtitles."""
+    store = request.app.state.project_store
+    config_manager = request.app.state.config_manager
+    engine_registry = request.app.state.engine_registry
+    sse_bus = request.app.state.sse_bus
+    req = body or ExportEpisodeReelBody()
+
+    try:
+        clean_slug = validate_slug(slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    if req.async_mode:
+        try:
+            store.get_project(clean_slug)
+            if req.chapter_slugs:
+                for raw_ch in req.chapter_slugs:
+                    ch_clean = validate_slug(str(raw_ch).strip())
+                    store.get_project(ch_clean)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        if not resolve_ffmpeg_binary():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="No working ffmpeg binary found on PATH or via imageio-ffmpeg; install ffmpeg to export Episode Reel MP4.",
+            )
+        job_id = f"ejob_{uuid4().hex[:10]}"
+        mgr = get_job_manager(request)
+
+        def _run_reel_job(cancel_event: Any) -> dict[str, Any]:
+            def _on_progress(prog: dict[str, Any]) -> None:
+                mgr.update_progress(
+                    job_id,
+                    progress_pct=prog.get("progress_pct"),
+                    stage=prog.get("stage"),
+                    detail=prog.get("detail"),
+                )
+                sse_bus.publish(
+                    clean_slug,
+                    "video.export.progress",
+                    {"job_id": job_id, "slug": clean_slug, **prog},
+                )
+
+            res = export_episode_reel_video(
+                primary_slug=clean_slug,
+                chapter_slugs=req.chapter_slugs,
+                project_store=store,
+                config_manager=config_manager,
+                engine_registry=engine_registry,
+                aspect_ratio=req.aspect_ratio,
+                fps=req.fps,
+                burn_subtitles=req.burn_subtitles,
+                spotlight_dim=req.spotlight_dim,
+                ken_burns_zoom=req.ken_burns_zoom,
+                sfx_shake=req.sfx_shake,
+                include_chapter_bumpers=req.include_chapter_bumpers,
+                bumper_sec=req.bumper_sec,
+                voice_mode=req.voice_mode,
+                include_sfx=req.include_sfx,
+                include_ambient=req.include_ambient,
+                include_music=req.include_music,
+                voice_gain=req.voice_gain,
+                sfx_gain=req.sfx_gain,
+                ambient_gain=req.ambient_gain,
+                music_gain=req.music_gain,
+                music_theme=req.music_theme,
+                beat_gap_sec=req.beat_gap_sec,
+                synthesize_missing=req.synthesize_missing,
+                requested_engine_id=req.engine_id,
+                stereo=req.stereo,
+                reverb_amount=req.reverb_amount,
+                cancel_event=cancel_event,
+                progress_cb=_on_progress,
+            )
+            sse_bus.publish(
+                clean_slug,
+                "video.export.completed",
+                {
+                    "job_id": job_id,
+                    "slug": clean_slug,
+                    "video_url": res.get("video_url"),
+                    "duration_sec": res.get("duration_sec"),
+                    "size_bytes": res.get("size_bytes"),
+                },
+            )
+            return res
+
+        mgr.submit(
+            job_id,
+            meta={
+                "kind": "export_episode_reel",
+                "slug": clean_slug,
+                "stage": "queued",
+                "detail": f"Queued {req.aspect_ratio} Episode Reel stitch",
+            },
+            fn=_run_reel_job,
+            thread_name=f"panelpress-reel-{job_id}",
+        )
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content={
+                "ok": True,
+                "status": "running",
+                "job_id": job_id,
+                "slug": clean_slug,
+                "poll_url": f"/api/jobs/{job_id}",
+            },
+        )
+
+    try:
+        return export_episode_reel_video(
+            primary_slug=clean_slug,
+            chapter_slugs=req.chapter_slugs,
+            project_store=store,
+            config_manager=config_manager,
+            engine_registry=engine_registry,
+            aspect_ratio=req.aspect_ratio,
+            fps=req.fps,
+            burn_subtitles=req.burn_subtitles,
+            spotlight_dim=req.spotlight_dim,
+            ken_burns_zoom=req.ken_burns_zoom,
+            sfx_shake=req.sfx_shake,
+            include_chapter_bumpers=req.include_chapter_bumpers,
+            bumper_sec=req.bumper_sec,
+            voice_mode=req.voice_mode,
+            include_sfx=req.include_sfx,
+            include_ambient=req.include_ambient,
+            include_music=req.include_music,
+            voice_gain=req.voice_gain,
+            sfx_gain=req.sfx_gain,
+            ambient_gain=req.ambient_gain,
+            music_gain=req.music_gain,
+            music_theme=req.music_theme,
+            beat_gap_sec=req.beat_gap_sec,
+            synthesize_missing=req.synthesize_missing,
+            requested_engine_id=req.engine_id,
+            stereo=req.stereo,
+            reverb_amount=req.reverb_amount,
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

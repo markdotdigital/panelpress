@@ -219,8 +219,8 @@ function makeProject(): ProjectState {
 }
 
 describe("Wave 11 Studio UI/UX upgrades", () => {
-  it("renders all 29 style presets including art_deco_gilded_noir and chiaroscuro_charcoal_sketch", () => {
-    expect(DEFAULT_STYLE_PRESETS).toHaveLength(29);
+  it("renders all 31 style presets including art_deco_gilded_noir and chiaroscuro_charcoal_sketch", () => {
+    expect(DEFAULT_STYLE_PRESETS).toHaveLength(31);
     for (const p of DEFAULT_STYLE_PRESETS) {
       expect(p.page_chrome.gutter_color.toUpperCase()).toBe("#F4F5F8");
     }

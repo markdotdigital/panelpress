@@ -52,22 +52,22 @@ def test_mcp_capabilities_resources_prompts_and_security_boundary(tmp_path: Path
 
     # Zero privileged engine CRUD or approval tools exposed
     names = {t["name"] for t in MCP_TOOLS}
-    assert len(names) == 66
+    assert len(names) == 68
     forbidden = {"approve_engine", "revoke_approval", "add_engine", "delete_engine", "patch_engine"}
     assert not (names & forbidden)
 
     # Resources
     r_list = _rpc(client, "resources/list")["result"]["resources"]
-    assert len(r_list) == len(MCP_RESOURCES) == 4
+    assert len(r_list) == len(MCP_RESOURCES) == 5
     r_tpl = _rpc(client, "resources/templates/list")["result"]["resourceTemplates"]
     assert r_tpl[0]["uriTemplate"] == "panelpress://projects/{slug}"
 
     styles_res = _rpc(client, "resources/read", {"uri": "panelpress://catalog/styles"})["result"]["contents"][0]
     styles_json = json.loads(styles_res["text"])
-    assert len(styles_json["presets"]) == 29
+    assert len(styles_json["presets"]) == 31
 
     tpl_res = _rpc(client, "resources/read", {"uri": "panelpress://catalog/templates"})["result"]["contents"][0]
-    assert len(json.loads(tpl_res["text"])["templates"]) == 30
+    assert len(json.loads(tpl_res["text"])["templates"]) == 32
 
     craft_res = _rpc(client, "resources/read", {"uri": "panelpress://catalog/craft"})["result"]["contents"][0]
     assert json.loads(craft_res["text"])["ok"] is True
@@ -96,7 +96,7 @@ def test_mcp_new_tools_end_to_end_blueprint(tmp_path: Path) -> None:
         return json.loads(res["content"][0]["text"])
 
     styles = _call("list_styles", {})
-    assert len(styles["presets"]) == 29
+    assert len(styles["presets"]) == 31
 
     craft = _call("get_craft_recipes", {"style_preset": "ukiyoe_woodblock"})
     assert craft["ok"] is True

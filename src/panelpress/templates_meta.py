@@ -1321,6 +1321,98 @@ KOMA_TEMPLATES: dict[str, dict[str, Any]] = {
             },
         ],
     },
+    "cinema_anamorphic_4tier": {
+        "description": "Four stacked ultra-widescreen 2.39:1 anamorphic cinema strips for slow-burn filmic montage and dramatic pacing.",
+        "is_cover": False,
+        "cover_role": None,
+        "slot_count": 4,
+        "slot_ids": ["s1", "s2", "s3", "s4"],
+        "inset_slots": [],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "top_anamorphic_strip",
+                "bbox": (32, 68, 1248, 479),
+                "polygon": [(32, 68), (1248, 68), (1248, 479), (32, 479)],
+                "is_inset": False,
+                "native_size": (1280, 512),
+            },
+            {
+                "slot_id": "s2",
+                "role": "upper_mid_anamorphic_strip",
+                "bbox": (32, 503, 1248, 914),
+                "polygon": [(32, 503), (1248, 503), (1248, 914), (32, 914)],
+                "is_inset": False,
+                "native_size": (1280, 512),
+            },
+            {
+                "slot_id": "s3",
+                "role": "lower_mid_anamorphic_strip",
+                "bbox": (32, 938, 1248, 1349),
+                "polygon": [(32, 938), (1248, 938), (1248, 1349), (32, 1349)],
+                "is_inset": False,
+                "native_size": (1280, 512),
+            },
+            {
+                "slot_id": "s4",
+                "role": "bottom_anamorphic_strip",
+                "bbox": (32, 1373, 1248, 1784),
+                "polygon": [(32, 1373), (1248, 1373), (1248, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (1280, 512),
+            },
+        ],
+    },
+    "radial_impact_5panel": {
+        "description": "Four chevron-angled outer reaction panels converging on a bold central floating impact inset for explosive reveals.",
+        "is_cover": False,
+        "cover_role": None,
+        "slot_count": 5,
+        "slot_ids": ["s1", "s2", "s3", "s4", "s5"],
+        "inset_slots": ["s5"],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "top_left_radial_shard",
+                "bbox": (32, 68, 626, 914),
+                "polygon": [(32, 68), (626, 68), (598, 914), (32, 886)],
+                "is_inset": False,
+                "native_size": (768, 960),
+            },
+            {
+                "slot_id": "s2",
+                "role": "top_right_radial_shard",
+                "bbox": (626, 68, 1248, 914),
+                "polygon": [(654, 68), (1248, 68), (1248, 886), (626, 914)],
+                "is_inset": False,
+                "native_size": (768, 960),
+            },
+            {
+                "slot_id": "s3",
+                "role": "bottom_left_radial_shard",
+                "bbox": (32, 914, 626, 1784),
+                "polygon": [(32, 914), (598, 942), (626, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (768, 960),
+            },
+            {
+                "slot_id": "s4",
+                "role": "bottom_right_radial_shard",
+                "bbox": (626, 914, 1248, 1784),
+                "polygon": [(626, 942), (1248, 914), (1248, 1784), (654, 1784)],
+                "is_inset": False,
+                "native_size": (768, 960),
+            },
+            {
+                "slot_id": "s5",
+                "role": "center_radial_impact_inset",
+                "bbox": (384, 640, 896, 1216),
+                "polygon": [(384, 640), (896, 640), (896, 1216), (384, 1216)],
+                "is_inset": True,
+                "native_size": (768, 832),
+            },
+        ],
+    },
 }
 
 KOMA_TEMPLATE_META = KOMA_TEMPLATES
@@ -1393,6 +1485,12 @@ TEMPLATE_ALIASES: dict[str, str] = {
     "flashback_4panel": "cinematic_flashback_4panel",
     "memory_inset": "cinematic_flashback_4panel",
     "montage_4panel": "cinematic_flashback_4panel",
+    "anamorphic_4tier": "cinema_anamorphic_4tier",
+    "cinema_4tier": "cinema_anamorphic_4tier",
+    "letterbox_4panel": "cinema_anamorphic_4tier",
+    "radial_impact": "radial_impact_5panel",
+    "radial_5panel": "radial_impact_5panel",
+    "impact_burst_5panel": "radial_impact_5panel",
 }
 
 
@@ -1458,6 +1556,8 @@ STORY_TEMPLATE_GUIDE: dict[str, str] = {
     "kinetic_shatter_6panel": "explosive 6-panel diagonal-shard action spread for climactic shockwaves and fractured fights (6 panels)",
     "golden_spiral_5panel": "Fibonacci golden-ratio spiral cascade guiding the eye from wide anchor to tight focal detail (5 panels)",
     "cinematic_flashback_4panel": "wide present panorama + diagonally cleaved dual-memory middle tier + wide reckoning payoff (4 panels)",
+    "cinema_anamorphic_4tier": "four stacked ultra-widescreen 2.39:1 letterbox film strips for slow-burn cinema montage (4 panels)",
+    "radial_impact_5panel": "four slanted radial reaction shards surrounding a bold central floating impact focal inset (5 panels)",
     "front_cover_hero": "Tankobon front cover only (2 panels, cover)",
     "back_cover_dossier": "Tankobon back cover & synopsis dossier only (2 panels, cover)",
 }
@@ -1465,6 +1565,7 @@ STORY_TEMPLATE_GUIDE: dict[str, str] = {
 _INTERIOR_ROTATION_4 = (
     "turning_point_4panel",
     "cinematic_flashback_4panel",
+    "cinema_anamorphic_4tier",
     "silent_decompression_4panel",
     "escalation_hero_insets",
     "manga_action_slash_4panel",
@@ -1476,6 +1577,7 @@ _INTERIOR_ROTATION_4 = (
 _INTERIOR_ROTATION_5 = (
     "establishing_5panel",
     "golden_spiral_5panel",
+    "radial_impact_5panel",
     "dialogue_duel_5panel",
     "diagonal_shonen_clash_5panel",
     "panorama_and_beats_5panel",

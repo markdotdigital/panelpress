@@ -898,7 +898,9 @@ class PlaybackScriptResponse(BaseModel):
     spoken_count: int
     cached_count: int
     estimated_duration_sec: float
+    default_music_theme: str | None = None
     ambient_beds: dict[str, FlexibleModel | str] = Field(default_factory=dict)
+    music_beds: dict[str, FlexibleModel | str] = Field(default_factory=dict)
     beats: list[FlexibleModel] = Field(default_factory=list)
 
 
@@ -964,6 +966,9 @@ class ExportAudioDramaResponse(BaseModel):
     channels: int = 2
     stereo: bool = True
     reverb_amount: float = 0.18
+    include_music: bool = False
+    music_gain: float = 0.0
+    music_theme: str | None = None
     spatial_panned_beats: int = 0
     page_numbers: list[int] | None = None
     warnings: list[str] = Field(default_factory=list)
@@ -1001,7 +1006,56 @@ class ExportMotionComicResponse(BaseModel):
     sfx_count: int
     stereo: bool = True
     reverb_amount: float = 0.18
+    include_music: bool = False
+    music_gain: float = 0.0
+    music_theme: str | None = None
     warnings: list[str] = Field(default_factory=list)
+
+
+class ExportEpisodeReelResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    slug: str
+    chapter_slugs: list[str] = Field(default_factory=list)
+    chapter_count: int
+    chapters: list[FlexibleModel] = Field(default_factory=list)
+    video_path: str
+    video_url: str
+    poster_path: str | None = None
+    poster_url: str | None = None
+    srt_path: str | None = None
+    srt_url: str | None = None
+    vtt_path: str | None = None
+    vtt_url: str | None = None
+    subtitle_cue_count: int = 0
+    duration_sec: float
+    width: int
+    height: int
+    fps: int
+    size_bytes: int
+    aspect_ratio: str
+    include_chapter_bumpers: bool = True
+    include_music: bool = True
+
+
+class AudioCatalogResponse(BaseModel):
+    ok: bool = True
+    sfx_categories: list[str] = Field(default_factory=list)
+    ambient_beds: list[str] = Field(default_factory=list)
+    music_themes: list[FlexibleModel] = Field(default_factory=list)
+
+
+class StoryboardBuildResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    slug: str
+    dry_run: bool = False
+    applied_style_preset: str | None = None
+    pages_storyboarded: int
+    pages: list[FlexibleModel] = Field(default_factory=list)
+    project: ProjectState | None = None
 
 
 class SlotShootoutResponse(BaseModel):

@@ -28,7 +28,9 @@ export type KomaTemplateId =
   | "dramatic_reveal_triptych_3panel"
   | "kinetic_shatter_6panel"
   | "golden_spiral_5panel"
-  | "cinematic_flashback_4panel";
+  | "cinematic_flashback_4panel"
+  | "cinema_anamorphic_4tier"
+  | "radial_impact_5panel";
 
 export type PanelType = "character" | "environment";
 export type ShotScale =
@@ -578,7 +580,9 @@ export type PageChromeBorderStyle =
   | "woodcut_carved"
   | "clay_diorama"
   | "art_deco_gilded"
-  | "charcoal_deckle";
+  | "charcoal_deckle"
+  | "vaporwave_chrome"
+  | "codex_filigree";
 
 export type PrintFinishMode =
   | "none"
@@ -596,7 +600,9 @@ export type PrintFinishMode =
   | "woodcut_relief"
   | "miniature_tiltshift"
   | "gold_foil_emboss"
-  | "charcoal_vellum";
+  | "charcoal_vellum"
+  | "vhs_chromatic_bloom"
+  | "gilded_parchment";
 
 export interface PageChromeConfig {
   header_accent_color: string;
@@ -1454,6 +1460,8 @@ export interface PlaybackBeat {
   location_id?: string | null;
   ambient_mood?: string;
   ambient_bed_url?: string | null;
+  music_theme?: string;
+  music_bed_url?: string | null;
   panel_bbox: NormRect;
   item_coords: NormRect | NormPoint | null;
   pan?: number;
@@ -1472,8 +1480,26 @@ export interface PlaybackScriptResponse {
   spoken_count: number;
   cached_count: number;
   estimated_duration_sec: number;
+  default_music_theme?: string | null;
   ambient_beds?: Record<string, string | AmbientBedEntry>;
+  music_beds?: Record<string, { theme: string; audio_url: string; duration_sec: number; cached: boolean }>;
   beats: PlaybackBeat[];
+}
+
+export interface MusicThemeMeta {
+  id: string;
+  label: string;
+  description: string;
+  bpm: number;
+  key: string;
+  recommended_styles: string[];
+}
+
+export interface AudioCatalogResponse {
+  ok: boolean;
+  sfx_categories: string[];
+  ambient_beds: string[];
+  music_themes: MusicThemeMeta[];
 }
 
 export interface SynthesizeBeatResult {
@@ -1537,9 +1563,12 @@ export interface ExportAudioDramaRequest {
   voice_mode?: PlaybackVoiceMode;
   include_sfx?: boolean;
   include_ambient?: boolean;
+  include_music?: boolean;
   voice_gain?: number;
   sfx_gain?: number;
   ambient_gain?: number;
+  music_gain?: number;
+  music_theme?: string | null;
   beat_gap_sec?: number;
   synthesize_missing?: boolean;
   stereo?: boolean;
@@ -1560,6 +1589,9 @@ export interface ExportAudioDramaResponse {
   channels?: number;
   stereo?: boolean;
   reverb_amount?: number;
+  include_music?: boolean;
+  music_gain?: number;
+  music_theme?: string | null;
   spatial_panned_beats?: number;
   warnings?: string[];
 }
@@ -1578,9 +1610,12 @@ export interface ExportMotionComicRequest {
   voice_mode?: PlaybackVoiceMode;
   include_sfx?: boolean;
   include_ambient?: boolean;
+  include_music?: boolean;
   voice_gain?: number;
   sfx_gain?: number;
   ambient_gain?: number;
+  music_gain?: number;
+  music_theme?: string | null;
   beat_gap_sec?: number;
   synthesize_missing?: boolean;
   stereo?: boolean;
@@ -1620,7 +1655,98 @@ export interface ExportMotionComicResponse {
   sfx_count: number;
   stereo?: boolean;
   reverb_amount?: number;
+  include_music?: boolean;
+  music_gain?: number;
+  music_theme?: string | null;
   warnings?: string[];
+}
+
+export interface ExportEpisodeReelRequest {
+  chapter_slugs?: string[] | null;
+  aspect_ratio?: MotionAspectRatio;
+  fps?: number;
+  burn_subtitles?: boolean;
+  include_chapter_bumpers?: boolean;
+  bumper_sec?: number;
+  voice_mode?: PlaybackVoiceMode;
+  include_sfx?: boolean;
+  include_ambient?: boolean;
+  include_music?: boolean;
+  voice_gain?: number;
+  sfx_gain?: number;
+  ambient_gain?: number;
+  music_gain?: number;
+  music_theme?: string | null;
+  stereo?: boolean;
+  reverb_amount?: number;
+  engine_id?: string | null;
+  async_mode?: boolean;
+}
+
+export interface ExportEpisodeReelResponse {
+  ok: boolean;
+  slug: string;
+  chapter_slugs: string[];
+  chapter_count: number;
+  chapters: Array<{
+    chapter_index: number;
+    slug: string;
+    title: string;
+    start_sec: number;
+    duration_sec: number;
+    beat_count: number;
+    video_path: string;
+  }>;
+  video_path: string;
+  video_url: string;
+  poster_path?: string | null;
+  poster_url?: string | null;
+  srt_path?: string | null;
+  srt_url?: string | null;
+  vtt_path?: string | null;
+  vtt_url?: string | null;
+  subtitle_cue_count?: number;
+  duration_sec: number;
+  width: number;
+  height: number;
+  fps: number;
+  size_bytes: number;
+  aspect_ratio: MotionAspectRatio | string;
+  include_chapter_bumpers?: boolean;
+  include_music?: boolean;
+}
+
+export interface StoryboardPreviewPage {
+  page_number: number;
+  template_id: string;
+  scene_header: string;
+  slot_count: number;
+  template_slot_capacity?: number;
+  beats?: Array<{
+    description?: string;
+    speaker?: string;
+    dialogue?: string;
+    caption?: string;
+    sfx?: string;
+  }>;
+}
+
+export interface StoryboardBuildRequest {
+  scenes?: Array<Record<string, unknown>>;
+  script_text?: string;
+  style_preset?: string | null;
+  replace_existing_empty?: boolean;
+  dry_run?: boolean;
+}
+
+export interface StoryboardBuildResponse {
+  ok: boolean;
+  slug: string;
+  dry_run: boolean;
+  applied_style_preset?: string | null;
+  pages_storyboarded: number;
+  pages: StoryboardPreviewPage[];
+  project?: ProjectState | null;
 }
 
 export interface AsyncJobQueuedResponse {

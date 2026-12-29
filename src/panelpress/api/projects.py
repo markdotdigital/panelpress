@@ -48,6 +48,7 @@ from panelpress.api.responses import (
     ShowrunnerCancelResponse,
     ShowrunnerTurnResponse,
     SlotLockResponse,
+    StoryboardBuildResponse,
     StylePresetsResponse,
     WorldbookPreviewResponse,
 )
@@ -100,6 +101,7 @@ from panelpress.showrunner import (
     select_triggered_worldbook_entries,
     swipe_showrunner_turn,
 )
+from panelpress.storyboard_service import scaffold_storyboard_for_project
 from panelpress.style_presets import list_style_presets
 
 router = APIRouter(tags=["projects"])
@@ -1783,4 +1785,43 @@ def clone_next_chapter_endpoint(
         "source_slug": clean_slug,
         "project": cloned.model_dump(mode="json"),
     }
+
+
+class StoryboardBuildBody(BaseModel):
+    scenes: list[dict[str, Any]] | None = None
+    script_text: str | None = None
+    style_preset: str | None = None
+    replace_existing_empty: bool = True
+    dry_run: bool = False
+
+
+@router.post(
+    "/api/projects/{slug}/storyboard",
+    response_model=StoryboardBuildResponse,
+    response_model_by_alias=False,
+)
+def build_storyboard_endpoint(
+    request: Request,
+    slug: str,
+    body: StoryboardBuildBody,
+) -> dict[str, Any]:
+    """Parse structured scenes or raw screenplay text and scaffold Koma-Wari pages (or dry-run preview)."""
+    store = request.app.state.project_store
+    try:
+        return scaffold_storyboard_for_project(
+            project_store=store,
+            slug=slug,
+            scenes=body.scenes,
+            script_text=body.script_text,
+            style_preset=body.style_preset,
+            replace_existing_empty=body.replace_existing_empty,
+            dry_run=body.dry_run,
+        )
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
 

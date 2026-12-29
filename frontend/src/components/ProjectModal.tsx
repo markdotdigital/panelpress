@@ -60,6 +60,8 @@ const BORDER_STYLE_OPTIONS: Array<{ value: PageChromeBorderStyle; label: string 
   { value: "clay_diorama", label: "Clay Diorama" },
   { value: "art_deco_gilded", label: "Art Deco Gilded" },
   { value: "charcoal_deckle", label: "Charcoal Deckle" },
+  { value: "vaporwave_chrome", label: "Vaporwave Chrome" },
+  { value: "codex_filigree", label: "Codex Filigree" },
 ];
 
 const PRINT_FINISH_OPTIONS: Array<{ value: PrintFinishMode; label: string }> = [
@@ -78,6 +80,8 @@ const PRINT_FINISH_OPTIONS: Array<{ value: PrintFinishMode; label: string }> = [
   { value: "miniature_tiltshift", label: "Miniature Tilt-Shift" },
   { value: "gold_foil_emboss", label: "Gold Foil Emboss" },
   { value: "charcoal_vellum", label: "Charcoal Laid Vellum" },
+  { value: "vhs_chromatic_bloom", label: "VHS Chromatic Bloom" },
+  { value: "gilded_parchment", label: "Gilded Parchment" },
   { value: "bw_screentone", label: "B&W Manga Screentone" },
 ];
 
@@ -1067,6 +1071,60 @@ export const DEFAULT_STYLE_PRESETS: StylePresetInfo[] = [
     "paper_tint_hint": "#EFE6D5",
     "negative_style_guard": "photorealistic, glossy 3d render, neon plastic, saturated anime cel, digital airbrush",
     "visual_dna": "expressive fine-art compressed charcoal and white chalk graphic novel drawing on warm toned tan cotton vellum paper, tactile crosshatching strokes, dramatic chiaroscuro rim highlights, raw hand-drawn artist sketchbook energy, NOT photorealistic"
+  },
+  {
+    "id": "vaporwave_dreamscape",
+    "label": "Vaporwave Dreamscape",
+    "description": "Retro-futurist magenta/cyan sunset horizons, chrome grids, marble vistas, and VHS Chromatic Bloom print finish.",
+    "keywords": ["vaporwave", "synthwave", "retrowave", "outrun", "dreamscape", "vhs", "80s neon"],
+    "dialogue_font": "comic_relief",
+    "sfx_font": "bangers",
+    "title_font": "bangers",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#F472B6",
+      "header_bg_color": "#160D28",
+      "border_color": "#2E1065",
+      "gutter_color": "#F4F5F8",
+      "border_width": 4,
+      "border_style": "vaporwave_chrome",
+      "print_finish": "vhs_chromatic_bloom"
+    },
+    "cover_accent_color": "#F472B6",
+    "sfx_color": "#22D3EE",
+    "sfx_outline_color": "#160D28",
+    "default_sfx_style": "neon_glow",
+    "paper_tint_hint": "#F5EFFA",
+    "negative_style_guard": "muddy sepia, monochrome charcoal, dull desaturated brown, mundane office photo",
+    "visual_dna": "retro-futurist 1980s vaporwave graphic novel illustration, luminous magenta sunset and electric cyan grid horizons, sleek chrome reflections and classical marble silhouettes, crisp stylized cel linework, nostalgic VHS dream glow, NOT photorealistic"
+  },
+  {
+    "id": "botanical_illuminated_codex",
+    "label": "Illuminated Botanical Codex",
+    "description": "Gilt-vellum medieval botanical manuscript panels with filigree gold borders and Gilded Parchment finish.",
+    "keywords": ["botanical", "illuminated", "manuscript", "codex", "herbal", "alchemy", "medieval", "parchment"],
+    "dialogue_font": "patrick_hand",
+    "sfx_font": "mystery_quest",
+    "title_font": "mystery_quest",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#D4AF37",
+      "header_bg_color": "#132219",
+      "border_color": "#1D3628",
+      "gutter_color": "#F4F5F8",
+      "border_width": 4,
+      "border_style": "codex_filigree",
+      "print_finish": "gilded_parchment"
+    },
+    "cover_accent_color": "#D4AF37",
+    "sfx_color": "#EAB308",
+    "sfx_outline_color": "#132219",
+    "default_sfx_style": "whisper_float",
+    "paper_tint_hint": "#F4ECDC",
+    "negative_style_guard": "neon cyberpunk, glossy 3d cgi, modern concrete street, harsh fluorescent plastic",
+    "visual_dna": "medieval illuminated botanical manuscript graphic novel plate, intricate hand-drawn iron-gall ink flora and fauna on warm cream calfskin vellum, burnished gold leaf accents, deep forest emerald and lapis mineral pigments, scholarly storybook artistry, NOT photorealistic"
   }
 ];
 

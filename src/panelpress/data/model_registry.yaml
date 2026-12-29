@@ -2774,6 +2774,10 @@ models:
       woodcut_linocut_noir: 98
       claymation_stopmotion: 97
       blueprint_cyber_manual: 96
+      art_deco_gilded_noir: 97
+      chiaroscuro_charcoal_sketch: 96
+      vaporwave_dreamscape: 94
+      botanical_illuminated_codex: 97
       gouache_impasto_epic: 95
       art_nouveau_mucha: 95
       whimsical_fantasy: 94
@@ -2842,3 +2846,55 @@ models:
     rank_score: 42
     recommended_for: "Ultra-fast T5-XXL Apache-2.0 DiT (~4s/img on A40) — crisp blueprints, cathedral glass & tactile claymation"
     drawthings_version: pixart
+
+  - id: lumina_image_2_0
+    display_name: "Lumina-Image 2.0 (Gemma-2 DiT)"
+    family: lumina
+    arch_group: lumina_2
+    asset_kind: checkpoint
+    aliases:
+      - "Alpha-VLLM/Lumina-Image-2.0"
+      - "lumina_image_2.0_q8p.ckpt"
+    patterns:
+      - "lumina-image-2"
+      - "lumina_image_2"
+      - "lumina2"
+    min_vram_gb: 12.2
+    footprint_gb: 10.5
+    max_refs: 0
+    lora_format: none
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "Euler A Trailing"
+      comfy_sampler: "euler"
+      comfy_scheduler: "simple"
+      steps: 30
+      cfg_scale: 4.0
+      clip_skip: 1
+      shift: 3.0
+      hires_fix: false
+      resolution_dependent_shift: false
+      negative_prompt_supported: true
+    recommended_genres:
+      art_deco_gilded_noir: 98
+      chiaroscuro_charcoal_sketch: 97
+      vaporwave_dreamscape: 97
+      botanical_illuminated_codex: 98
+      ligne_claire_euro: 95
+      gouache_impasto_epic: 94
+      art_nouveau_mucha: 95
+      stained_glass_gothic: 93
+      woodcut_linocut_noir: 92
+    supports_inpaint: false
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - comfyui
+      - runpod_serverless
+      - draw_things_grpc
+    purpose_tags: ["graphic_novel", "photoreal", "cyberpunk"]
+    style_tags: ["graphic_novel", "photoreal", "cyberpunk"]
+    rank_score: 38
+    recommended_for: "Apache-2.0 2.6B Gemma-2 Flow-Matching DiT (11.3s/img on A40, 12.1 GB VRAM) — excels at Art Deco, Charcoal Vellum, Vaporwave & Botanical Codex"
+    drawthings_version: lumina2

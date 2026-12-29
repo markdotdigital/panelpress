@@ -1,6 +1,6 @@
 ---
 name: panelpress
-description: Drive PanelPress Studio officially via MCP (`panelpress mcp` or `POST /mcp`, 66 tools + Resources + Prompts) to discover 29 comic styles (with 14 Print Finishes & Auto-LoRA binding), 30 Koma-Wari templates, and craft recipes, compile scripts into pages (`script_to_storyboard`), apply SDXL expression/speed sliders (`apply_slot_expression_preset`), create/update/delete projects, manage Cast Bibles & turnaround character sheets (plus zero-shot voice-clone reference clips), orchestrate the Longform Chapter Engine, coordinate with the built-in Director, run async renders/batch pages/A-B style-model shootouts & masked inpaints, audit/autofix/auto-polish/lock/crop slots (with Tiiny NPU PP-OCRv6 baked-text QA & self-healing), synthesize distinct-voice spatial stereo Audio Dramas (20 foley categories, 16 ambient beds/musical underscores, per-character Chatterbox/Kokoro routing) & export mastered WAV mixes and synced Motion Comic MP4 videos with animated title cards and `.srt`/`.vtt` subtitle sidecars, visually QA every cell via `inspect_image`, and export 300 DPI Tankobon PDFs, CBZs, and Webtoons.
+description: Drive PanelPress Studio officially via MCP (`panelpress mcp` or `POST /mcp`, 68 tools + Resources + Prompts) to discover 31 comic styles (with 16 Print Finishes & Auto-LoRA binding), 32 Koma-Wari templates, 10 adaptive musical scene score themes, and craft recipes, compile scripts into pages (`script_to_storyboard`), apply SDXL expression/speed sliders (`apply_slot_expression_preset`), create/update/delete projects, manage Cast Bibles & turnaround character sheets (plus zero-shot voice-clone reference clips), orchestrate the Longform Chapter Engine, coordinate with the built-in Director, run async renders/batch pages/A-B style-model shootouts & masked inpaints, audit/autofix/auto-polish/lock/crop slots (with Tiiny NPU PP-OCRv6 baked-text QA & self-healing), synthesize distinct-voice spatial stereo Audio Dramas (20 foley categories, 16 ambient beds, 10 adaptive musical underscores, per-character Chatterbox/Kokoro routing) & export mastered WAV mixes, synced Motion Comic MP4 videos with animated title cards & `.srt`/`.vtt` sidecars, and multi-chapter Episode Reel MP4s (`export_episode_reel`), visually QA every cell via `inspect_image`, and export 300 DPI Tankobon PDFs, CBZs, and Webtoons.
 ---
 
 # PanelPress Studio Agent Skill
@@ -96,11 +96,13 @@ Turn any scripted comic issue into an interactive voice-acted audio drama:
 
 ---
 
-## 5. Discovery Tools, Resources & Prompts (66 Tools Total)
+## 5. Discovery Tools, Resources & Prompts (68 Tools Total)
 
-- **Catalog, Storyboard, Expression, Polish, Shootout & Diagnostics Tools:**
-  - `list_styles()` (REST: `GET /api/styles` or `GET /api/style-presets`) — inspect all 29 comic style presets, 22 border chromes, 14 print finishes, Auto-LoRA bindings, SFX defaults, and paper tint hints.
-  - `script_to_storyboard(slug, scenes, style_preset?)` — compile a multi-scene story outline into Koma-Wari pages in one call with pacing-matched template selection, 4-chunk prompts, balloons, captions, and SFX.
+- **Catalog, Storyboard, Expression, Polish, Shootout, Episode Reel & Diagnostics Tools:**
+  - `list_styles()` (REST: `GET /api/styles` or `GET /api/style-presets`) — inspect all 31 comic style presets, 24 border chromes, 16 print finishes, Auto-LoRA bindings, SFX defaults, and paper tint hints.
+  - `list_audio_catalog()` (REST: `GET /api/audio/catalog`) — discover all 20 foley SFX categories, 16 ambient beds, and 10 adaptive musical score themes.
+  - `script_to_storyboard(slug, scenes?, script_text?, style_preset?, dry_run?)` (REST: `POST /api/projects/{slug}/storyboard`) — compile a structured multi-scene outline or raw screenplay text into Koma-Wari pages in one call with pacing-matched template selection, 4-chunk prompts, balloons, captions, and SFX.
+  - `export_episode_reel(slug, chapter_slugs?, aspect_ratio?, include_chapter_bumpers?, include_music?, ...)` (REST: `POST /api/projects/{slug}/export/episode-reel`) — stitch multiple chapters into one continuous H.264/AAC Motion Comic Episode Reel MP4 with animated chapter bumpers and unified time-shifted `.srt`/`.vtt` subtitles.
   - `apply_slot_expression_preset(slug, slot_id, smile?, surprise?, age?, fix_hands?, hyper_8step?)` — attach or adjust bipolar SDXL expression/speed slider LoRAs on a slot while preserving other custom LoRAs.
   - `get_craft_recipes(style_preset?)` — read camera, lighting, and shot-framing recipes.
   - `list_engine_models(engine_id, style_preset?)` — inspect installed models and style-matched recommendations on an engine.
@@ -110,7 +112,7 @@ Turn any scripted comic issue into an interactive voice-acted audio drama:
   - `auto_polish_page(slug, page_number, heal_ocr_baked_text=...)` — snapshot, optionally auto-erase Tiiny OCR baked subtitles via targeted inpaint/reroll, deterministically repair Page Critic lettering/SFX/bounds/reading-order defects, re-composite, and return before/after critic scores.
   - `get_project_diagnostics(slug)` — summarize slot render coverage, lock state, QA warnings, cast voice assignments, and export readiness.
 - **MCP Resources (`resources/list`, `resources/read`):**
-  - `panelpress://catalog/styles`, `panelpress://catalog/templates`, `panelpress://catalog/craft`, `panelpress://projects`, and template `panelpress://projects/{slug}`.
+  - `panelpress://catalog/styles`, `panelpress://catalog/templates`, `panelpress://catalog/craft`, `panelpress://catalog/audio`, `panelpress://projects`, and template `panelpress://projects/{slug}`.
 - **MCP Prompts (`prompts/list`, `prompts/get`):**
   - `create_comic_issue`, `visual_style_shootout`, `audit_and_polish_issue`, `produce_audio_drama`.
 

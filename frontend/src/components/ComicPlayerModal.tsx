@@ -6,12 +6,14 @@ import {
   ChevronRight,
   FileDown,
   Film,
+  Layers,
   Link2,
   Maximize,
   Maximize2,
   Mic,
   Minimize,
   Minimize2,
+  Music,
   Pause,
   Play,
   RefreshCw,
@@ -27,6 +29,7 @@ import {
 } from "lucide-react";
 import type {
   EngineEntry,
+  ExportEpisodeReelResponse,
   ExportMotionComicResponse,
   MotionAspectRatio,
   NormRect,
@@ -34,18 +37,34 @@ import type {
   PlaybackBeat,
   PlaybackVoiceMode,
   ProjectState,
+  ProjectSummary,
   SynthesizeBeatResult,
 } from "../types/api";
 import {
   autoCastVoices,
   cancelBackgroundJob,
   exportAudioDrama,
+  exportEpisodeReel,
   exportMotionComicVideo,
   fetchJobStatus,
   getPlaybackScript,
   projectFileUrl,
   synthesizePlaybackBeats,
 } from "../api/client";
+
+export const MUSIC_THEME_OPTIONS: Array<{ id: string; label: string }> = [
+  { id: "", label: "Auto (match style)" },
+  { id: "noir_detective", label: "Noir Detective" },
+  { id: "art_deco_jazz", label: "Art Deco Jazz Lounge" },
+  { id: "shonen_heroic", label: "Shonen Heroic Drive" },
+  { id: "cyber_synthwave", label: "Cyber Synthwave" },
+  { id: "edo_shamisen", label: "Edo Shamisen & Flute" },
+  { id: "whimsical_storybook", label: "Whimsical Storybook Waltz" },
+  { id: "gothic_cathedral", label: "Gothic Cathedral Chorale" },
+  { id: "chiptune_16bit", label: "16-Bit RPG Adventure" },
+  { id: "quiet_melancholy", label: "Quiet Felt Piano" },
+  { id: "tense_thriller", label: "Tense Thriller Ostinato" },
+];
 import { buildStudioUrl } from "../utils/urlState";
 
 export const NARRATOR_VOICE_PRESETS: Array<{ label: string; instruct: string }> = [
@@ -120,6 +139,7 @@ interface ComicPlayerModalProps {
   open: boolean;
   onClose: () => void;
   project: ProjectState;
+  projects?: ProjectSummary[];
   engines?: EngineEntry[];
   cacheBust: number;
   initialPageNumber?: number;
@@ -129,6 +149,7 @@ interface ComicPlayerModalProps {
 }
 
 export const AMBIENT_BED_VOLUME = 0.1;
+export const MUSIC_SCORE_VOLUME = 0.16;
 export const BEAT_GAP_MS = 320;
 export const WATCH_HUD_IDLE_MS = 2500;
 
@@ -230,6 +251,71 @@ export function syncAmbientAudio(
   }
 }
 
+export function syncMusicAudio(
+  musicEl: AmbientAudioTarget | null,
+  opts: {
+    open: boolean;
+    isPlaying: boolean;
+    musicBedUrl: string | null | undefined;
+    muted: boolean;
+    enabled?: boolean;
+    volume?: number;
+    ducking?: boolean;
+    cacheBust: number;
+    currentSrcRef: { current: string };
+  }
+): void {
+  if (!musicEl) return;
+  const musicOn = opts.enabled !== false;
+  const baseVol = typeof opts.volume === "number" ? Math.max(0, Math.min(1, opts.volume)) : MUSIC_SCORE_VOLUME;
+  const effVol = opts.ducking ? baseVol * 0.34 : baseVol;
+  musicEl.volume = opts.muted || !musicOn ? 0 : effVol;
+  musicEl.muted = opts.muted;
+
+  if (!opts.open) {
+    musicEl.pause();
+    musicEl.currentTime = 0;
+    opts.currentSrcRef.current = "";
+    return;
+  }
+
+  if (!musicOn || !opts.isPlaying || !opts.musicBedUrl) {
+    musicEl.pause();
+    if (!opts.musicBedUrl) {
+      musicEl.currentTime = 0;
+      opts.currentSrcRef.current = "";
+    }
+    return;
+  }
+
+  const resolvedUrl = appendCacheBust(opts.musicBedUrl, opts.cacheBust);
+  if (opts.currentSrcRef.current !== resolvedUrl) {
+    opts.currentSrcRef.current = resolvedUrl;
+    musicEl.src = resolvedUrl;
+    musicEl.currentTime = 0;
+    try {
+      const maybePromise = musicEl.play();
+      if (maybePromise && typeof maybePromise.catch === "function") {
+        void maybePromise.catch(() => {});
+      }
+    } catch {
+      // Ignore autoplay restrictions for background musical underscore
+    }
+    return;
+  }
+
+  if (musicEl.paused) {
+    try {
+      const maybePromise = musicEl.play();
+      if (maybePromise && typeof maybePromise.catch === "function") {
+        void maybePromise.catch(() => {});
+      }
+    } catch {
+      // Ignore autoplay restrictions for background musical underscore
+    }
+  }
+}
+
 export async function startBeatAudioElement(
   audioEl: PrimaryAudioTarget,
   url: string,
@@ -319,6 +405,7 @@ export function ComicPlayerModal({
   open,
   onClose,
   project,
+  projects = [],
   engines = [],
   cacheBust,
   initialPageNumber = 1,
@@ -329,10 +416,12 @@ export function ComicPlayerModal({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const ambientAudioRef = useRef<HTMLAudioElement | null>(null);
+  const musicAudioRef = useRef<HTMLAudioElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const pannerRef = useRef<StereoPannerNode | null>(null);
   const sourceAttachedRef = useRef(false);
   const ambientSrcRef = useRef<string>("");
+  const musicSrcRef = useRef<string>("");
   const silentTimerRef = useRef<number | null>(null);
   const hudTimerRef = useRef<number | null>(null);
   const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
@@ -361,11 +450,21 @@ export function ComicPlayerModal({
   );
   const [includeSfx, setIncludeSfx] = useState(true);
   const [ambientEnabled, setAmbientEnabled] = useState(true);
+  const [musicEnabled, setMusicEnabled] = useState(true);
+  const [musicTheme, setMusicTheme] = useState<string>("");
+  const [defaultMusicTheme, setDefaultMusicTheme] = useState<string>("");
   const [voiceGain, setVoiceGain] = useState(1.0);
   const [sfxGain, setSfxGain] = useState(0.9);
   const [ambientGain, setAmbientGain] = useState(AMBIENT_BED_VOLUME);
+  const [musicGain, setMusicGain] = useState(MUSIC_SCORE_VOLUME);
   const [spatialStereo, setSpatialStereo] = useState(true);
   const [reverbAmount, setReverbAmount] = useState(0.18);
+  const [reelChapters, setReelChapters] = useState<string[]>(() => [project.slug]);
+  const [exportingReel, setExportingReel] = useState(false);
+  const [exportReelUrl, setExportReelUrl] = useState<string | null>(null);
+  const [exportReelSrtUrl, setExportReelSrtUrl] = useState<string | null>(null);
+  const [exportReelMeta, setExportReelMeta] = useState<string | null>(null);
+  const [exportReelError, setExportReelError] = useState<string | null>(null);
   const [exportingMix, setExportingMix] = useState(false);
   const [exportMixUrl, setExportMixUrl] = useState<string | null>(null);
   const [exportMixMeta, setExportMixMeta] = useState<string | null>(null);
@@ -414,6 +513,11 @@ export function ComicPlayerModal({
     setExportVideoPageSuffix("");
     setExportVideoMeta(null);
     setExportVideoError(null);
+    setReelChapters([project.slug]);
+    setExportReelUrl(null);
+    setExportReelSrtUrl(null);
+    setExportReelMeta(null);
+    setExportReelError(null);
   }, [project.slug]);
   const [autoAdvance, setAutoAdvance] = useState(true);
   const [speed, setSpeed] = useState(1.0);
@@ -462,6 +566,11 @@ export function ComicPlayerModal({
       ambientAudioRef.current.currentTime = 0;
     }
     ambientSrcRef.current = "";
+    if (musicAudioRef.current) {
+      musicAudioRef.current.pause();
+      musicAudioRef.current.currentTime = 0;
+    }
+    musicSrcRef.current = "";
   }, [stopBeatAudio]);
 
   const clearHudTimer = useCallback(() => {
@@ -583,9 +692,13 @@ export function ComicPlayerModal({
           singleVoiceInstruct: voiceMode === "single" ? singleInstruct : "",
           includeSfx,
           engineId: selectedTtsEngineId || null,
+          musicTheme: musicTheme || null,
         });
         setBeats(res.beats ?? []);
         setActiveTtsModel(res.tts_model ?? null);
+        if (res.default_music_theme) {
+          setDefaultMusicTheme(res.default_music_theme);
+        }
         if (res.reading_direction === "rtl" || res.reading_direction === "ltr") {
           setScriptReadingDir(res.reading_direction);
         }
@@ -612,7 +725,7 @@ export function ComicPlayerModal({
         setLoadingScript(false);
       }
     },
-    [open, project.slug, voiceMode, singleInstruct, includeSfx, initialPageNumber, selectedTtsEngineId]
+    [open, project.slug, voiceMode, singleInstruct, includeSfx, initialPageNumber, selectedTtsEngineId, musicTheme]
   );
 
   useEffect(() => {
@@ -636,7 +749,7 @@ export function ComicPlayerModal({
       stopAllAudio();
       clearHudTimer();
     };
-  }, [open, project.slug, voiceMode, includeSfx, selectedTtsEngineId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [open, project.slug, voiceMode, includeSfx, selectedTtsEngineId, musicTheme]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const activeBeat = beats[activeIndex] ?? null;
 
@@ -900,6 +1013,24 @@ export function ComicPlayerModal({
       currentSrcRef: ambientSrcRef,
     });
   }, [open, isPlaying, activeBeat?.ambient_bed_url, muted, ambientEnabled, ambientGain, cacheBust]);
+
+  useEffect(() => {
+    const isSpeechBeat =
+      Boolean(activeBeat) &&
+      activeBeat?.kind !== "silent_panel" &&
+      activeBeat?.kind !== "sfx";
+    syncMusicAudio(musicAudioRef.current, {
+      open,
+      isPlaying,
+      musicBedUrl: activeBeat?.music_bed_url ?? null,
+      muted,
+      enabled: musicEnabled,
+      volume: musicGain,
+      ducking: isSpeechBeat,
+      cacheBust,
+      currentSrcRef: musicSrcRef,
+    });
+  }, [open, isPlaying, activeBeat?.music_bed_url, activeBeat?.kind, muted, musicEnabled, musicGain, cacheBust]);
 
   useEffect(() => {
     if (!audioRef.current) return;
@@ -1241,12 +1372,18 @@ export function ComicPlayerModal({
         !isChromeVisible ? "cursor-none" : ""
       }`}
     >
-      {/* Hidden native audio elements (primary voice/SFX + per-location ambient bed) */}
+      {/* Hidden native audio elements (primary voice/SFX + ambient bed + adaptive musical score) */}
       <audio ref={audioRef} data-testid="primary-beat-audio" className="hidden" />
       <audio
         ref={ambientAudioRef}
         loop
         data-testid="ambient-bed-audio"
+        className="hidden"
+      />
+      <audio
+        ref={musicAudioRef}
+        loop
+        data-testid="music-score-audio"
         className="hidden"
       />
 
@@ -1306,6 +1443,7 @@ export function ComicPlayerModal({
           if (isPlaying) {
             stopBeatAudio();
             ambientAudioRef.current?.pause();
+            musicAudioRef.current?.pause();
             setIsPlaying(false);
           } else if (beats.length > 0) {
             setIsPlaying(true);
@@ -1820,6 +1958,16 @@ export function ComicPlayerModal({
             >
               Ambient {ambientEnabled ? "ON" : "OFF"}
             </button>
+            <button
+              type="button"
+              data-testid="player-music-toggle"
+              aria-pressed={musicEnabled}
+              onClick={() => setMusicEnabled((v) => !v)}
+              className="min-h-[36px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-[#8C93A3] aria-pressed:border-fuchsia-400/50 aria-pressed:text-fuchsia-200 cursor-pointer flex items-center justify-center gap-1"
+            >
+              <Music className="w-3 h-3" aria-hidden="true" />
+              <span>Score {musicEnabled ? "ON" : "OFF"}</span>
+            </button>
           </div>
           <label className="flex items-center justify-between gap-2 text-[11px] text-[#8C93A3]">
             <span>Speed</span>
@@ -1893,6 +2041,42 @@ export function ComicPlayerModal({
                 {Math.round(ambientGain * 100)}%
               </span>
             </label>
+            <label className="flex items-center justify-between gap-2 text-[11px] text-[#A6ADBC]">
+              <span className="w-14 shrink-0">Score</span>
+              <input
+                type="range"
+                data-testid="mixer-music-gain"
+                aria-label="Music score channel volume"
+                aria-valuetext={`${Math.round(musicGain * 100)}%`}
+                min={0}
+                max={0.6}
+                step={0.02}
+                value={musicGain}
+                onChange={(e) => setMusicGain(Number(e.target.value))}
+                className="flex-1 accent-fuchsia-400 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-fuchsia-400"
+              />
+              <span className="font-mono text-[10px] w-9 text-right text-[#E6E8EC]">
+                {Math.round(musicGain * 100)}%
+              </span>
+            </label>
+            <label className="flex items-center justify-between gap-2 text-[11px] text-[#A6ADBC]">
+              <span className="shrink-0">Theme</span>
+              <select
+                data-testid="mixer-music-theme-select"
+                aria-label="Musical score theme"
+                value={musicTheme}
+                onChange={(e) => setMusicTheme(e.target.value)}
+                className="flex-1 min-w-0 h-8 px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-[10px] text-[#E6E8EC] cursor-pointer"
+              >
+                {MUSIC_THEME_OPTIONS.map((opt) => (
+                  <option key={opt.id || "auto"} value={opt.id}>
+                    {opt.id === "" && defaultMusicTheme
+                      ? `Auto (${humanizeAmbientMood(defaultMusicTheme)})`
+                      : opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
             <label
               className="flex items-center justify-between gap-2 text-[11px] text-[#A6ADBC]"
               title="Scene-aware room acoustics early-reflection amount applied during mastered WAV export"
@@ -1960,9 +2144,12 @@ export function ComicPlayerModal({
                   voice_mode: voiceMode,
                   include_sfx: includeSfx,
                   include_ambient: ambientEnabled,
+                  include_music: musicEnabled,
                   voice_gain: voiceGain,
                   sfx_gain: sfxGain,
                   ambient_gain: ambientGain,
+                  music_gain: musicGain,
+                  music_theme: musicTheme || null,
                   stereo: spatialStereo,
                   reverb_amount: reverbAmount,
                   engine_id: selectedTtsEngineId || null,
@@ -2127,9 +2314,12 @@ export function ComicPlayerModal({
                       voice_mode: voiceMode,
                       include_sfx: includeSfx,
                       include_ambient: ambientEnabled,
+                      include_music: musicEnabled,
                       voice_gain: voiceGain,
                       sfx_gain: sfxGain,
                       ambient_gain: ambientGain,
+                      music_gain: musicGain,
+                      music_theme: musicTheme || null,
                       stereo: spatialStereo,
                       reverb_amount: reverbAmount,
                       page_numbers:
@@ -2283,6 +2473,136 @@ export function ComicPlayerModal({
               <p className="text-[10px] text-[#E5484D]">{exportVideoError}</p>
             )}
           </div>
+          {projects.length > 1 && (
+            <div
+              className="space-y-1.5 pt-2 border-t border-white/[0.06]"
+              data-testid="episode-reel-section"
+            >
+              <div className="flex items-center justify-between gap-2 text-[10px]">
+                <span className="font-semibold uppercase tracking-wider text-[#8C93A3]">
+                  Multi-Chapter Episode Reel
+                </span>
+                <span className="font-mono text-[#00CEC9]">
+                  {reelChapters.length} selected
+                </span>
+              </div>
+              <div className="max-h-24 overflow-y-auto space-y-1 pr-1">
+                {projects.slice(0, 12).map((item) => {
+                  const checked = reelChapters.includes(item.slug);
+                  return (
+                    <label
+                      key={item.slug}
+                      className="flex items-center gap-1.5 text-[10px] text-[#C5CBD8] cursor-pointer"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) => {
+                          setReelChapters((prev) =>
+                            e.target.checked
+                              ? Array.from(new Set([...prev, item.slug]))
+                              : prev.filter((s) => s !== item.slug)
+                          );
+                        }}
+                        className="h-3.5 w-3.5 accent-[#00CEC9] cursor-pointer"
+                      />
+                      <span className="truncate">{item.title}</span>
+                    </label>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                data-testid="export-episode-reel-btn"
+                disabled={exportingReel || reelChapters.length === 0}
+                onClick={async () => {
+                  setExportingReel(true);
+                  setExportReelError(null);
+                  try {
+                    const initial = await exportEpisodeReel(project.slug, {
+                      chapter_slugs: reelChapters,
+                      aspect_ratio: videoAspect,
+                      burn_subtitles: videoSubtitles,
+                      include_chapter_bumpers: true,
+                      voice_mode: voiceMode,
+                      include_sfx: includeSfx,
+                      include_ambient: ambientEnabled,
+                      include_music: musicEnabled,
+                      voice_gain: voiceGain,
+                      sfx_gain: sfxGain,
+                      ambient_gain: ambientGain,
+                      music_gain: musicGain,
+                      music_theme: musicTheme || null,
+                      stereo: spatialStereo,
+                      reverb_amount: reverbAmount,
+                      engine_id: selectedTtsEngineId || null,
+                      async_mode: true,
+                    });
+                    let finalRes: ExportEpisodeReelResponse | null = initial.video_url
+                      ? (initial as ExportEpisodeReelResponse)
+                      : null;
+                    if (!finalRes && initial.job_id) {
+                      while (openRef.current) {
+                        const st = await fetchJobStatus<ExportEpisodeReelResponse>(initial.job_id);
+                        if (st.status === "completed") {
+                          finalRes = st.result ?? null;
+                          break;
+                        }
+                        if (st.status === "failed" || st.status === "cancelled") {
+                          throw new Error(st.error || "Episode Reel export failed");
+                        }
+                        await new Promise((r) => window.setTimeout(r, 500));
+                      }
+                    }
+                    if (finalRes) {
+                      const bust = Date.now();
+                      const vUrl = finalRes.video_url.includes("?")
+                        ? `${finalRes.video_url}&t=${bust}`
+                        : `${finalRes.video_url}?t=${bust}`;
+                      setExportReelUrl(vUrl);
+                      setExportReelSrtUrl(finalRes.srt_url ? `${finalRes.srt_url}?t=${bust}` : null);
+                      setExportReelMeta(
+                        `${finalRes.chapter_count}ch · ${finalRes.duration_sec.toFixed(1)}s · ${(finalRes.size_bytes / (1024 * 1024)).toFixed(1)}MB`
+                      );
+                    }
+                  } catch (err) {
+                    setExportReelError(err instanceof Error ? err.message : "Episode Reel stitch failed");
+                  } finally {
+                    setExportingReel(false);
+                  }
+                }}
+                className="w-full min-h-[34px] px-2.5 rounded-lg bg-fuchsia-500/20 hover:bg-fuchsia-500/30 border border-fuchsia-400/45 text-[11px] font-medium text-[#E6E8EC] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Layers className="w-3.5 h-3.5 text-fuchsia-300" aria-hidden="true" />
+                <span>{exportingReel ? "Stitching Episode Reel..." : "Stitch Episode Reel (.mp4)"}</span>
+              </button>
+              {exportReelUrl && (
+                <div className="flex items-center gap-1.5">
+                  <a
+                    data-testid="export-episode-reel-link"
+                    href={exportReelUrl}
+                    download={`${project.slug}_episode_reel_${videoAspect}.mp4`}
+                    className="flex-1 min-h-[30px] px-2 rounded-lg bg-emerald-500/15 border border-emerald-400/40 text-[10px] text-emerald-200 flex items-center justify-between gap-1"
+                  >
+                    <span className="truncate font-medium">Download Reel MP4</span>
+                    <span className="font-mono shrink-0">{exportReelMeta}</span>
+                  </a>
+                  {exportReelSrtUrl && (
+                    <a
+                      href={exportReelSrtUrl}
+                      download={`${project.slug}_episode_reel_${videoAspect}.srt`}
+                      className="min-h-[30px] px-2 rounded-lg bg-white/[0.05] border border-white/[0.1] text-[10px] font-mono text-[#C5CBD8] flex items-center"
+                    >
+                      .srt
+                    </a>
+                  )}
+                </div>
+              )}
+              {exportReelError && (
+                <p className="text-[10px] text-[#E5484D]">{exportReelError}</p>
+              )}
+            </div>
+          )}
           <button
             type="button"
             data-testid="player-copy-watch-link"
@@ -2520,6 +2840,7 @@ export function ComicPlayerModal({
                   if (isPlaying) {
                     stopBeatAudio();
                     ambientAudioRef.current?.pause();
+                    musicAudioRef.current?.pause();
                     setIsPlaying(false);
                   } else if (beats.length > 0) {
                     setIsPlaying(true);

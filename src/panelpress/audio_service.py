@@ -58,7 +58,12 @@ from panelpress.compositor.lettering import (
 from panelpress.config import ConfigManager
 from panelpress.models import CastMember, EngineConfig, Page, ProjectState, Slot
 from panelpress.project_store import ProjectStore, resolve_safe_repo_path
-from panelpress.sfx_synth import SFX_SYNTH_VERSION, categorize_sfx_detailed
+from panelpress.score_synth import (
+    ensure_music_score_wav,
+    infer_music_theme,
+    list_music_themes,
+)
+from panelpress.sfx_synth import SFX_SYNTH_VERSION, categorize_sfx_detailed, list_sfx_categories
 from panelpress.sfx_synth import synthesize_sfx_stinger_wav as _synth_foley_sfx_wav
 from panelpress.templates_meta import KOMA_TEMPLATES, PAGE_H, PAGE_W, resolve_template_id
 
@@ -905,6 +910,20 @@ def _try_synthesize_external_sfx(
     return None
 
 
+def list_ambient_categories() -> list[str]:
+    """Return all 16 supported loopable ambient bed categories."""
+    return list(_CANONICAL_AMBIENT_CATEGORIES)
+
+
+def get_audio_catalog() -> dict[str, Any]:
+    """Return the complete PanelPress sound-design catalog (foley SFX, ambient beds, musical scores)."""
+    return {
+        "sfx_categories": list_sfx_categories(),
+        "ambient_beds": list_ambient_categories(),
+        "music_themes": list_music_themes(),
+    }
+
+
 def _categorize_ambient_mood(mood: str) -> str:
     low = str(mood or "").strip().lower()
     if low in _CANONICAL_AMBIENT_CATEGORIES:
@@ -1410,6 +1429,7 @@ def build_playback_script(
     config_manager: ConfigManager | None = None,
     engine_registry: EngineRegistry | None = None,
     requested_engine_id: str | None = None,
+    music_theme: str | None = None,
 ) -> dict[str, Any]:
     """Compile ordered audio/camera beats across the issue (covers + panels + captions/balloons/SFX)."""
     beats: list[dict[str, Any]] = []
@@ -1460,6 +1480,14 @@ def build_playback_script(
         )
     )
     ambient_beds: dict[str, dict[str, Any]] = {}
+    music_beds: dict[str, dict[str, Any]] = {}
+    default_music_theme = infer_music_theme(
+        style_preset=getattr(project, "style_preset", None),
+        ambient_mood=getattr(getattr(project, "continuity", None), "weather", None),
+        render_mode=project.render_mode,
+        text_hint=f"{project.title} {project.synopsis or ''}",
+        explicit_theme=music_theme,
+    )
 
     def _get_ambient_meta(loc_id: str | None, raw_mood: str) -> dict[str, Any]:
         map_key = loc_id or f"mood:{_categorize_ambient_mood(raw_mood)}"
@@ -1471,6 +1499,19 @@ def build_playback_script(
                 **bed,
             }
         return ambient_beds[map_key]
+
+    def _get_music_meta(raw_mood: str, scene_hint: str = "") -> dict[str, Any]:
+        eff_theme = infer_music_theme(
+            style_preset=getattr(project, "style_preset", None),
+            ambient_mood=raw_mood,
+            render_mode=project.render_mode,
+            text_hint=f"{project.title} {scene_hint}",
+            explicit_theme=music_theme,
+        )
+        if eff_theme not in music_beds:
+            score = ensure_music_score_wav(project.slug, project_dir, eff_theme, stereo=True)
+            music_beds[eff_theme] = score
+        return music_beds[eff_theme]
 
     pages = sorted(project.pages, key=lambda p: p.page_number)
     for page in pages:
@@ -1499,6 +1540,8 @@ def build_playback_script(
             location_id: str | None = None,
             ambient_mood: str = "noir_interior",
             ambient_bed_url: str | None = None,
+            beat_music_theme: str | None = None,
+            music_bed_url: str | None = None,
             page_number: int = page.page_number,
             tpl_id_val: str = tpl_id,
             is_cover_val: bool = is_cover,
@@ -1537,6 +1580,8 @@ def build_playback_script(
                         "location_id": location_id,
                         "ambient_mood": ambient_mood,
                         "ambient_bed_url": ambient_bed_url,
+                        "music_theme": beat_music_theme or default_music_theme,
+                        "music_bed_url": music_bed_url,
                         "panel_bbox": panel_bbox or [0.0, 0.0, 1.0, 1.0],
                         "item_coords": item_coords,
                         "pan": compute_beat_stereo_pan(
@@ -1709,6 +1754,8 @@ def build_playback_script(
                     "location_id": location_id,
                     "ambient_mood": ambient_mood,
                     "ambient_bed_url": ambient_bed_url,
+                    "music_theme": beat_music_theme or default_music_theme,
+                    "music_bed_url": music_bed_url,
                     "panel_bbox": panel_bbox or [0.0, 0.0, 1.0, 1.0],
                     "item_coords": item_coords,
                     "pan": compute_beat_stereo_pan(
@@ -1729,6 +1776,7 @@ def build_playback_script(
                 cov_slot = page.slots.get("s1")
                 cov_loc, cov_mood = _resolve_beat_location_and_mood(project, page, cov_slot)
                 cov_amb = _get_ambient_meta(cov_loc, cov_mood)
+                cov_mus = _get_music_meta(cov_mood, page.scene_header or "")
                 _append_beat(
                     kind="cover_title",
                     slot_id="s1",
@@ -1738,6 +1786,8 @@ def build_playback_script(
                     location_id=cov_loc,
                     ambient_mood=cov_mood,
                     ambient_bed_url=cov_amb["audio_url"],
+                    beat_music_theme=cov_mus["theme"],
+                    music_bed_url=cov_mus["audio_url"],
                     panel_bbox=[0.0, 0.0, 1.0, 1.0],
                     panel_image_url=_slot_panel_image_url(project.slug, cov_slot),
                 )
@@ -1749,6 +1799,7 @@ def build_playback_script(
                 cov_slot = page.slots.get("s1")
                 cov_loc, cov_mood = _resolve_beat_location_and_mood(project, page, cov_slot)
                 cov_amb = _get_ambient_meta(cov_loc, cov_mood)
+                cov_mus = _get_music_meta(cov_mood, page.scene_header or "")
                 _append_beat(
                     kind="cover_synopsis",
                     slot_id="s1",
@@ -1758,6 +1809,8 @@ def build_playback_script(
                     location_id=cov_loc,
                     ambient_mood=cov_mood,
                     ambient_bed_url=cov_amb["audio_url"],
+                    beat_music_theme=cov_mus["theme"],
+                    music_bed_url=cov_mus["audio_url"],
                     panel_bbox=[0.0, 0.0, 1.0, 1.0],
                     panel_image_url=_slot_panel_image_url(project.slug, cov_slot),
                 )
@@ -1773,6 +1826,7 @@ def build_playback_script(
             p_img_url = _slot_panel_image_url(project.slug, slot)
             slot_loc, slot_mood = _resolve_beat_location_and_mood(project, page, slot)
             slot_amb = _get_ambient_meta(slot_loc, slot_mood)
+            slot_mus = _get_music_meta(slot_mood, page.scene_header or "")
             panel_beat_start = len(beats)
 
             for cap in _order_slot_items(list(slot.captions or []), rdir):
@@ -1786,6 +1840,8 @@ def build_playback_script(
                     location_id=slot_loc,
                     ambient_mood=slot_mood,
                     ambient_bed_url=slot_amb["audio_url"],
+                    beat_music_theme=slot_mus["theme"],
+                    music_bed_url=slot_mus["audio_url"],
                     panel_bbox=bbox,
                     item_coords=list(cap.coords) if cap.coords else None,
                     panel_image_url=p_img_url,
@@ -1804,6 +1860,8 @@ def build_playback_script(
                     location_id=slot_loc,
                     ambient_mood=slot_mood,
                     ambient_bed_url=slot_amb["audio_url"],
+                    beat_music_theme=slot_mus["theme"],
+                    music_bed_url=slot_mus["audio_url"],
                     panel_bbox=bbox,
                     item_coords=list(bal.coords) if bal.coords else None,
                     item_position=getattr(bal, "position", None),
@@ -1826,6 +1884,8 @@ def build_playback_script(
                         location_id=slot_loc,
                         ambient_mood=slot_mood,
                         ambient_bed_url=slot_amb["audio_url"],
+                        beat_music_theme=slot_mus["theme"],
+                        music_bed_url=slot_mus["audio_url"],
                         panel_bbox=bbox,
                         item_coords=list(sfx.coords) if sfx.coords else None,
                         item_position=getattr(sfx, "position", None),
@@ -1855,6 +1915,8 @@ def build_playback_script(
                         "location_id": slot_loc,
                         "ambient_mood": slot_mood,
                         "ambient_bed_url": slot_amb["audio_url"],
+                        "music_theme": slot_mus["theme"],
+                        "music_bed_url": slot_mus["audio_url"],
                         "panel_bbox": bbox,
                         "item_coords": None,
                         "pan": 0.0,
@@ -1878,7 +1940,9 @@ def build_playback_script(
         "spoken_count": spoken_count,
         "cached_count": cached_count,
         "estimated_duration_sec": total_dur,
+        "default_music_theme": default_music_theme,
         "ambient_beds": ambient_beds,
+        "music_beds": music_beds,
         "beats": beats,
     }
 
@@ -2596,6 +2660,32 @@ def _read_wav_mono_f64(path: Path, target_sr: int = 24000) -> np.ndarray:
     return arr
 
 
+def _read_wav_stereo_f64(path: Path, target_sr: int = 24000) -> tuple[np.ndarray, np.ndarray]:
+    """Read a PCM16 WAV file as stereo `(left, right)` float64 arrays resampled cleanly to `target_sr`."""
+    with wave.open(str(path), "rb") as wf:
+        nch = wf.getnchannels()
+        sw = wf.getsampwidth()
+        sr = wf.getframerate()
+        raw = wf.readframes(wf.getnframes())
+    if sw != 2 or not raw:
+        empty = np.zeros(0, dtype=np.float64)
+        return empty, empty
+    arr = np.frombuffer(raw, dtype="<i2").astype(np.float64) / 32768.0
+    if nch >= 2:
+        usable = (arr.size // nch) * nch
+        mat = arr[:usable].reshape(-1, nch)
+        left, right = mat[:, 0], mat[:, 1]
+    else:
+        left, right = arr, arr.copy()
+    if sr != target_sr and left.size > 1:
+        new_len = max(1, int(round(left.size * (float(target_sr) / float(sr)))))
+        x_old = np.linspace(0.0, 1.0, left.size)
+        x_new = np.linspace(0.0, 1.0, new_len)
+        left = np.interp(x_new, x_old, left)
+        right = np.interp(x_new, x_old, right)
+    return left, right
+
+
 def export_audio_drama_mix(
     *,
     slug: str,
@@ -2605,9 +2695,12 @@ def export_audio_drama_mix(
     voice_mode: Literal["cast", "single"] = "cast",
     include_sfx: bool = True,
     include_ambient: bool = True,
+    include_music: bool = False,
     voice_gain: float = 1.0,
     sfx_gain: float = 0.78,
     ambient_gain: float = 0.24,
+    music_gain: float = 0.22,
+    music_theme: str | None = None,
     beat_gap_sec: float = 0.34,
     synthesize_missing: bool = True,
     requested_engine_id: str | None = None,
@@ -2616,12 +2709,13 @@ def export_audio_drama_mix(
     reverb_amount: float = 0.18,
     page_numbers: list[int] | None = None,
 ) -> dict[str, Any]:
-    """Mix dialogue/captions, foley SFX, and sidechain-ducked ambient beds into a mastered spatial WAV."""
+    """Mix dialogue/captions, foley SFX, sidechain-ducked ambient beds & adaptive musical score into a mastered spatial WAV."""
     project = project_store.get_project(slug)
     pdir = project_store.project_dir(slug)
     sr = max(16000, int(sample_rate))
     eff_stereo = bool(stereo)
     eff_reverb = max(0.0, min(0.6, float(reverb_amount)))
+    eff_include_music = bool(include_music and float(music_gain) > 0.001)
     eff_eng_id = requested_engine_id or project.default_tts_engine_id
     script = build_playback_script(
         project,
@@ -2631,7 +2725,9 @@ def export_audio_drama_mix(
         config_manager=config_manager,
         engine_registry=engine_registry,
         requested_engine_id=eff_eng_id,
+        music_theme=music_theme,
     )
+    eff_music_theme = str(script.get("default_music_theme") or "noir_detective")
     selected_pages: list[int] | None = None
     if page_numbers is not None:
         cleaned_pages = sorted({int(p) for p in page_numbers if int(p) >= 1})
@@ -2659,6 +2755,7 @@ def export_audio_drama_mix(
     sfx_count = 0
     spatial_panned_beats = 0
     amb_wave_cache: dict[str, np.ndarray] = {}
+    music_wave_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
 
     def _load_audio_from_url(url: str | None) -> np.ndarray | None:
         if not url or "/files/audio/" not in url:
@@ -2669,6 +2766,19 @@ def export_audio_drama_mix(
             try:
                 arr = _read_wav_mono_f64(cand, target_sr=sr)
                 return arr if arr.size > 0 else None
+            except Exception:
+                return None
+        return None
+
+    def _load_stereo_from_url(url: str | None) -> tuple[np.ndarray, np.ndarray] | None:
+        if not url or "/files/audio/" not in url:
+            return None
+        fname = url.rsplit("/files/audio/", 1)[-1]
+        cand = audio_dir / fname
+        if cand.is_file() and cand.stat().st_size >= 44:
+            try:
+                wl, wr = _read_wav_stereo_f64(cand, target_sr=sr)
+                return (wl, wr) if wl.size > 0 else None
             except Exception:
                 return None
         return None
@@ -2757,12 +2867,15 @@ def export_audio_drama_mix(
         tail_margin = int(round(0.18 * sr)) if eff_reverb > 0.001 else 0
         total_len = sum(c[0].size + gap_samples for c in timeline_chunks) + tail_margin
         duck_env = np.full(total_len, 1.0, dtype=np.float64)
+        music_duck_env = np.full(total_len, 1.0, dtype=np.float64)
 
         if eff_stereo:
             fg_l = np.zeros(total_len, dtype=np.float64)
             fg_r = np.zeros(total_len, dtype=np.float64)
             amb_l = np.zeros(total_len, dtype=np.float64)
             amb_r = np.zeros(total_len, dtype=np.float64)
+            mus_l = np.zeros(total_len, dtype=np.float64)
+            mus_r = np.zeros(total_len, dtype=np.float64)
             cursor = 0
             for idx, (clip, amb_url, is_speech, pan, amb_mood, b_style, b_meta) in enumerate(timeline_chunks):
                 end = cursor + clip.size
@@ -2779,6 +2892,7 @@ def export_audio_drama_mix(
                         "panel_bbox": list(b_meta.get("panel_bbox") or [0.0, 0.0, 1.0, 1.0]),
                         "pan": round(float(pan), 3),
                         "ambient_mood": amb_mood,
+                        "music_theme": str(b_meta.get("music_theme") or eff_music_theme),
                         "start_sec": round(cursor / float(sr), 4),
                         "end_sec": round((end + gap_samples) / float(sr), 4),
                         "speech_end_sec": round(end / float(sr), 4),
@@ -2806,13 +2920,14 @@ def export_audio_drama_mix(
 
                 if is_speech:
                     duck_env[cursor:end] = 0.38
+                    music_duck_env[cursor:end] = 0.28
+                span = min(total_len - cursor, clip.size + gap_samples + (tail_margin if idx == len(timeline_chunks) - 1 else 0))
                 if include_ambient and amb_url:
                     if amb_url not in amb_wave_cache:
                         loaded_amb = _load_audio_from_url(amb_url)
                         amb_wave_cache[amb_url] = loaded_amb if loaded_amb is not None else np.zeros(0, dtype=np.float64)
                     amb_src = amb_wave_cache[amb_url]
                     if amb_src.size > 0:
-                        span = min(total_len - cursor, clip.size + gap_samples + (tail_margin if idx == len(timeline_chunks) - 1 else 0))
                         # Uncorrelated non-harmonic loop-phase offset prevents 14ms Haas pull & comb filtering
                         decorr_shift = (
                             max(int(0.45 * sr), int(amb_src.size * 0.3713)) % amb_src.size
@@ -2832,21 +2947,56 @@ def export_audio_drama_mix(
                                 bed_r[:xf] *= ramp
                         amb_l[cursor : cursor + span] += bed_l
                         amb_r[cursor : cursor + span] += bed_r
+                if eff_include_music:
+                    mus_url = str(b_meta.get("music_bed_url") or "")
+                    if mus_url:
+                        if mus_url not in music_wave_cache:
+                            loaded_mus = _load_stereo_from_url(mus_url)
+                            music_wave_cache[mus_url] = (
+                                loaded_mus
+                                if loaded_mus is not None
+                                else (np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64))
+                            )
+                        ms_l, ms_r = music_wave_cache[mus_url]
+                        if ms_l.size > 0:
+                            m_pos = (np.arange(span) + cursor) % ms_l.size
+                            seg_ml = ms_l[m_pos] * float(music_gain)
+                            seg_mr = ms_r[m_pos] * float(music_gain)
+                            prev_mus = str(timeline_chunks[idx - 1][6].get("music_bed_url") or "") if idx > 0 else mus_url
+                            if idx > 0 and prev_mus != mus_url:
+                                xf = min(span // 4, int(0.08 * sr))
+                                if xf > 1:
+                                    ramp = np.linspace(0.0, 1.0, xf)
+                                    seg_ml[:xf] *= ramp
+                                    seg_mr[:xf] *= ramp
+                            mus_l[cursor : cursor + span] += seg_ml
+                            mus_r[cursor : cursor + span] += seg_mr
                 cursor = end + gap_samples
 
             win = max(1, int(0.12 * sr))
-            if include_ambient and win > 1 and total_len > win:
-                padded = np.pad(duck_env, (win // 2, win - 1 - win // 2), mode="edge")
-                csum = np.cumsum(np.insert(padded, 0, 0.0))
-                smooth_duck = (csum[win:] - csum[:-win]) / float(win)
-                mix_l = fg_l + amb_l * smooth_duck
-                mix_r = fg_r + amb_r * smooth_duck
-            elif include_ambient:
-                mix_l = fg_l + amb_l * duck_env
-                mix_r = fg_r + amb_r * duck_env
-            else:
-                mix_l = fg_l
-                mix_r = fg_r
+            mix_l = fg_l.copy()
+            mix_r = fg_r.copy()
+            if include_ambient:
+                if win > 1 and total_len > win:
+                    padded = np.pad(duck_env, (win // 2, win - 1 - win // 2), mode="edge")
+                    csum = np.cumsum(np.insert(padded, 0, 0.0))
+                    smooth_duck = (csum[win:] - csum[:-win]) / float(win)
+                    mix_l += amb_l * smooth_duck
+                    mix_r += amb_r * smooth_duck
+                else:
+                    mix_l += amb_l * duck_env
+                    mix_r += amb_r * duck_env
+            if eff_include_music:
+                mwin = max(1, int(0.16 * sr))
+                if mwin > 1 and total_len > mwin:
+                    mpad = np.pad(music_duck_env, (mwin // 2, mwin - 1 - mwin // 2), mode="edge")
+                    mcsum = np.cumsum(np.insert(mpad, 0, 0.0))
+                    smooth_mduck = (mcsum[mwin:] - mcsum[:-mwin]) / float(mwin)
+                    mix_l += mus_l * smooth_mduck
+                    mix_r += mus_r * smooth_mduck
+                else:
+                    mix_l += mus_l * music_duck_env
+                    mix_r += mus_r * music_duck_env
 
             # Joint-channel stereo RMS mastering preserves exact L/R spatial pan balance
             rms = float(np.sqrt(0.5 * (np.mean(mix_l * mix_l) + np.mean(mix_r * mix_r))))
@@ -2866,6 +3016,7 @@ def export_audio_drama_mix(
         else:
             fg = np.zeros(total_len, dtype=np.float64)
             amb_track = np.zeros(total_len, dtype=np.float64)
+            mus_track = np.zeros(total_len, dtype=np.float64)
             cursor = 0
             for idx, (clip, amb_url, is_speech, pan, amb_mood, b_style, b_meta) in enumerate(timeline_chunks):
                 end = cursor + clip.size
@@ -2882,6 +3033,7 @@ def export_audio_drama_mix(
                         "panel_bbox": list(b_meta.get("panel_bbox") or [0.0, 0.0, 1.0, 1.0]),
                         "pan": round(float(pan), 3),
                         "ambient_mood": amb_mood,
+                        "music_theme": str(b_meta.get("music_theme") or eff_music_theme),
                         "start_sec": round(cursor / float(sr), 4),
                         "end_sec": round((end + gap_samples) / float(sr), 4),
                         "speech_end_sec": round(end / float(sr), 4),
@@ -2902,13 +3054,14 @@ def export_audio_drama_mix(
                     fg[cursor:w_end] += wet_m[: w_end - cursor]
                 if is_speech:
                     duck_env[cursor:end] = 0.38
+                    music_duck_env[cursor:end] = 0.28
+                span = min(total_len - cursor, clip.size + gap_samples + (tail_margin if idx == len(timeline_chunks) - 1 else 0))
                 if include_ambient and amb_url:
                     if amb_url not in amb_wave_cache:
                         loaded_amb = _load_audio_from_url(amb_url)
                         amb_wave_cache[amb_url] = loaded_amb if loaded_amb is not None else np.zeros(0, dtype=np.float64)
                     amb_src = amb_wave_cache[amb_url]
                     if amb_src.size > 0:
-                        span = min(total_len - cursor, clip.size + gap_samples + (tail_margin if idx == len(timeline_chunks) - 1 else 0))
                         pos_idx = (np.arange(span) + cursor) % amb_src.size
                         bed_slice = amb_src[pos_idx] * float(ambient_gain)
                         prev_url = timeline_chunks[idx - 1][1] if idx > 0 else amb_url
@@ -2917,18 +3070,48 @@ def export_audio_drama_mix(
                             if xf > 1:
                                 bed_slice[:xf] *= np.linspace(0.0, 1.0, xf)
                         amb_track[cursor : cursor + span] += bed_slice
+                if eff_include_music:
+                    mus_url = str(b_meta.get("music_bed_url") or "")
+                    if mus_url:
+                        if mus_url not in music_wave_cache:
+                            loaded_mus = _load_stereo_from_url(mus_url)
+                            music_wave_cache[mus_url] = (
+                                loaded_mus
+                                if loaded_mus is not None
+                                else (np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64))
+                            )
+                        ms_l, ms_r = music_wave_cache[mus_url]
+                        if ms_l.size > 0:
+                            m_mono = 0.5 * (ms_l + ms_r)
+                            m_pos = (np.arange(span) + cursor) % m_mono.size
+                            seg_m = m_mono[m_pos] * float(music_gain)
+                            prev_mus = str(timeline_chunks[idx - 1][6].get("music_bed_url") or "") if idx > 0 else mus_url
+                            if idx > 0 and prev_mus != mus_url:
+                                xf = min(span // 4, int(0.08 * sr))
+                                if xf > 1:
+                                    seg_m[:xf] *= np.linspace(0.0, 1.0, xf)
+                            mus_track[cursor : cursor + span] += seg_m
                 cursor = end + gap_samples
 
             win = max(1, int(0.12 * sr))
-            if include_ambient and win > 1 and total_len > win:
-                padded = np.pad(duck_env, (win // 2, win - 1 - win // 2), mode="edge")
-                csum = np.cumsum(np.insert(padded, 0, 0.0))
-                smooth_duck = (csum[win:] - csum[:-win]) / float(win)
-                mixed = fg + amb_track * smooth_duck
-            elif include_ambient:
-                mixed = fg + amb_track * duck_env
-            else:
-                mixed = fg
+            mixed = fg.copy()
+            if include_ambient:
+                if win > 1 and total_len > win:
+                    padded = np.pad(duck_env, (win // 2, win - 1 - win // 2), mode="edge")
+                    csum = np.cumsum(np.insert(padded, 0, 0.0))
+                    smooth_duck = (csum[win:] - csum[:-win]) / float(win)
+                    mixed += amb_track * smooth_duck
+                else:
+                    mixed += amb_track * duck_env
+            if eff_include_music:
+                mwin = max(1, int(0.16 * sr))
+                if mwin > 1 and total_len > mwin:
+                    mpad = np.pad(music_duck_env, (mwin // 2, mwin - 1 - mwin // 2), mode="edge")
+                    mcsum = np.cumsum(np.insert(mpad, 0, 0.0))
+                    smooth_mduck = (mcsum[mwin:] - mcsum[:-mwin]) / float(mwin)
+                    mixed += mus_track * smooth_mduck
+                else:
+                    mixed += mus_track * music_duck_env
 
             master = _rms_master(mixed, target_rms=0.165, peak_ceiling=0.92, max_gain=4.0)
             master = _apply_edge_fades(master, sr, fade_in_sec=0.02, fade_out_sec=0.12)
@@ -2952,6 +3135,9 @@ def export_audio_drama_mix(
         "channels": nch,
         "stereo": eff_stereo,
         "reverb_amount": round(eff_reverb, 3),
+        "include_music": eff_include_music,
+        "music_gain": round(float(music_gain), 3) if eff_include_music else 0.0,
+        "music_theme": eff_music_theme if eff_include_music else None,
         "spatial_panned_beats": spatial_panned_beats if eff_stereo else 0,
         "page_numbers": selected_pages,
         "beat_timings": beat_timings,

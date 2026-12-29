@@ -605,9 +605,12 @@ def export_motion_comic_video(
     voice_mode: Literal["cast", "single"] = "cast",
     include_sfx: bool = True,
     include_ambient: bool = True,
+    include_music: bool = False,
     voice_gain: float = 1.0,
     sfx_gain: float = 0.78,
     ambient_gain: float = 0.24,
+    music_gain: float = 0.22,
+    music_theme: str | None = None,
     beat_gap_sec: float = 0.34,
     synthesize_missing: bool = True,
     requested_engine_id: str | None = None,
@@ -690,9 +693,12 @@ def export_motion_comic_video(
         voice_mode=voice_mode,
         include_sfx=include_sfx,
         include_ambient=include_ambient,
+        include_music=include_music,
         voice_gain=voice_gain,
         sfx_gain=sfx_gain,
         ambient_gain=ambient_gain,
+        music_gain=music_gain,
+        music_theme=music_theme,
         beat_gap_sec=beat_gap_sec,
         synthesize_missing=synthesize_missing,
         requested_engine_id=requested_engine_id,
@@ -1147,5 +1153,438 @@ def export_motion_comic_video(
         "sfx_count": int(audio_meta.get("sfx_count") or 0),
         "stereo": bool(audio_meta.get("stereo", stereo)),
         "reverb_amount": float(audio_meta.get("reverb_amount", reverb_amount)),
+        "include_music": bool(audio_meta.get("include_music", False)),
+        "music_gain": float(audio_meta.get("music_gain", 0.0)),
+        "music_theme": audio_meta.get("music_theme"),
+        "beat_timings": timings,
         "warnings": list(audio_meta.get("warnings") or []),
     }
+
+
+def _render_chapter_bumper_mp4(
+    *,
+    ffmpeg_bin: str,
+    out_mp4: Path,
+    backdrop_source: Image.Image,
+    out_size: tuple[int, int],
+    fps: int,
+    chapter_label: str,
+    title: str,
+    subtitle: str,
+    accent_hex: str,
+    title_font_id: str | None,
+    dialogue_font_id: str | None,
+    duration_sec: float,
+    stereo: bool = True,
+) -> float:
+    """Render a short animated chapter divider bumper MP4 with a warm cinema chord swell."""
+    out_w, out_h = out_size
+    eff_dur = max(0.8, min(5.0, float(duration_sec)))
+    frame_count = max(8, int(round(eff_dur * fps)))
+    exact_dur = frame_count / float(fps)
+    sr = 24000
+    n_samp = max(1, int(round(exact_dur * sr)))
+    t = np.arange(n_samp, dtype=np.float64) / float(sr)
+    env = np.sin(np.pi * np.clip(t / max(1e-4, exact_dur), 0.0, 1.0)) ** 1.3
+    chord = (
+        0.48 * np.sin(2.0 * math.pi * 130.81 * t)
+        + 0.30 * np.sin(2.0 * math.pi * 196.00 * t)
+        + 0.22 * np.sin(2.0 * math.pi * 329.63 * t)
+    ) * env * 0.14
+    pcm = np.clip(np.rint(chord * 32767.0), -32768, 32767).astype("<i2")
+    nch = 2 if stereo else 1
+    if stereo:
+        inter = np.empty(n_samp * 2, dtype="<i2")
+        inter[0::2] = pcm
+        inter[1::2] = pcm
+        audio_bytes = inter.tobytes()
+    else:
+        audio_bytes = pcm.tobytes()
+
+    wav_fd, wav_name = tempfile.mkstemp(prefix=".bumper_", suffix=".wav", dir=str(out_mp4.parent))
+    os.close(wav_fd)
+    wav_path = Path(wav_name)
+    backdrop = _build_title_card_backdrop(backdrop_source, out_size)
+    stderr_file = tempfile.TemporaryFile()
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        with wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(nch)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(audio_bytes)
+
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-vcodec",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            f"{out_w}x{out_h}",
+            "-r",
+            str(fps),
+            "-i",
+            "pipe:0",
+            "-i",
+            str(wav_path),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "21",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            str(out_mp4),
+        ]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr_file)
+        if proc.stdin is None:
+            raise MotionComicExportError("ffmpeg stdin unavailable for chapter bumper")
+        for fi in range(frame_count):
+            fr = _render_title_card_frame(
+                backdrop,
+                title=title,
+                subtitle=subtitle,
+                issue_badge=chapter_label,
+                accent_hex=accent_hex,
+                title_font_id=title_font_id,
+                dialogue_font_id=dialogue_font_id,
+                progress=fi / float(max(1, frame_count - 1)),
+            )
+            try:
+                proc.stdin.write(fr.tobytes())
+            finally:
+                fr.close()
+        proc.stdin.close()
+        rc = proc.wait(timeout=60)
+        if rc != 0 or not out_mp4.is_file() or out_mp4.stat().st_size < 512:
+            stderr_file.seek(0)
+            detail = stderr_file.read().decode("utf-8", errors="replace").strip()[:300]
+            raise MotionComicExportError(f"Chapter bumper encode failed (exit {rc}): {detail}")
+    finally:
+        stderr_file.close()
+        backdrop.close()
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        wav_path.unlink(missing_ok=True)
+    return exact_dur
+
+
+def export_episode_reel_video(
+    *,
+    primary_slug: str,
+    chapter_slugs: list[str] | None,
+    project_store: ProjectStore,
+    config_manager: Any,
+    engine_registry: Any,
+    aspect_ratio: MotionAspectPreset = "landscape",
+    fps: int = 24,
+    burn_subtitles: bool = False,
+    spotlight_dim: float = 0.34,
+    ken_burns_zoom: float = 0.06,
+    sfx_shake: bool = True,
+    include_chapter_bumpers: bool = True,
+    bumper_sec: float = 2.0,
+    voice_mode: Literal["cast", "single"] = "cast",
+    include_sfx: bool = True,
+    include_ambient: bool = True,
+    include_music: bool = True,
+    voice_gain: float = 1.0,
+    sfx_gain: float = 0.78,
+    ambient_gain: float = 0.24,
+    music_gain: float = 0.22,
+    music_theme: str | None = None,
+    beat_gap_sec: float = 0.34,
+    synthesize_missing: bool = True,
+    requested_engine_id: str | None = None,
+    stereo: bool = True,
+    reverb_amount: float = 0.18,
+    cancel_event: threading.Event | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """
+    Stitch multiple PanelPress chapters/issues into one unified H.264/AAC Motion Comic
+    Episode Reel MP4 with chapter bumpers and time-shifted unified `.srt`/`.vtt` subtitles.
+    """
+    from panelpress.project_store import validate_slug
+
+    ffmpeg_bin = resolve_ffmpeg_binary()
+    if not ffmpeg_bin:
+        raise MotionComicExportError(
+            "No working ffmpeg binary found on PATH or via imageio-ffmpeg; install ffmpeg to export Episode Reel MP4."
+        )
+
+    preset = str(aspect_ratio or "landscape").strip().lower()
+    if preset not in _ASPECT_DIMENSIONS:
+        raise ValueError(f"Unsupported aspect_ratio {aspect_ratio!r}; expected landscape, portrait, or square.")
+    out_w, out_h = _ASPECT_DIMENSIONS[preset]
+    eff_fps = max(12, min(30, int(fps or 24)))
+    clean_primary = validate_slug(primary_slug)
+    primary_proj = project_store.get_project(clean_primary)
+
+    # Resolve ordered chapter slugs (explicit list -> matching series_id -> primary alone)
+    resolved_slugs: list[str] = []
+    if chapter_slugs:
+        for raw_s in chapter_slugs[:12]:
+            cs = validate_slug(str(raw_s).strip())
+            if cs not in resolved_slugs:
+                resolved_slugs.append(cs)
+    else:
+        series_id = str(getattr(primary_proj, "series_id", "") or "").strip()
+        if series_id:
+            siblings: list[tuple[int, str]] = []
+            for summary in project_store.list_projects():
+                try:
+                    cand = project_store.get_project(summary["slug"])
+                except Exception:
+                    continue
+                if str(getattr(cand, "series_id", "") or "").strip() == series_id:
+                    siblings.append((int(getattr(cand, "chapter_number", 1) or 1), cand.slug))
+            siblings.sort(key=lambda item: (item[0], item[1]))
+            resolved_slugs = [slug for _, slug in siblings[:12]]
+        if not resolved_slugs:
+            resolved_slugs = [clean_primary]
+
+    if not resolved_slugs:
+        raise ValueError("At least one chapter slug is required to export an Episode Reel.")
+
+    # Verify all chapter projects exist upfront before doing any rendering
+    chapter_projects = [project_store.get_project(cs) for cs in resolved_slugs]
+    primary_dir = project_store.project_dir(clean_primary)
+    exports_dir = primary_dir / "exports"
+    exports_dir.mkdir(parents=True, exist_ok=True)
+
+    def _emit(stage: str, pct: float, detail: str) -> None:
+        if progress_cb is not None:
+            try:
+                progress_cb({"stage": stage, "progress_pct": round(max(0.0, min(100.0, pct)), 1), "detail": detail})
+            except Exception:
+                pass
+
+    def _check_cancel(msg: str) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            from panelpress.adapters.cloud_image import RenderCancelledError
+
+            raise RenderCancelledError(msg)
+
+    segment_paths: list[Path] = []
+    temp_bumpers: list[Path] = []
+    chapters_meta: list[dict[str, Any]] = []
+    all_timings: list[dict[str, Any]] = []
+    running_offset_sec = 0.0
+    first_poster_src: Path | None = None
+    total_ch = len(chapter_projects)
+
+    try:
+        for ch_idx, ch_proj in enumerate(chapter_projects):
+            _check_cancel(f"Episode reel cancelled before chapter {ch_idx + 1}")
+            base_pct = (ch_idx / float(total_ch)) * 78.0
+            _emit(
+                "rendering_chapters",
+                base_pct + 4.0,
+                f"Rendering chapter {ch_idx + 1}/{total_ch}: {ch_proj.title}",
+            )
+            ch_dir = project_store.project_dir(ch_proj.slug)
+            if include_chapter_bumpers:
+                b_fd, b_name = tempfile.mkstemp(prefix=f".ep_bumper_{ch_idx + 1}_", suffix=".mp4", dir=str(exports_dir))
+                os.close(b_fd)
+                b_path = Path(b_name)
+                temp_bumpers.append(b_path)
+                first_pn = ch_proj.pages[0].page_number if ch_proj.pages else 1
+                first_im = _ensure_page_composite_image(ch_proj, ch_dir, first_pn)
+                try:
+                    accent_hex = getattr(ch_proj.page_chrome, "header_accent_color", None) or "#E5484D"
+                    b_dur = _render_chapter_bumper_mp4(
+                        ffmpeg_bin=ffmpeg_bin,
+                        out_mp4=b_path,
+                        backdrop_source=first_im,
+                        out_size=(out_w, out_h),
+                        fps=eff_fps,
+                        chapter_label=f"CHAPTER {ch_idx + 1:02d}",
+                        title=ch_proj.title,
+                        subtitle=ch_proj.subtitle or ch_proj.issue_badge or "",
+                        accent_hex=str(accent_hex),
+                        title_font_id=ch_proj.title_font,
+                        dialogue_font_id=ch_proj.dialogue_font,
+                        duration_sec=bumper_sec,
+                        stereo=stereo,
+                    )
+                finally:
+                    first_im.close()
+                segment_paths.append(b_path)
+                running_offset_sec += b_dur
+
+            ch_res = export_motion_comic_video(
+                slug=ch_proj.slug,
+                project_store=project_store,
+                config_manager=config_manager,
+                engine_registry=engine_registry,
+                aspect_ratio=preset,  # type: ignore[arg-type]
+                fps=eff_fps,
+                burn_subtitles=burn_subtitles,
+                spotlight_dim=spotlight_dim,
+                ken_burns_zoom=ken_burns_zoom,
+                sfx_shake=sfx_shake,
+                include_title_card=False,
+                voice_mode=voice_mode,
+                include_sfx=include_sfx,
+                include_ambient=include_ambient,
+                include_music=include_music,
+                voice_gain=voice_gain,
+                sfx_gain=sfx_gain,
+                ambient_gain=ambient_gain,
+                music_gain=music_gain,
+                music_theme=music_theme,
+                beat_gap_sec=beat_gap_sec,
+                synthesize_missing=synthesize_missing,
+                requested_engine_id=requested_engine_id,
+                stereo=stereo,
+                reverb_amount=reverb_amount,
+                cancel_event=cancel_event,
+            )
+            ch_mp4 = ch_dir / str(ch_res["video_path"])
+            segment_paths.append(ch_mp4)
+            if first_poster_src is None and ch_res.get("poster_path"):
+                cand_poster = ch_dir / str(ch_res["poster_path"])
+                if cand_poster.is_file():
+                    first_poster_src = cand_poster
+
+            ch_start_sec = round(running_offset_sec, 3)
+            for b in list(ch_res.get("beat_timings") or []):
+                shifted = dict(b)
+                shifted["start_sec"] = round(float(b.get("start_sec") or 0.0) + running_offset_sec, 4)
+                shifted["end_sec"] = round(float(b.get("end_sec") or 0.0) + running_offset_sec, 4)
+                if b.get("speech_end_sec") is not None:
+                    shifted["speech_end_sec"] = round(float(b["speech_end_sec"]) + running_offset_sec, 4)
+                all_timings.append(shifted)
+
+            ch_dur = float(ch_res.get("duration_sec") or 0.0)
+            running_offset_sec += ch_dur
+            chapters_meta.append(
+                {
+                    "chapter_index": ch_idx + 1,
+                    "slug": ch_proj.slug,
+                    "title": ch_proj.title,
+                    "start_sec": ch_start_sec,
+                    "duration_sec": round(ch_dur, 3),
+                    "beat_count": int(ch_res.get("beat_count") or 0),
+                    "video_path": str(ch_res["video_path"]),
+                }
+            )
+
+        _check_cancel("Episode reel cancelled before stitching")
+        _emit("stitching_reel", 84.0, f"Stitching {len(segment_paths)} video segment(s) into Episode Reel MP4")
+
+        out_rel = f"exports/{clean_primary}_episode_reel_{preset}.mp4"
+        out_path = primary_dir / out_rel
+        poster_rel = f"exports/{clean_primary}_episode_reel_{preset}_poster.jpg"
+        poster_path = primary_dir / poster_rel
+        srt_rel = f"exports/{clean_primary}_episode_reel_{preset}.srt"
+        srt_path = primary_dir / srt_rel
+        vtt_rel = f"exports/{clean_primary}_episode_reel_{preset}.vtt"
+        vtt_path = primary_dir / vtt_rel
+
+        tmp_fd, tmp_name = tempfile.mkstemp(prefix=".ep_reel_", suffix=".mp4", dir=str(exports_dir))
+        os.close(tmp_fd)
+        tmp_mp4 = Path(tmp_name)
+
+        n_seg = len(segment_paths)
+        cmd = [ffmpeg_bin, "-y", "-loglevel", "error"]
+        for seg in segment_paths:
+            cmd.extend(["-i", str(seg)])
+        filter_parts: list[str] = []
+        concat_inputs: list[str] = []
+        ch_layout = "stereo" if stereo else "mono"
+        for idx in range(n_seg):
+            filter_parts.append(
+                f"[{idx}:v:0]scale={out_w}:{out_h},setsar=1,fps={eff_fps},format=yuv420p[v{idx}]"
+            )
+            filter_parts.append(
+                f"[{idx}:a:0]aresample=48000,aformat=channel_layouts={ch_layout}[a{idx}]"
+            )
+            concat_inputs.append(f"[v{idx}][a{idx}]")
+        filter_parts.append(f"{''.join(concat_inputs)}concat=n={n_seg}:v=1:a=1[vout][aout]")
+        cmd.extend(
+            [
+                "-filter_complex",
+                ";".join(filter_parts),
+                "-map",
+                "[vout]",
+                "-map",
+                "[aout]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "fast",
+                "-crf",
+                "21",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-movflags",
+                "+faststart",
+                str(tmp_mp4),
+            ]
+        )
+        proc = subprocess.run(cmd, capture_output=True, timeout=300, check=False)
+        if proc.returncode != 0 or not tmp_mp4.is_file() or tmp_mp4.stat().st_size < 1024:
+            detail = proc.stderr.decode("utf-8", errors="replace").strip()[:360]
+            tmp_mp4.unlink(missing_ok=True)
+            raise MotionComicExportError(f"Episode Reel stitch failed (exit {proc.returncode}): {detail}")
+
+        os.replace(tmp_mp4, out_path)
+        if first_poster_src is not None and first_poster_src.is_file():
+            shutil.copy2(first_poster_src, poster_path)
+
+        srt_text, vtt_text, cue_count = build_subtitle_sidecars(all_timings, time_offset_sec=0.0)
+        srt_path.write_text(srt_text, encoding="utf-8")
+        vtt_path.write_text(vtt_text, encoding="utf-8")
+        size_bytes = out_path.stat().st_size
+
+        _emit("completed", 100.0, f"Stitched {total_ch}-chapter Episode Reel ({size_bytes / (1024 * 1024):.1f} MB)")
+        return {
+            "ok": True,
+            "slug": clean_primary,
+            "chapter_slugs": resolved_slugs,
+            "chapter_count": total_ch,
+            "chapters": chapters_meta,
+            "video_path": out_rel,
+            "video_url": f"/api/projects/{clean_primary}/files/{out_rel}",
+            "poster_path": poster_rel if poster_path.is_file() else None,
+            "poster_url": f"/api/projects/{clean_primary}/files/{poster_rel}" if poster_path.is_file() else None,
+            "srt_path": srt_rel,
+            "srt_url": f"/api/projects/{clean_primary}/files/{srt_rel}",
+            "vtt_path": vtt_rel,
+            "vtt_url": f"/api/projects/{clean_primary}/files/{vtt_rel}",
+            "subtitle_cue_count": cue_count,
+            "duration_sec": round(running_offset_sec, 3),
+            "width": out_w,
+            "height": out_h,
+            "fps": eff_fps,
+            "size_bytes": size_bytes,
+            "aspect_ratio": preset,
+            "include_chapter_bumpers": bool(include_chapter_bumpers),
+            "include_music": bool(include_music),
+        }
+    finally:
+        for bp in temp_bumpers:
+            bp.unlink(missing_ok=True)

@@ -1,4 +1,4 @@
-import { Activity, ChevronDown, LayoutGrid, MessageSquare, Play, Plug } from "lucide-react";
+import { Activity, ChevronDown, Clapperboard, LayoutGrid, MessageSquare, Play, Plug } from "lucide-react";
 import type { DotStatus, ProjectState, StudioView } from "../types/api";
 
 interface TopBarProps {
@@ -12,6 +12,7 @@ interface TopBarProps {
   onOpenActivity?: () => void;
   onOpenMcp?: () => void;
   onOpenPlayer?: () => void;
+  onOpenStoryboard?: () => void;
 }
 
 const DOT_STYLES: Record<DotStatus, { dot: string; label: string }> = {
@@ -32,6 +33,7 @@ export function TopBar({
   onOpenActivity,
   onOpenMcp,
   onOpenPlayer,
+  onOpenStoryboard,
 }: TopBarProps) {
   const statusStyle = DOT_STYLES[dotStatus] ?? DOT_STYLES.offline;
 
@@ -93,8 +95,21 @@ export function TopBar({
         </button>
       </nav>
 
-      {/* Right: Play Comic + Activity Drawer + Single Engines Status Dot */}
+      {/* Right: Storyboard + Play Comic + Activity Drawer + Single Engines Status Dot */}
       <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+        {project && onOpenStoryboard && (
+          <button
+            type="button"
+            onClick={onOpenStoryboard}
+            data-testid="topbar-storyboard-btn"
+            aria-label="Open Script-to-Storyboard Wizard"
+            title="Script-to-Storyboard Wizard"
+            className="hidden sm:flex min-h-[40px] min-w-[40px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0"
+          >
+            <Clapperboard className="w-3.5 h-3.5 text-[#00CEC9] shrink-0" />
+            <span className="hidden lg:inline text-xs font-medium text-[#E6E8EC]">Storyboard</span>
+          </button>
+        )}
         {project && onOpenPlayer && (
           <button
             type="button"

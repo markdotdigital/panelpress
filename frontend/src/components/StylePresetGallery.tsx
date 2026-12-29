@@ -29,6 +29,7 @@ const PRINT_RETRO_IDS = new Set([
   "blueprint_cyber_manual",
   "woodcut_linocut_noir",
   "art_deco_gilded_noir",
+  "vaporwave_dreamscape",
 ]);
 
 const PAINTERLY_IDS = new Set([
@@ -44,6 +45,7 @@ const PAINTERLY_IDS = new Set([
   "stained_glass_gothic",
   "claymation_stopmotion",
   "chiaroscuro_charcoal_sketch",
+  "botanical_illuminated_codex",
 ]);
 
 function matchesCategory(preset: StylePresetInfo, cat: StyleGalleryCategory): boolean {

@@ -699,7 +699,12 @@ def _score_corner_collision(
     slot_rgb: Image.Image,
     box: tuple[int, int, int, int],
 ) -> float:
-    """Compute a visual collision score penalizing skin tones and facial edge energy."""
+    """
+    Compute a saliency-aware visual collision score penalizing skin tones,
+    high-frequency inked detail (Laplacian energy), and high-contrast foreground
+    silhouettes relative to the panel's perimeter background so balloons gravitate
+    naturally into calm negative space.
+    """
     import numpy as np
 
     sw, sh = slot_rgb.size
@@ -727,8 +732,38 @@ def _score_corner_collision(
     gy = float(np.mean(np.abs(np.diff(arr, axis=0)))) if arr.shape[0] > 1 else 0.0
     edge_score = (gx + gy) / 255.0
 
+    # High-frequency visual saliency: 2D Laplacian detail energy on luminance
+    luma = 0.299 * r + 0.587 * g + 0.114 * b
+    if luma.shape[0] >= 3 and luma.shape[1] >= 3:
+        lap = np.abs(
+            4.0 * luma[1:-1, 1:-1]
+            - luma[:-2, 1:-1]
+            - luma[2:, 1:-1]
+            - luma[1:-1, :-2]
+            - luma[1:-1, 2:]
+        )
+        lap_score = float(np.mean(lap)) / 255.0
+    else:
+        lap_score = 0.0
+
+    # Foreground-vs-perimeter color saliency (prefer calm backdrop pockets over bold focal art)
+    fg_saliency = 0.0
+    if sw >= 16 and sh >= 16:
+        full_small = np.asarray(slot_rgb.resize((32, 32), Image.Resampling.BILINEAR), dtype=np.float32)
+        border_px = np.concatenate(
+            [full_small[0, :, :], full_small[-1, :, :], full_small[:, 0, :], full_small[:, -1, :]],
+            axis=0,
+        )
+        bg_med = np.median(border_px, axis=0)
+        dist = np.sqrt(
+            (r - float(bg_med[0])) ** 2
+            + (g - float(bg_med[1])) ** 2
+            + (b - float(bg_med[2])) ** 2
+        )
+        fg_saliency = float(np.mean(dist)) / 441.67  # normalized [0..1]
+
     upper_weight = 2.4 if by0 < sh * 0.45 else 2.0
-    return skin_ratio * upper_weight + edge_score * 0.65
+    return skin_ratio * upper_weight + edge_score * 0.65 + lap_score * 0.55 + fg_saliency * 0.40
 
 
 def _normalize_bbox_list(

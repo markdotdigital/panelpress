@@ -64,6 +64,7 @@ import { OnboardingWizardModal } from "./components/OnboardingWizardModal";
 import { PanelQuickDrawer } from "./components/PanelQuickDrawer";
 import { TelemetryDrawer } from "./components/TelemetryDrawer";
 import { ComicPlayerModal } from "./components/ComicPlayerModal";
+import { StoryboardWizardModal } from "./components/StoryboardWizardModal";
 import { McpConnectModal } from "./components/McpConnectModal";
 import { KeyboardShortcutsModal } from "./components/KeyboardShortcutsModal";
 import { DEFAULT_BUNDLED_FONTS, cssFontFamilyFor, ensureFontFacesLoaded } from "./utils/fonts";
@@ -116,6 +117,7 @@ export function App() {
   const [worldbookModalOpen, setWorldbookModalOpen] = useState(false);
   const [chapterModalOpen, setChapterModalOpen] = useState(false);
   const [playerModalOpen, setPlayerModalOpen] = useState(false);
+  const [storyboardModalOpen, setStoryboardModalOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
   const [mcpModalOpen, setMcpModalOpen] = useState(false);
@@ -2535,6 +2537,7 @@ export function App() {
         onOpenActivity={() => setActivityDrawerOpen(true)}
         onOpenMcp={() => setMcpModalOpen(true)}
         onOpenPlayer={() => setPlayerModalOpen(true)}
+        onOpenStoryboard={() => setStoryboardModalOpen(true)}
       />
 
       {/* Protected Node Inline Approval Banner */}
@@ -3140,11 +3143,26 @@ export function App() {
           open={playerModalOpen}
           onClose={() => setPlayerModalOpen(false)}
           project={project}
+          projects={projects}
           engines={engines}
           cacheBust={cacheBust}
           initialPageNumber={activePageNumber}
           pdfUrl={pdfUrl}
           onProjectUpdated={setProject}
+        />
+      )}
+      {storyboardModalOpen && project && (
+        <StoryboardWizardModal
+          open={storyboardModalOpen}
+          onClose={() => setStoryboardModalOpen(false)}
+          project={project}
+          templates={templates}
+          onProjectUpdated={(updated) => {
+            setProject(updated);
+            setActivePageNumber(updated.pages[0]?.page_number ?? 1);
+            bumpCacheBust();
+            pushToast("success", `Scaffolded storyboard (${updated.pages.length} page${updated.pages.length === 1 ? "" : "s"})`);
+          }}
         />
       )}
       {chapterModalOpen && project && (

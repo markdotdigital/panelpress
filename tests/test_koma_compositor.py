@@ -168,11 +168,11 @@ def test_health_and_all_10_koma_templates_with_polygons(tmp_path: Path) -> None:
     data = resp.json()
 
     templates = data["koma_templates"]
-    assert len(templates) == 30
+    assert len(templates) == 32
     assert set(templates.keys()) == set(KOMA_TEMPLATES.keys())
     assert "front_cover_hero" in templates
     assert "back_cover_dossier" in templates
-    assert len(data["template_aliases"]) == 67
+    assert len(data["template_aliases"]) == 73
 
     cover_names = {"front_cover_hero", "back_cover_dossier"}
     for tpl_name, tpl in templates.items():
