@@ -1046,6 +1046,80 @@ def _resolve_slot_art_style(project: ProjectState, slot: Slot) -> str:
     return ""
 
 
+def _resolve_style_preset_loras(
+    project: ProjectState,
+    engine: EngineConfig,
+    engine_registry: EngineRegistry,
+    chosen_model: str | None,
+) -> list[dict[str, Any]]:
+    """Resolve compatible installed style LoRAs declared by `project.style_preset`."""
+    preset = resolve_style_preset(getattr(project, "style_preset", None))
+    if not preset:
+        return []
+    preferred = preset.get("preferred_loras")
+    if not isinstance(preferred, list) or not preferred:
+        return []
+
+    model_str = str(chosen_model or "").strip()
+    if not model_str:
+        return []
+    cap = resolve_model_capability(model_str, adapter=engine.adapter)
+    arch_low = str((cap.arch_group if cap else "") or "").strip().lower()
+    fam_low = str((cap.family if cap else "") or "").strip().lower()
+    m_low = model_str.lower()
+    if not arch_low:
+        if any(tok in m_low for tok in ("xl", "noob", "illustrious", "pony")):
+            arch_low = "sdxl"
+        elif "flux_1" in m_low or "flux1" in m_low:
+            arch_low = "flux1"
+        elif "qwen" in m_low:
+            arch_low = "qwen_image"
+
+    installed_files: set[str] = set()
+    try:
+        probe = engine_registry.cached_probe(engine)
+        if probe is not None and isinstance(probe.inventory, dict):
+            for entry in probe.inventory.get("loras") or []:
+                if isinstance(entry, dict) and entry.get("file"):
+                    installed_files.add(str(entry["file"]).strip().lower())
+                elif isinstance(entry, str) and entry.strip():
+                    installed_files.add(entry.strip().lower())
+            for raw_f in probe.inventory.get("files") or []:
+                if isinstance(raw_f, str) and raw_f.strip():
+                    installed_files.add(raw_f.strip().lower())
+    except Exception:
+        pass
+
+    if not installed_files:
+        return []
+
+    matched: list[dict[str, Any]] = []
+    for item in preferred:
+        if not isinstance(item, dict):
+            continue
+        fname = str(item.get("file") or "").strip()
+        if not fname or fname.lower() not in installed_files:
+            continue
+        want_arch = str(item.get("arch_group") or "").strip().lower()
+        arch_ok = (
+            not want_arch
+            or want_arch == arch_low
+            or want_arch == fam_low
+            or (want_arch == "sdxl" and (arch_low.startswith("sdxl") or fam_low == "sdxl"))
+        )
+        if not arch_ok:
+            continue
+        matched.append(
+            {
+                "file": fname,
+                "weight": float(item.get("weight", 0.85)),
+                "mode": str(item.get("mode") or "all"),
+                "trigger": str(item.get("trigger") or ""),
+            }
+        )
+    return matched
+
+
 class RenderService:
     """Orchestrates single-slot renders and masked/unmasked inpaints across adapters."""
 
@@ -1426,6 +1500,7 @@ class RenderService:
         override_prompt: str | None = None,
         override_neg: str | None = None,
         is_masked_inpaint: bool = False,
+        style_lora_triggers: list[str] | None = None,
     ) -> tuple[str, str]:
         raw_pos = (
             override_prompt
@@ -1435,6 +1510,38 @@ class RenderService:
         raw_neg = override_neg if override_neg is not None else slot.negative_prompt
 
         effective_art_style = _resolve_slot_art_style(project, slot)
+        preset = resolve_style_preset(getattr(project, "style_preset", None))
+        preset_dna = str((preset or {}).get("visual_dna") or "").strip()
+        preset_neg_guard = str((preset or {}).get("negative_style_guard") or "").strip()
+
+        # Reinforce project style_preset medium anchor so multi-slot pages never drift to photorealism
+        if (
+            preset_dna
+            and preset_neg_guard
+            and override_prompt is None
+            and not is_masked_inpaint
+        ):
+            eff_low = (effective_art_style or "").lower()
+            raw_low = (raw_pos or "").lower()
+            has_photoreal_override = any(
+                tok in eff_low for tok in ("photoreal", "hyperreal", "photograph")
+            )
+            preset_kws = [
+                str(kw).strip().lower()
+                for kw in (preset.get("keywords") or [])[:4]
+                if str(kw).strip()
+            ]
+            already_anchored = (
+                preset_dna[:24].lower() in eff_low
+                or preset_dna[:24].lower() in raw_low
+                or any(kw in eff_low for kw in preset_kws)
+            )
+            if not has_photoreal_override and not already_anchored:
+                effective_art_style = (
+                    f"{preset_dna}, {effective_art_style}"
+                    if effective_art_style
+                    else preset_dna
+                )
 
         if engine.adapter == "draw_things_grpc":
             speakers = [b.speaker for b in slot.balloons if b.speaker]
@@ -1480,6 +1587,30 @@ class RenderService:
             )
         else:
             pos_out, neg_out = raw_pos, raw_neg
+
+        if preset_neg_guard and not is_masked_inpaint:
+            neg_low = (neg_out or "").lower()
+            extra_guards = [
+                tok.strip()
+                for tok in preset_neg_guard.split(",")
+                if tok.strip() and tok.strip().lower() not in neg_low
+            ]
+            if extra_guards:
+                neg_out = (
+                    f"{neg_out.rstrip(', ')}, {', '.join(extra_guards)}"
+                    if (neg_out or "").strip()
+                    else ", ".join(extra_guards)
+                )
+
+        if style_lora_triggers and not is_masked_inpaint:
+            pos_low = (pos_out or "").lower()
+            prefixes = [
+                trig
+                for trig in style_lora_triggers
+                if trig.strip() and trig.strip().lower() not in pos_low
+            ]
+            if prefixes:
+                pos_out = "".join(prefixes) + pos_out
 
         if project.render_mode == "bw_manga":
             pos_out, neg_out = apply_bw_manga_prompt_directives(pos_out, neg_out)
@@ -1986,6 +2117,20 @@ class RenderService:
                     f"{action_chunk.strip()}, {cue}" if action_chunk.strip() else cue
                 )
 
+        auto_style_loras: list[dict[str, Any]] = []
+        if slot.panel_type != "environment" and not loras:
+            auto_style_loras = _resolve_style_preset_loras(
+                project,
+                engine,
+                self.engine_registry,
+                chosen_model,
+            )
+        style_lora_triggers = [
+            str(item.get("trigger") or "")
+            for item in auto_style_loras
+            if str(item.get("trigger") or "").strip()
+        ]
+
         slot_for_prompt = (
             slot.model_copy(update={"chunks": effective_chunks[:4]})
             if effective_chunks[:4] != list(slot.chunks)
@@ -1997,6 +2142,7 @@ class RenderService:
             project=project,
             model_name=chosen_model,
             ref_labels=ref_labels,
+            style_lora_triggers=style_lora_triggers,
         )
 
         cast_wardrobe_override_mode: dict[str, str] = {}
@@ -2119,6 +2265,12 @@ class RenderService:
                     member = project.cast.get(cid)
                     if member and member.lora_name:
                         _add_lora(member.lora_name, member.lora_strength, "all")
+                for st_lora in auto_style_loras:
+                    _add_lora(
+                        st_lora.get("file"),
+                        float(st_lora.get("weight", 0.85)),
+                        str(st_lora.get("mode") or "all"),
+                    )
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
 

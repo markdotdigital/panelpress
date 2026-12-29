@@ -25,6 +25,7 @@ const PRINT_RETRO_IDS = new Set([
   "retro_ova_anime",
   "cyberpunk_2d_comic",
   "indie_widescreen_scifi",
+  "pixel_art_16bit",
 ]);
 
 const PAINTERLY_IDS = new Set([
@@ -35,6 +36,8 @@ const PAINTERLY_IDS = new Set([
   "gouache_impasto_epic",
   "sumie_brush_scroll",
   "horror_occult",
+  "art_nouveau_mucha",
+  "papercut_diorama",
 ]);
 
 function matchesCategory(preset: StylePresetInfo, cat: StyleGalleryCategory): boolean {
@@ -159,6 +162,16 @@ export function StylePresetGallery({
                 {preset.reading_direction === "rtl" && (
                   <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-400/30 text-[9px] font-mono text-amber-200">
                     RTL
+                  </span>
+                )}
+                {preset.page_chrome.print_finish && preset.page_chrome.print_finish !== "none" && (
+                  <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-400/30 text-[9px] font-mono text-cyan-200">
+                    {preset.page_chrome.print_finish.replace(/_/g, " ")}
+                  </span>
+                )}
+                {preset.preferred_loras && preset.preferred_loras.length > 0 && (
+                  <span className="px-1.5 py-0.5 rounded bg-purple-500/15 border border-purple-400/35 text-[9px] font-mono text-purple-200">
+                    Auto-LoRA
                   </span>
                 )}
               </div>

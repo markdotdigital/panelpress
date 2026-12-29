@@ -710,6 +710,21 @@ MCP_TOOLS: list[dict[str, Any]] = [
         open_world=True,
     ),
     _tool_spec(
+        "auto_polish_page",
+        "Self-healing page polish: snapshots the page, automatically fixes Page Critic lettering/SFX/bounds/reading-order defects, re-composites, and returns before/after critic scores.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "page_number": {"type": "integer", "description": "1-based page number."},
+            "use_vlm": {"type": "boolean", "description": "Run VLM critic verification after polishing (default false for fast deterministic polish)."},
+            "save_snapshot": {"type": "boolean", "description": "Save a reversible snapshot before applying fixes (default true)."},
+        },
+        required=["slug", "page_number"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=True,
+    ),
+    _tool_spec(
         "inspect_image",
         "Fetch a rendered panel, cast sheet, audit crop, or composited page PNG from a project and return it as a native image block so you can visually inspect it for defects.",
         {
@@ -1285,6 +1300,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "voice_gain": {"type": "number", "description": "Voice mix gain 0.0-2.0 (default 1.0)."},
             "sfx_gain": {"type": "number", "description": "SFX mix gain 0.0-2.0 (default 0.78)."},
             "ambient_gain": {"type": "number", "description": "Ambient bed gain 0.0-1.0 (default 0.24)."},
+            "stereo": {"type": "boolean", "description": "Render true spatial stereo WAV panned by panel/balloon position (default true)."},
+            "reverb_amount": {"type": "number", "description": "Scene-aware room acoustics early-reflection amount 0.0-0.6 (default 0.18)."},
             "engine_id": {"type": "string", "description": "Optional TTS engine override."},
         },
         required=["slug"],
@@ -2092,6 +2109,19 @@ class PanelPressMCPServer:
                 data = {k: v for k, v in data.items() if k != "project"}
             return _text_result(data, is_error=is_err)
 
+        if name == "auto_polish_page":
+            page_num = _clamp_int(args.get("page_number"), default=1, lo=1, hi=128, name="page_number")
+            payload = {
+                "use_vlm": bool(args.get("use_vlm", False)),
+                "save_snapshot": bool(args.get("save_snapshot", True)),
+            }
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/pages/{page_num}/auto-polish", json_body=payload
+            )
+            if not is_err and isinstance(data, dict) and "project" in data:
+                data = {k: v for k, v in data.items() if k != "project"}
+            return _text_result(data, is_error=is_err)
+
         if name == "inspect_image":
             rel_path = _validate_rel_path(str(args.get("rel_path") or ""))
             max_dim = _clamp_int(args.get("max_dim"), default=1024, lo=128, hi=2048, name="max_dim")
@@ -2569,7 +2599,7 @@ class PanelPressMCPServer:
             }
         if name == "visual_style_shootout":
             prompt = str(args.get("prompt") or "Detective standing in sunlit clocktower plaza").strip()
-            eng = str(args.get("engine_id") or "mac-drawthings").strip()
+            eng = str(args.get("engine_id") or "local-drawthings").strip()
             return {
                 "description": "Compare checkpoints and styles on a shared prompt",
                 "messages": [

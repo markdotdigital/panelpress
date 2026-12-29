@@ -34,6 +34,7 @@ import type {
   NormPoint,
   Page,
   PageChromeConfig,
+  PageAutoPolishResponse,
   PageCriticReport,
   PlaybackScriptResponse,
   PlaybackVoiceMode,
@@ -476,6 +477,21 @@ export async function runPageCritic(
     method: "POST",
     body: JSON.stringify(body ?? {}),
   });
+  return data;
+}
+
+export async function autoPolishPage(
+  slug: string,
+  pageNumber: number,
+  body?: { use_vlm?: boolean; save_snapshot?: boolean }
+): Promise<PageAutoPolishResponse> {
+  const { data } = await requestJson<PageAutoPolishResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/pages/${pageNumber}/auto-polish`,
+    {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }
+  );
   return data;
 }
 

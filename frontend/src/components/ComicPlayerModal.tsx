@@ -355,6 +355,8 @@ export function ComicPlayerModal({
   const [voiceGain, setVoiceGain] = useState(1.0);
   const [sfxGain, setSfxGain] = useState(0.9);
   const [ambientGain, setAmbientGain] = useState(AMBIENT_BED_VOLUME);
+  const [spatialStereo, setSpatialStereo] = useState(true);
+  const [reverbAmount, setReverbAmount] = useState(0.18);
   const [exportingMix, setExportingMix] = useState(false);
   const [exportMixUrl, setExportMixUrl] = useState<string | null>(null);
   const [exportMixMeta, setExportMixMeta] = useState<string | null>(null);
@@ -1083,12 +1085,19 @@ export function ComicPlayerModal({
 
   const itemCoords = activeBeat?.page_image_url ? activeBeat.item_coords : null;
   const pageItemCoords: NormRect | null = itemCoords
-    ? [
-        activeBbox[0] + itemCoords[0] * (activeBbox[2] - activeBbox[0]),
-        activeBbox[1] + itemCoords[1] * (activeBbox[3] - activeBbox[1]),
-        activeBbox[0] + itemCoords[2] * (activeBbox[2] - activeBbox[0]),
-        activeBbox[1] + itemCoords[3] * (activeBbox[3] - activeBbox[1]),
-      ]
+    ? itemCoords.length === 4
+      ? [
+          activeBbox[0] + itemCoords[0] * (activeBbox[2] - activeBbox[0]),
+          activeBbox[1] + itemCoords[1] * (activeBbox[3] - activeBbox[1]),
+          activeBbox[0] + itemCoords[2] * (activeBbox[2] - activeBbox[0]),
+          activeBbox[1] + itemCoords[3] * (activeBbox[3] - activeBbox[1]),
+        ]
+      : [
+          activeBbox[0] + Math.max(0, itemCoords[0] - 0.08) * (activeBbox[2] - activeBbox[0]),
+          activeBbox[1] + Math.max(0, itemCoords[1] - 0.08) * (activeBbox[3] - activeBbox[1]),
+          activeBbox[0] + Math.min(1, itemCoords[0] + 0.08) * (activeBbox[2] - activeBbox[0]),
+          activeBbox[1] + Math.min(1, itemCoords[1] + 0.08) * (activeBbox[3] - activeBbox[1]),
+        ]
     : null;
 
   const isChromeVisible = hudVisible || settingsOpen || !isPlaying;
@@ -1769,6 +1778,50 @@ export function ComicPlayerModal({
                 {Math.round(ambientGain * 100)}%
               </span>
             </label>
+            <label className="flex items-center justify-between gap-2 text-[11px] text-[#A6ADBC]">
+              <span className="w-14 shrink-0">Reverb</span>
+              <input
+                type="range"
+                data-testid="mixer-reverb-amount"
+                aria-label="Room acoustics reverb amount"
+                aria-valuetext={`${Math.round(reverbAmount * 100)}%`}
+                min={0}
+                max={0.6}
+                step={0.02}
+                value={reverbAmount}
+                onChange={(e) => setReverbAmount(Number(e.target.value))}
+                className="flex-1 accent-purple-400 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-purple-400"
+              />
+              <span className="font-mono text-[10px] w-9 text-right text-[#E6E8EC]">
+                {Math.round(reverbAmount * 100)}%
+              </span>
+            </label>
+            <label className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-[#A6ADBC] cursor-pointer">
+              <span>Spatial Stereo Mix</span>
+              <input
+                type="checkbox"
+                data-testid="mixer-spatial-stereo"
+                checked={spatialStereo}
+                onChange={(e) => setSpatialStereo(e.target.checked)}
+                {...({ switch: "" } as Record<string, unknown>)}
+                className="accent-[#00CEC9] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00CEC9]"
+              />
+            </label>
+            {typeof activeBeat?.pan === "number" && spatialStereo && (
+              <div
+                data-testid="mixer-pan-indicator"
+                className="flex items-center justify-between gap-2 text-[10px] font-mono text-[#8C93A3]"
+              >
+                <span>L</span>
+                <div className="relative flex-1 h-1.5 rounded-full bg-white/[0.08]">
+                  <span
+                    className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-2.5 rounded-full bg-[#00CEC9]"
+                    style={{ left: `${Math.round(((activeBeat.pan + 1) / 2) * 100)}%` }}
+                  />
+                </div>
+                <span>R</span>
+              </div>
+            )}
           </div>
         </div>
 
@@ -1789,12 +1842,15 @@ export function ComicPlayerModal({
                   voice_gain: voiceGain,
                   sfx_gain: sfxGain,
                   ambient_gain: ambientGain,
+                  stereo: spatialStereo,
+                  reverb_amount: reverbAmount,
                   engine_id: selectedTtsEngineId || null,
                 });
                 const dlUrl = res.audio_url || projectFileUrl(project.slug, res.audio_path, Date.now());
                 setExportMixUrl(dlUrl);
+                const chLabel = (res.channels ?? (spatialStereo ? 2 : 1)) === 2 ? "STEREO" : "MONO";
                 setExportMixMeta(
-                  `${res.duration_sec.toFixed(1)}s · ${res.spoken_count}v/${res.sfx_count}sfx · ${res.beat_count} beats`
+                  `${chLabel} · ${res.duration_sec.toFixed(1)}s · ${res.spoken_count}v/${res.sfx_count}sfx`
                 );
               } catch (err) {
                 setExportMixError(err instanceof Error ? err.message : "Audio Drama export failed");

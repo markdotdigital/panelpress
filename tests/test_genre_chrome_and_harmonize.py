@@ -65,7 +65,7 @@ def test_genre_chrome_preserves_b5_invariants_across_all_7_presets(tmp_path: Pat
     p_b = _make_textured_panel(tmp_path / "p_b.png", (50, 90, 150), (200, 145, 100))
     page = _build_interior_page([p_a, p_b])
 
-    assert len(GENRE_STYLE_PRESETS) == 20
+    assert len(GENRE_STYLE_PRESETS) == 23
     seen_header_colors: set[tuple[int, int, int]] = set()
     for preset_id, preset in GENRE_STYLE_PRESETS.items():
         out_path = tmp_path / f"page_{preset_id}.png"
@@ -153,6 +153,9 @@ def test_border_styles_and_panel_canvas_chrome(tmp_path: Path) -> None:
         "vintage_ink",
         "gallery_matte",
         "brush_raw",
+        "nouveau_gilded",
+        "pixel_bevel",
+        "shadowbox_cut",
     ):
         out_p = tmp_path / f"border_{bstyle}.png"
         meta_out: dict[str, Any] = {}

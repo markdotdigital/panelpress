@@ -7,6 +7,7 @@ import type {
   KomaTemplateMeta,
   PageChromeBorderStyle,
   PageChromeConfig,
+  PrintFinishMode,
   ProjectState,
   ProjectSummary,
   ReadingDirection,
@@ -50,6 +51,21 @@ const BORDER_STYLE_OPTIONS: Array<{ value: PageChromeBorderStyle; label: string 
   { value: "vintage_ink", label: "Vintage Ink" },
   { value: "gallery_matte", label: "Gallery Matte" },
   { value: "brush_raw", label: "Brush Raw" },
+  { value: "nouveau_gilded", label: "Nouveau Gilded" },
+  { value: "pixel_bevel", label: "Pixel Bevel" },
+  { value: "shadowbox_cut", label: "Shadowbox Cut" },
+];
+
+const PRINT_FINISH_OPTIONS: Array<{ value: PrintFinishMode; label: string }> = [
+  { value: "none", label: "None (Clean Digital)" },
+  { value: "risograph_overprint", label: "Risograph Overprint" },
+  { value: "vintage_ben_day", label: "Vintage Ben-Day Dots" },
+  { value: "retro_ova_halation", label: "Retro OVA Halation" },
+  { value: "ukiyoe_washi", label: "Ukiyo-e Washi Grain" },
+  { value: "sumie_ink_wash", label: "Sumi-e Ink Wash (B&W)" },
+  { value: "gouache_canvas", label: "Gouache Canvas Tooth" },
+  { value: "pixel_crisp", label: "16-Bit Pixel Crisp" },
+  { value: "bw_screentone", label: "B&W Manga Screentone" },
 ];
 
 export const DEFAULT_PAGE_CHROME: PageChromeConfig = {
@@ -59,6 +75,7 @@ export const DEFAULT_PAGE_CHROME: PageChromeConfig = {
   gutter_color: "#F4F5F8",
   border_width: 4,
   border_style: "clean_ink",
+  print_finish: "none",
 };
 
 export const DEFAULT_STYLE_PRESETS: StylePresetInfo[] = [
@@ -525,7 +542,8 @@ export const DEFAULT_STYLE_PRESETS: StylePresetInfo[] = [
       "border_color": "#1E293B",
       "gutter_color": "#F4F5F8",
       "border_width": 2,
-      "border_style": "european_clean"
+      "border_style": "european_clean",
+      "print_finish": "ukiyoe_washi"
     },
     "cover_accent_color": "#2563EB",
     "sfx_color": "#E11D48",
@@ -559,7 +577,8 @@ export const DEFAULT_STYLE_PRESETS: StylePresetInfo[] = [
       "border_color": "#1C2434",
       "gutter_color": "#F4F5F8",
       "border_width": 4,
-      "border_style": "woodblock_double"
+      "border_style": "woodblock_double",
+      "print_finish": "ukiyoe_washi"
     },
     "cover_accent_color": "#C2410C",
     "sfx_color": "#DC2626",
@@ -592,7 +611,8 @@ export const DEFAULT_STYLE_PRESETS: StylePresetInfo[] = [
       "border_color": "#261E47",
       "gutter_color": "#F4F5F8",
       "border_width": 3,
-      "border_style": "sleek_editorial"
+      "border_style": "sleek_editorial",
+      "print_finish": "retro_ova_halation"
     },
     "cover_accent_color": "#EC4899",
     "sfx_color": "#F472B6",
@@ -625,7 +645,8 @@ export const DEFAULT_STYLE_PRESETS: StylePresetInfo[] = [
       "border_color": "#172554",
       "gutter_color": "#F4F5F8",
       "border_width": 3,
-      "border_style": "riso_offset"
+      "border_style": "riso_offset",
+      "print_finish": "risograph_overprint"
     },
     "cover_accent_color": "#F43F5E",
     "sfx_color": "#0D9488",
@@ -659,7 +680,8 @@ export const DEFAULT_STYLE_PRESETS: StylePresetInfo[] = [
       "border_color": "#271812",
       "gutter_color": "#F4F5F8",
       "border_width": 4,
-      "border_style": "vintage_ink"
+      "border_style": "vintage_ink",
+      "print_finish": "vintage_ben_day"
     },
     "cover_accent_color": "#D97706",
     "sfx_color": "#FACC15",
@@ -692,7 +714,8 @@ export const DEFAULT_STYLE_PRESETS: StylePresetInfo[] = [
       "border_color": "#1E1B18",
       "gutter_color": "#F4F5F8",
       "border_width": 4,
-      "border_style": "gallery_matte"
+      "border_style": "gallery_matte",
+      "print_finish": "gouache_canvas"
     },
     "cover_accent_color": "#D97706",
     "sfx_color": "#F59E0B",
@@ -726,7 +749,8 @@ export const DEFAULT_STYLE_PRESETS: StylePresetInfo[] = [
       "border_color": "#111111",
       "gutter_color": "#F4F5F8",
       "border_width": 5,
-      "border_style": "brush_raw"
+      "border_style": "brush_raw",
+      "print_finish": "sumie_ink_wash"
     },
     "cover_accent_color": "#9CA3AF",
     "sfx_color": "#FFFFFF",
@@ -734,6 +758,137 @@ export const DEFAULT_STYLE_PRESETS: StylePresetInfo[] = [
     "default_sfx_style": "noir_ink",
     "paper_tint_hint": "#F2F0EC",
     "visual_dna": "expressive monochrome sumi-e ink wash manga illustration, bold dry-brush flying-white slashes, soft diluted wet-on-wet charcoal washes, expansive quiet empty paper space, stark calligraphic energy"
+  },
+  {
+    "id": "art_nouveau_mucha",
+    "label": "Art Nouveau Mucha",
+    "description": "Gilded Belle Epoque ornamental illustration with sinuous ink tendrils, botanical arches, and auto-bound Mucha LoRA.",
+    "keywords": [
+      "mucha",
+      "art nouveau",
+      "nouveau",
+      "belle epoque",
+      "ornamental",
+      "gilded",
+      "tarot",
+      "stained glass"
+    ],
+    "dialogue_font": "mclaren",
+    "sfx_font": "mystery_quest",
+    "title_font": "mystery_quest",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#CA8A04",
+      "header_bg_color": "#1F1A14",
+      "border_color": "#3B2F1E",
+      "gutter_color": "#F4F5F8",
+      "border_width": 4,
+      "border_style": "nouveau_gilded",
+      "print_finish": "ukiyoe_washi"
+    },
+    "cover_accent_color": "#CA8A04",
+    "sfx_color": "#EAB308",
+    "sfx_outline_color": "#1F1A14",
+    "default_sfx_style": "whisper_float",
+    "paper_tint_hint": "#F7F1E1",
+    "preferred_loras": [
+      {
+        "file": "ccxl_mucha_art_style_lora_f16.ckpt",
+        "weight": 0.85,
+        "arch_group": "sdxl",
+        "trigger": "ccxl-mucha "
+      }
+    ],
+    "visual_dna": "Alphonse Mucha Art Nouveau decorative graphic novel illustration, intricate gold-leaf filigree motifs, sinuous botanical ink outlines, muted sage rose ochre and ivory lithograph palette, NOT photorealistic"
+  },
+  {
+    "id": "pixel_art_16bit",
+    "label": "16-Bit Pixel RPG",
+    "description": "Crisp retro 16-bit console pixel-art panels with stepped bevel borders, quantized luster, and auto-bound Pixel Art XL LoRA.",
+    "keywords": [
+      "pixel art",
+      "pixel",
+      "16-bit",
+      "16bit",
+      "8-bit",
+      "retro game",
+      "rpg",
+      "jrpg",
+      "sprite",
+      "arcade"
+    ],
+    "dialogue_font": "comic_relief",
+    "sfx_font": "bangers",
+    "title_font": "bangers",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#38BDF8",
+      "header_bg_color": "#0F172A",
+      "border_color": "#1E293B",
+      "gutter_color": "#F4F5F8",
+      "border_width": 4,
+      "border_style": "pixel_bevel",
+      "print_finish": "pixel_crisp"
+    },
+    "cover_accent_color": "#38BDF8",
+    "sfx_color": "#FDE047",
+    "sfx_outline_color": "#0F172A",
+    "default_sfx_style": "impact_burst",
+    "paper_tint_hint": "#EEF2F7",
+    "preferred_loras": [
+      {
+        "file": "pixel_art_xl_v1.1_lora_f16.ckpt",
+        "weight": 0.9,
+        "arch_group": "sdxl",
+        "trigger": ""
+      }
+    ],
+    "visual_dna": "crisp 16-bit SNES and arcade pixel art illustration, sharp visible square pixel clusters, limited rich dithered retro RPG palette, clear readable sprite silhouettes, NOT photorealistic"
+  },
+  {
+    "id": "papercut_diorama",
+    "label": "Layered Papercut Diorama",
+    "description": "Tactile multi-plane cut-paper shadowbox comic panels with recessed depth borders and auto-bound Papercut SDXL LoRA.",
+    "keywords": [
+      "papercut",
+      "paper cut",
+      "diorama",
+      "shadowbox",
+      "origami",
+      "cutout",
+      "craft paper",
+      "pop-up book"
+    ],
+    "dialogue_font": "bubblegum_sans",
+    "sfx_font": "mouse_memoirs",
+    "title_font": "mystery_quest",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#FB7185",
+      "header_bg_color": "#1E2430",
+      "border_color": "#2D3648",
+      "gutter_color": "#F4F5F8",
+      "border_width": 4,
+      "border_style": "shadowbox_cut",
+      "print_finish": "gouache_canvas"
+    },
+    "cover_accent_color": "#FB7185",
+    "sfx_color": "#F59E0B",
+    "sfx_outline_color": "#1E2430",
+    "default_sfx_style": "whisper_float",
+    "paper_tint_hint": "#F8F4EE",
+    "preferred_loras": [
+      {
+        "file": "papercut_sdxl_lora_f16.ckpt",
+        "weight": 0.85,
+        "arch_group": "sdxl",
+        "trigger": "papercut "
+      }
+    ],
+    "visual_dna": "layered multi-plane papercut shadowbox diorama illustration, crisp die-cut colored cardstock layers, soft directional drop shadows between depth planes, storybook theatrical lighting, tactile matte craft paper"
   }
 ];
 
@@ -1663,6 +1818,29 @@ export function ProjectModal({
                     </select>
                   </div>
                   <div>
+                    <label htmlFor="new-chrome-print-finish" className="block text-[10px] text-[#8C93A3] mb-1">
+                      Print Finish
+                    </label>
+                    <select
+                      id="new-chrome-print-finish"
+                      data-testid="new-project-chrome-print-finish"
+                      value={newPageChrome.print_finish ?? "none"}
+                      onChange={(e) =>
+                        setNewPageChrome((prev) => ({
+                          ...prev,
+                          print_finish: e.target.value as PrintFinishMode,
+                        }))
+                      }
+                      className="w-full min-h-[36px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E5484D]"
+                    >
+                      {PRINT_FINISH_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
                     <label className="block text-[10px] text-[#8C93A3] mb-1">Border Width</label>
                     <input
                       type="number"
@@ -1933,6 +2111,29 @@ export function ProjectModal({
                       className="w-full min-h-[36px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
                     >
                       {BORDER_STYLE_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="edit-chrome-print-finish" className="block text-[10px] text-[#8C93A3] mb-1">
+                      Print Finish
+                    </label>
+                    <select
+                      id="edit-chrome-print-finish"
+                      data-testid="edit-project-chrome-print-finish"
+                      value={editPageChrome.print_finish ?? "none"}
+                      onChange={(e) =>
+                        setEditPageChrome((prev) => ({
+                          ...prev,
+                          print_finish: e.target.value as PrintFinishMode,
+                        }))
+                      }
+                      className="w-full min-h-[36px] px-2 rounded-lg bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E5484D]"
+                    >
+                      {PRINT_FINISH_OPTIONS.map((opt) => (
                         <option key={opt.value} value={opt.value}>
                           {opt.label}
                         </option>

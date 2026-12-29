@@ -134,15 +134,15 @@ function makeMinimalProject(): ProjectState {
 }
 
 describe("Wave 7 UI/UX components", () => {
-  it("renders all 20 style presets in StylePresetGallery keeping #F4F5F8 gutter invariant", () => {
-    expect(DEFAULT_STYLE_PRESETS).toHaveLength(20);
+  it("renders all 23 style presets in StylePresetGallery keeping #F4F5F8 gutter invariant", () => {
+    expect(DEFAULT_STYLE_PRESETS).toHaveLength(23);
     for (const preset of DEFAULT_STYLE_PRESETS) {
       expect(preset.page_chrome.gutter_color.toUpperCase()).toBe("#F4F5F8");
     }
     const html = renderToStaticMarkup(
       <StylePresetGallery
         presets={DEFAULT_STYLE_PRESETS}
-        selectedId="ligne_claire_euro"
+        selectedId="art_nouveau_mucha"
         onSelect={() => {}}
       />
     );
@@ -150,7 +150,11 @@ describe("Wave 7 UI/UX components", () => {
     expect(html).toContain('data-testid="style-card-ligne_claire_euro"');
     expect(html).toContain('data-testid="style-card-ukiyoe_woodblock"');
     expect(html).toContain('data-testid="style-card-sumie_brush_scroll"');
+    expect(html).toContain('data-testid="style-card-art_nouveau_mucha"');
+    expect(html).toContain('data-testid="style-card-pixel_art_16bit"');
+    expect(html).toContain('data-testid="style-card-papercut_diorama"');
     expect(html).toContain('data-testid="style-filter-bw_manga"');
+    expect(html).toContain("Auto-LoRA");
     expect(html).toContain("RTL");
   });
 
@@ -201,6 +205,7 @@ describe("Wave 7 UI/UX components", () => {
         duration_sec: 1.5,
         panel_bbox: [0, 0, 1, 1],
         item_coords: null,
+        pan: -0.45,
         page_image_url: null,
         panel_image_url: null,
       },
@@ -225,6 +230,7 @@ describe("Wave 7 UI/UX components", () => {
         duration_sec: 1.0,
         panel_bbox: [0, 0, 1, 1],
         item_coords: null,
+        pan: -0.45,
         page_image_url: null,
         panel_image_url: null,
       },
@@ -243,6 +249,9 @@ describe("Wave 7 UI/UX components", () => {
     expect(html).toContain('data-testid="mixer-voice-gain"');
     expect(html).toContain('data-testid="mixer-sfx-gain"');
     expect(html).toContain('data-testid="mixer-ambient-gain"');
+    expect(html).toContain('data-testid="mixer-reverb-amount"');
+    expect(html).toContain('data-testid="mixer-spatial-stereo"');
+    expect(html).toContain('data-testid="mixer-pan-indicator"');
     expect(html).toContain('data-testid="export-audio-drama-btn"');
     expect(html).toContain('data-testid="watch-timeline-scrubber"');
     expect(html).toContain("Export Audio Drama (.wav)");

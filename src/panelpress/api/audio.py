@@ -78,6 +78,8 @@ class ExportAudioDramaRequest(BaseModel):
     beat_gap_sec: float = Field(default=0.34, ge=0.05, le=2.0)
     synthesize_missing: bool = True
     engine_id: str | None = None
+    stereo: bool = True
+    reverb_amount: float = Field(default=0.18, ge=0.0, le=0.6)
 
 
 @router.get("/api/projects/{slug}/playback/script", response_model=PlaybackScriptResponse)
@@ -385,6 +387,8 @@ def export_audio_drama_endpoint(
             beat_gap_sec=req.beat_gap_sec,
             synthesize_missing=req.synthesize_missing,
             requested_engine_id=req.engine_id,
+            stereo=req.stereo,
+            reverb_amount=req.reverb_amount,
         )
     except CENTRALIZED_VALUE_EXCEPTIONS:
         raise

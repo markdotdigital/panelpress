@@ -317,6 +317,21 @@ _RECOMMENDED_LORA_SPECS: dict[str, tuple[int, tuple[str, ...], str]] = {
         ("anime", "graphic_novel"),
         "Soft hand-painted Ghibli-inspired storybook cel look (FLUX.1)",
     ),
+    "qwen_edit_2509_fusion_lora_f16.ckpt": (
+        22,
+        ("cast_adherence", "graphic_novel", "utility"),
+        "Multi-reference character & environment fusion (Qwen Image)",
+    ),
+    "qwen_edit_2509_white_to_scene_lora_f16.ckpt": (
+        24,
+        ("cast_adherence", "graphic_novel", "utility"),
+        "Places turnaround character sheets cleanly into comic scenes (Qwen Image)",
+    ),
+    "pony__people_s_works_v8_illusv_2.0_stable_lora_f16.ckpt": (
+        34,
+        ("anime", "graphic_novel"),
+        "High-detail painterly comic & anime linework boost (SDXL)",
+    ),
 }
 
 CURATED_DRAWTHINGS_CATALOG: list[dict[str, Any]] = [

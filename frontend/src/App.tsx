@@ -1461,6 +1461,30 @@ export function App() {
     }
   };
 
+  const handleAutoPolishPage = async () => {
+    if (!project || !activePage) return;
+    setBusyAction("auto_polish");
+    try {
+      const res = await api.autoPolishPage(project.slug, activePage.page_number, {
+        use_vlm: false,
+        save_snapshot: true,
+      });
+      bumpCacheBust();
+      await loadProjectBySlug(project.slug);
+      const fixCount = res.fixes_applied?.length ?? 0;
+      pushToast(
+        fixCount > 0 ? "success" : "info",
+        fixCount > 0
+          ? `Auto-Polished Page ${res.page_number}: ${fixCount} fix(es) (${res.before_score} → ${res.after_score}/100)`
+          : `Page ${res.page_number} already clean (${res.after_score}/100)`
+      );
+    } catch (err) {
+      handleApiError(err, "Auto-polish page failed");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleRenderAllSlotsOnPage = async (
     engineOverride?: string,
     opts?: { slotIds?: string[]; onlyUnrendered?: boolean }
@@ -2717,15 +2741,27 @@ export function App() {
                         </span>
                       )}
                   </div>
-                  <button
-                    type="button"
-                    data-testid="run-page-critic-btn"
-                    disabled={Boolean(busyAction) || !activePage.composite_path}
-                    onClick={() => void handleRunPageCritic()}
-                    className="px-2 py-0.5 rounded bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.1] text-[10px] font-medium text-[#E6E8EC] cursor-pointer disabled:opacity-45 shrink-0"
-                  >
-                    {busyAction === "page_critic" ? "Critiquing..." : "Run Page Critic"}
-                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      data-testid="auto-polish-page-btn"
+                      disabled={Boolean(busyAction) || !activePage.composite_path}
+                      onClick={() => void handleAutoPolishPage()}
+                      title="Snapshot and auto-repair lettering/SFX/bounds issues flagged by Page Critic"
+                      className="px-2 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/45 text-[10px] font-medium text-emerald-200 cursor-pointer disabled:opacity-45 shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400"
+                    >
+                      {busyAction === "auto_polish" ? "Polishing..." : "Auto-Polish"}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="run-page-critic-btn"
+                      disabled={Boolean(busyAction) || !activePage.composite_path}
+                      onClick={() => void handleRunPageCritic()}
+                      className="px-2 py-0.5 rounded bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.1] text-[10px] font-medium text-[#E6E8EC] cursor-pointer disabled:opacity-45 shrink-0"
+                    >
+                      {busyAction === "page_critic" ? "Critiquing..." : "Run Page Critic"}
+                    </button>
+                  </div>
                 </div>
               )}
 

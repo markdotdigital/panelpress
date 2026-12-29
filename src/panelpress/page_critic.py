@@ -311,19 +311,43 @@ def _run_vlm_spread_critic(
             attached.append(adj_path)
 
     sys_prompt = (
-        "You are a fast Post-Composite Comic Page Critic. Inspect the finished composited comic page(s) "
-        "for cross-panel character consistency (hair color/style, costume palette, species across panels), "
-        "overlapping speech balloons on character eyes/faces, clipped balloon tails/starbursts, and reading flow. "
+        "You are a fast Post-Composite Comic Page Critic. Inspect ONLY Image 1 (the TARGET PAGE) "
+        "for overlapping speech balloons on character eyes/faces, clipped balloon tails/starbursts, "
+        "clipped SFX, and reading flow. If Image 2 (an ADJACENT REFERENCE PAGE) is attached, use "
+        "Image 2 EXCLUSIVELY to verify cross-page character continuity (hair/costume/species); "
+        "NEVER report layout, balloon, caption, or SFX issues from Image 2 as defects of Image 1. "
         "Respond ONLY with JSON: "
-        '{"cross_panel_consistency_ok": bool, "notes": str, "issues": [{"code": str, "message": str}]}'
+        '{"cross_panel_consistency_ok": bool, "notes": str, "issues": [{"code": str, "slot_id": str | null, "message": str}]}'
     )
+    slot_list_str = ", ".join(sorted(page.slots.keys()))
     user_text = (
-        f"Page {page.page_number} ({page.template_id})"
-        + (f" paired with adjacent spread page {adjacent_page.page_number}." if len(attached) > 1 else ".")
-        + " Evaluate cross-panel character consistency and composite polish."
+        f"Image 1 is TARGET PAGE {page.page_number} (template={page.template_id}, slots=[{slot_list_str}])."
+        + (
+            f" Image 2 is ADJACENT REFERENCE PAGE {adjacent_page.page_number} (continuity reference ONLY — do NOT flag Image 2's layout/lettering)."
+            if len(attached) > 1 and adjacent_page is not None
+            else ""
+        )
+        + f" Report ONLY issues present on TARGET PAGE {page.page_number}."
     )
     user_content: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
-    for img_p in attached:
+    for idx_img, img_p in enumerate(attached):
+        if idx_img == 0:
+            user_content.append(
+                {
+                    "type": "text",
+                    "text": f"[Image 1: TARGET PAGE {page.page_number} — audit this page]",
+                }
+            )
+        elif adjacent_page is not None:
+            user_content.append(
+                {
+                    "type": "text",
+                    "text": (
+                        f"[Image 2: ADJACENT REFERENCE PAGE {adjacent_page.page_number} "
+                        "— continuity reference ONLY]"
+                    ),
+                }
+            )
         _, data_url = _encode_image_to_b64_and_data_url(img_p)
         user_content.append({"type": "image_url", "image_url": {"url": data_url}})
 
@@ -938,3 +962,179 @@ def audit_composited_page(
         issues=issues,
         notes=" ".join(notes_parts),
     )
+
+
+def auto_polish_page_state(
+    page: Page,
+    critic_report: PageCriticReport,
+) -> list[dict[str, Any]]:
+    """
+    Deterministically repair lettering/layout/SFX defects flagged by Page Critic in-place on `page`.
+    Returns a structured list of applied fixes so callers can snapshot, re-composite, and audit delta.
+    """
+    fixes: list[dict[str, Any]] = []
+    balloon_fix_slots: set[str] = set()
+    sfx_bounds_fix_slots: set[str] = set()
+    caption_fix_slots: set[str] = set()
+    sfx_spell_slots: set[str] = set()
+
+    for iss in critic_report.issues or []:
+        code_low = str(iss.code or "").strip().lower()
+        msg_low = str(iss.message or "").strip().lower()
+        sid = str(iss.slot_id or "").strip()
+        target_sids = [sid] if (sid and sid in page.slots) else list(page.slots.keys())
+
+        if "sfx" in code_low and ("spell" in code_low or "awkward" in code_low or "mood" in msg_low):
+            sfx_spell_slots.update(target_sids)
+        elif "sfx" in code_low or "clipped_sfx" in code_low or "sfx_clip" in code_low:
+            sfx_bounds_fix_slots.update(target_sids)
+
+        if any(
+            tok in code_low
+            for tok in (
+                "balloon",
+                "tail",
+                "starburst",
+                "reading_order",
+                "gutter",
+                "face_collision",
+            )
+        ):
+            balloon_fix_slots.update(target_sids)
+
+        if "caption" in code_low:
+            caption_fix_slots.update(target_sids)
+
+    # 1. Fix non-canonical / mood-blacklisted SFX spelling across flagged slots (or all slots if any exist)
+    for sid in sorted(page.slots.keys()):
+        slot = page.slots[sid]
+        for sfx_item in slot.sfx or []:
+            raw_txt = str(sfx_item.text or "").strip()
+            if not raw_txt:
+                continue
+            norm = normalize_sfx_text(raw_txt)
+            core = norm.strip("!?.~…\"' ")
+            needs_spell = (
+                sid in sfx_spell_slots
+                or core in SFX_MOOD_BLACKLIST
+                or norm in SFX_MOOD_BLACKLIST
+                or not is_canonical_sfx(raw_txt)
+            )
+            if needs_spell:
+                cand = suggest_canonical_sfx(raw_txt)
+                suggestion = cand if (cand and is_canonical_sfx(cand)) else "CRACK!"
+                if suggestion != raw_txt:
+                    sfx_item.text = suggestion
+                    fixes.append(
+                        {
+                            "slot_id": sid,
+                            "action": "canonicalize_sfx",
+                            "before": raw_txt,
+                            "after": suggestion,
+                            "reason": "Replaced non-canonical or mood-label SFX with canonical comic onomatopoeia.",
+                        }
+                    )
+
+    # 2. Repair colliding / out-of-bounds / inverted-reading-order balloons
+    for sid in sorted(balloon_fix_slots):
+        slot = page.slots.get(sid)
+        if slot is None:
+            continue
+        for idx_b, bal in enumerate(slot.balloons or []):
+            changed = False
+            before_state = {
+                "position": bal.position,
+                "coords": list(bal.coords) if bal.coords is not None else None,
+                "lock_coords": bal.lock_coords,
+                "tail_target": list(bal.tail_target) if bal.tail_target is not None else None,
+            }
+            if bal.coords is not None or bal.lock_coords or bal.position != "auto" or bal.tail_target is not None:
+                bal.coords = None
+                bal.lock_coords = False
+                bal.position = "auto"
+                bal.tail_target = None
+                changed = True
+            if changed:
+                fixes.append(
+                    {
+                        "slot_id": sid,
+                        "action": "reset_balloon_auto_layout",
+                        "balloon_index": idx_b,
+                        "before": before_state,
+                        "after": {"position": "auto", "coords": None, "lock_coords": False, "tail_target": None},
+                        "reason": "Unlocked balloon coordinates so collision-free compositor auto-layout avoids faces, gutters, and reading-order inversions.",
+                    }
+                )
+
+    # 3. Clamp edge-hugging / oversized SFX back inside safe panel bounds
+    for sid in sorted(page.slots.keys()):
+        slot = page.slots[sid]
+        for idx_s, sfx_item in enumerate(slot.sfx or []):
+            coords = sfx_item.coords
+            edge_risk = (
+                coords is not None
+                and (coords[0] < 0.16 or coords[0] > 0.84 or coords[1] < 0.16 or coords[1] > 0.84)
+            )
+            oversized = float(sfx_item.scale or 1.0) > 1.25
+            if sid in sfx_bounds_fix_slots or edge_risk:
+                before_s = {
+                    "position": sfx_item.position,
+                    "coords": list(coords) if coords is not None else None,
+                    "scale": float(sfx_item.scale or 1.0),
+                }
+                changed_s = False
+                if coords is not None:
+                    nx = round(max(0.20, min(0.80, float(coords[0]))), 4)
+                    ny = round(max(0.20, min(0.80, float(coords[1]))), 4)
+                    if (nx, ny) != coords:
+                        sfx_item.coords = (nx, ny)
+                        changed_s = True
+                elif sid in sfx_bounds_fix_slots and sfx_item.position != "auto":
+                    sfx_item.position = "auto"
+                    changed_s = True
+                if oversized and sid in sfx_bounds_fix_slots:
+                    sfx_item.scale = 1.1
+                    changed_s = True
+                if changed_s:
+                    fixes.append(
+                        {
+                            "slot_id": sid,
+                            "action": "clamp_sfx_safe_bounds",
+                            "sfx_index": idx_s,
+                            "before": before_s,
+                            "after": {
+                                "position": sfx_item.position,
+                                "coords": list(sfx_item.coords) if sfx_item.coords is not None else None,
+                                "scale": float(sfx_item.scale or 1.0),
+                            },
+                            "reason": "Clamped SFX placement/scale inside safe interior margin to prevent panel-edge clipping.",
+                        }
+                    )
+
+    # 4. Unlock out-of-bounds captions
+    for sid in sorted(caption_fix_slots):
+        slot = page.slots.get(sid)
+        if slot is None:
+            continue
+        for idx_c, cap in enumerate(slot.captions or []):
+            if cap.coords is not None or cap.lock_coords or cap.position != "auto":
+                before_c = {
+                    "position": cap.position,
+                    "coords": list(cap.coords) if cap.coords is not None else None,
+                    "lock_coords": cap.lock_coords,
+                }
+                cap.coords = None
+                cap.lock_coords = False
+                cap.position = "auto"
+                fixes.append(
+                    {
+                        "slot_id": sid,
+                        "action": "reset_caption_auto_layout",
+                        "caption_index": idx_c,
+                        "before": before_c,
+                        "after": {"position": "auto", "coords": None, "lock_coords": False},
+                        "reason": "Reset caption geometry to safe auto-placement.",
+                    }
+                )
+
+    return fixes

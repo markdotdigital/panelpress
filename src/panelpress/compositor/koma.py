@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -10,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 from panelpress.compositor.fonts import (
     get_comic_font,
@@ -201,6 +202,156 @@ def apply_bw_manga_panel_grade(rgb: Image.Image) -> Image.Image:
     u8 = np.clip(np.rint(graded), 0, 255).astype(np.uint8)
     rgb_arr = np.stack([u8, u8, u8], axis=2)
     return Image.fromarray(rgb_arr, mode="RGB")
+
+
+def apply_style_print_finish(
+    rgb: Image.Image,
+    finish: str | None,
+    *,
+    seed_key: str = "",
+) -> Image.Image:
+    """
+    Apply a deterministic print/paper/press post-processing finish to a fitted RGB panel.
+    Preserves exact dimensions and RGB mode; `sumie_ink_wash` and `bw_screentone` preserve strict R==G==B.
+    """
+    mode = str(finish or "none").strip().lower()
+    if mode in ("", "none", "auto"):
+        return rgb.convert("RGB")
+    if mode == "bw_screentone":
+        return apply_bw_manga_panel_grade(rgb)
+
+    src = rgb.convert("RGB")
+    w, h = src.size
+    if w < 4 or h < 4:
+        return src
+
+    seed_int = int(
+        hashlib.sha256(f"{mode}:{w}x{h}:{seed_key}".encode()).hexdigest()[:8], 16
+    )
+    rng = np.random.default_rng(seed_int)
+    arr = np.asarray(src, dtype=np.float32)
+
+    if mode == "risograph_overprint":
+        # Subtle 2px coral/teal misregistration + stochastic soy-ink grain + warm uncoated stock
+        r_shift = np.roll(np.roll(arr[:, :, 0], 2, axis=1), 1, axis=0)
+        b_shift = np.roll(np.roll(arr[:, :, 2], -1, axis=1), -1, axis=0)
+        out = arr.copy()
+        out[:, :, 0] = arr[:, :, 0] * 0.62 + r_shift * 0.38
+        out[:, :, 2] = arr[:, :, 2] * 0.65 + b_shift * 0.35
+        grain = rng.normal(0.0, 5.5, size=(h, w, 1)).astype(np.float32)
+        out = out * np.array([1.02, 1.0, 0.97], dtype=np.float32) + grain
+        # Soft paper-white floor & deep soy-navy ink shadows
+        out = np.clip(out * 0.96 + 6.0, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
+    if mode == "vintage_ben_day":
+        # Angled 45-degree Ben-Day halftone dot screen in midtones + Silver Age newsprint warmth
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        period = 5.0
+        u = (xx + yy) * (math.pi / period)
+        v = (xx - yy) * (math.pi / period)
+        dots = (np.sin(u) * np.sin(v)) * 0.5 + 0.5  # [0..1]
+        luma = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+        mid_weight = np.clip(1.0 - np.abs(luma - 135.0) / 105.0, 0.0, 1.0)
+        dot_mod = 1.0 + (dots - 0.5) * 0.16 * mid_weight
+        out = arr * dot_mod[:, :, None]
+        # Warm newsprint ink curve
+        out = out * np.array([1.03, 1.005, 0.935], dtype=np.float32)
+        grain = rng.normal(0.0, 2.5, size=(h, w, 1)).astype(np.float32)
+        out = np.clip(out + grain, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
+    if mode == "retro_ova_halation":
+        # 1990s theatrical OVA cel halation bloom on highlights + warm optical film grain
+        luma = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+        hi_mask = np.clip((luma - 172.0) / 83.0, 0.0, 1.0)[:, :, None]
+        hi_u8 = np.clip(np.rint(arr * hi_mask), 0, 255).astype(np.uint8)
+        hi_img = Image.fromarray(hi_u8, mode="RGB")
+        try:
+            bloom_img = hi_img.filter(ImageFilter.GaussianBlur(radius=6))
+            try:
+                bloom = np.asarray(bloom_img, dtype=np.float32) * np.array(
+                    [1.08, 0.94, 0.92], dtype=np.float32
+                )
+            finally:
+                bloom_img.close()
+        finally:
+            hi_img.close()
+        # Screen blend halation + subtle warm shadow lift + 35mm grain
+        a_norm = arr / 255.0
+        b_norm = np.clip(bloom / 255.0, 0.0, 1.0) * 0.28
+        screened = (1.0 - (1.0 - a_norm) * (1.0 - b_norm)) * 255.0
+        grain = rng.normal(0.0, 3.2, size=(h, w, 1)).astype(np.float32)
+        out = np.clip(screened * 0.985 + 3.0 + grain, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
+    if mode == "ukiyoe_washi":
+        # Organic directional mulberry washi paper fibers + mineral pigment tone balance
+        coarse_h = max(2, h // 4)
+        coarse_w = max(2, w // 4)
+        h_fibers = rng.normal(0.0, 1.0, size=(coarse_h, max(2, coarse_w // 4))).astype(np.float32)
+        v_fibers = rng.normal(0.0, 1.0, size=(max(2, coarse_h // 4), coarse_w)).astype(np.float32)
+        hf_img = Image.fromarray(
+            np.clip(h_fibers * 36.0 + 128.0, 0, 255).astype(np.uint8), mode="L"
+        ).resize((w, h), Image.Resampling.BILINEAR)
+        vf_img = Image.fromarray(
+            np.clip(v_fibers * 36.0 + 128.0, 0, 255).astype(np.uint8), mode="L"
+        ).resize((w, h), Image.Resampling.BILINEAR)
+        try:
+            fiber_field = (
+                (np.asarray(hf_img, dtype=np.float32) - 128.0) * 0.65
+                + (np.asarray(vf_img, dtype=np.float32) - 128.0) * 0.35
+            ) / 128.0
+        finally:
+            hf_img.close()
+            vf_img.close()
+        fine = rng.normal(0.0, 2.0, size=(h, w)).astype(np.float32)
+        paper_mult = (1.0 + fiber_field * 0.055)[:, :, None]
+        out = arr * paper_mult * np.array([1.018, 1.004, 0.96], dtype=np.float32) + fine[:, :, None]
+        out = np.clip(out, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
+    if mode == "sumie_ink_wash":
+        # Monochrome wet-brush sumi-e ink curve + organic washi fiber paper tooth (strict R==G==B)
+        gray = np.asarray(src.convert("L"), dtype=np.float32)
+        norm = gray / 255.0
+        # Expressive sumi ink S-curve with airy paper highlights and rich wet-ink blacks
+        curved = np.clip((norm - 0.48) * 1.32 + 0.50, 0.0, 1.0)
+        curved = curved * curved * (3.0 - 2.0 * curved)
+        coarse_h = max(2, h // 4)
+        coarse_w = max(2, w // 12)
+        fibers = rng.normal(0.0, 1.0, size=(coarse_h, coarse_w)).astype(np.float32)
+        f_img = Image.fromarray(
+            np.clip(fibers * 38.0 + 128.0, 0, 255).astype(np.uint8), mode="L"
+        ).resize((w, h), Image.Resampling.BILINEAR)
+        try:
+            f_arr = (np.asarray(f_img, dtype=np.float32) - 128.0) / 128.0
+        finally:
+            f_img.close()
+        fine = rng.normal(0.0, 2.8, size=(h, w)).astype(np.float32)
+        washed = curved * 255.0 * (1.0 + f_arr * 0.065) + fine
+        u8 = np.clip(np.rint(washed), 0, 255).astype(np.uint8)
+        return Image.fromarray(np.stack([u8, u8, u8], axis=2), mode="RGB")
+
+    if mode == "gouache_canvas":
+        # Subtle cold-press canvas tooth + velvety matte highlight compression
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        weave = (np.sin(xx * 1.55) * 0.5 + np.sin(yy * 1.55) * 0.5) * 2.8
+        tooth = rng.normal(0.0, 2.4, size=(h, w)).astype(np.float32) + weave
+        out = arr + tooth[:, :, None]
+        # Velvety matte rolloff above 232 so highlights feel like opaque gouache pigment
+        out = np.where(out > 232.0, 232.0 + (out - 232.0) * 0.55, out)
+        out = np.clip(out, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
+    if mode == "pixel_crisp":
+        # Crisp 16-bit quantized color luster & micro-contrast without smearing pixel boundaries
+        quant = np.rint(arr / 10.0) * 10.0
+        out = arr * 0.55 + quant * 0.45
+        out = np.clip((out - 127.5) * 1.06 + 127.5, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
+    return src
 
 
 def _clamp_hex_grayscale(hex_color: str, fallback: str = "#141414") -> str:
@@ -406,6 +557,29 @@ def _draw_panel_border_chrome(
                 fill=bcolor,
                 width=2,
             )
+    elif bstyle == "nouveau_gilded":
+        # Alphonse Mucha Art Nouveau double gilded frame with botanical corner medallions
+        draw.polygon(poly, outline=bcolor, width=max(4, bwidth))
+        inner = expand_polygon(poly, -5)
+        draw.polygon(inner, outline=accent, width=2)
+        inner2 = expand_polygon(poly, -9)
+        draw.polygon(inner2, outline=bcolor, width=1)
+        for px, py in expand_polygon(poly, -4):
+            draw.ellipse([px - 5, py - 5, px + 5, py + 5], fill=accent, outline=bcolor, width=1)
+    elif bstyle == "pixel_bevel":
+        # 16-bit retro RPG stepped double-bevel frame with bright corner pixel studs
+        draw.polygon(poly, outline=bcolor, width=max(4, bwidth))
+        inner = expand_polygon(poly, -4)
+        draw.polygon(inner, outline=accent, width=2)
+        for px, py in expand_polygon(poly, -2):
+            draw.rectangle([px - 4, py - 4, px + 4, py + 4], fill=accent)
+            draw.rectangle([px - 2, py - 2, px + 2, py + 2], fill=bcolor)
+    elif bstyle == "shadowbox_cut":
+        # Recessed layered papercut shadowbox frame with interior drop-depth reveal
+        draw.polygon(expand_polygon(poly, 2), outline=bcolor, width=max(3, bwidth))
+        draw.polygon(poly, outline=accent, width=2)
+        inner = expand_polygon(poly, -5)
+        draw.polygon(inner, outline=bcolor, width=2)
     else:
         draw.polygon(poly, outline=bcolor, width=bwidth)
 
@@ -415,6 +589,7 @@ def _fit_panel_for_slot(
     panel_data: dict[str, Any] | Slot,
     *,
     render_mode: str = "color",
+    print_finish: str = "none",
 ) -> tuple[Image.Image, tuple[float, float, float, float], bool]:
     pdata = normalize_panel_data(panel_data)
     x0, y0, x1, y1 = slot["bbox"]
@@ -447,8 +622,15 @@ def _fit_panel_for_slot(
     else:
         fitted = Image.new("RGB", (bw, bh), color="#1e272e")
 
+    finish_mode = str(print_finish or "none").strip().lower()
+    seed_key = str(pdata.get("panel_id") or slot.get("slot_id") or "")
     if str(render_mode or "color").strip().lower() == "bw_manga":
-        graded = apply_bw_manga_panel_grade(fitted)
+        eff_bw = "sumie_ink_wash" if finish_mode == "sumie_ink_wash" else "bw_screentone"
+        graded = apply_style_print_finish(fitted, eff_bw, seed_key=seed_key)
+        fitted.close()
+        fitted = graded
+    elif has_image and finish_mode not in ("", "none", "auto"):
+        graded = apply_style_print_finish(fitted, finish_mode, seed_key=seed_key)
         fitted.close()
         fitted = graded
 
@@ -502,7 +684,12 @@ def render_koma_panel_onto_canvas(
     without aspect-ratio distortion, returning the fitted slot RGB image.
     """
     chrome = _normalize_page_chrome(page_chrome, render_mode=render_mode)
-    fitted, crop_window, _ = _fit_panel_for_slot(slot, panel_data, render_mode=render_mode)
+    fitted, crop_window, _ = _fit_panel_for_slot(
+        slot,
+        panel_data,
+        render_mode=render_mode,
+        print_finish=str(chrome.get("print_finish") or "none"),
+    )
     if crop_window_out is not None:
         crop_window_out.append(crop_window)
     _paste_fitted_panel_onto_canvas(canvas, slot, fitted, chrome=chrome)
@@ -1312,11 +1499,15 @@ def render_koma_page(
             )
 
         # Fit all active panels first so page-level tone harmonization can run across the batch
+        eff_print_finish = str(chrome.get("print_finish") or "none")
         for idx, (slot, p_data) in enumerate(zip(slots, panels, strict=False)):
             if slot.get("is_inset", False) and hide_inset:
                 continue
             fitted_im, cw, has_image = _fit_panel_for_slot(
-                slot, p_data, render_mode=render_mode
+                slot,
+                p_data,
+                render_mode=render_mode,
+                print_finish=eff_print_finish,
             )
             fitted_by_idx[idx] = fitted_im
             crop_windows_by_idx[idx] = cw
@@ -1480,6 +1671,7 @@ def render_koma_page(
             metadata_out["panel_lettering"] = panel_lettering_out
             metadata_out["page_chrome"] = chrome
             metadata_out["tone_harmonized"] = tone_harmonized
+            metadata_out["print_finish"] = eff_print_finish
 
         return out_str
     finally:

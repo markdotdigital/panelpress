@@ -1,6 +1,6 @@
 ---
 name: panelpress
-description: Drive PanelPress Studio officially via MCP (`panelpress mcp` or `POST /mcp`, 60 tools + Resources + Prompts) to discover 20 comic styles, 24 Koma-Wari templates, and craft recipes, create/update/delete projects, manage Cast Bibles & turnaround character sheets, orchestrate the Longform Chapter Engine, coordinate with the built-in Director, run async renders/batch pages & masked inpaints, audit/autofix/lock/crop slots, synthesize distinct-voice Audio Dramas & export mastered WAV mixes, visually QA every cell via `inspect_image`, and export 300 DPI Tankobon PDFs, CBZs, and Webtoons.
+description: Drive PanelPress Studio officially via MCP (`panelpress mcp` or `POST /mcp`, 61 tools + Resources + Prompts) to discover 23 comic styles (with Print Finish & Auto-LoRA binding), 24 Koma-Wari templates, and craft recipes, create/update/delete projects, manage Cast Bibles & turnaround character sheets, orchestrate the Longform Chapter Engine, coordinate with the built-in Director, run async renders/batch pages & masked inpaints, audit/autofix/auto-polish/lock/crop slots, synthesize distinct-voice spatial stereo Audio Dramas & export mastered WAV mixes, visually QA every cell via `inspect_image`, and export 300 DPI Tankobon PDFs, CBZs, and Webtoons.
 ---
 
 # PanelPress Studio Agent Skill
@@ -96,14 +96,15 @@ Turn any scripted comic issue into an interactive voice-acted audio drama:
 
 ---
 
-## 5. Discovery Tools, Resources & Prompts (60 Tools Total)
+## 5. Discovery Tools, Resources & Prompts (61 Tools Total)
 
-- **Catalog & Diagnostics Tools:**
-  - `list_styles()` (REST: `GET /api/styles` or `GET /api/style-presets`) — inspect all 20 comic style presets, border chromes, SFX defaults, and paper tint hints.
+- **Catalog, Polish & Diagnostics Tools:**
+  - `list_styles()` (REST: `GET /api/styles` or `GET /api/style-presets`) — inspect all 23 comic style presets, 16 border chromes, print finishes, Auto-LoRA bindings, SFX defaults, and paper tint hints.
   - `get_craft_recipes(style_preset?)` — read camera, lighting, and shot-framing recipes.
   - `list_engine_models(engine_id, style_preset?)` — inspect installed models and style-matched recommendations on an engine.
-  - `apply_style_preset(slug, style_preset)` — apply a preset's palette, chrome border, fonts, and SFX defaults across a project.
+  - `apply_style_preset(slug, style_preset)` — apply a preset's palette, chrome border, print finish, fonts, and SFX defaults across a project.
   - `render_page(slug, page_number, ...)` — render all unrendered/unlocked slots on a page and composite.
+  - `auto_polish_page(slug, page_number, ...)` — snapshot and deterministically auto-repair Page Critic lettering/SFX/bounds/reading-order defects, re-composite, and return before/after critic scores.
   - `get_project_diagnostics(slug)` — summarize slot render coverage, lock state, QA warnings, cast voice assignments, and export readiness.
 - **MCP Resources (`resources/list`, `resources/read`):**
   - `panelpress://catalog/styles`, `panelpress://catalog/templates`, `panelpress://catalog/craft`, `panelpress://projects`, and template `panelpress://projects/{slug}`.

@@ -1459,6 +1459,33 @@ PACK_MODEL_SPECS: dict[str, dict[str, Any]] = {
             "_community": True,
             "_companions": (),
         },
+        "qwen_edit_2509_fusion_lora_f16.ckpt": {
+            "name": "Qwen Edit 2509 Fusion",
+            "file": "qwen_edit_2509_fusion_lora_f16.ckpt",
+            "version": "qwen_image",
+            "prefix": "",
+            "is_lo_ha": False,
+            "_community": True,
+            "_companions": (),
+        },
+        "qwen_edit_2509_white_to_scene_lora_f16.ckpt": {
+            "name": "Qwen Edit 2509 White to Scene",
+            "file": "qwen_edit_2509_white_to_scene_lora_f16.ckpt",
+            "version": "qwen_image",
+            "prefix": "",
+            "is_lo_ha": False,
+            "_community": True,
+            "_companions": (),
+        },
+        "pony__people_s_works_v8_illusv_2.0_stable_lora_f16.ckpt": {
+            "name": "Pony People's Works v8 Illusv 2.0",
+            "file": "pony__people_s_works_v8_illusv_2.0_stable_lora_f16.ckpt",
+            "version": "sdxl_base_v0.9",
+            "prefix": "",
+            "is_lo_ha": False,
+            "_community": True,
+            "_companions": (),
+        },
     },
     "control_nets": {
         "ip_adapter_plus_xl_base_open_clip_h14_f16.ckpt": {

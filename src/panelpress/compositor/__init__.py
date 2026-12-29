@@ -16,6 +16,7 @@ from panelpress.compositor.fonts import (
 )
 from panelpress.compositor.koma import (
     apply_bw_manga_panel_grade,
+    apply_style_print_finish,
     expand_polygon,
     get_slot_spec,
     harmonize_page_panel_tones,
@@ -61,6 +62,7 @@ __all__ = [
     "PAGE_W",
     "TEMPLATE_ALIASES",
     "apply_bw_manga_panel_grade",
+    "apply_style_print_finish",
     "build_continuity_progression_sheet",
     "detect_face_and_eye_regions",
     "draw_editorial_caption",

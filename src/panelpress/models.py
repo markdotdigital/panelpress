@@ -545,7 +545,7 @@ class Slot(BaseModel):
 class PageSnapshot(BaseModel):
     snapshot_id: str = Field(default_factory=lambda: f"snap_{uuid4().hex[:10]}")
     created_at: str = Field(default_factory=utc_now_iso)
-    reason: Literal["template_switch", "manual", "slot_batch_edit", "showrunner_apply"] = "template_switch"
+    reason: Literal["template_switch", "manual", "slot_batch_edit", "showrunner_apply", "auto_polish"] = "template_switch"
     template_id: KomaTemplateId
     scene_header: str = ""
     cover_meta: CoverMeta | None = None
@@ -870,6 +870,22 @@ PageChromeBorderStyle = Literal[
     "vintage_ink",
     "gallery_matte",
     "brush_raw",
+    "nouveau_gilded",
+    "pixel_bevel",
+    "shadowbox_cut",
+]
+
+PrintFinishMode = Literal[
+    "none",
+    "auto",
+    "bw_screentone",
+    "risograph_overprint",
+    "vintage_ben_day",
+    "retro_ova_halation",
+    "ukiyoe_washi",
+    "sumie_ink_wash",
+    "gouache_canvas",
+    "pixel_crisp",
 ]
 
 
@@ -880,6 +896,7 @@ class PageChromeConfig(BaseModel):
     gutter_color: str = "#F4F5F8"
     border_width: int = Field(default=4, ge=1, le=12)
     border_style: PageChromeBorderStyle = "clean_ink"
+    print_finish: PrintFinishMode = "none"
 
     @field_validator(
         "header_accent_color",

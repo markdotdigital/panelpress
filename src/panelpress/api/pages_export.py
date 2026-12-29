@@ -19,6 +19,7 @@ from panelpress.api.responses import (
     ExportContinuityResponse,
     ExportPdfResponse,
     ExportWebtoonResponse,
+    PageAutoPolishResponse,
     PageCompositeResponse,
     PageCriticResponse,
     SlotCropResponse,
@@ -40,7 +41,7 @@ from panelpress.models import (
     ProjectState,
     Slot,
 )
-from panelpress.page_critic import audit_composited_page
+from panelpress.page_critic import audit_composited_page, auto_polish_page_state
 from panelpress.project_store import (
     SlotNotFoundError,
     resolve_safe_repo_path,
@@ -61,6 +62,11 @@ class PageCompositeBody(BaseModel):
 
 class PageCriticBody(BaseModel):
     use_vlm: bool = True
+
+
+class PageAutoPolishBody(BaseModel):
+    use_vlm: bool = False
+    save_snapshot: bool = True
 
 
 class ActiveRenderBody(BaseModel):
@@ -428,6 +434,190 @@ def run_page_critic_endpoint(
         "page_number": n,
         "critic_report": report.model_dump(mode="json"),
         "page": saved_page.model_dump(mode="json"),
+    }
+
+
+@router.post(
+    "/api/projects/{slug}/pages/{n}/auto-polish",
+    response_model=PageAutoPolishResponse,
+    response_model_by_alias=False,
+)
+def auto_polish_page_endpoint(
+    request: Request,
+    slug: str,
+    n: int,
+    body: PageAutoPolishBody | None = Body(default=None),
+) -> dict[str, Any]:
+    store = request.app.state.project_store
+    sse_bus = request.app.state.sse_bus
+    req = body or PageAutoPolishBody()
+
+    try:
+        clean_slug = validate_slug(slug)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+
+    ts_ms = int(time.time() * 1000)
+    with store.get_lock(clean_slug):
+        project = store.get_project(clean_slug)
+        if n < 1 or n > len(project.pages):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Page {n} not found in project {clean_slug!r}",
+            )
+        pdir = store.project_dir(clean_slug)
+        working = project.model_copy(deep=True)
+        target_page = working.pages[n - 1]
+        page_out = pdir / "pages" / f"page_{n:03d}.png"
+        meta_before: dict[str, Any] = {}
+        try:
+            render_koma_page(
+                target_page,
+                str(page_out),
+                comic_title=working.title,
+                project_root=pdir,
+                metadata_out=meta_before,
+                dialogue_font=working.dialogue_font,
+                sfx_font=working.sfx_font,
+                title_font=working.title_font,
+                render_mode=working.render_mode,
+                reading_direction=working.reading_direction,
+                page_chrome=working.page_chrome,
+                harmonize_tones=working.tone_harmonization,
+            )
+        except (UnidentifiedImageError, OSError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Corrupt or unreadable panel image during auto-polish: {exc}",
+            ) from exc
+
+        adjacent_page = (
+            working.pages[n - 2]
+            if n > 1
+            else (working.pages[1] if len(working.pages) > 1 else None)
+        )
+        before_report = audit_composited_page(
+            target_page,
+            page_out,
+            meta_before,
+            adjacent_page=adjacent_page,
+            project=working,
+            project_dir=pdir,
+            use_vlm=False,
+        )
+        # Preserve any existing VLM issues already persisted on the page so auto-polish heals them too
+        combined_issues = list(before_report.issues)
+        if target_page.critic_report and target_page.critic_report.issues:
+            seen_keys = {(i.code, i.slot_id, i.message) for i in combined_issues}
+            for prev_iss in target_page.critic_report.issues:
+                key = (prev_iss.code, prev_iss.slot_id, prev_iss.message)
+                if key not in seen_keys:
+                    combined_issues.append(prev_iss)
+                    seen_keys.add(key)
+        seed_report = before_report.model_copy(update={"issues": combined_issues})
+        before_score = int(
+            target_page.critic_report.score
+            if (target_page.critic_report is not None and target_page.critic_report.score < before_report.score)
+            else before_report.score
+        )
+
+        snapshot_id: str | None = None
+        snap_candidate = PageSnapshot(
+            reason="auto_polish",
+            template_id=target_page.template_id,
+            scene_header=target_page.scene_header,
+            cover_meta=copy.deepcopy(target_page.cover_meta),
+            slots=copy.deepcopy(target_page.slots),
+        )
+        fixes_applied = auto_polish_page_state(target_page, seed_report)
+        if fixes_applied and req.save_snapshot:
+            target_page.snapshots = (target_page.snapshots + [snap_candidate])[-20:]
+            snapshot_id = snap_candidate.snapshot_id
+
+        meta_after: dict[str, Any] = meta_before
+        if fixes_applied:
+            meta_after = {}
+            render_koma_page(
+                target_page,
+                str(page_out),
+                comic_title=working.title,
+                project_root=pdir,
+                metadata_out=meta_after,
+                dialogue_font=working.dialogue_font,
+                sfx_font=working.sfx_font,
+                title_font=working.title_font,
+                render_mode=working.render_mode,
+                reading_direction=working.reading_direction,
+                page_chrome=working.page_chrome,
+                harmonize_tones=working.tone_harmonization,
+            )
+
+        rel_composite = f"pages/{page_out.name}"
+        target_page.composite_path = rel_composite
+        meta_cache = getattr(request.app.state, "page_composite_meta", None)
+        if not isinstance(meta_cache, dict):
+            meta_cache = {}
+            request.app.state.page_composite_meta = meta_cache
+        meta_cache[(clean_slug, n)] = dict(meta_after)
+
+        after_report = audit_composited_page(
+            target_page,
+            page_out,
+            meta_after,
+            adjacent_page=adjacent_page,
+            project=working,
+            project_dir=pdir,
+            use_vlm=False,
+        )
+        target_page.critic_report = after_report
+        saved = store.save_project(working)
+        updated_page = saved.pages[n - 1]
+        page_snap = updated_page.model_copy(deep=True)
+        proj_snap = saved.model_copy(deep=True)
+        adj_snap = adjacent_page.model_copy(deep=True) if adjacent_page is not None else None
+
+    if req.use_vlm:
+        after_report = audit_composited_page(
+            page_snap,
+            page_out,
+            meta_after,
+            adjacent_page=adj_snap,
+            project=proj_snap,
+            project_dir=pdir,
+            config_manager=getattr(request.app.state, "config_manager", None),
+            engine_registry=getattr(request.app.state, "engine_registry", None),
+            use_vlm=True,
+        )
+        with store.get_lock(clean_slug):
+            fresh = store.get_project(clean_slug)
+            if 1 <= n <= len(fresh.pages):
+                fresh.pages[n - 1].critic_report = after_report
+                saved = store.save_project(fresh)
+                updated_page = saved.pages[n - 1]
+
+    composite_url = _file_url(clean_slug, rel_composite, ts_ms)
+    sse_bus.publish(
+        clean_slug,
+        "page.composited",
+        {
+            "page_number": n,
+            "composite_url": composite_url,
+            "updated_at": saved.updated_at,
+        },
+    )
+    return {
+        "ok": True,
+        "page_number": n,
+        "before_score": before_score,
+        "after_score": int(after_report.score),
+        "fixes_applied": fixes_applied,
+        "snapshot_id": snapshot_id,
+        "composite_path": rel_composite,
+        "composite_url": composite_url,
+        "critic_report": after_report.model_dump(mode="json"),
+        "page": updated_page.model_dump(mode="json"),
     }
 
 

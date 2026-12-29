@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import tempfile
@@ -395,8 +396,110 @@ def _atomic_write_bytes(target_path: Path, data: bytes) -> None:
                 pass
 
 
+def compute_beat_stereo_pan(
+    kind: str,
+    panel_bbox: list[float] | tuple[float, ...] | None,
+    item_coords: list[float] | tuple[float, ...] | None = None,
+) -> float:
+    """Compute horizontal stereo pan in [-0.65, +0.65] from B5 panel + balloon/SFX coordinates."""
+    if kind in ("caption", "cover_title", "cover_synopsis", "silent_panel"):
+        return 0.0
+    bx0, bx1 = 0.0, 1.0
+    if isinstance(panel_bbox, (list, tuple)) and len(panel_bbox) >= 4:
+        try:
+            bx0 = max(0.0, min(1.0, float(panel_bbox[0])))
+            bx1 = max(bx0, min(1.0, float(panel_bbox[2])))
+        except (TypeError, ValueError):
+            bx0, bx1 = 0.0, 1.0
+    bw = max(0.01, bx1 - bx0)
+    cx = (bx0 + bx1) * 0.5
+    if isinstance(item_coords, (list, tuple)):
+        try:
+            if len(item_coords) == 4:
+                local_cx = (float(item_coords[0]) + float(item_coords[2])) * 0.5
+                cx = bx0 + max(0.0, min(1.0, local_cx)) * bw
+            elif len(item_coords) == 2:
+                local_cx = float(item_coords[0])
+                cx = bx0 + max(0.0, min(1.0, local_cx)) * bw
+        except (TypeError, ValueError):
+            pass
+    raw_pan = (cx - 0.5) * 1.35
+    return round(max(-0.65, min(0.65, raw_pan)), 3)
+
+
+def _apply_scene_room_reverb(
+    mono: np.ndarray,
+    sample_rate: int,
+    ambient_mood: str = "noir_interior",
+    *,
+    style: str = "speech",
+    reverb_amount: float = 0.18,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Synthesize subtle scene-aware stereo early reflections for dialogue & SFX."""
+    n = int(mono.size)
+    if n == 0 or reverb_amount <= 0.001:
+        return np.zeros(n, dtype=np.float64), np.zeros(n, dtype=np.float64)
+
+    amt = max(0.0, min(0.6, float(reverb_amount)))
+    sr = max(8000, int(sample_rate))
+    mood_low = str(ambient_mood or "").strip().lower()
+    style_low = str(style or "speech").strip().lower()
+
+    if style_low == "thought":
+        # Intimate stereo dream shimmer
+        taps_l = [(0.011, 0.24), (0.029, 0.14)]
+        taps_r = [(0.017, 0.24), (0.037, 0.14)]
+        amt *= 0.9
+    elif style_low == "whisper":
+        # Close-mic dry presence
+        taps_l = [(0.009, 0.14)]
+        taps_r = [(0.014, 0.14)]
+        amt *= 0.35
+    elif any(
+        tok in mood_low
+        for tok in ("space", "station", "subway", "train", "tunnel", "cathedral", "cavern", "hall", "vault", "crypt")
+    ):
+        # Spacious metallic/stone chamber reflections
+        taps_l = [(0.021, 0.32), (0.053, 0.22), (0.089, 0.14), (0.132, 0.08)]
+        taps_r = [(0.029, 0.30), (0.064, 0.20), (0.104, 0.13), (0.148, 0.07)]
+        amt *= 1.2
+    elif any(
+        tok in mood_low
+        for tok in ("rain", "alley", "street", "rooftop", "storm", "wind", "ocean", "forest", "city", "battle")
+    ):
+        # Open exterior architectural slapback
+        taps_l = [(0.028, 0.24), (0.062, 0.12)]
+        taps_r = [(0.036, 0.22), (0.074, 0.10)]
+        amt *= 0.85
+    else:
+        # Warm small studio / interior room
+        taps_l = [(0.013, 0.22), (0.031, 0.12)]
+        taps_r = [(0.019, 0.20), (0.041, 0.10)]
+
+    max_delay = max(
+        [int(round(d * sr)) for d, _ in (*taps_l, *taps_r)] or [0]
+    )
+    out_len = n + max_delay
+    wet_l = np.zeros(out_len, dtype=np.float64)
+    wet_r = np.zeros(out_len, dtype=np.float64)
+    for delay_sec, gain in taps_l:
+        d_samp = int(round(delay_sec * sr))
+        wet_l[d_samp : d_samp + n] += mono * (gain * amt)
+    for delay_sec, gain in taps_r:
+        d_samp = int(round(delay_sec * sr))
+        wet_r[d_samp : d_samp + n] += mono * (gain * amt)
+
+    # Gentle 3-tap moving average low-pass damping on wet reflections so reverb sits behind dry vocal clarity
+    if out_len >= 4:
+        kernel = np.array([0.22, 0.56, 0.22], dtype=np.float64)
+        wet_l = np.convolve(wet_l, kernel, mode="same")
+        wet_r = np.convolve(wet_r, kernel, mode="same")
+    return wet_l, wet_r
+
+
 def _encode_pcm16_wav(samples: np.ndarray, sample_rate: int = 24000, nchannels: int = 1) -> bytes:
-    clipped = np.clip(samples * 32767.0, -32768.0, 32767.0).astype("<i2")
+    arr = np.ascontiguousarray(samples)
+    clipped = np.clip(arr * 32767.0, -32768.0, 32767.0).astype("<i2")
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
         wf.setnchannels(int(nchannels))
@@ -1256,6 +1359,7 @@ def build_playback_script(
                         "ambient_bed_url": ambient_bed_url,
                         "panel_bbox": panel_bbox or [0.0, 0.0, 1.0, 1.0],
                         "item_coords": item_coords,
+                        "pan": compute_beat_stereo_pan("sfx", panel_bbox, item_coords),
                         "page_image_url": page_img_val,
                         "panel_image_url": panel_image_url,
                     }
@@ -1360,6 +1464,7 @@ def build_playback_script(
                     "ambient_bed_url": ambient_bed_url,
                     "panel_bbox": panel_bbox or [0.0, 0.0, 1.0, 1.0],
                     "item_coords": item_coords,
+                    "pan": compute_beat_stereo_pan(kind, panel_bbox, item_coords),
                     "page_image_url": page_img_val,
                     "panel_image_url": panel_image_url,
                 }
@@ -1472,7 +1577,7 @@ def build_playback_script(
                         ambient_mood=slot_mood,
                         ambient_bed_url=slot_amb["audio_url"],
                         panel_bbox=bbox,
-                        item_coords=None,
+                        item_coords=list(sfx.coords) if sfx.coords else None,
                         panel_image_url=p_img_url,
                     )
 
@@ -1501,6 +1606,7 @@ def build_playback_script(
                         "ambient_bed_url": slot_amb["audio_url"],
                         "panel_bbox": bbox,
                         "item_coords": None,
+                        "pan": 0.0,
                         "page_image_url": page_img_url,
                         "panel_image_url": p_img_url,
                     }
@@ -2237,11 +2343,15 @@ def export_audio_drama_mix(
     synthesize_missing: bool = True,
     requested_engine_id: str | None = None,
     sample_rate: int = 24000,
+    stereo: bool = True,
+    reverb_amount: float = 0.18,
 ) -> dict[str, Any]:
-    """Mix dialogue/captions, foley SFX, and sidechain-ducked ambient beds into one mastered WAV."""
+    """Mix dialogue/captions, foley SFX, and sidechain-ducked ambient beds into a mastered spatial WAV."""
     project = project_store.get_project(slug)
     pdir = project_store.project_dir(slug)
     sr = max(16000, int(sample_rate))
+    eff_stereo = bool(stereo)
+    eff_reverb = max(0.0, min(0.6, float(reverb_amount)))
     eff_eng_id = requested_engine_id or project.default_tts_engine_id
     script = build_playback_script(
         project,
@@ -2258,9 +2368,11 @@ def export_audio_drama_mix(
     warnings: list[str] = []
 
     gap_samples = max(0, int(round(max(0.05, float(beat_gap_sec)) * sr)))
-    timeline_chunks: list[tuple[np.ndarray, str, bool]] = []  # (samples, amb_url, is_speech)
+    # (samples, amb_url, is_speech, pan, ambient_mood, style)
+    timeline_chunks: list[tuple[np.ndarray, str, bool, float, str, str]] = []
     spoken_count = 0
     sfx_count = 0
+    spatial_panned_beats = 0
     amb_wave_cache: dict[str, np.ndarray] = {}
 
     def _load_audio_from_url(url: str | None) -> np.ndarray | None:
@@ -2279,6 +2391,16 @@ def export_audio_drama_mix(
     for beat in script["beats"]:
         kind = str(beat.get("kind") or "")
         amb_url = str(beat.get("ambient_bed_url") or "")
+        amb_mood = str(beat.get("ambient_mood") or "noir_interior")
+        beat_style = str(beat.get("style") or "speech")
+        beat_pan = float(
+            beat.get("pan")
+            if beat.get("pan") is not None
+            else compute_beat_stereo_pan(kind, beat.get("panel_bbox"), beat.get("item_coords"))
+        )
+        if abs(beat_pan) >= 0.04:
+            spatial_panned_beats += 1
+
         if kind == "sfx":
             sfx_meta = ensure_sfx_stinger_wav(
                 project_slug=project.slug,
@@ -2288,12 +2410,12 @@ def export_audio_drama_mix(
             )
             arr = _load_audio_from_url(sfx_meta.get("audio_url"))
             if arr is not None:
-                timeline_chunks.append((arr * float(sfx_gain), amb_url, False))
+                timeline_chunks.append((arr * float(sfx_gain), amb_url, False, beat_pan, amb_mood, "speech"))
                 sfx_count += 1
             continue
         if kind == "silent_panel" or not str(beat.get("text") or "").strip():
             sil_len = int(round(max(0.6, float(beat.get("duration_sec") or 2.0)) * sr))
-            timeline_chunks.append((np.zeros(sil_len, dtype=np.float64), amb_url, False))
+            timeline_chunks.append((np.zeros(sil_len, dtype=np.float64), amb_url, False, 0.0, amb_mood, "speech"))
             continue
 
         arr = _load_audio_from_url(beat.get("audio_url"))
@@ -2312,7 +2434,7 @@ def export_audio_drama_mix(
                 config_manager=config_manager,
                 engine_registry=engine_registry,
                 requested_engine_id=eff_eng_id,
-                style=str(beat.get("style") or "speech"),
+                style=beat_style,
                 speaker=str(beat.get("speaker") or ""),
                 voice=member.voice_id if (member and member.voice_id) else None,
                 speed=member.voice_speed if member else 1.0,
@@ -2323,64 +2445,159 @@ def export_audio_drama_mix(
             if arr is None and synth.get("warning"):
                 warnings.append(f"{beat['beat_id']}: {synth['warning']}")
         if arr is not None:
-            timeline_chunks.append((arr * float(voice_gain), amb_url, True))
+            timeline_chunks.append((arr * float(voice_gain), amb_url, True, beat_pan, amb_mood, beat_style))
             spoken_count += 1
         else:
             sil_len = int(round(max(0.5, float(beat.get("duration_sec") or 1.4)) * sr))
-            timeline_chunks.append((np.zeros(sil_len, dtype=np.float64), amb_url, False))
+            timeline_chunks.append((np.zeros(sil_len, dtype=np.float64), amb_url, False, 0.0, amb_mood, "speech"))
 
+    nch = 2 if eff_stereo else 1
     if not timeline_chunks:
-        master = np.zeros(int(sr * 0.5), dtype=np.float64)
+        n_empty = int(sr * 0.5)
+        master = np.zeros((n_empty, 2), dtype=np.float64) if eff_stereo else np.zeros(n_empty, dtype=np.float64)
+        n_frames = n_empty
     else:
-        total_len = sum(c[0].size + gap_samples for c in timeline_chunks)
-        fg = np.zeros(total_len, dtype=np.float64)
-        amb_track = np.zeros(total_len, dtype=np.float64)
+        tail_margin = int(round(0.18 * sr)) if eff_reverb > 0.001 else 0
+        total_len = sum(c[0].size + gap_samples for c in timeline_chunks) + tail_margin
         duck_env = np.full(total_len, 1.0, dtype=np.float64)
-        cursor = 0
-        for idx, (clip, amb_url, is_speech) in enumerate(timeline_chunks):
-            end = cursor + clip.size
-            fg[cursor:end] += clip
-            if is_speech:
-                # Sidechain duck ambient bed under dialogue to ~38% of ambient_gain
-                duck_env[cursor:end] = 0.38
-            if include_ambient and amb_url:
-                if amb_url not in amb_wave_cache:
-                    loaded_amb = _load_audio_from_url(amb_url)
-                    amb_wave_cache[amb_url] = loaded_amb if loaded_amb is not None else np.zeros(0, dtype=np.float64)
-                amb_src = amb_wave_cache[amb_url]
-                if amb_src.size > 0:
-                    span = clip.size + gap_samples
-                    pos_idx = (np.arange(span) + cursor) % amb_src.size
-                    bed_slice = amb_src[pos_idx] * float(ambient_gain)
-                    # Gentle 40ms fade across transitions when ambient bed changes
-                    prev_url = timeline_chunks[idx - 1][1] if idx > 0 else amb_url
-                    if idx > 0 and prev_url != amb_url:
-                        xf = min(span // 4, int(0.04 * sr))
-                        if xf > 1:
-                            bed_slice[:xf] *= np.linspace(0.0, 1.0, xf)
-                    amb_track[cursor : cursor + span] += bed_slice
-            cursor = end + gap_samples
 
-        # Smooth duck envelope with 120ms moving-average kernel
-        win = max(1, int(0.12 * sr))
-        if include_ambient and win > 1 and total_len > win:
-            # Fast boxcar via cumulative sum
-            padded = np.pad(duck_env, (win // 2, win - 1 - win // 2), mode="edge")
-            csum = np.cumsum(np.insert(padded, 0, 0.0))
-            smooth_duck = (csum[win:] - csum[:-win]) / float(win)
-            mixed = fg + amb_track * smooth_duck
-        elif include_ambient:
-            mixed = fg + amb_track * duck_env
+        if eff_stereo:
+            fg_l = np.zeros(total_len, dtype=np.float64)
+            fg_r = np.zeros(total_len, dtype=np.float64)
+            amb_l = np.zeros(total_len, dtype=np.float64)
+            amb_r = np.zeros(total_len, dtype=np.float64)
+            haas_shift = max(1, int(round(0.014 * sr)))
+            cursor = 0
+            for idx, (clip, amb_url, is_speech, pan, amb_mood, b_style) in enumerate(timeline_chunks):
+                end = cursor + clip.size
+                # Constant-power stereo panning law
+                theta = (max(-1.0, min(1.0, pan)) + 1.0) * (math.pi * 0.25)
+                gain_l = math.cos(theta)
+                gain_r = math.sin(theta)
+                fg_l[cursor:end] += clip * gain_l
+                fg_r[cursor:end] += clip * gain_r
+
+                if eff_reverb > 0.001 and np.any(clip):
+                    wl, wr = _apply_scene_room_reverb(
+                        clip,
+                        sr,
+                        amb_mood,
+                        style=b_style,
+                        reverb_amount=eff_reverb,
+                    )
+                    w_end = min(total_len, cursor + wl.size)
+                    fg_l[cursor:w_end] += wl[: w_end - cursor]
+                    fg_r[cursor:w_end] += wr[: w_end - cursor]
+
+                if is_speech:
+                    duck_env[cursor:end] = 0.38
+                if include_ambient and amb_url:
+                    if amb_url not in amb_wave_cache:
+                        loaded_amb = _load_audio_from_url(amb_url)
+                        amb_wave_cache[amb_url] = loaded_amb if loaded_amb is not None else np.zeros(0, dtype=np.float64)
+                    amb_src = amb_wave_cache[amb_url]
+                    if amb_src.size > 0:
+                        span = min(total_len - cursor, clip.size + gap_samples + (tail_margin if idx == len(timeline_chunks) - 1 else 0))
+                        pos_l = (np.arange(span) + cursor) % amb_src.size
+                        pos_r = (np.arange(span) + cursor + haas_shift) % amb_src.size
+                        bed_l = amb_src[pos_l] * float(ambient_gain)
+                        bed_r = amb_src[pos_r] * float(ambient_gain)
+                        prev_url = timeline_chunks[idx - 1][1] if idx > 0 else amb_url
+                        if idx > 0 and prev_url != amb_url:
+                            xf = min(span // 4, int(0.04 * sr))
+                            if xf > 1:
+                                ramp = np.linspace(0.0, 1.0, xf)
+                                bed_l[:xf] *= ramp
+                                bed_r[:xf] *= ramp
+                        amb_l[cursor : cursor + span] += bed_l
+                        amb_r[cursor : cursor + span] += bed_r
+                cursor = end + gap_samples
+
+            win = max(1, int(0.12 * sr))
+            if include_ambient and win > 1 and total_len > win:
+                padded = np.pad(duck_env, (win // 2, win - 1 - win // 2), mode="edge")
+                csum = np.cumsum(np.insert(padded, 0, 0.0))
+                smooth_duck = (csum[win:] - csum[:-win]) / float(win)
+                mix_l = fg_l + amb_l * smooth_duck
+                mix_r = fg_r + amb_r * smooth_duck
+            elif include_ambient:
+                mix_l = fg_l + amb_l * duck_env
+                mix_r = fg_r + amb_r * duck_env
+            else:
+                mix_l = fg_l
+                mix_r = fg_r
+
+            # Joint-channel stereo RMS mastering preserves exact L/R spatial pan balance
+            rms = float(np.sqrt(0.5 * (np.mean(mix_l * mix_l) + np.mean(mix_r * mix_r))))
+            if rms > 1e-6:
+                gain = min(4.0, 0.165 / rms)
+                mix_l = mix_l * gain
+                mix_r = mix_r * gain
+            peak = float(max(np.max(np.abs(mix_l)), np.max(np.abs(mix_r))))
+            if peak > 0.92:
+                scale = 0.92 / peak
+                mix_l = mix_l * scale
+                mix_r = mix_r * scale
+            mix_l = _apply_edge_fades(mix_l, sr, fade_in_sec=0.02, fade_out_sec=0.12)
+            mix_r = _apply_edge_fades(mix_r, sr, fade_in_sec=0.02, fade_out_sec=0.12)
+            master = np.stack([mix_l, mix_r], axis=1)
+            n_frames = int(mix_l.size)
         else:
-            mixed = fg
+            fg = np.zeros(total_len, dtype=np.float64)
+            amb_track = np.zeros(total_len, dtype=np.float64)
+            cursor = 0
+            for idx, (clip, amb_url, is_speech, _pan, amb_mood, b_style) in enumerate(timeline_chunks):
+                end = cursor + clip.size
+                fg[cursor:end] += clip
+                if eff_reverb > 0.001 and np.any(clip):
+                    wl, wr = _apply_scene_room_reverb(
+                        clip,
+                        sr,
+                        amb_mood,
+                        style=b_style,
+                        reverb_amount=eff_reverb,
+                    )
+                    wet_m = 0.5 * (wl + wr)
+                    w_end = min(total_len, cursor + wet_m.size)
+                    fg[cursor:w_end] += wet_m[: w_end - cursor]
+                if is_speech:
+                    duck_env[cursor:end] = 0.38
+                if include_ambient and amb_url:
+                    if amb_url not in amb_wave_cache:
+                        loaded_amb = _load_audio_from_url(amb_url)
+                        amb_wave_cache[amb_url] = loaded_amb if loaded_amb is not None else np.zeros(0, dtype=np.float64)
+                    amb_src = amb_wave_cache[amb_url]
+                    if amb_src.size > 0:
+                        span = min(total_len - cursor, clip.size + gap_samples + (tail_margin if idx == len(timeline_chunks) - 1 else 0))
+                        pos_idx = (np.arange(span) + cursor) % amb_src.size
+                        bed_slice = amb_src[pos_idx] * float(ambient_gain)
+                        prev_url = timeline_chunks[idx - 1][1] if idx > 0 else amb_url
+                        if idx > 0 and prev_url != amb_url:
+                            xf = min(span // 4, int(0.04 * sr))
+                            if xf > 1:
+                                bed_slice[:xf] *= np.linspace(0.0, 1.0, xf)
+                        amb_track[cursor : cursor + span] += bed_slice
+                cursor = end + gap_samples
 
-        master = _rms_master(mixed, target_rms=0.165, peak_ceiling=0.92, max_gain=4.0)
-        master = _apply_edge_fades(master, sr, fade_in_sec=0.02, fade_out_sec=0.12)
+            win = max(1, int(0.12 * sr))
+            if include_ambient and win > 1 and total_len > win:
+                padded = np.pad(duck_env, (win // 2, win - 1 - win // 2), mode="edge")
+                csum = np.cumsum(np.insert(padded, 0, 0.0))
+                smooth_duck = (csum[win:] - csum[:-win]) / float(win)
+                mixed = fg + amb_track * smooth_duck
+            elif include_ambient:
+                mixed = fg + amb_track * duck_env
+            else:
+                mixed = fg
+
+            master = _rms_master(mixed, target_rms=0.165, peak_ceiling=0.92, max_gain=4.0)
+            master = _apply_edge_fades(master, sr, fade_in_sec=0.02, fade_out_sec=0.12)
+            n_frames = int(master.size)
 
     out_rel = f"exports/{project.slug}_audio_drama.wav"
     out_path = exports_dir / f"{project.slug}_audio_drama.wav"
-    _atomic_write_bytes(out_path, _encode_pcm16_wav(master, sample_rate=sr, nchannels=1))
-    dur = round(float(master.size) / float(sr), 3)
+    _atomic_write_bytes(out_path, _encode_pcm16_wav(master, sample_rate=sr, nchannels=nch))
+    dur = round(float(n_frames) / float(sr), 3)
     return {
         "ok": True,
         "slug": project.slug,
@@ -2391,5 +2608,9 @@ def export_audio_drama_mix(
         "spoken_count": spoken_count,
         "sfx_count": sfx_count,
         "sample_rate": sr,
+        "channels": nch,
+        "stereo": eff_stereo,
+        "reverb_amount": round(eff_reverb, 3),
+        "spatial_panned_beats": spatial_panned_beats if eff_stereo else 0,
         "warnings": warnings[:20],
     }

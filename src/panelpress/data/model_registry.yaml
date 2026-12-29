@@ -2343,6 +2343,7 @@ models:
     lora_format: sdxl
     prompt_syntax: hybrid_sdxl
     recommended_genres:
+      art_nouveau_mucha: 99
       whimsical_fantasy: 92
       ligne_claire_euro: 88
       gouache_impasto_epic: 88
@@ -2371,6 +2372,7 @@ models:
     lora_format: sdxl
     prompt_syntax: hybrid_sdxl
     recommended_genres:
+      papercut_diorama: 99
       whimsical_fantasy: 94
       risograph_zine: 86
       slice_of_life_indie: 86
@@ -2398,6 +2400,7 @@ models:
     lora_format: sdxl
     prompt_syntax: hybrid_sdxl
     recommended_genres:
+      pixel_art_16bit: 99
       cyberpunk_hyperreal: 88
       retro_ova_anime: 86
       risograph_zine: 85
@@ -2438,3 +2441,89 @@ models:
     rank_score: 42
     recommended_for: "Soft hand-painted Ghibli-inspired storybook cel look (FLUX.1)"
     drawthings_version: flux1
+
+  - id: qwen_edit_2509_fusion
+    display_name: "Qwen Edit 2509 Fusion LoRA"
+    family: qwen_image
+    arch_group: qwen_image
+    asset_kind: lora
+    aliases:
+      - "qwen_edit_2509_fusion_lora_f16.ckpt"
+    patterns:
+      - "qwen_edit_2509_fusion"
+    min_vram_gb: 0.0
+    footprint_gb: 0.28
+    max_refs: 4
+    lora_format: qwen_image
+    prompt_syntax: natural_prose
+    recommended_genres:
+      cast_adherence: 94
+      cyberpunk_hyperreal: 90
+      ligne_claire_euro: 88
+      risograph_zine: 88
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["cast_adherence", "graphic_novel", "utility"]
+    style_tags: ["cast_adherence", "graphic_novel", "utility"]
+    rank_score: 22
+    recommended_for: "Multi-reference character & environment fusion (Qwen Image)"
+    drawthings_version: qwen_image
+
+  - id: qwen_edit_2509_white_to_scene
+    display_name: "Qwen Edit 2509 White-to-Scene LoRA"
+    family: qwen_image
+    arch_group: qwen_image
+    asset_kind: lora
+    aliases:
+      - "qwen_edit_2509_white_to_scene_lora_f16.ckpt"
+    patterns:
+      - "qwen_edit_2509_white_to_scene"
+    min_vram_gb: 0.0
+    footprint_gb: 0.28
+    max_refs: 4
+    lora_format: qwen_image
+    prompt_syntax: natural_prose
+    recommended_genres:
+      cast_adherence: 95
+      charsheet: 92
+      color_shonen: 90
+      modern_anime: 90
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["cast_adherence", "graphic_novel", "utility"]
+    style_tags: ["cast_adherence", "graphic_novel", "utility"]
+    rank_score: 24
+    recommended_for: "Places turnaround character sheets cleanly into comic scenes (Qwen Image)"
+    drawthings_version: qwen_image
+
+  - id: peoples_works_v8_illusv
+    display_name: "People's Works v8 Illusv 2.0 LoRA"
+    family: sdxl
+    arch_group: sdxl_anime
+    asset_kind: lora
+    aliases:
+      - "pony__people_s_works_v8_illusv_2.0_stable_lora_f16.ckpt"
+    patterns:
+      - "people_s_works_v8"
+      - "illusv_2.0"
+    min_vram_gb: 0.0
+    footprint_gb: 0.99
+    max_refs: 0
+    lora_format: pony_sdxl
+    prompt_syntax: booru_tags
+    recommended_genres:
+      modern_anime: 94
+      retro_ova_anime: 93
+      art_nouveau_mucha: 91
+      whimsical_fantasy: 92
+      gouache_impasto_epic: 90
+    runtime_compatibility:
+      - draw_things_grpc
+      - comfyui
+    purpose_tags: ["anime", "graphic_novel"]
+    style_tags: ["anime", "graphic_novel"]
+    rank_score: 34
+    recommended_for: "High-detail painterly comic & anime illustration boost (SDXL)"
+    drawthings_version: sdxl_base_v0.9

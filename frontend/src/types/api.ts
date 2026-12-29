@@ -554,7 +554,22 @@ export type PageChromeBorderStyle =
   | "riso_offset"
   | "vintage_ink"
   | "gallery_matte"
-  | "brush_raw";
+  | "brush_raw"
+  | "nouveau_gilded"
+  | "pixel_bevel"
+  | "shadowbox_cut";
+
+export type PrintFinishMode =
+  | "none"
+  | "auto"
+  | "bw_screentone"
+  | "risograph_overprint"
+  | "vintage_ben_day"
+  | "retro_ova_halation"
+  | "ukiyoe_washi"
+  | "sumie_ink_wash"
+  | "gouache_canvas"
+  | "pixel_crisp";
 
 export interface PageChromeConfig {
   header_accent_color: string;
@@ -563,6 +578,14 @@ export interface PageChromeConfig {
   gutter_color: string;
   border_width: number;
   border_style: PageChromeBorderStyle;
+  print_finish?: PrintFinishMode;
+}
+
+export interface StylePreferredLora {
+  file: string;
+  weight: number;
+  arch_group?: string;
+  trigger?: string;
 }
 
 export interface StylePresetInfo {
@@ -581,6 +604,8 @@ export interface StylePresetInfo {
   sfx_outline_color?: string;
   default_sfx_style?: SfxStyle;
   paper_tint_hint?: string;
+  preferred_loras?: StylePreferredLora[];
+  negative_style_guard?: string;
   visual_dna: string;
 }
 
@@ -1403,7 +1428,8 @@ export interface PlaybackBeat {
   ambient_mood?: string;
   ambient_bed_url?: string | null;
   panel_bbox: NormRect;
-  item_coords: NormRect | null;
+  item_coords: NormRect | NormPoint | null;
+  pan?: number;
   page_image_url: string | null;
   panel_image_url: string | null;
 }
@@ -1461,6 +1487,25 @@ export interface SlotAutofixResponse {
   project: ProjectState;
 }
 
+export interface PageAutoPolishResponse {
+  ok: boolean;
+  page_number: number;
+  before_score: number;
+  after_score: number;
+  fixes_applied: Array<{
+    slot_id?: string;
+    action: string;
+    reason?: string;
+    before?: unknown;
+    after?: unknown;
+  }>;
+  snapshot_id: string | null;
+  composite_path: string;
+  composite_url: string;
+  critic_report: PageCriticReport;
+  page: Page;
+}
+
 export interface ExportAudioDramaRequest {
   voice_mode?: PlaybackVoiceMode;
   single_voice_instruct?: string;
@@ -1471,6 +1516,8 @@ export interface ExportAudioDramaRequest {
   ambient_gain?: number;
   gap_ms?: number;
   start_page?: number;
+  stereo?: boolean;
+  reverb_amount?: number;
   engine_id?: string | null;
 }
 
@@ -1484,6 +1531,10 @@ export interface ExportAudioDramaResponse {
   beat_count: number;
   spoken_count: number;
   sfx_count: number;
+  channels?: number;
+  stereo?: boolean;
+  reverb_amount?: number;
+  spatial_panned_beats?: number;
   warnings?: string[];
 }
 

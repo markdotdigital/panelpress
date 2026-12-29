@@ -643,6 +643,19 @@ class PageCriticResponse(BaseModel):
     page: Page
 
 
+class PageAutoPolishResponse(BaseModel):
+    ok: bool = True
+    page_number: int
+    before_score: int
+    after_score: int
+    fixes_applied: list[FlexibleModel] = Field(default_factory=list)
+    snapshot_id: str | None = None
+    composite_path: str
+    composite_url: str
+    critic_report: PageCriticReport
+    page: Page
+
+
 class SlotCropResponse(BaseModel):
     ok: bool = True
     page_number: int
@@ -945,6 +958,10 @@ class ExportAudioDramaResponse(BaseModel):
     spoken_count: int
     sfx_count: int
     sample_rate: int = 24000
+    channels: int = 2
+    stereo: bool = True
+    reverb_amount: float = 0.18
+    spatial_panned_beats: int = 0
     warnings: list[str] = Field(default_factory=list)
 
 
