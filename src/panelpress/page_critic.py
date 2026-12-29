@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,7 @@ from panelpress.templates_meta import (
     is_hidden_cover_inset_slot,
     resolve_template_id,
 )
+from panelpress.waivers import CRITIC_CODE_CATEGORY, apply_critic_waivers
 
 _PAGE_TRIM_BOUNDS: tuple[float, float, float, float] = (
     6.0,
@@ -214,6 +216,73 @@ def _lighting_scene_bucket(slot: Slot, project: ProjectState | None) -> str:
     return f"loc:{loc_id}"
 
 
+_DEFAULT_PATCH_NORM: tuple[float, float, float, float] = (0.22, 0.12, 0.78, 0.72)
+
+
+def character_patch_norm(slot: Slot) -> tuple[float, float, float, float]:
+    """Normalized (x0, y0, x1, y1) face/upper-torso patch for ``slot``'s active render.
+
+    Uses ``qa_report.face_bbox`` (or the first detected face) when known, otherwise the
+    centered portrait zone.
+    """
+    patch_norm = _DEFAULT_PATCH_NORM
+    active = None
+    if slot.active_render_id:
+        active = next(
+            (r for r in slot.renders if r.render_id == slot.active_render_id),
+            None,
+        )
+    if active is None and slot.renders:
+        active = slot.renders[-1]
+    if active is not None and active.qa_report is not None:
+        fb = active.qa_report.face_bbox or (
+            active.qa_report.all_face_bboxes[0]
+            if active.qa_report.all_face_bboxes
+            else None
+        )
+        if fb is not None:
+            patch_norm = (
+                max(0.0, float(fb[0]) - 0.10),
+                max(0.0, float(fb[1]) - 0.06),
+                min(1.0, float(fb[2]) + 0.10),
+                min(1.0, float(fb[3]) + 0.45),
+            )
+    return patch_norm
+
+
+def patch_pixel_box(
+    size: tuple[int, int],
+    patch_norm: tuple[float, float, float, float],
+) -> tuple[int, int, int, int]:
+    """Pixel crop box for a normalized patch on an image of ``size`` (w, h)."""
+    w, h = size
+    px0 = max(0, min(w - 4, int(round(patch_norm[0] * w))))
+    py0 = max(0, min(h - 4, int(round(patch_norm[1] * h))))
+    px1 = max(px0 + 4, min(w, int(round(patch_norm[2] * w))))
+    py1 = max(py0 + 4, min(h, int(round(patch_norm[3] * h))))
+    return (px0, py0, px1, py1)
+
+
+def patch_stats_from_rgb(
+    rgb: Image.Image,
+    patch_norm: tuple[float, float, float, float],
+) -> dict[str, Any] | None:
+    """Critic patch stats (mean_rgb / mean_luma / mean_sat / hue_angle) for an in-memory RGB image."""
+    try:
+        w, h = rgb.size
+        if w < 16 or h < 16:
+            return None
+        crop = rgb.crop(patch_pixel_box((w, h), patch_norm))
+        try:
+            arr = np.asarray(crop, dtype=np.float32)
+            hsv = np.asarray(crop.convert("HSV"), dtype=np.float32)
+        finally:
+            crop.close()
+    except Exception:
+        return None
+    return _stats_from_patch_arrays(arr, hsv)
+
+
 def _extract_character_patch_stats(
     img_path: Path,
     slot: Slot,
@@ -221,47 +290,12 @@ def _extract_character_patch_stats(
     try:
         with Image.open(img_path) as raw_im:
             rgb = raw_im.convert("RGB")
-            w, h = rgb.size
-            if w < 16 or h < 16:
-                return None
-
-            # Focus on face/upper-torso patch when face_bbox is known; otherwise center portrait zone
-            patch_norm = (0.22, 0.12, 0.78, 0.72)
-            active = None
-            if slot.active_render_id:
-                active = next(
-                    (r for r in slot.renders if r.render_id == slot.active_render_id),
-                    None,
-                )
-            if active is None and slot.renders:
-                active = slot.renders[-1]
-            if active is not None and active.qa_report is not None:
-                fb = active.qa_report.face_bbox or (
-                    active.qa_report.all_face_bboxes[0]
-                    if active.qa_report.all_face_bboxes
-                    else None
-                )
-                if fb is not None:
-                    patch_norm = (
-                        max(0.0, float(fb[0]) - 0.10),
-                        max(0.0, float(fb[1]) - 0.06),
-                        min(1.0, float(fb[2]) + 0.10),
-                        min(1.0, float(fb[3]) + 0.45),
-                    )
-
-            px0 = max(0, min(w - 4, int(round(patch_norm[0] * w))))
-            py0 = max(0, min(h - 4, int(round(patch_norm[1] * h))))
-            px1 = max(px0 + 4, min(w, int(round(patch_norm[2] * w))))
-            py1 = max(py0 + 4, min(h, int(round(patch_norm[3] * h))))
-            crop = rgb.crop((px0, py0, px1, py1))
-            try:
-                arr = np.asarray(crop, dtype=np.float32)
-                hsv = np.asarray(crop.convert("HSV"), dtype=np.float32)
-            finally:
-                crop.close()
+            return patch_stats_from_rgb(rgb, character_patch_norm(slot))
     except Exception:
         return None
 
+
+def _stats_from_patch_arrays(arr: Any, hsv: Any) -> dict[str, Any]:
     mean_rgb = arr.mean(axis=(0, 1))
     luma = 0.299 * mean_rgb[0] + 0.587 * mean_rgb[1] + 0.114 * mean_rgb[2]
     sat = hsv[:, :, 1] / 255.0
@@ -284,6 +318,131 @@ def _circular_hue_diff_deg(a_rad: float, b_rad: float) -> float:
     if diff > math.pi:
         diff = 2.0 * math.pi - diff
     return math.degrees(diff)
+
+
+def scene_drift_metrics(
+    stats_list: list[dict[str, Any]],
+    is_bw_manga: bool,
+) -> dict[str, Any]:
+    """Cross-panel tone drift metrics + the critic's ``diverged`` predicate for one scene group.
+
+    ``stats_list`` holds ``_extract_character_patch_stats`` dicts. Groups with fewer than two
+    members cannot diverge. This is the single source of truth shared by
+    ``audit_composited_page`` and the scene tone matcher.
+    """
+    if len(stats_list) < 2:
+        return {"luma_spread": 0.0, "rgb_spread": 0.0, "max_hue_diff": 0.0, "diverged": False}
+    lumas = [s["mean_luma"] for s in stats_list]
+    rgbs = [s["mean_rgb"] for s in stats_list]
+    sats = [s["mean_sat"] for s in stats_list]
+    hues = [s["hue_angle"] for s in stats_list]
+
+    luma_spread = max(lumas) - min(lumas)
+    rgb_spread = max(
+        max(rgb[ch] for rgb in rgbs) - min(rgb[ch] for rgb in rgbs)
+        for ch in range(3)
+    )
+    max_hue_diff = 0.0
+    for i_h in range(len(hues)):
+        for j_h in range(i_h + 1, len(hues)):
+            max_hue_diff = max(max_hue_diff, _circular_hue_diff_deg(hues[i_h], hues[j_h]))
+
+    tripped = _scene_drift_tripped(luma_spread, rgb_spread, max_hue_diff, min(sats), is_bw_manga)
+    return {
+        "luma_spread": luma_spread,
+        "rgb_spread": rgb_spread,
+        "max_hue_diff": max_hue_diff,
+        "diverged": bool(tripped),
+    }
+
+
+# Cross-panel drift thresholds (single source of truth for ``scene_drift_metrics``).
+DRIFT_LUMA_SPREAD_BW = 95.0
+DRIFT_LUMA_SPREAD = 90.0
+DRIFT_RGB_SPREAD = 85.0
+DRIFT_HUE_MIN_SAT = 0.20
+DRIFT_HUE_DIFF_DEG = 95.0
+DRIFT_HUE_RGB_SPREAD = 55.0
+
+
+def _scene_drift_tripped(
+    luma_spread: float,
+    rgb_spread: float,
+    max_hue_diff: float,
+    min_sat: float,
+    is_bw_manga: bool,
+) -> list[str]:
+    if is_bw_manga:
+        return ["luma"] if luma_spread > DRIFT_LUMA_SPREAD_BW else []
+    tripped: list[str] = []
+    if luma_spread > DRIFT_LUMA_SPREAD:
+        tripped.append("luma")
+    if rgb_spread > DRIFT_RGB_SPREAD:
+        tripped.append("rgb")
+    if min_sat > DRIFT_HUE_MIN_SAT and max_hue_diff > DRIFT_HUE_DIFF_DEG and rgb_spread > DRIFT_HUE_RGB_SPREAD:
+        tripped.append("hue")
+    return tripped
+
+
+def scene_drift_tripped(stats_list: list[dict[str, Any]], is_bw_manga: bool) -> list[str]:
+    """Which ``scene_drift_metrics`` rules trip for this group: any of ``luma``, ``rgb``, ``hue``.
+
+    ``diverged`` is exactly ``bool(scene_drift_tripped(...))``. ``hue`` means saturated panels
+    whose dominant hues are far apart with a meaningful rgb spread (a lighting/colour clash).
+    """
+    if len(stats_list) < 2:
+        return []
+    m = scene_drift_metrics(stats_list, is_bw_manga)
+    min_sat = min(s["mean_sat"] for s in stats_list)
+    return _scene_drift_tripped(m["luma_spread"], m["rgb_spread"], m["max_hue_diff"], min_sat, is_bw_manga)
+
+
+def collect_scene_groups(
+    spread_pages: list[Page],
+    project: ProjectState | None,
+    project_dir: Path | None,
+) -> list[dict[str, Any]]:
+    """Group character panels the way the cross-panel critic does.
+
+    Returns ``[{"character_id", "bucket", "items": [(page_number, slot, img_path, stats)]}]`` in
+    critic order (character, then scene bucket); only groups with >= 2 measurable members.
+    Blueprint-grid renders, environment panels and cast-less panels are skipped exactly as the
+    critic skips them.
+    """
+    char_entries: dict[str, list[tuple[int, Slot, Path]]] = {}
+    for spg in spread_pages:
+        for sid_sp, slot_obj in spg.slots.items():
+            if is_hidden_cover_inset_slot(spg, sid_sp):
+                continue
+            if slot_obj.panel_type == "environment" or not slot_obj.character_profile_ids:
+                continue
+            active_ren = _get_active_render(slot_obj)
+            if active_ren is None or active_ren.model == "blueprint-grid-v1":
+                continue
+            img_path = _resolve_active_render_path(slot_obj, project_dir)
+            if img_path is None:
+                continue
+            for cid in slot_obj.character_profile_ids:
+                clean_cid = str(cid or "").strip()
+                if clean_cid:
+                    char_entries.setdefault(clean_cid, []).append((spg.page_number, slot_obj, img_path))
+
+    groups: list[dict[str, Any]] = []
+    for cid, entries in char_entries.items():
+        if len(entries) < 2:
+            continue
+        by_scene: dict[str, list[tuple[int, Slot, Path, dict[str, Any]]]] = {}
+        for pnum, slot_obj, img_path in entries:
+            stats = _extract_character_patch_stats(img_path, slot_obj)
+            if stats is None:
+                continue
+            bucket = _lighting_scene_bucket(slot_obj, project)
+            by_scene.setdefault(bucket, []).append((pnum, slot_obj, img_path, stats))
+        for bucket, scene_items in by_scene.items():
+            if len(scene_items) < 2:
+                continue
+            groups.append({"character_id": cid, "bucket": bucket, "items": scene_items})
+    return groups
 
 
 def _run_vlm_spread_critic(
@@ -396,8 +555,49 @@ def _run_vlm_spread_critic(
         {"role": "user", "content": user_content},
     ]
 
+    def _parse_spread_critic_json(raw_text: str) -> dict[str, Any] | None:
+        parsed = extract_json_object(raw_text)
+        if not isinstance(parsed, dict) or not any(
+            k in parsed for k in ("cross_panel_consistency_ok", "issues", "notes")
+        ):
+            return None
+        return parsed
+
+    return run_vlm_chat_over_candidates(
+        candidates,
+        engine_registry,
+        messages,
+        parse=_parse_spread_critic_json,
+        max_tokens=768,
+        max_tokens_qwen4_tiiny=2048,
+    )
+
+
+def run_vlm_chat_over_candidates(
+    candidates: list[tuple[Any, str]],
+    engine_registry: Any,
+    messages: list[dict[str, Any]],
+    *,
+    parse: Callable[[str], Any],
+    max_tokens: int,
+    max_tokens_qwen4_tiiny: int,
+    temperature: float = 0.1,
+    errors: list[str] | None = None,
+) -> tuple[Any | None, str | None]:
+    """Chat with the first VLM candidate that answers and whose reply ``parse`` accepts.
+
+    Shared by the Page Critic spread check and ``ask_vlm_about_image``. Candidates come from
+    ``qa_service._discover_vlm_candidates`` (enabled, online, vision-capable writer engines), so
+    engine selection, adapter lookup, ``json_mode`` and Tiiny art-mode handling are identical
+    for every caller. ``parse`` runs inside the per-candidate ``try`` so a reply it rejects falls
+    through to the next candidate. Returns ``(parsed, used_model)`` or ``(None, None)`` when no
+    candidate produced a usable reply; ``errors`` (optional) collects ``engine_id: ErrorType``
+    breadcrumbs (never exception text) for callers that surface a diagnostic.
+    """
     for eng, model_id in candidates:
         if eng.adapter == "tiiny_ai" and is_tiiny_art_mode_active():
+            if errors is not None:
+                errors.append(f"{eng.id}: tiiny_art_mode_busy")
             continue
         adapter = engine_registry.get_writer_adapter(eng.adapter)
         if adapter is None:
@@ -406,8 +606,8 @@ def _run_vlm_spread_critic(
             qwen4_tiiny = eng.adapter == "tiiny_ai" and is_qwen4_model_id(model_id)
             chat_kwargs: dict[str, Any] = {
                 "model": model_id,
-                "temperature": 0.1,
-                "max_tokens": 2048 if qwen4_tiiny else 768,
+                "temperature": temperature,
+                "max_tokens": max_tokens_qwen4_tiiny if qwen4_tiiny else max_tokens,
                 "priority": "interactive",
                 "json_mode": (eng.adapter in {"ollama", "openai_compat", "openrouter", "mlx_local"}),
             }
@@ -417,16 +617,18 @@ def _run_vlm_spread_critic(
                 chat_kwargs["enable_thinking"] = False
             reply = adapter.chat(eng, messages, **chat_kwargs)
             raw_text = str(reply.get("content") or reply.get("raw_content") or "")
-            parsed = extract_json_object(raw_text)
-            if not isinstance(parsed, dict) or not any(
-                k in parsed for k in ("cross_panel_consistency_ok", "issues", "notes")
-            ):
+            parsed = parse(raw_text)
+            if parsed is None:
                 continue
             used_model = str(reply.get("model") or model_id)
             return parsed, used_model
         except TiinyBusyError:
+            if errors is not None:
+                errors.append(f"{eng.id}: TiinyBusyError")
             continue
-        except Exception:
+        except Exception as exc:
+            if errors is not None:
+                errors.append(f"{eng.id}: {type(exc).__name__}")
             continue
     return None, None
 
@@ -855,100 +1057,52 @@ def audit_composited_page(
         else None
     )
     spread_pages = [page] + ([adj_for_consistency] if adj_for_consistency is not None else [])
-    char_entries: dict[str, list[tuple[int, Slot, Path]]] = {}
-    for spg in spread_pages:
-        for sid_sp, slot_obj in spg.slots.items():
-            if is_hidden_cover_inset_slot(spg, sid_sp):
-                continue
-            if slot_obj.panel_type == "environment" or not slot_obj.character_profile_ids:
-                continue
-            active_ren = _get_active_render(slot_obj)
-            if active_ren is None or active_ren.model == "blueprint-grid-v1":
-                continue
-            img_path = _resolve_active_render_path(slot_obj, project_dir)
-            if img_path is None:
-                continue
-            for cid in slot_obj.character_profile_ids:
-                clean_cid = str(cid or "").strip()
-                if clean_cid:
-                    char_entries.setdefault(clean_cid, []).append((spg.page_number, slot_obj, img_path))
-
-    for cid, entries in char_entries.items():
-        if len(entries) < 2:
+    for group in collect_scene_groups(spread_pages, project, project_dir):
+        cid = group["character_id"]
+        bucket = group["bucket"]
+        scene_items = [(pnum, sl, stats) for pnum, sl, _img, stats in group["items"]]
+        if not any(pnum == page.page_number for pnum, _, _ in scene_items):
             continue
-        by_scene: dict[str, list[tuple[int, Slot, dict[str, Any]]]] = {}
-        for pnum, slot_obj, img_path in entries:
-            stats = _extract_character_patch_stats(img_path, slot_obj)
-            if stats is None:
-                continue
-            bucket = _lighting_scene_bucket(slot_obj, project)
-            by_scene.setdefault(bucket, []).append((pnum, slot_obj, stats))
-
-        for bucket, scene_items in by_scene.items():
-            if len(scene_items) < 2:
-                continue
-            if not any(pnum == page.page_number for pnum, _, _ in scene_items):
-                continue
-            lumas = [item[2]["mean_luma"] for item in scene_items]
-            rgbs = [item[2]["mean_rgb"] for item in scene_items]
-            sats = [item[2]["mean_sat"] for item in scene_items]
-            hues = [item[2]["hue_angle"] for item in scene_items]
-
-            luma_spread = max(lumas) - min(lumas)
-            rgb_spread = max(
-                max(rgb[ch] for rgb in rgbs) - min(rgb[ch] for rgb in rgbs)
-                for ch in range(3)
+        metrics = scene_drift_metrics([item[2] for item in scene_items], is_bw_manga)
+        luma_spread = metrics["luma_spread"]
+        rgb_spread = metrics["rgb_spread"]
+        max_hue_diff = metrics["max_hue_diff"]
+        if metrics["diverged"]:
+            cross_panel_consistency_ok = False
+            slot_refs = [f"p{pnum}_{sl.slot_id}" for pnum, sl, _ in scene_items]
+            display_refs = ", ".join(
+                f"P{pnum} {sl.slot_id.upper()}" for pnum, sl, _ in scene_items
             )
-            max_hue_diff = 0.0
-            for i_h in range(len(hues)):
-                for j_h in range(i_h + 1, len(hues)):
-                    max_hue_diff = max(max_hue_diff, _circular_hue_diff_deg(hues[i_h], hues[j_h]))
-
-            diverged = (
-                (luma_spread > 95.0)
-                if is_bw_manga
-                else (
-                    luma_spread > 90.0
-                    or rgb_spread > 85.0
-                    or (min(sats) > 0.20 and max_hue_diff > 95.0 and rgb_spread > 55.0)
+            cast_member = (project.cast or {}).get(cid) if project is not None else None
+            display_name = cast_member.name if cast_member is not None and cast_member.name else cid
+            scene_suffix = (
+                f" in {bucket.replace('_', ' ')}"
+                if bucket and bucket != "__default_scene__"
+                else ""
+            )
+            target_slot_id = next(
+                (sl.slot_id for pnum, sl, _ in scene_items if pnum == page.page_number),
+                scene_items[0][1].slot_id,
+            )
+            issues.append(
+                PageCriticIssue(
+                    code="cross_panel_consistency_drift",
+                    severity="warning",
+                    slot_id=target_slot_id,
+                    message=(
+                        f"{display_name} looks noticeably brighter, darker, or differently colored across "
+                        f"panels {display_refs}{scene_suffix}."
+                    ),
+                    details={
+                        "character_id": cid,
+                        "scene_bucket": bucket,
+                        "slots": slot_refs,
+                        "luma_spread": round(luma_spread, 2),
+                        "rgb_spread": round(rgb_spread, 2),
+                        "max_hue_diff_deg": round(max_hue_diff, 1),
+                    },
                 )
             )
-            if diverged:
-                cross_panel_consistency_ok = False
-                slot_refs = [f"p{pnum}_{sl.slot_id}" for pnum, sl, _ in scene_items]
-                display_refs = ", ".join(
-                    f"P{pnum} {sl.slot_id.upper()}" for pnum, sl, _ in scene_items
-                )
-                cast_member = (project.cast or {}).get(cid) if project is not None else None
-                display_name = cast_member.name if cast_member is not None and cast_member.name else cid
-                scene_suffix = (
-                    f" in {bucket.replace('_', ' ')}"
-                    if bucket and bucket != "__default_scene__"
-                    else ""
-                )
-                target_slot_id = next(
-                    (sl.slot_id for pnum, sl, _ in scene_items if pnum == page.page_number),
-                    scene_items[0][1].slot_id,
-                )
-                issues.append(
-                    PageCriticIssue(
-                        code="cross_panel_consistency_drift",
-                        severity="warning",
-                        slot_id=target_slot_id,
-                        message=(
-                            f"{display_name} looks noticeably brighter, darker, or differently colored across "
-                            f"panels {display_refs}{scene_suffix}."
-                        ),
-                        details={
-                            "character_id": cid,
-                            "scene_bucket": bucket,
-                            "slots": slot_refs,
-                            "luma_spread": round(luma_spread, 2),
-                            "rgb_spread": round(rgb_spread, 2),
-                            "max_hue_diff_deg": round(max_hue_diff, 1),
-                        },
-                    )
-                )
 
     mode = "deterministic_local"
     vlm_model: str | None = None
@@ -1033,6 +1187,37 @@ def audit_composited_page(
             if vlm_note:
                 notes_parts.append(vlm_note)
 
+    waived_issues: list[PageCriticIssue] = []
+    if project is not None and project.waivers:
+        issues, waived_issues = apply_critic_waivers(
+            issues, project.waivers, page_number=page.page_number
+        )
+        if waived_issues:
+            category_flags = {
+                "balloon_face_ok": balloon_face_ok,
+                "tail_starburst_bounds_ok": tail_starburst_bounds_ok,
+                "reading_order_ok": reading_order_ok,
+                "sfx_spelling_ok": sfx_spelling_ok,
+                "cross_panel_consistency_ok": cross_panel_consistency_ok,
+            }
+            still_failing = {
+                CRITIC_CODE_CATEGORY[iss.code] for iss in issues if iss.code in CRITIC_CODE_CATEGORY
+            }
+            for waived_iss in waived_issues:
+                category = CRITIC_CODE_CATEGORY.get(waived_iss.code)
+                if category is not None and category not in still_failing:
+                    category_flags[category] = True
+            balloon_face_ok = category_flags["balloon_face_ok"]
+            tail_starburst_bounds_ok = category_flags["tail_starburst_bounds_ok"]
+            reading_order_ok = category_flags["reading_order_ok"]
+            sfx_spelling_ok = category_flags["sfx_spelling_ok"]
+            cross_panel_consistency_ok = category_flags["cross_panel_consistency_ok"]
+            notes_parts.append(
+                f"{len(waived_issues)} issue(s) waived by project waiver(s): "
+                + ", ".join(sorted({str(w.details.get('waiver_id')) for w in waived_issues}))
+                + "."
+            )
+
     passed = (
         balloon_face_ok
         and tail_starburst_bounds_ok
@@ -1076,6 +1261,8 @@ def audit_composited_page(
         sfx_spelling_ok=sfx_spelling_ok,
         cross_panel_consistency_ok=cross_panel_consistency_ok,
         issues=issues,
+        waived_issues=waived_issues,
+        waived_count=len(waived_issues),
         notes=" ".join(notes_parts),
     )
 

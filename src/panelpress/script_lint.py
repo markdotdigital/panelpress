@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 import re
+from typing import Literal
 
 from panelpress.charsheet_kit import extract_hair_and_palette_locks
-from panelpress.models import ProjectState, ScriptLintIssue, ScriptLintReport, Slot
+from panelpress.models import (
+    ProjectState,
+    ScriptLintIssue,
+    ScriptLintReport,
+    Slot,
+    WaivedScriptLintIssue,
+)
 from panelpress.sfx_lexicon import (
     CANONICAL_SFX_LEXICON,
     SFX_MOOD_BLACKLIST,
@@ -14,6 +21,7 @@ from panelpress.sfx_lexicon import (
     normalize_sfx_text,
     suggest_canonical_sfx,
 )
+from panelpress.waivers import NON_WAIVABLE_LINT_CODES, find_waiver
 
 __all__ = [
     "CANONICAL_SFX_LEXICON",
@@ -351,11 +359,64 @@ def lint_project_script(project: ProjectState, *, auto_clean: bool = True) -> Sc
       5. Literal visual-metaphor hazards & layout meta-words in `slot.chunks[0..3]`.
     """
     issues: list[ScriptLintIssue] = []
+    waived: list[WaivedScriptLintIssue] = []
+    lint_waivers = [
+        w
+        for w in project.waivers
+        if w.scope == "lint" and w.code not in NON_WAIVABLE_LINT_CODES
+    ]
+
+    def _waive(
+        code: str,
+        *,
+        location: str,
+        message: str,
+        before: str | None,
+        after: str | None = None,
+        severity: Literal["blocking", "warning", "cleaned"] = "blocking",
+        page_number: int | None = None,
+        slot_ids: tuple[str, ...] = (),
+        texts: tuple[str, ...] = (),
+    ) -> bool:
+        """Record a waived finding (and return True) when a lint waiver covers it."""
+        if not lint_waivers:
+            return False
+        hit = find_waiver(
+            lint_waivers,
+            scope="lint",
+            code=code,
+            page_number=page_number,
+            slot_ids=slot_ids,
+            texts=(location, message, before, after, *texts),
+        )
+        if hit is None:
+            return False
+        waived.append(
+            WaivedScriptLintIssue(
+                code=code,
+                severity=severity,
+                location=location,
+                message=message,
+                auto_cleaned=False,
+                before=before,
+                after=after,
+                waiver_id=hit.id,
+            )
+        )
+        return True
 
     # 4. Cast canonical_hair_lock check (run early so cast locks are ready)
     for cid, member in project.cast.items():
         if not str(member.canonical_hair_lock or "").strip():
             loc = f"cast.{cid}"
+            if _waive(
+                "empty_canonical_hair_lock",
+                location=loc,
+                message=f"Cast member {member.name!r} ({cid}) has no canonical_hair_lock (waived).",
+                before="",
+                texts=(member.name, cid),
+            ):
+                continue
             if auto_clean:
                 extracted_hair, extracted_pal = extract_hair_and_palette_locks(
                     name=member.name,
@@ -441,7 +502,18 @@ def lint_project_script(project: ProjectState, *, auto_clean: bool = True) -> Sc
                             if auto_clean:
                                 cleaned_chunk = pat.sub("", cleaned_chunk)
 
-                    if matched_labels:
+                    if matched_labels and not _waive(
+                        "visual_metaphor_hazard",
+                        location=chunk_loc,
+                        message=(
+                            f"Visual-metaphor/layout hazard(s) ({', '.join(matched_labels)}) "
+                            f"at {chunk_loc} (waived)."
+                        ),
+                        before=raw_chunk,
+                        page_number=page.page_number,
+                        slot_ids=(sid, panel_loc),
+                        texts=tuple(matched_labels),
+                    ):
                         if auto_clean:
                             cleaned_chunk = _tidy_cleaned_chunk(cleaned_chunk)
                             slot.chunks[idx] = cleaned_chunk
@@ -511,6 +583,21 @@ def lint_project_script(project: ProjectState, *, auto_clean: bool = True) -> Sc
                 core = norm.strip("!?.~…\"' ")
                 tokens = [t.strip("!?.~…\"' ") for t in re.split(r"[\s/]+", core) if t.strip("!?.~…\"' ")]
                 is_mood = bool(core in SFX_MOOD_BLACKLIST or (tokens and all(t in SFX_MOOD_BLACKLIST for t in tokens)))
+
+                sfx_would_flag = is_mood or not (
+                    is_canonical_sfx(orig_sfx)
+                    and not any(ch in orig_sfx for ch in ("(", ")", "*", "_"))
+                )
+                if sfx_would_flag and _waive(
+                    "non_canonical_sfx",
+                    location=sfx_loc,
+                    message=f"Non-canonical SFX {orig_sfx!r} at {sfx_loc} (waived; text left untouched).",
+                    before=orig_sfx,
+                    page_number=page.page_number,
+                    slot_ids=(sid, panel_loc),
+                ):
+                    kept_sfx.append(sfx_item)
+                    continue
 
                 if is_mood:
                     if auto_clean:
@@ -643,6 +730,18 @@ def lint_project_script(project: ProjectState, *, auto_clean: bool = True) -> Sc
                     for s_idx, item in enumerate(slot.sfx):
                         if id(item) in keep_ids:
                             retained.append(item)
+                        elif _waive(
+                            "sfx_per_page_cap",
+                            location=f"{panel_loc}.sfx[{s_idx}]",
+                            message=(
+                                f"Excess SFX {item.text!r} on page {page.page_number} "
+                                "kept (waived)."
+                            ),
+                            before=item.text,
+                            page_number=page.page_number,
+                            slot_ids=(sid, panel_loc),
+                        ):
+                            retained.append(item)
                         else:
                             issues.append(
                                 ScriptLintIssue(
@@ -660,23 +759,56 @@ def lint_project_script(project: ProjectState, *, auto_clean: bool = True) -> Sc
                             )
                     slot.sfx = retained
             else:
-                issues.append(
-                    ScriptLintIssue(
-                        code="sfx_per_page_cap",
-                        severity="blocking",
-                        location=f"p{page.page_number}",
-                        message=(
-                            f"Page {page.page_number} has {len(all_sfx_entries)} SFX items "
-                            f"(maximum 2 per page allowed)."
-                        ),
-                        auto_cleaned=False,
-                        before=str(len(all_sfx_entries)),
-                        after="2",
-                    )
+                cap_msg = (
+                    f"Page {page.page_number} has {len(all_sfx_entries)} SFX items "
+                    f"(maximum 2 per page allowed)."
                 )
+                if not _waive(
+                    "sfx_per_page_cap",
+                    location=f"p{page.page_number}",
+                    message=f"{cap_msg} (waived)",
+                    before=str(len(all_sfx_entries)),
+                    after="2",
+                    page_number=page.page_number,
+                    texts=tuple(str(getattr(row[4], "text", "")) for row in all_sfx_entries),
+                ):
+                    issues.append(
+                        ScriptLintIssue(
+                            code="sfx_per_page_cap",
+                            severity="blocking",
+                            location=f"p{page.page_number}",
+                            message=cap_msg,
+                            auto_cleaned=False,
+                            before=str(len(all_sfx_entries)),
+                            after="2",
+                        )
+                    )
 
         # 4. Non-blocking modern comic craft advisories
+        advisory_start = len(issues)
         _append_craft_advisories(page.page_number, ordered_slot_ids, page.slots, issues)
+        if lint_waivers and len(issues) > advisory_start:
+            panel_to_sid = {
+                (page.slots[sid].panel_id or f"p{page.page_number}_{sid}"): sid
+                for sid in ordered_slot_ids
+            }
+            kept_advisories: list[ScriptLintIssue] = []
+            for adv in issues[advisory_start:]:
+                adv_panel = adv.location.split(".", 1)[0].split("[", 1)[0]
+                adv_sid = panel_to_sid.get(adv_panel, "")
+                if adv.severity != "cleaned" and _waive(
+                    adv.code,
+                    location=adv.location,
+                    message=adv.message,
+                    before=adv.before,
+                    after=adv.after,
+                    severity=adv.severity,
+                    page_number=page.page_number,
+                    slot_ids=(adv_sid, adv_panel),
+                ):
+                    continue
+                kept_advisories.append(adv)
+            issues[advisory_start:] = kept_advisories
 
     auto_cleaned_count = sum(1 for item in issues if item.severity == "cleaned" or item.auto_cleaned)
     blocking_count = sum(1 for item in issues if item.severity == "blocking")
@@ -687,4 +819,6 @@ def lint_project_script(project: ProjectState, *, auto_clean: bool = True) -> Sc
         blocking_count=blocking_count,
         warning_count=warning_count,
         issues=issues,
+        waived_issues=waived,
+        waived_count=len(waived),
     )

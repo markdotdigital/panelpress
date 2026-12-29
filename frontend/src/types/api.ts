@@ -213,6 +213,8 @@ export interface PanelRender {
   cast_wardrobe_override_mode?: Record<string, string>;
   style_preset?: string | null;
   shootout_label?: string | null;
+  derived_from?: string | null;
+  postprocess?: string | null;
   created_at: string;
 }
 

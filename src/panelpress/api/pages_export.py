@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import threading
 import time
 from pathlib import Path
 from typing import Any, Literal
@@ -19,6 +20,7 @@ from panelpress.adapters.registry import EngineRegistry
 from panelpress.api.responses import (
     ActiveRenderResponse,
     AsyncJobOrApprovalResponse,
+    AsyncJobQueuedResponse,
     ExportAllIssueResponse,
     ExportCbzResponse,
     ExportContinuityResponse,
@@ -27,10 +29,13 @@ from panelpress.api.responses import (
     ExportPdfResponse,
     ExportWebtoonResponse,
     IssueAutoPolishResponse,
+    LetteringNudgeResponse,
     PageAutoPolishResponse,
     PageCompositeResponse,
     PageCriticResponse,
+    SceneToneMatchResponse,
     SlotCropResponse,
+    SlotsSwapResponse,
 )
 from panelpress.approval_gate import ApprovalRequiredError
 from panelpress.compositor.export import (
@@ -49,6 +54,15 @@ from panelpress.compositor.video_export import (
     resolve_ffmpeg_binary,
 )
 from panelpress.jobs import get_job_manager
+from panelpress.lettering_edit import (
+    LetteringBaseUnavailableError,
+    LetteringEditError,
+    LetteringItemNotFoundError,
+    aspect_warning_for,
+    lettering_inputs_fingerprint,
+    nudge_lettering_item,
+    swap_slot_contents,
+)
 from panelpress.models import (
     CoverMeta,
     CropRequest,
@@ -65,10 +79,12 @@ from panelpress.page_critic import (
     classify_polish_issue,
 )
 from panelpress.project_store import (
+    ProjectNotFoundError,
     SlotNotFoundError,
     resolve_safe_repo_path,
     validate_slug,
 )
+from panelpress.scene_tone_service import match_scene_tones
 from panelpress.sse import SSE_EVENT_TYPES
 from panelpress.telemetry import log_studio_event
 from panelpress.templates_meta import (
@@ -78,6 +94,21 @@ from panelpress.templates_meta import (
     is_hidden_cover_inset_slot,
     resolve_template_id,
 )
+
+# Key under which composite_page stamps the cached page_composite_meta entry with the
+# fingerprint of the composite it describes (see nudge_slot_lettering).
+_META_FINGERPRINT_KEY = "_fingerprint"
+
+
+def _composite_file_fingerprint(rel_path: str | None, path: Path | None) -> list[Any] | None:
+    """``[rel_path, mtime_ns, size]`` of a composite file, or ``None`` if it is missing."""
+    if not rel_path or path is None:
+        return None
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return [rel_path, st.st_mtime_ns, st.st_size]
 
 
 class PageCompositeBody(BaseModel):
@@ -90,6 +121,7 @@ class PageCompositeBody(BaseModel):
 
 class PageCriticBody(BaseModel):
     use_vlm: bool = True
+    async_mode: bool = False
 
 
 class PageAutoPolishBody(BaseModel):
@@ -140,6 +172,17 @@ class ActiveRenderBody(BaseModel):
     render_id: str
     page_number: int | None = None
     override_locked: bool = False
+
+
+class SceneToneMatchBody(BaseModel):
+    panels: list[str] | None = Field(default=None, max_length=64)
+    page_number: int | None = Field(default=None, ge=1)
+    include_adjacent: bool = True
+    reference_panel: str | None = None
+    strength: float = Field(default=0.85, ge=0.0, le=1.0)
+    dry_run: bool = False
+    include_locked: bool = False
+    only_diverged: bool = True
 
 
 class ExportPdfBody(BaseModel):
@@ -397,7 +440,13 @@ def composite_page(
         if not isinstance(meta_cache, dict):
             meta_cache = {}
             request.app.state.page_composite_meta = meta_cache
-        meta_cache[(clean_slug, n)] = dict(meta_out)
+        cached_meta = dict(meta_out)
+        # Fingerprint what this metadata describes so relative nudges can refuse a stale base.
+        cached_meta[_META_FINGERPRINT_KEY] = {
+            "composite": _composite_file_fingerprint(rel_composite, page_out),
+            "inputs": lettering_inputs_fingerprint(page_to_render),
+        }
+        meta_cache[(clean_slug, n)] = cached_meta
 
         adjacent_page = (
             validated.pages[n - 2]
@@ -463,17 +512,69 @@ def composite_page(
     }
 
 
+PAGE_CRITIC_ENGINE_ID = "page_critic"
+
+
+def _persist_page_critic(
+    store: Any,
+    sse_bus: Any,
+    clean_slug: str,
+    n: int,
+    report: Any,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Save a finished critic report on page ``n``, publish SSE, and build the response dict.
+
+    Shared by the synchronous endpoint and the async job worker. When ``cancel_event`` is
+    set before the save, nothing is persisted and ``RenderCancelledError`` is raised.
+    """
+    with store.get_lock(clean_slug):
+        if cancel_event is not None and cancel_event.is_set():
+            raise RenderCancelledError("Page critic job cancelled before saving report")
+        fresh = store.get_project(clean_slug)
+        if n < 1 or n > len(fresh.pages):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Page {n} not found in project {clean_slug!r}",
+            )
+        fresh.pages[n - 1].critic_report = report
+        saved = store.save_project(fresh)
+        saved_page = saved.pages[n - 1]
+
+    if "page.critic_completed" in SSE_EVENT_TYPES:
+        sse_bus.publish(
+            clean_slug,
+            "page.critic_completed",
+            {
+                "page_number": n,
+                "passed": report.passed,
+                "score": report.score,
+                "mode": report.mode,
+                "updated_at": saved.updated_at,
+            },
+        )
+
+    return {
+        "ok": True,
+        "page_number": n,
+        "critic_report": report.model_dump(mode="json"),
+        "page": saved_page.model_dump(mode="json"),
+    }
+
+
 @router.post(
     "/api/projects/{slug}/pages/{n}/critic",
     response_model=PageCriticResponse,
     response_model_by_alias=False,
+    responses={202: {"model": AsyncJobQueuedResponse}},
 )
 def run_page_critic_endpoint(
     request: Request,
     slug: str,
     n: int,
     body: PageCriticBody | None = Body(default=None),
-) -> dict[str, Any]:
+) -> Any:
     store = request.app.state.project_store
     sse_bus = request.app.state.sse_bus
     req = body or PageCriticBody()
@@ -520,49 +621,60 @@ def run_page_critic_endpoint(
             else {}
         )
 
-    # Run critic (including any online VLM call) OUTSIDE store.get_lock(clean_slug)
-    report = audit_composited_page(
-        page_snap,
-        page_img_path,
-        meta_out,
-        adjacent_page=adj_snap,
-        project=proj_snap,
-        project_dir=pdir,
-        config_manager=getattr(request.app.state, "config_manager", None),
-        engine_registry=getattr(request.app.state, "engine_registry", None),
-        use_vlm=req.use_vlm,
-    )
+    # Bind app-state dependencies eagerly so the async worker never touches the
+    # Request object after the response has been sent.
+    config_manager = getattr(request.app.state, "config_manager", None)
+    engine_registry = getattr(request.app.state, "engine_registry", None)
+    use_vlm = req.use_vlm
 
-    with store.get_lock(clean_slug):
-        fresh = store.get_project(clean_slug)
-        if n < 1 or n > len(fresh.pages):
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Page {n} not found in project {clean_slug!r}",
+    def _run_audit() -> Any:
+        # Run critic (including any online VLM call) OUTSIDE store.get_lock(clean_slug)
+        return audit_composited_page(
+            page_snap,
+            page_img_path,
+            meta_out,
+            adjacent_page=adj_snap,
+            project=proj_snap,
+            project_dir=pdir,
+            config_manager=config_manager,
+            engine_registry=engine_registry,
+            use_vlm=use_vlm,
+        )
+
+    if req.async_mode:
+        job_id = f"pcjob_{uuid4().hex[:10]}"
+
+        def _critic_job(cancel_event: threading.Event) -> dict[str, Any]:
+            report = _run_audit()
+            return _persist_page_critic(
+                store, sse_bus, clean_slug, n, report, cancel_event=cancel_event
             )
-        fresh.pages[n - 1].critic_report = report
-        saved = store.save_project(fresh)
-        saved_page = saved.pages[n - 1]
 
-    if "page.critic_completed" in SSE_EVENT_TYPES:
-        sse_bus.publish(
-            clean_slug,
-            "page.critic_completed",
-            {
+        get_job_manager(request).submit(
+            job_id,
+            meta={
+                "kind": "page_critic",
+                "slug": clean_slug,
                 "page_number": n,
-                "passed": report.passed,
-                "score": report.score,
-                "mode": report.mode,
-                "updated_at": saved.updated_at,
+                "engine_id": PAGE_CRITIC_ENGINE_ID,
+            },
+            fn=_critic_job,
+            thread_name=f"panelpress-critic-{job_id}",
+        )
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content={
+                "ok": True,
+                "status": "running",
+                "job_id": job_id,
+                "slug": clean_slug,
+                "page_number": n,
+                "engine_id": PAGE_CRITIC_ENGINE_ID,
+                "poll_url": f"/api/jobs/{job_id}",
             },
         )
 
-    return {
-        "ok": True,
-        "page_number": n,
-        "critic_report": report.model_dump(mode="json"),
-        "page": saved_page.model_dump(mode="json"),
-    }
+    return _persist_page_critic(store, sse_bus, clean_slug, n, _run_audit())
 
 
 def _execute_auto_polish_page(
@@ -1551,6 +1663,188 @@ def recrop_slot_audit(
         "crop_512_path": rel_crop,
         "crop_url": crop_url,
         "slot": updated_slot.model_dump(mode="json"),
+    }
+
+
+class LetteringNudgeBody(BaseModel):
+    kind: Literal["balloon", "caption", "sfx"]
+    item_id: str | None = None
+    index: int | None = Field(default=None, ge=0)
+    dx: float | None = Field(default=None, ge=-1.0, le=1.0, allow_inf_nan=False)
+    dy: float | None = Field(default=None, ge=-1.0, le=1.0, allow_inf_nan=False)
+    coords: list[float] | None = None
+    tail_target: list[float] | None = None
+    unpin: bool = False
+
+
+class SlotsSwapBody(BaseModel):
+    slot_a: str
+    slot_b: str
+    allow_locked: bool = False
+
+
+@router.post(
+    "/api/projects/{slug}/pages/{n}/slots/{slot_id}/lettering/nudge",
+    response_model=LetteringNudgeResponse,
+    response_model_by_alias=False,
+)
+def nudge_slot_lettering(
+    request: Request,
+    slug: str,
+    n: int,
+    slot_id: str,
+    body: LetteringNudgeBody,
+) -> dict[str, Any]:
+    """Move/resize ONE balloon/caption/sfx (or set a balloon tail) without resending the lists."""
+    store = request.app.state.project_store
+    try:
+        clean_slug = validate_slug(slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    with store.get_lock(clean_slug):
+        project = store.get_project(clean_slug)
+        page, slot = store.resolve_slot(project, slot_id, page_number=n)
+
+        panel_entry: dict[str, Any] | None = None
+        stale_reason: str | None = None
+        meta_cache = getattr(request.app.state, "page_composite_meta", None)
+        cached = meta_cache.get((clean_slug, n)) if isinstance(meta_cache, dict) else None
+        if not cached:
+            stale_reason = "no composite metadata is cached for this page"
+        elif not page.composite_path:
+            stale_reason = "the page has no current composite"
+        else:
+            pdir = store.project_dir(clean_slug)
+            fp = cached.get(_META_FINGERPRINT_KEY) or {}
+            safe = resolve_safe_repo_path(page.composite_path, pdir)
+            cur_fp = _composite_file_fingerprint(page.composite_path, safe)
+            if cur_fp is None or fp.get("composite") != cur_fp:
+                stale_reason = "the page composite changed since the cached layout was captured"
+            elif fp.get("inputs") != lettering_inputs_fingerprint(page):
+                stale_reason = (
+                    "lettering text/style or the template changed since the last composite"
+                )
+        if stale_reason is None and cached:
+            for entry in cached.get("panel_lettering") or []:
+                if isinstance(entry, dict) and entry.get("slot_id") == slot.slot_id:
+                    panel_entry = entry
+                    break
+
+        try:
+            result = nudge_lettering_item(
+                page,
+                slot,
+                kind=body.kind,
+                item_id=body.item_id,
+                index=body.index,
+                dx=body.dx,
+                dy=body.dy,
+                coords=body.coords,
+                tail_target=body.tail_target,
+                unpin=body.unpin,
+                panel_entry=panel_entry,
+                base_unavailable_reason=stale_reason,
+            )
+        except LetteringItemNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except LetteringBaseUnavailableError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except LetteringEditError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+            ) from exc
+
+        store.save_project(project)
+
+    return {
+        "ok": True,
+        "page_number": page.page_number,
+        "slot_id": slot.slot_id,
+        "panel_id": slot.panel_id,
+        **result,
+        "hint": "Lettering saved. Call composite_page to re-render the page and see the result.",
+    }
+
+
+@router.post(
+    "/api/projects/{slug}/pages/{n}/slots/swap",
+    response_model=SlotsSwapResponse,
+    response_model_by_alias=False,
+)
+def swap_page_slots(
+    request: Request,
+    slug: str,
+    n: int,
+    body: SlotsSwapBody,
+) -> dict[str, Any]:
+    """Swap the content (art, prompts, lettering) of two slots on one page without re-rendering."""
+    store = request.app.state.project_store
+    try:
+        clean_slug = validate_slug(slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    with store.get_lock(clean_slug):
+        project = store.get_project(clean_slug)
+        page, slot_a = store.resolve_slot(project, body.slot_a, page_number=n)
+        _, slot_b = store.resolve_slot(project, body.slot_b, page_number=n)
+        if slot_a.slot_id == slot_b.slot_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="slot_a and slot_b must be two different slots",
+            )
+        if not body.allow_locked:
+            locked_ids = [
+                s.slot_id
+                for s in (slot_a, slot_b)
+                if s.locked or s.approval_state == "approved"
+            ]
+            if locked_ids:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"Slot(s) {', '.join(locked_ids)} on page {n} are locked/approved; "
+                        "pass allow_locked=true to swap them anyway (lock state travels with "
+                        "the content)."
+                    ),
+                )
+
+        snap = store._record_page_snapshot_unlocked(project, page.page_number, reason="slot_batch_edit")
+        swap_slot_contents(slot_a, slot_b)
+        # Composite and critic both describe the pre-swap arrangement.
+        page.composite_path = None
+        page.critic_report = None
+        saved = store.save_project(project)
+
+        meta_cache = getattr(request.app.state, "page_composite_meta", None)
+        if isinstance(meta_cache, dict):
+            meta_cache.pop((clean_slug, n), None)
+
+        saved_page = saved.pages[page.page_number - 1]
+        new_a = saved_page.slots[slot_a.slot_id]
+        new_b = saved_page.slots[slot_b.slot_id]
+        warnings = [
+            w
+            for w in (aspect_warning_for(saved_page, new_a), aspect_warning_for(saved_page, new_b))
+            if w is not None
+        ]
+
+    return {
+        "ok": True,
+        "page_number": saved_page.page_number,
+        "swapped": [new_a.slot_id, new_b.slot_id],
+        "slots": {
+            new_a.slot_id: new_a.model_dump(mode="json"),
+            new_b.slot_id: new_b.model_dump(mode="json"),
+        },
+        "aspect_warnings": warnings,
+        "composite_stale": True,
+        "snapshot_id": snap.snapshot_id,
+        "hint": (
+            "Slot contents swapped (renders were not regenerated). The page composite and "
+            "critic report were cleared as stale: call composite_page to rebuild the page."
+        ),
     }
 
 
@@ -2780,6 +3074,50 @@ def export_episode_reel(
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
         ) from exc
+
+
+@router.post(
+    "/api/projects/{slug}/tone-match",
+    response_model=SceneToneMatchResponse,
+    response_model_by_alias=False,
+)
+def match_scene_tones_endpoint(
+    request: Request,
+    slug: str,
+    body: SceneToneMatchBody,
+) -> dict[str, Any]:
+    """Grade drifting character panels toward their scene's tone as new, revertible takes."""
+    store = request.app.state.project_store
+    sse_bus = request.app.state.sse_bus
+    from panelpress.api.slots_render import get_render_service
+
+    try:
+        clean_slug = validate_slug(slug)
+        return match_scene_tones(
+            store,
+            sse_bus,
+            clean_slug,
+            panels=body.panels,
+            page_number=body.page_number,
+            include_adjacent=body.include_adjacent,
+            reference_panel=body.reference_panel,
+            strength=body.strength,
+            dry_run=body.dry_run,
+            include_locked=body.include_locked,
+            only_diverged=body.only_diverged,
+            refresh_composite=(
+                None if body.dry_run else get_render_service(request)._refresh_existing_page_composite
+            ),
+        )
+    except (ProjectNotFoundError, SlotNotFoundError):
+        raise
+    except (UnidentifiedImageError, OSError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Corrupt or unreadable panel image during tone match: {exc}",
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
 @router.post(

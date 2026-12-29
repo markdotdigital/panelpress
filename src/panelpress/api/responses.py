@@ -26,6 +26,7 @@ from panelpress.models import (
     ScriptLintReport,
     Slot,
     VlmQaReport,
+    Waiver,
 )
 
 
@@ -668,6 +669,72 @@ class SlotCropResponse(BaseModel):
     slot: Slot
 
 
+class LetteringNudgeResponse(BaseModel):
+    ok: bool = True
+    page_number: int
+    slot_id: str
+    panel_id: str
+    kind: Literal["balloon", "caption", "sfx"]
+    item: dict[str, Any]
+    previous_coords: list[float] | None = None
+    base_source: str
+    hint: str
+
+
+class SlotsSwapResponse(BaseModel):
+    ok: bool = True
+    page_number: int
+    swapped: list[str]
+    slots: dict[str, Slot]
+    aspect_warnings: list[dict[str, Any]] = Field(default_factory=list)
+    composite_stale: bool = True
+    snapshot_id: str | None = None
+    hint: str
+
+
+class SceneToneGroupReport(BaseModel):
+    character_id: str
+    scene_bucket: str
+    panels: list[str]
+    target: Literal["reference", "median"]
+    reference_panel: str | None = None
+    before: dict[str, Any]
+    after: dict[str, Any]
+    graded: bool = False
+    resolved: bool | None = None
+    tripped_after: list[str] = Field(default_factory=list)
+    hint: str | None = None
+    rejected_after: dict[str, Any] | None = None
+
+
+class SceneToneSlotReport(BaseModel):
+    panel: str
+    page_number: int
+    slot_id: str
+    old_render_id: str | None = None
+    new_render_id: str | None = None
+    status: Literal["created", "would_create", "skipped"]
+    skipped_reason: str | None = None
+    group: str | None = None
+
+
+class SceneToneMatchResponse(BaseModel):
+    ok: bool = True
+    slug: str
+    dry_run: bool
+    strength: float
+    color_space: str
+    groups: list[SceneToneGroupReport]
+    unresolved_groups: int = 0
+    slots: list[SceneToneSlotReport]
+    created_count: int
+    would_create_count: int
+    skipped_count: int
+    recomposited_pages: list[int]
+    updated_at: str | None = None
+    reminder: str
+
+
 class ExportPdfResponse(BaseModel):
     ok: bool = True
     slug: str
@@ -767,6 +834,47 @@ class SlotInpaintResponse(BaseModel):
     page_number: int
     slot: Slot
     render: PanelRender
+
+
+class InpaintPreviewResponse(BaseModel):
+    """Read-only inpaint mask dry run (``POST .../inpaint/preview``): nothing rendered or queued."""
+
+    ok: bool = True
+    dry_run: bool = True
+    slot_id: str
+    panel_id: str
+    page_number: int
+    render_id: str
+    image_path: str
+    image_size: list[int]
+    aligned_size: list[int]
+    masked: bool
+    mask_source: str
+    region_resolved: Any = None
+    region_requested: Any = None
+    mask_size: list[int] | None = None
+    mask_active_pixels: int
+    mask_bbox_px: list[int] | None = None
+    would_pass_directive5: bool
+    directive5_error: str | None = None
+    slot_locked: bool = False
+    requires_override_locked: bool = False
+    mask_png_b64: str | None = None
+
+
+class WaiverResponse(BaseModel):
+    ok: bool = True
+    waiver: Waiver
+
+
+class WaiverListResponse(BaseModel):
+    ok: bool = True
+    waivers: list[Waiver]
+
+
+class WaiverDeleteResponse(BaseModel):
+    ok: bool = True
+    removed: Waiver
 
 
 class SlotQaResponse(BaseModel):

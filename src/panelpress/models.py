@@ -152,6 +152,31 @@ def _validate_norm_rect(v: Any) -> tuple[float, float, float, float]:
     return (round(x0, 4), round(y0, 4), round(x1, 4), round(y1, 4))
 
 
+def validate_region_box(raw: Any, *, label: str = "region_box") -> list[float]:
+    """Validate a normalized inpaint box [x0, y0, x1, y1] (0 <= x0 < x1 <= 1, 0 <= y0 < y1 <= 1).
+
+    Single source of truth shared by the REST ``InpaintRequest.region`` validator and the MCP
+    ``region_box`` argument. Strict: exactly four real, finite, non-bool numbers.
+    """
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        raise ValueError(f"{label} must be an array of exactly 4 numbers [x0, y0, x1, y1]")
+    vals: list[float] = []
+    for v in raw:
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+            raise ValueError(f"{label} values must be finite numbers")
+        vals.append(float(v))
+    x0, y0, x1, y1 = vals
+    if not all(0.0 <= v <= 1.0 for v in vals):
+        raise ValueError(
+            f"{label} values must be normalized to 0..1 of the active render (got {vals})"
+        )
+    if not (x0 < x1 and y0 < y1):
+        raise ValueError(
+            f"{label} must satisfy x0 < x1 and y0 < y1 (got x0={x0}, x1={x1}, y0={y0}, y1={y1})"
+        )
+    return vals
+
+
 def _validate_hex_color(v: str) -> str:
     if not isinstance(v, str) or not _HEX_COLOR_RE.fullmatch(v.strip()):
         raise ValueError(f"Invalid hex color: {v!r}")
@@ -219,6 +244,15 @@ class Balloon(BaseModel):
             return None
         return _validate_norm_point(v)
 
+    @model_validator(mode="after")
+    def _pin_when_coords_supplied(self) -> Balloon:
+        # The compositor only honors coords when lock_coords is truthy. Supplying coords
+        # without saying anything about lock_coords means "put it here": auto-pin. An explicit
+        # lock_coords (True or False), including persisted JSON, is left untouched.
+        if self.coords is not None and "lock_coords" not in self.model_fields_set:
+            self.lock_coords = True
+        return self
+
 
 class Caption(BaseModel):
     id: str = Field(default_factory=lambda: f"cap_{uuid4().hex[:8]}", min_length=1)
@@ -233,6 +267,12 @@ class Caption(BaseModel):
         if v is None:
             return None
         return _validate_norm_rect(v)
+
+    @model_validator(mode="after")
+    def _pin_when_coords_supplied(self) -> Caption:
+        if self.coords is not None and "lock_coords" not in self.model_fields_set:
+            self.lock_coords = True
+        return self
 
 
 class SfxItem(BaseModel):
@@ -480,6 +520,8 @@ class PanelRender(BaseModel):
     cast_wardrobe_override_mode: dict[str, str] = Field(default_factory=dict)
     style_preset: str | None = None
     shootout_label: str | None = None
+    derived_from: str | None = None
+    postprocess: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
 
     @field_validator("render_id")
@@ -589,6 +631,41 @@ class PageCriticIssue(BaseModel):
     details: dict[str, Any] = Field(default_factory=dict)
 
 
+class Waiver(BaseModel):
+    """Intentional-finding waiver for Page Critic or script-lint issues.
+
+    A waiver matches an issue when ``code`` is equal AND every optional constraint that is
+    set (``page_number``, ``slot_id``, ``match``) also matches. ``match`` is a
+    case-insensitive substring tested against the issue message / details / before-text.
+    ``non_ascii_leak`` lint findings can never be waived (model token-leak guard).
+    """
+
+    id: str = Field(default_factory=lambda: f"wvr_{uuid4().hex[:10]}")
+    scope: Literal["critic", "lint"]
+    code: str
+    page_number: int | None = Field(default=None, ge=1)
+    slot_id: str | None = None
+    match: str | None = None
+    reason: str
+    created_at: str = Field(default_factory=utc_now_iso)
+
+    @field_validator("code", "reason", mode="before")
+    @classmethod
+    def _require_nonempty(cls, v: Any, info: Any) -> str:
+        text = str(v if v is not None else "").strip()
+        if not text:
+            raise ValueError(f"{info.field_name} must be a non-empty string")
+        return text
+
+    @field_validator("slot_id", "match", mode="before")
+    @classmethod
+    def _blank_to_none(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        text = str(v).strip()
+        return text or None
+
+
 class PageCriticReport(BaseModel):
     passed: bool = True
     score: int = Field(default=95, ge=0, le=100)
@@ -600,6 +677,8 @@ class PageCriticReport(BaseModel):
     sfx_spelling_ok: bool = True
     cross_panel_consistency_ok: bool = True
     issues: list[PageCriticIssue] = Field(default_factory=list)
+    waived_issues: list[PageCriticIssue] = Field(default_factory=list)
+    waived_count: int = 0
     notes: str = ""
     created_at: str = Field(default_factory=utc_now_iso)
 
@@ -883,12 +962,20 @@ class ScriptLintIssue(BaseModel):
     after: str | None = None
 
 
+class WaivedScriptLintIssue(ScriptLintIssue):
+    """A lint finding exempted by a project ``Waiver`` (never counted toward totals)."""
+
+    waiver_id: str
+
+
 class ScriptLintReport(BaseModel):
     passed: bool = True
     auto_cleaned_count: int = 0
     blocking_count: int = 0
     warning_count: int = 0
     issues: list[ScriptLintIssue] = Field(default_factory=list)
+    waived_issues: list[WaivedScriptLintIssue] = Field(default_factory=list)
+    waived_count: int = 0
 
 
 PageChromeBorderStyle = Literal[
@@ -1307,6 +1394,7 @@ class ProjectState(BaseModel):
     chat_threads: list[ChatThread] = Field(default_factory=list)
     active_thread_id: str | None = None
     action_plans: list[ActionPlan] = Field(default_factory=list)
+    waivers: list[Waiver] = Field(default_factory=list)
     pdf_path: str | None = None
     cbz_path: str | None = None
     webtoon_zip_path: str | None = None
@@ -1418,6 +1506,9 @@ class ServerConfig(BaseModel):
     host: str = "0.0.0.0"
     port: int = Field(default=8090, ge=1, le=65535)
     projects_dir: str = "./projects"
+    # Cost guard for POST /api/projects/{slug}/vlm/ask (ask_vlm_about_image): max accepted calls
+    # per project per rolling 60 minutes. 0 = unlimited. Env: PANELPRESS_VLM_ASK_HOURLY_LIMIT.
+    vlm_ask_hourly_limit: int = Field(default=30, ge=0, le=1_000_000)
 
 
 class DeviceLimits(BaseModel):
@@ -1883,6 +1974,15 @@ class InpaintRequest(BaseModel):
     job_id: str | None = None
     force_raw_knobs: bool = False
     async_mode: bool = False
+
+    @field_validator("region", mode="before")
+    @classmethod
+    def _check_region_box(cls, v: Any) -> Any:
+        # Named regions (str) pass through; explicit boxes must be finite, in 0..1 and
+        # non-inverted (same rule as the MCP region_box argument).
+        if isinstance(v, (list, tuple)):
+            return tuple(validate_region_box(v, label="region"))
+        return v
 
 
 class CompositeRequest(BaseModel):

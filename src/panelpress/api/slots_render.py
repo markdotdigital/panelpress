@@ -12,6 +12,7 @@ from panelpress.api.errors import CENTRALIZED_ALL_SUBCLASSES
 from panelpress.api.responses import (
     ApprovalRequiredResponse,
     AsyncJobOrApprovalResponse,
+    InpaintPreviewResponse,
     JobCancelResponse,
     JobStatusResponse,
     SlotAutofixResponse,
@@ -351,6 +352,40 @@ def inpaint_slot_endpoint(
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"Inpaint engine failed: {exc}",
+        ) from exc
+
+
+@router.post(
+    "/projects/{slug}/slots/{slot_id}/inpaint/preview",
+    response_model=InpaintPreviewResponse,
+    response_model_by_alias=False,
+)
+def inpaint_preview_endpoint(
+    slug: str,
+    slot_id: str,
+    request: Request,
+    page_number: int | None = Query(default=None, ge=1),
+    body: InpaintRequest = Body(default_factory=InpaintRequest),
+) -> Any:
+    """Dry-run an inpaint request: build + Directive-5-validate the mask, render nothing.
+
+    Never touches the Protected Node gate, engine resolution, GPU queues, or job manager.
+    A mask that a real call would reject with 422 is reported as
+    ``would_pass_directive5=false`` (HTTP 200) so callers can iterate on a region first.
+    """
+    try:
+        clean_slug = validate_slug(slug)
+        resolved_req = body
+        if resolved_req.page_number is None and page_number is not None:
+            resolved_req = resolved_req.model_copy(update={"page_number": page_number})
+        svc = get_render_service(request)
+        return svc.preview_inpaint_mask(clean_slug, slot_id, resolved_req)
+    except CENTRALIZED_ALL_SUBCLASSES:
+        raise
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
         ) from exc
 
 

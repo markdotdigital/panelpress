@@ -19,6 +19,8 @@ JobKind = Literal[
     "export_video",
     "ab_shootout",
     "auto_polish",
+    "page_critic",
+    "vlm_ask",
 ]
 JobStatus = Literal["running", "completed", "failed", "approval_needed", "cancelled"]
 
