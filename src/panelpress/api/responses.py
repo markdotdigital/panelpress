@@ -928,8 +928,24 @@ class AutoCastVoicesResponse(BaseModel):
     slug: str
     narrator_voice_description: str = ""
     cast_voices: dict[str, str] = Field(default_factory=dict)
+    cast_voice_ids: dict[str, str] = Field(default_factory=dict)
     model: str | None = None
     project: ProjectState
+
+
+class ExportAudioDramaResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    slug: str
+    audio_path: str
+    audio_url: str
+    duration_sec: float
+    beat_count: int
+    spoken_count: int
+    sfx_count: int
+    sample_rate: int = 24000
+    warnings: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

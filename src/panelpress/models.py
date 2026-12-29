@@ -693,6 +693,8 @@ class CastMember(BaseModel):
     default_wardrobe: str = ""
     accessories: str = ""
     voice_description: str = ""
+    voice_id: str | None = None
+    voice_speed: float = Field(default=1.0, ge=0.7, le=1.4)
     voice_ref_audio_path: str | None = None
     voice_ref_text: str = ""
     archetype: str = ""
@@ -751,6 +753,8 @@ class CastMemberUpsertRequest(BaseModel):
     default_wardrobe: str | None = None
     accessories: str | None = None
     voice_description: str | None = None
+    voice_id: str | None = None
+    voice_speed: float | None = Field(default=None, ge=0.7, le=1.4)
     voice_ref_audio_path: str | None = None
     voice_ref_text: str | None = None
     archetype: str | None = None

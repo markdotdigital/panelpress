@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from panelpress.api.errors import CENTRALIZED_VALUE_EXCEPTIONS
 from panelpress.api.responses import (
     AutoCastVoicesResponse,
+    ExportAudioDramaResponse,
     PlaybackScriptResponse,
     PlaybackSynthesizeResponse,
     VoicePreviewResponse,
@@ -20,6 +21,7 @@ from panelpress.audio_service import (
     build_playback_script,
     ensure_ambient_bed_wav,
     ensure_sfx_stinger_wav,
+    export_audio_drama_mix,
     synthesize_text_cached,
 )
 from panelpress.project_store import resolve_safe_repo_path, validate_slug
@@ -64,6 +66,18 @@ class VoicePreviewRequest(BaseModel):
 
 class AutoCastRequest(BaseModel):
     overwrite: bool = False
+
+
+class ExportAudioDramaRequest(BaseModel):
+    voice_mode: Literal["cast", "single"] = "cast"
+    include_sfx: bool = True
+    include_ambient: bool = True
+    voice_gain: float = Field(default=1.0, ge=0.0, le=2.0)
+    sfx_gain: float = Field(default=0.78, ge=0.0, le=2.0)
+    ambient_gain: float = Field(default=0.24, ge=0.0, le=1.0)
+    beat_gap_sec: float = Field(default=0.34, ge=0.05, le=2.0)
+    synthesize_missing: bool = True
+    engine_id: str | None = None
 
 
 @router.get("/api/projects/{slug}/playback/script", response_model=PlaybackScriptResponse)
@@ -219,6 +233,8 @@ def synthesize_playback_beats(
             requested_engine_id=eff_engine_id,
             style=str(beat.get("style") or "speech"),
             speaker=str(beat.get("speaker") or ""),
+            voice=cast_member.voice_id if (cast_member is not None and cast_member.voice_id) else None,
+            speed=cast_member.voice_speed if cast_member is not None else 1.0,
             ref_audio=ref_audio_path,
             ref_text=ref_text,
             force=body.force,
@@ -273,12 +289,17 @@ def preview_character_voice(
     speaker = body.speaker.strip()
     ref_audio_path = None
     ref_text = ""
+    eff_voice = body.voice
+    eff_speed = 1.0
     if body.cast_id and body.cast_id in project.cast:
         member = project.cast[body.cast_id]
         if not instruct:
             instruct = member.voice_description.strip()
         if not speaker:
             speaker = member.name.strip()
+        if not eff_voice and member.voice_id:
+            eff_voice = member.voice_id
+        eff_speed = member.voice_speed
         if member.voice_ref_audio_path:
             ref_audio_path = _resolve_safe_voice_ref_audio(member.voice_ref_audio_path, pdir)
             ref_text = member.voice_ref_text or ""
@@ -293,7 +314,8 @@ def preview_character_voice(
             requested_engine_id=body.engine_id or project.default_tts_engine_id,
             style=body.style,
             speaker=speaker,
-            voice=body.voice,
+            voice=eff_voice,
+            speed=eff_speed,
             ref_audio=ref_audio_path,
             ref_text=ref_text,
         )
@@ -327,6 +349,42 @@ def auto_cast_voices_endpoint(
             config_manager=config_manager,
             engine_registry=engine_registry,
             overwrite=bool(body.overwrite) if body else False,
+        )
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.post(
+    "/api/projects/{slug}/playback/export-mix",
+    response_model=ExportAudioDramaResponse,
+)
+def export_audio_drama_endpoint(
+    request: Request,
+    slug: str,
+    body: ExportAudioDramaRequest | None = None,
+) -> dict[str, Any]:
+    store = request.app.state.project_store
+    config_manager = request.app.state.config_manager
+    engine_registry = request.app.state.engine_registry
+    req = body or ExportAudioDramaRequest()
+    try:
+        clean_slug = validate_slug(slug)
+        return export_audio_drama_mix(
+            slug=clean_slug,
+            project_store=store,
+            config_manager=config_manager,
+            engine_registry=engine_registry,
+            voice_mode=req.voice_mode,
+            include_sfx=req.include_sfx,
+            include_ambient=req.include_ambient,
+            voice_gain=req.voice_gain,
+            sfx_gain=req.sfx_gain,
+            ambient_gain=req.ambient_gain,
+            beat_gap_sec=req.beat_gap_sec,
+            synthesize_missing=req.synthesize_missing,
+            requested_engine_id=req.engine_id,
         )
     except CENTRALIZED_VALUE_EXCEPTIONS:
         raise

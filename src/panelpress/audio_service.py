@@ -15,8 +15,11 @@ from typing import Any, Literal
 import numpy as np
 
 from panelpress.adapters.cloud_tts import (
+    ELEVENLABS_PREMADE_VOICES,
     ELEVENLABS_TTS_DEFAULT_MODEL,
+    KOKORO_COMPAT_VOICES,
     OPENAI_TTS_DEFAULT_MODEL,
+    OPENAI_VOICES,
     ElevenLabsTTSAdapter,
     OpenAITTSAdapter,
     select_elevenlabs_voice,
@@ -25,6 +28,7 @@ from panelpress.adapters.cloud_tts import (
 from panelpress.adapters.kokoro_tts import (
     KOKORO_DEFAULT_MODEL,
     KOKORO_LOCAL_ENDPOINT,
+    KOKORO_VOICES,
     KokoroTTSAdapter,
     is_local_runtime_available,
     select_kokoro_voice,
@@ -86,6 +90,127 @@ _STYLE_DELIVERY_HINT: dict[str, str] = {
     "shout": "explosive high-energy projected shout, urgent intense dramatic projection",
     "thought": "soft introspective internal monologue, reflective intimate cadence",
 }
+
+_STYLE_SPEED_MULT: dict[str, float] = {
+    "speech": 1.0,
+    "whisper": 0.91,
+    "shout": 1.08,
+    "thought": 0.94,
+}
+
+_RADIO_FX_RE = re.compile(r"\b(?:radio|comms?|intercom|headset|helmet|walkie|pa\s+system|broadcast)\b", re.IGNORECASE)
+
+
+def _compute_effective_voice_speed(base_speed: float = 1.0, style: str = "speech") -> float:
+    norm_style = str(style or "speech").strip().lower()
+    mult = _STYLE_SPEED_MULT.get(norm_style, 1.0)
+    return round(max(0.7, min(1.4, float(base_speed or 1.0) * mult)), 2)
+
+
+def _get_engine_probed_voices(
+    engine: EngineConfig | None,
+    engine_registry: EngineRegistry | None,
+) -> list[str]:
+    if engine is None:
+        return []
+    raw_extra = (engine.extra or {}).get("voices")
+    if isinstance(raw_extra, list) and raw_extra:
+        return [str(v).strip() for v in raw_extra if str(v).strip()]
+    if engine_registry is not None:
+        try:
+            probe = engine_registry.cached_probe(engine)
+            if probe is not None:
+                for src in (probe.details or {}, probe.inventory or {}):
+                    vs = src.get("voices") if isinstance(src, dict) else None
+                    if isinstance(vs, list) and vs:
+                        return [str(v).strip() for v in vs if str(v).strip()]
+        except Exception:
+            pass
+    return []
+
+
+def _voice_pool_for_engine(
+    engine: EngineConfig | None,
+    engine_registry: EngineRegistry | None = None,
+) -> list[str]:
+    probed = _get_engine_probed_voices(engine, engine_registry)
+    if probed:
+        return probed
+    if engine is None:
+        return list(KOKORO_VOICES)
+    if engine.adapter == "kokoro_tts":
+        return list(KOKORO_VOICES)
+    if engine.adapter == "elevenlabs_tts":
+        return list(ELEVENLABS_PREMADE_VOICES.keys())
+    if engine.adapter == "openai_tts":
+        ep = (engine.endpoint or "").lower()
+        if not ep or "api.openai.com" in ep:
+            return list(OPENAI_VOICES)
+        return list(KOKORO_COMPAT_VOICES)
+    return []
+
+
+def assign_distinct_project_voices(
+    project: ProjectState,
+    engine: EngineConfig | None = None,
+    available_voices: list[str] | None = None,
+    *,
+    engine_registry: EngineRegistry | None = None,
+    overwrite: bool = False,
+) -> dict[str, str]:
+    """Assign non-colliding voice IDs to cast members matching gender/age/accent cues."""
+    pool = [v for v in (available_voices or _voice_pool_for_engine(engine, engine_registry)) if v]
+    if not pool:
+        return {}
+    used: set[str] = set()
+    # Keep explicitly pinned voices first when not overwriting
+    if not overwrite:
+        for member in project.cast.values():
+            if member.voice_id and member.voice_id.strip():
+                used.add(member.voice_id.strip())
+
+    def _matches_gender(voice_id: str, want: str | None) -> int:
+        lv = voice_id.lower()
+        is_f_id = lv.startswith(("af_", "bf_")) or lv in {
+            "nova", "coral", "shimmer", "sage", "sarah", "matilda", "aria", "charlotte", "lily", "jessica", "laura", "alice",
+        }
+        is_m_id = lv.startswith(("am_", "bm_")) or lv in {
+            "onyx", "ash", "ballad", "echo", "verse", "fable", "brian", "george", "bill", "daniel", "eric", "chris", "roger", "liam", "callum",
+        }
+        if want == "female":
+            return 2 if is_f_id else (0 if is_m_id else 1)
+        if want == "male":
+            return 2 if is_m_id else (0 if is_f_id else 1)
+        return 1
+
+    assigned: dict[str, str] = {}
+    for cid, member in sorted(project.cast.items()):
+        if not overwrite and member.voice_id and member.voice_id.strip():
+            assigned[cid] = member.voice_id.strip()
+            continue
+        cue = f"{member.name} {member.voice_description} {member.canonical_hair_lock} {member.sheet_notes}".lower()
+        want: str | None = None
+        has_f = any(tok in cue for tok in ("female", "woman", "girl", "princess", "queen", "heroine", "she ", "lady "))
+        has_m = any(tok in cue for tok in ("male", "man", "boy", "baritone", "bass", "detective", "commander", "captain", "he ", "mr "))
+        if has_f and not has_m:
+            want = "female"
+        elif has_m and not has_f:
+            want = "male"
+        unused = [v for v in pool if v not in used]
+        candidates = unused if unused else pool
+        best_voice = max(
+            candidates,
+            key=lambda v: (
+                _matches_gender(v, want),
+                1 if (v.startswith("bf_") or v.startswith("bm_")) and ("british" in cue or "english" in cue or "uk " in cue) else 0,
+                # Deterministic tie-break per character ID for spread
+                hashlib.sha256(f"{cid}|{v}".encode()).digest()[0] / 255.0,
+            ),
+        )
+        used.add(best_voice)
+        member.voice_id = best_voice
+        assigned[cid] = best_voice
+    return assigned
 
 _SFX_CATEGORY_RULES: list[tuple[str, tuple[str, ...]]] = [
     (
@@ -383,13 +508,49 @@ def _highpass_1st_order(sig: np.ndarray, sample_rate: int, cutoff_hz: float) -> 
     return np.fft.irfft(np.fft.rfft(sig) * hp_response, n=n)
 
 
-def _process_voice_channel_dsp(x: np.ndarray, style: str, sample_rate: int) -> np.ndarray:
+def _speech_presence_shelf(sig: np.ndarray, sample_rate: int, boost_db: float = 1.8) -> np.ndarray:
+    """Gentle high-shelf presence lift (~2.8 kHz) improving comic dialogue intelligibility."""
+    n = sig.size
+    if n < 16:
+        return sig
+    sr = max(8000, int(sample_rate))
+    freqs = np.fft.rfftfreq(n, d=1.0 / sr)
+    linear_gain = float(10.0 ** (boost_db / 20.0)) - 1.0
+    shelf = 1.0 + linear_gain / (1.0 + np.power(2800.0 / np.maximum(freqs, 20.0), 2.0))
+    return np.fft.irfft(np.fft.rfft(sig) * shelf, n=n)
+
+
+def _radio_comms_filter(sig: np.ndarray, sample_rate: int) -> np.ndarray:
+    """Band-limit voice (320-3200 Hz) with subtle saturation for radio/comms/helmet cues."""
+    n = sig.size
+    if n < 16:
+        return sig
+    sr = max(8000, int(sample_rate))
+    freqs = np.fft.rfftfreq(n, d=1.0 / sr)
+    hp = np.power(np.maximum(freqs, 1.0) / 320.0, 2.0) / (1.0 + np.power(np.maximum(freqs, 1.0) / 320.0, 2.0))
+    lp = 1.0 / np.sqrt(1.0 + np.power(freqs / 3200.0, 6.0))
+    band = np.fft.irfft(np.fft.rfft(sig) * (hp * lp), n=n)
+    return np.tanh(band * 1.35)
+
+
+def _process_voice_channel_dsp(
+    x: np.ndarray,
+    style: str,
+    sample_rate: int,
+    *,
+    radio_fx: bool = False,
+) -> np.ndarray:
     if x.size == 0:
         return x
     # DC removal across all styles
     sig = x - float(np.mean(x))
     if not np.any(np.abs(sig) > 1e-7):
         return np.zeros_like(sig)
+
+    if radio_fx:
+        filtered = _radio_comms_filter(sig, sample_rate)
+        mastered = _rms_master(filtered, target_rms=0.155, peak_ceiling=0.82)
+        return _apply_edge_fades(mastered, sample_rate)
 
     if style == "whisper":
         # Cutoff ~320 Hz attenuates low frequencies while keeping crisp whisper breathiness.
@@ -398,8 +559,8 @@ def _process_voice_channel_dsp(x: np.ndarray, style: str, sample_rate: int) -> n
         return _apply_edge_fades(mastered, sample_rate)
 
     if style == "shout":
-        # Gentle soft saturation drive + punchy RMS master (0.95x ceiling)
-        driven = np.tanh(sig * 1.35)
+        # Gentle soft saturation drive + presence clarity + punchy RMS master (0.95x ceiling)
+        driven = np.tanh(_speech_presence_shelf(sig, sample_rate, boost_db=1.2) * 1.35)
         mastered = _rms_master(driven, target_rms=0.225, peak_ceiling=0.95)
         return _apply_edge_fades(mastered, sample_rate)
 
@@ -415,12 +576,18 @@ def _process_voice_channel_dsp(x: np.ndarray, style: str, sample_rate: int) -> n
         mastered = _rms_master(out, target_rms=0.145, peak_ceiling=0.84)
         return _apply_edge_fades(mastered, sr)
 
-    # Default "speech": consistent active RMS leveling + soft-knee limiting + smooth edge fades
-    mastered = _rms_master(sig, target_rms=0.175, peak_ceiling=0.90)
+    # Default "speech": gentle clarity shelf + consistent active RMS leveling + soft-knee limiting
+    clarified = _speech_presence_shelf(sig, sample_rate, boost_db=1.8)
+    mastered = _rms_master(clarified, target_rms=0.175, peak_ceiling=0.90)
     return _apply_edge_fades(mastered, sample_rate)
 
 
-def apply_voice_style_dsp(wav_bytes: bytes, style: str = "speech") -> bytes:
+def apply_voice_style_dsp(
+    wav_bytes: bytes,
+    style: str = "speech",
+    *,
+    radio_fx: bool = False,
+) -> bytes:
     """Apply lightweight pure-NumPy PCM WAV DSP matching balloon style ('speech', 'whisper', 'shout', 'thought')."""
     if not wav_bytes or len(wav_bytes) < 44:
         return wav_bytes
@@ -444,7 +611,7 @@ def apply_voice_style_dsp(wav_bytes: bytes, style: str = "speech") -> bytes:
     if nchannels == 1:
         start, end = _trim_edge_silence_bounds(np.abs(pcm), framerate)
         trimmed = pcm[start:end]
-        processed = _process_voice_channel_dsp(trimmed, norm_style, framerate)
+        processed = _process_voice_channel_dsp(trimmed, norm_style, framerate, radio_fx=radio_fx)
     else:
         usable = (pcm.size // nchannels) * nchannels
         reshaped = pcm[:usable].reshape(-1, nchannels)
@@ -452,7 +619,7 @@ def apply_voice_style_dsp(wav_bytes: bytes, style: str = "speech") -> bytes:
         start, end = _trim_edge_silence_bounds(envelope, framerate)
         trimmed = reshaped[start:end, :]
         cols = [
-            _process_voice_channel_dsp(trimmed[:, ch], norm_style, framerate)
+            _process_voice_channel_dsp(trimmed[:, ch], norm_style, framerate, radio_fx=radio_fx)
             for ch in range(nchannels)
         ]
         processed = np.stack(cols, axis=1).reshape(-1)
@@ -1120,8 +1287,10 @@ def build_playback_script(
                     narrator_voice_description=narrator_base,
                 )
             if use_kokoro_keys:
-                voice_id: str | None = _resolve_kokoro_voice(
-                    active_tts_adapter, instruct, speaker=speaker
+                voice_id: str | None = (
+                    member.voice_id.strip()
+                    if (member is not None and member.voice_id and member.voice_id.strip())
+                    else _resolve_kokoro_voice(active_tts_adapter, instruct, speaker=speaker)
                 )
                 cache_model = (
                     tts_model_id
@@ -1129,15 +1298,25 @@ def build_playback_script(
                     else f"{KOKORO_DEFAULT_MODEL}:{voice_id}"
                 )
             elif tier == "openai_tts":
-                voice_id = select_openai_compat_voice(
-                    active_tts_eng,
-                    instruct,
-                    speaker=speaker,
-                    model=resolved_tts_model,
+                probed_vs = _get_engine_probed_voices(active_tts_eng, engine_registry)
+                voice_id = (
+                    member.voice_id.strip()
+                    if (member is not None and member.voice_id and member.voice_id.strip())
+                    else select_openai_compat_voice(
+                        active_tts_eng,
+                        instruct,
+                        speaker=speaker,
+                        model=resolved_tts_model,
+                        available_voices=probed_vs or None,
+                    )
                 )
                 cache_model = f"{resolved_tts_model}:{voice_id}"
             elif tier == "elevenlabs_tts":
-                voice_id = select_elevenlabs_voice(instruct, speaker=speaker)
+                voice_id = (
+                    member.voice_id.strip()
+                    if (member is not None and member.voice_id and member.voice_id.strip())
+                    else select_elevenlabs_voice(instruct, speaker=speaker)
+                )
                 cache_model = f"{resolved_tts_model}:{voice_id}"
             elif tier == "qwen3_tts":
                 voice_id = None
@@ -1595,6 +1774,7 @@ def synthesize_text_cached(
     style: str = "speech",
     speaker: str = "",
     voice: str | None = None,
+    speed: float = 1.0,
     ref_audio: str | Path | None = None,
     ref_text: str = "",
     force: bool = False,
@@ -1638,12 +1818,14 @@ def synthesize_text_cached(
         display_model = KOKORO_DEFAULT_MODEL
     elif tier == "openai_tts":
         base_model = eng.default_model if eng and eng.default_model else OPENAI_TTS_DEFAULT_MODEL
+        probed_vs = _get_engine_probed_voices(eng, engine_registry)
         voice_id = select_openai_compat_voice(
             eng,
             clean_instruct,
             speaker=speaker,
             voice_override=voice,
             model=base_model,
+            available_voices=probed_vs or None,
         )
         display_model = base_model
         cache_model_id = f"{base_model}:{voice_id}"
@@ -1695,6 +1877,8 @@ def synthesize_text_cached(
             "warning": "No enabled TTS engine configured; using browser speech synthesis.",
         }
 
+    eff_speed = _compute_effective_voice_speed(speed, norm_style)
+    is_radio = bool(_RADIO_FX_RE.search(f"{speaker} {clean_instruct}"))
     try:
         if tier == "kokoro_tts":
             res = adapter.synthesize_speech(
@@ -1703,6 +1887,7 @@ def synthesize_text_cached(
                 model=KOKORO_DEFAULT_MODEL,
                 instruct=clean_instruct,
                 voice=voice_id,
+                speed=eff_speed,
                 response_format="wav",
             )
             eff_voice = str(res.get("voice") or voice_id or "") or None
@@ -1714,6 +1899,7 @@ def synthesize_text_cached(
                 instruct=clean_instruct,
                 speaker=speaker,
                 voice=voice_id,
+                speed=eff_speed,
                 response_format="wav",
             )
             eff_voice = str(res.get("voice") or voice_id or "") or None
@@ -1749,7 +1935,7 @@ def synthesize_text_cached(
             )
             eff_voice = None
         raw_audio = bytes(res["audio_bytes"])
-        processed_audio = apply_voice_style_dsp(raw_audio, norm_style)
+        processed_audio = apply_voice_style_dsp(raw_audio, norm_style, radio_fx=is_radio)
         _atomic_write_bytes(target_path, processed_audio)
 
         dur = wav_duration_sec(target_path) or float(res.get("duration_sec") or 0.0) or _estimate_speech_duration(clean_text)
@@ -1989,12 +2175,221 @@ def auto_cast_project_voices(
             )
         updated_cast[cid] = member.voice_description
 
+    # Assign non-colliding voice IDs from the active TTS pool
+    _, tts_eng, _, _, _ = _resolve_tts_routing(
+        config_manager,
+        engine_registry,
+        requested_engine_id=project.default_tts_engine_id,
+    )
+    assigned_voice_ids = assign_distinct_project_voices(
+        project,
+        tts_eng,
+        engine_registry=engine_registry,
+        overwrite=overwrite,
+    )
+
     saved = project_store.save_project(project)
     return {
         "ok": True,
         "slug": saved.slug,
         "narrator_voice_description": saved.narrator_voice_description,
         "cast_voices": updated_cast,
+        "cast_voice_ids": assigned_voice_ids,
         "model": used_model,
         "project": saved.model_dump(mode="json"),
+    }
+
+
+def _read_wav_mono_f64(path: Path, target_sr: int = 24000) -> np.ndarray:
+    """Read a PCM16 WAV file as mono float64 samples resampled cleanly to `target_sr`."""
+    with wave.open(str(path), "rb") as wf:
+        nch = wf.getnchannels()
+        sw = wf.getsampwidth()
+        sr = wf.getframerate()
+        raw = wf.readframes(wf.getnframes())
+    if sw != 2 or not raw:
+        return np.zeros(0, dtype=np.float64)
+    arr = np.frombuffer(raw, dtype="<i2").astype(np.float64) / 32768.0
+    if nch > 1:
+        usable = (arr.size // nch) * nch
+        arr = arr[:usable].reshape(-1, nch).mean(axis=1)
+    if sr != target_sr and arr.size > 1:
+        new_len = max(1, int(round(arr.size * (float(target_sr) / float(sr)))))
+        x_old = np.linspace(0.0, 1.0, arr.size)
+        x_new = np.linspace(0.0, 1.0, new_len)
+        arr = np.interp(x_new, x_old, arr)
+    return arr
+
+
+def export_audio_drama_mix(
+    *,
+    slug: str,
+    project_store: ProjectStore,
+    config_manager: ConfigManager,
+    engine_registry: EngineRegistry,
+    voice_mode: Literal["cast", "single"] = "cast",
+    include_sfx: bool = True,
+    include_ambient: bool = True,
+    voice_gain: float = 1.0,
+    sfx_gain: float = 0.78,
+    ambient_gain: float = 0.24,
+    beat_gap_sec: float = 0.34,
+    synthesize_missing: bool = True,
+    requested_engine_id: str | None = None,
+    sample_rate: int = 24000,
+) -> dict[str, Any]:
+    """Mix dialogue/captions, foley SFX, and sidechain-ducked ambient beds into one mastered WAV."""
+    project = project_store.get_project(slug)
+    pdir = project_store.project_dir(slug)
+    sr = max(16000, int(sample_rate))
+    eff_eng_id = requested_engine_id or project.default_tts_engine_id
+    script = build_playback_script(
+        project,
+        pdir,
+        voice_mode=voice_mode,
+        include_sfx=include_sfx,
+        config_manager=config_manager,
+        engine_registry=engine_registry,
+        requested_engine_id=eff_eng_id,
+    )
+    audio_dir = pdir / "audio"
+    exports_dir = pdir / "exports"
+    exports_dir.mkdir(parents=True, exist_ok=True)
+    warnings: list[str] = []
+
+    gap_samples = max(0, int(round(max(0.05, float(beat_gap_sec)) * sr)))
+    timeline_chunks: list[tuple[np.ndarray, str, bool]] = []  # (samples, amb_url, is_speech)
+    spoken_count = 0
+    sfx_count = 0
+    amb_wave_cache: dict[str, np.ndarray] = {}
+
+    def _load_audio_from_url(url: str | None) -> np.ndarray | None:
+        if not url or "/files/audio/" not in url:
+            return None
+        fname = url.rsplit("/files/audio/", 1)[-1]
+        cand = audio_dir / fname
+        if cand.is_file() and cand.stat().st_size >= 44:
+            try:
+                arr = _read_wav_mono_f64(cand, target_sr=sr)
+                return arr if arr.size > 0 else None
+            except Exception:
+                return None
+        return None
+
+    for beat in script["beats"]:
+        kind = str(beat.get("kind") or "")
+        amb_url = str(beat.get("ambient_bed_url") or "")
+        if kind == "sfx":
+            sfx_meta = ensure_sfx_stinger_wav(
+                project_slug=project.slug,
+                project_dir=pdir,
+                sfx_text=str(beat.get("sfx_text") or beat.get("text") or ""),
+                cache_key=str(beat.get("cache_key") or "") or None,
+            )
+            arr = _load_audio_from_url(sfx_meta.get("audio_url"))
+            if arr is not None:
+                timeline_chunks.append((arr * float(sfx_gain), amb_url, False))
+                sfx_count += 1
+            continue
+        if kind == "silent_panel" or not str(beat.get("text") or "").strip():
+            sil_len = int(round(max(0.6, float(beat.get("duration_sec") or 2.0)) * sr))
+            timeline_chunks.append((np.zeros(sil_len, dtype=np.float64), amb_url, False))
+            continue
+
+        arr = _load_audio_from_url(beat.get("audio_url"))
+        if arr is None and synthesize_missing:
+            member = project.cast.get(str(beat.get("cast_id") or ""))
+            ref_path = (
+                resolve_safe_repo_path(member.voice_ref_audio_path, pdir)
+                if (member is not None and member.voice_ref_audio_path)
+                else None
+            )
+            synth = synthesize_text_cached(
+                project_slug=project.slug,
+                project_dir=pdir,
+                text=str(beat["text"]),
+                instruct=str(beat.get("voice_instruct") or ""),
+                config_manager=config_manager,
+                engine_registry=engine_registry,
+                requested_engine_id=eff_eng_id,
+                style=str(beat.get("style") or "speech"),
+                speaker=str(beat.get("speaker") or ""),
+                voice=member.voice_id if (member and member.voice_id) else None,
+                speed=member.voice_speed if member else 1.0,
+                ref_audio=ref_path,
+                ref_text=member.voice_ref_text if member else "",
+            )
+            arr = _load_audio_from_url(synth.get("audio_url"))
+            if arr is None and synth.get("warning"):
+                warnings.append(f"{beat['beat_id']}: {synth['warning']}")
+        if arr is not None:
+            timeline_chunks.append((arr * float(voice_gain), amb_url, True))
+            spoken_count += 1
+        else:
+            sil_len = int(round(max(0.5, float(beat.get("duration_sec") or 1.4)) * sr))
+            timeline_chunks.append((np.zeros(sil_len, dtype=np.float64), amb_url, False))
+
+    if not timeline_chunks:
+        master = np.zeros(int(sr * 0.5), dtype=np.float64)
+    else:
+        total_len = sum(c[0].size + gap_samples for c in timeline_chunks)
+        fg = np.zeros(total_len, dtype=np.float64)
+        amb_track = np.zeros(total_len, dtype=np.float64)
+        duck_env = np.full(total_len, 1.0, dtype=np.float64)
+        cursor = 0
+        for idx, (clip, amb_url, is_speech) in enumerate(timeline_chunks):
+            end = cursor + clip.size
+            fg[cursor:end] += clip
+            if is_speech:
+                # Sidechain duck ambient bed under dialogue to ~38% of ambient_gain
+                duck_env[cursor:end] = 0.38
+            if include_ambient and amb_url:
+                if amb_url not in amb_wave_cache:
+                    loaded_amb = _load_audio_from_url(amb_url)
+                    amb_wave_cache[amb_url] = loaded_amb if loaded_amb is not None else np.zeros(0, dtype=np.float64)
+                amb_src = amb_wave_cache[amb_url]
+                if amb_src.size > 0:
+                    span = clip.size + gap_samples
+                    pos_idx = (np.arange(span) + cursor) % amb_src.size
+                    bed_slice = amb_src[pos_idx] * float(ambient_gain)
+                    # Gentle 40ms fade across transitions when ambient bed changes
+                    prev_url = timeline_chunks[idx - 1][1] if idx > 0 else amb_url
+                    if idx > 0 and prev_url != amb_url:
+                        xf = min(span // 4, int(0.04 * sr))
+                        if xf > 1:
+                            bed_slice[:xf] *= np.linspace(0.0, 1.0, xf)
+                    amb_track[cursor : cursor + span] += bed_slice
+            cursor = end + gap_samples
+
+        # Smooth duck envelope with 120ms moving-average kernel
+        win = max(1, int(0.12 * sr))
+        if include_ambient and win > 1 and total_len > win:
+            # Fast boxcar via cumulative sum
+            padded = np.pad(duck_env, (win // 2, win - 1 - win // 2), mode="edge")
+            csum = np.cumsum(np.insert(padded, 0, 0.0))
+            smooth_duck = (csum[win:] - csum[:-win]) / float(win)
+            mixed = fg + amb_track * smooth_duck
+        elif include_ambient:
+            mixed = fg + amb_track * duck_env
+        else:
+            mixed = fg
+
+        master = _rms_master(mixed, target_rms=0.165, peak_ceiling=0.92, max_gain=4.0)
+        master = _apply_edge_fades(master, sr, fade_in_sec=0.02, fade_out_sec=0.12)
+
+    out_rel = f"exports/{project.slug}_audio_drama.wav"
+    out_path = exports_dir / f"{project.slug}_audio_drama.wav"
+    _atomic_write_bytes(out_path, _encode_pcm16_wav(master, sample_rate=sr, nchannels=1))
+    dur = round(float(master.size) / float(sr), 3)
+    return {
+        "ok": True,
+        "slug": project.slug,
+        "audio_path": out_rel,
+        "audio_url": f"/api/projects/{project.slug}/files/{out_rel}",
+        "duration_sec": dur,
+        "beat_count": len(script["beats"]),
+        "spoken_count": spoken_count,
+        "sfx_count": sfx_count,
+        "sample_rate": sr,
+        "warnings": warnings[:20],
     }

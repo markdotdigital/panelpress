@@ -390,6 +390,7 @@ def select_openai_compat_voice(
     speaker: str = "",
     voice_override: str | None = None,
     model: str | None = None,
+    available_voices: list[str] | tuple[str, ...] | None = None,
 ) -> str:
     """Select a voice ID compatible with native OpenAI, Kokoro-FastAPI, or generic compat servers."""
     if engine is None:
@@ -397,21 +398,45 @@ def select_openai_compat_voice(
     base = (engine.endpoint or OPENAI_TTS_DEFAULT_ENDPOINT).strip().rstrip("/")
     if _is_native_openai_tts(base):
         return select_openai_voice(instruct, speaker=speaker, voice_override=voice_override)
-    if is_kokoro_compat_engine(engine, model=model):
-        chosen = _select_kokoro_compat_voice(instruct, speaker=speaker, voice_override=voice_override)
-        # Allow any explicit custom Kokoro blend/voice override; default picks come from KOKORO_COMPAT_VOICES
-        return chosen if chosen in _KOKORO_COMPAT_VOICE_SET or voice_override or _EXPLICIT_VOICE_RE.search(str(instruct or "")) else _pick_by_speaker(KOKORO_COMPAT_VOICES, speaker)
-    raw_voices = (engine.extra or {}).get("voices")
-    custom_voices = (
+    raw_voices = available_voices if available_voices else (engine.extra or {}).get("voices")
+    probed_voices = (
         tuple(str(v).strip() for v in raw_voices if isinstance(v, str) and str(v).strip())
-        if isinstance(raw_voices, list)
+        if isinstance(raw_voices, (list, tuple))
         else None
     )
+    if is_kokoro_compat_engine(engine, model=model):
+        chosen = _select_kokoro_compat_voice(instruct, speaker=speaker, voice_override=voice_override)
+        # Allow any explicit custom Kokoro blend/voice override; default picks come from pool
+        if voice_override or _EXPLICIT_VOICE_RE.search(str(instruct or "")):
+            return chosen
+        if probed_voices:
+            if chosen in probed_voices:
+                return chosen
+            # Prefer matching gender prefix inside probed list (e.g. Timbre Studio af_*/am_*)
+            prefix = chosen[:2] if len(chosen) >= 3 and chosen[2] == "_" else ""
+            if prefix:
+                same_pfx = tuple(v for v in probed_voices if v.startswith(f"{prefix}_"))
+                if same_pfx:
+                    return _pick_by_speaker(same_pfx, speaker)
+        return chosen if chosen in _KOKORO_COMPAT_VOICE_SET else _pick_by_speaker(KOKORO_COMPAT_VOICES, speaker)
+    # Non-Kokoro compat server (e.g. Chatterbox / Orpheus on Timbre Studio): respect gender prefix when available
+    if probed_voices and not voice_override and not _EXPLICIT_VOICE_RE.search(str(instruct or "")):
+        low = str(instruct or "").lower()
+        is_male = _has_cue(low, _MALE_CUES) and not _has_cue(low, _FEMALE_CUES)
+        is_female = _has_cue(low, _FEMALE_CUES) and not _has_cue(low, _MALE_CUES)
+        if is_male:
+            m_pool = tuple(v for v in probed_voices if v.startswith(("am_", "bm_")))
+            if m_pool:
+                return _pick_by_speaker(m_pool, speaker)
+        elif is_female:
+            f_pool = tuple(v for v in probed_voices if v.startswith(("af_", "bf_")))
+            if f_pool:
+                return _pick_by_speaker(f_pool, speaker)
     return _select_classic_openai_voice(
         instruct,
         speaker=speaker,
         voice_override=voice_override,
-        allowed_voices=custom_voices or None,
+        allowed_voices=probed_voices or None,
     )
 
 
@@ -607,6 +632,7 @@ class OpenAITTSAdapter:
         instruct: str = "",
         speaker: str = "",
         voice: str | None = None,
+        speed: float = 1.0,
         ref_audio: Any = None,  # noqa: ARG002
         ref_text: str = "",  # noqa: ARG002
         response_format: str = "wav",
@@ -632,15 +658,18 @@ class OpenAITTSAdapter:
         if native_openai and chosen_voice not in _OPENAI_VOICE_SET:
             chosen_voice = select_openai_voice(instruct, speaker=speaker)
 
+        eff_speed = max(0.7, min(1.4, float(speed or 1.0)))
         payload: dict[str, Any] = {
             "model": chosen_model,
             "input": clean_text,
             "voice": chosen_voice,
+            "speed": round(eff_speed, 2),
             "response_format": response_format or "wav",
         }
         clean_instruct = str(instruct or "").strip()
+        low_model = chosen_model.lower()
         send_instructions = (
-            native_openai and chosen_model.lower() not in {"tts-1", "tts-1-hd"}
+            native_openai and low_model not in {"tts-1", "tts-1-hd"}
         ) or bool((engine.extra or {}).get("send_instructions"))
         if clean_instruct and send_instructions:
             payload["instructions"] = clean_instruct
