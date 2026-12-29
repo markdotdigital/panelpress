@@ -1,0 +1,80 @@
+# Models, Adapters & Empirical Style Shootouts (01)
+
+## 1. Local Model & LoRA Assets Added
+
+Seven new verified assets were downloaded (SHA-256 checked) and uploaded into the local Draw Things server over TLS gRPC while keeping free disk space at `29 GiB` (above the `15 GiB` floor):
+
+1. `anima_turbo_1.0_q8p.ckpt` (2,376.0 MB) — CircleStone Labs / Comfy Org 2B Cosmos-based anime & stylized illustration model.
+2. `qwen_3_0.6b_q8p.ckpt` (767.4 MB) — Anima text encoder companion (`qwen_image_vae_f16.ckpt` already present).
+3. `pixel_art_xl_v1.1_lora_f16.ckpt` (176.4 MB) — SDXL crisp pixel-art style LoRA.
+4. `ccxl_mucha_art_style_lora_f16.ckpt` (352.1 MB) — SDXL Art Nouveau ornamental framing LoRA.
+5. `papercut_sdxl_lora_f16.ckpt` (352.1 MB) — SDXL layered cut-paper diorama LoRA.
+6. `qwen_edit_2509_relight_lora_f16.ckpt` (295.7 MB) — Qwen Image dramatic scene relighting LoRA.
+7. `qwen_edit_2509_multiple_angles_lora_f16.ckpt` (295.7 MB) — Qwen Image multi-angle character control LoRA.
+
+Oversized checkpoints requiring `23 GB+` (such as `ernie_image_turbo_f16.ckpt` + `ministral_3_3b_f16.ckpt`) were intentionally skipped to protect local SSD headroom.
+
+## 2. Critical Discovery: Anima (`cosmos2.5_2b`) gRPC Support
+
+During the initial live shootout, `anima_turbo_1.0_q8p.ckpt` rendered pure RGB static noise even with explicit prompts. Root-cause diagnosis revealed two gaps:
+
+1. **Missing Draw Things Zoo Metadata:** `anima_turbo_1.0_q8p.ckpt` was absent from `PACK_MODEL_SPECS["models"]`, so Draw Things did not receive its `cosmos2.5_2b` specification (`text_encoder: qwen_3_0.6b_q8p.ckpt`, `autoencoder: qwen_image_vae_f16.ckpt`, `padded_text_encoding_length: 512`, `objective: {"u": {"condition_scale": 1}}`).
+2. **SDXL Knob Fallthrough:** Because `"anima"` was not in `_MODERN_DIT_TOKENS` or `normalize_drawthings_knobs()`, requests fell through to SDXL defaults (`clip_skip=2`, `shift=1.0`, `speed_up_with_guidance_embed=True`, `resolution_dependent_shift=True`).
+
+### Fix Applied (`cee7937`)
+- Added `anima_turbo_1.0_q8p.ckpt`, `anima_aesthetic_1.1_q8p.ckpt`, and all 5 new LoRAs to `PACK_MODEL_SPECS` in `src/panelpress/adapters/drawthings_grpc.py`.
+- Added `is_anima` flags in `generate_on_drawthings()` setting `resolution_dependent_shift=False`, `tiled_decoding=False`, `speed_up_with_guidance_embed=False`, and `zero_negative_prompt=True` when `cfg_scale <= 1.0`.
+- Added `"anima"` to `_MODERN_DIT_TOKENS` and `_is_modern_dit_model()`, plus `is_anima` / `is_anima_turbo` defaults in `normalize_drawthings_knobs()` (`Euler A Trailing`, `10` steps / `CFG 1.0` turbo, `32` steps / `CFG 4.5` aesthetic, `shift=3.0`, `clip_skip=1`, `resolution_dependent_shift=False`).
+
+Re-testing both Anima shots immediately produced crisp, clean artwork:
+- `01_anima_retro_ova_v2.png` (`31.43s`): Authentic late-80s/90s cel anime heroine on rainy neon platform holding brass compass.
+- `02_anima_ukiyoe_v2.png` (`28.03s`): Hokusai-grade Great Wave rising behind a curved wooden bridge and vermilion sun with carved sumi key-lines.
+
+## 3. Local 9-Style Draw Things Shootout (Apple Silicon, `832x1024`)
+
+Shootout #1 caught a script-side omission (`AdapterRenderRequest` requires explicit `prompt=prompt`, not only `chunks`). After fixing the script and applying the Anima `v2` fix, **9/9 styles verified cleanly**:
+
+| Shot | Model / LoRA | Latency | Visual Verdict |
+| :--- | :--- | ---: | :--- |
+| `01_anima_retro_ova_v2` | `anima_turbo_1.0_q8p.ckpt` | `31.43s` | **10/10** — Crisp 90s hand-painted OVA cel with warm halation |
+| `02_anima_ukiyoe_v2` | `anima_turbo_1.0_q8p.ckpt` | `28.03s` | **10/10** — Iconic Edo woodblock wave, vermilion sun & washi grain |
+| `03_nova_mucha` | `nova_anime_xl_f16.ckpt` + `ccxl_mucha_art_style_lora_f16.ckpt` | `40.46s` | **10/10** — Ornate golden gear Art Nouveau framing & crisp ink |
+| `04_nova_papercut` | `nova_anime_xl_f16.ckpt` + `papercut_sdxl_lora_f16.ckpt` | `38.63s` | **10/10** — Layered pagoda diorama with clean paper depth |
+| `05_nova_pixelart` | `nova_anime_xl_f16.ckpt` + `pixel_art_xl_v1.1_lora_f16.ckpt` | `37.29s` | **10/10** — Razor-sharp 16-bit cyberpunk rooftop scene |
+| `06_flux3_ligne_claire` | `flux_3_klein_q8p.ckpt` | `70.69s` | **10/10** — Franco-Belgian Ligne Claire clocktower plaza (use negative `caption box, text`) |
+| `07_krea2_gouache` | `krea_2_turbo_q8p.ckpt` | `99.33s` | **10/10** — Museum-grade impasto gouache floating monoliths |
+| `08_qwen21_risograph` | `qwen_image_2.1_turbo_q8p.ckpt` | `76.40s` | **10/10** — Strict 3-ink coral/teal/navy stochastic halftone train |
+| `09_qwen21_sumie` | `qwen_image_2.1_turbo_q8p.ckpt` | `86.78s` | **10/10** — Expressive flying-white dry-brush sumi-e samurai |
+
+## 4. Ephemeral Cloud GPU Shootout (NVIDIA A40, `/dev/shm` Only)
+
+Ran inside volatile RAM disk (`volumeInGb=0`, SSH tunnel only, `torch==2.5.1+cu124`, `diffusers==0.39.0`, ~**\$0.04** for image shootout / **\$0.07** total pod spend incl. AudioLDM2 benchmark, balance `\$8.75 -> \$8.68`, terminated immediately):
+
+| Checkpoint | Download / Load | Avg Render (`832x1024`, 28 steps) | Peak VRAM | Notes |
+| :--- | :--- | ---: | ---: | :--- |
+| `cagliostrolab/animagine-xl-4.0` (`animagine-xl-4.0-opt.safetensors`) | `5.60s` / `4.81s` | `5.25s` (`5.05–5.83s`) | `10,017 MiB` | **Cloud flagship** across Ligne Claire, Ukiyo-e, Retro OVA, and Sumi-e |
+| `Laxhar/noobai-XL-1.1` (`NoobAI-XL-v1.1.safetensors`) | `4.91s` / `10.46s` | `5.03s` (`5.02–5.04s`) | `10,018 MiB` | Strong Ben-Day vintage pulp / gouache / risograph; Animagine 4.0 wins Ukiyo-e |
+
+## 5. Neural SFX (`cvssp/audioldm2`) vs Procedural Foley (`sfx_synth.py` v2)
+
+Benchmarked across the same 6 canonical comic cues (`KABOOM`, `SHATTER`, `SHING`, `WHOOSH`, `SPLASH`, `ZZZT`):
+
+| Metric | `sfx_synth.py` v2 (Pure NumPy CPU) | `cvssp/audioldm2` (NVIDIA A40) |
+| :--- | :--- | :--- |
+| **Cold Start** | `0.00s` | `8.81s` |
+| **Per-Cue Latency** | **~`5.2 ms`** (`31.40 ms` total for 6 cues) | `3.92–4.97s` (`~4.42s` avg) |
+| **Speedup Ratio** | **~850× faster** | 1× |
+| **VRAM Required** | `0 MiB` | `2,390.7 MiB` |
+| **Sample Rate / Length** | `24 kHz`, cue-fitted `0.43–1.02s` | `16 kHz`, fixed `2.00s` |
+| **Raw RMS Range** | `0.0885–0.1225` (pre-mastered) | `0.1973–0.2521` (hot) |
+| **Peak Amplitude** | `0.3527–0.6800` (ceiling enforced) | `0.5972–0.9336` (requires limiter) |
+
+**Architectural Decision:** Keep `sfx_synth.py` v2 as the zero-latency offline default for instant Audio Drama playback and deterministic caching, while retaining the opt-in `_try_synthesize_external_sfx()` hook (ElevenLabs `/sound-generation` or custom HTTP endpoint) for users with dedicated GPU foley servers.
+
+## 6. Model Registry & Recommendation API
+
+- Registered `anima_turbo_1_0`, `anima_aesthetic_1_1`, `animagine_xl_4_0`, `ccxl_mucha_art_style`, `papercut_sdxl`, `pixel_art_xl_v1_1`, and `ghibli_cartoon_art` in `src/panelpress/data/model_registry.yaml`.
+- Added calibrated `recommended_genres` scores for all 7 new styles across local & cloud checkpoints.
+- Added all 7 new style keys to `_CANONICAL_GENRE_FALLBACKS` in `src/panelpress/model_registry.py`.
+- Added `classify_model_family()` `"anima"` support and `recommend_models_for_style()` in `src/panelpress/model_manager.py`.
+- Added `?style_preset=` query parameter alias alongside `?genre=` on `GET /api/engines/{engine_id}/models` in `src/panelpress/api/engines.py`.
