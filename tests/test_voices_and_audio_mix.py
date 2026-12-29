@@ -54,7 +54,7 @@ def test_assign_distinct_project_voices_no_collisions_and_gender_match() -> None
         pages=[Page(page_number=1, template_id="full_bleed_splash_1panel")],
     )
     eng = EngineConfig(
-        id="tower-kokoro",
+        id="local-kokoro",
         name="Timbre Kokoro",
         role="tts",
         adapter="openai_tts",
@@ -73,7 +73,7 @@ def test_assign_distinct_project_voices_no_collisions_and_gender_match() -> None
 
 def test_openai_compat_uses_probed_voices_and_calibrated_speed(monkeypatch) -> None:
     eng = EngineConfig(
-        id="tower-chatterbox",
+        id="local-chatterbox",
         name="Timbre Chatterbox",
         role="tts",
         adapter="openai_tts",

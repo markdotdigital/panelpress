@@ -1216,7 +1216,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "list_engine_models",
         "List installed and recommended checkpoints/LoRAs for an engine (read-only; never installs or approves engines).",
         {
-            "engine_id": {"type": "string", "description": "Configured engine ID (e.g. 'mac-drawthings', 'piper-tiiny')."},
+            "engine_id": {"type": "string", "description": "Configured engine ID (e.g. 'local-drawthings', 'local-npu')."},
             "include_catalog": {"type": "boolean", "description": "Include downloadable catalog entries (default false for compact output)."},
         },
         required=["engine_id"],
