@@ -353,6 +353,59 @@ def _draw_panel_border_chrome(
                     fill=accent,
                     width=1,
                 )
+    elif bstyle == "european_clean":
+        # Crisp Franco-Belgian Ligne Claire uniform hairline frame with delicate matte gap
+        draw.polygon(poly, outline=bcolor, width=2)
+        inner = expand_polygon(poly, -4)
+        draw.polygon(inner, outline=bcolor, width=1)
+    elif bstyle == "woodblock_double":
+        # Traditional Ukiyo-e double-ruled ink border with subtle vermilion/accent corner seals
+        draw.polygon(poly, outline=bcolor, width=max(4, bwidth))
+        inner = expand_polygon(poly, -6)
+        draw.polygon(inner, outline=accent, width=2)
+        for px, py in expand_polygon(poly, -3):
+            draw.rectangle([px - 3, py - 3, px + 3, py + 3], fill=accent)
+    elif bstyle == "riso_offset":
+        # Risograph misregistered dual-ink offset border
+        shifted = [(px + 3, py + 3) for px, py in poly]
+        draw.polygon(shifted, outline=accent, width=max(2, bwidth - 1))
+        draw.polygon(poly, outline=bcolor, width=max(2, bwidth - 1))
+    elif bstyle == "vintage_ink":
+        # Silver-Age / pulp print frame with outer heavy rule + offset corner ticks
+        draw.polygon(poly, outline=bcolor, width=max(4, bwidth))
+        inner = expand_polygon(poly, -4)
+        draw.polygon(inner, outline=accent, width=1)
+        mid = expand_polygon(poly, 2)
+        n = len(mid)
+        for i in range(n):
+            p0 = mid[i]
+            p1 = mid[(i + 1) % n]
+            mx, my = (p0[0] + p1[0]) // 2, (p0[1] + p1[1]) // 2
+            draw.ellipse([mx - 2, my - 2, mx + 2, my + 2], fill=bcolor)
+    elif bstyle == "gallery_matte":
+        # Museum / gouache gallery frame with clean inner reveal rule
+        draw.polygon(expand_polygon(poly, 2), outline=accent, width=2)
+        draw.polygon(poly, outline=bcolor, width=max(3, bwidth))
+        draw.polygon(expand_polygon(poly, -6), outline=bcolor, width=1)
+    elif bstyle == "brush_raw":
+        # Expressive sumi-e hand-brushed double stroke with subtle tapered ink breaks
+        draw.polygon(poly, outline=bcolor, width=max(5, bwidth + 1))
+        n = len(poly)
+        for i in range(n):
+            p0 = poly[i]
+            p1 = poly[(i + 1) % n]
+            dx = p1[0] - p0[0]
+            dy = p1[1] - p0[1]
+            off_x = -2 if (i % 2 == 0) else 2
+            off_y = 2 if (i % 2 == 0) else -2
+            draw.line(
+                [
+                    (int(p0[0] + dx * 0.08 + off_x), int(p0[1] + dy * 0.08 + off_y)),
+                    (int(p0[0] + dx * 0.92 + off_x), int(p0[1] + dy * 0.92 + off_y)),
+                ],
+                fill=bcolor,
+                width=2,
+            )
     else:
         draw.polygon(poly, outline=bcolor, width=bwidth)
 

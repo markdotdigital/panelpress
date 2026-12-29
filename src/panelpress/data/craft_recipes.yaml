@@ -110,6 +110,38 @@ camera_composition_recipes:
     directive: Tuck a blurred foreground prop (railings, glass rim, signage, foliage, dashboard) into a lower corner to create immediate voyeuristic depth.
     prompt_cues: "foreground silhouette prop framing lower edge, layered midground action, atmospheric background separation"
 
+  - id: ligne_claire_isometric_tableau
+    label: Architectural Ligne Claire Tableau
+    shot_scale: wide_shot
+    styles: [ligne_claire_euro, risograph_zine, retro_ova_anime]
+    beats: [opening, establishing, chase, transition]
+    directive: Compose deep readable plazas, stairwells, and facades using crisp uniform contours and zero hatching so every prop tells a story cleanly at a glance.
+    prompt_cues: "clear-line isometric architectural framing, crisp uniform ink contour weight, uncluttered geometric depth planes, vivid flat shadow shapes"
+
+  - id: ukiyoe_flattened_wave_framing
+    label: Flattened Woodblock Asymmetric Framing
+    shot_scale: wide_shot
+    styles: [ukiyoe_woodblock, sumie_brush_scroll, watercolor_fable]
+    beats: [opening, climax, arrival, decompression]
+    directive: Anchor one diagonal half with sweeping natural geometry (clouds, pines, bridge timbers, mist) while balancing a tiny focal figure across open paper space.
+    prompt_cues: "flattened woodblock perspective, diagonal cloud and foliage framing bands, generous tranquil paper margin, crisp carved silhouette contour"
+
+  - id: ova_cinematic_anamorphic_cut
+    label: Retro OVA Anamorphic Reaction Cut
+    shot_scale: medium_close_up
+    styles: [retro_ova_anime, modern_anime, cyberpunk_2d_comic]
+    beats: [dialogue, reveal, tension, climax]
+    directive: Frame eyes and jawline off-axis inside horizontal cityscape reflections, window blinds, or rain-beaded glass for nostalgic theatrical drama.
+    prompt_cues: "retro 90s OVA theatrical framing, off-axis intense gaze, soft glowing bokeh street reflections, crisp painted cel-shadow shape"
+
+  - id: sumie_void_slash_composition
+    label: Sumi-e Negative Void & Brush Diagonal
+    shot_scale: medium_shot
+    styles: [sumie_brush_scroll, graphic_noir_chiaroscuro, kinetic_ink_action]
+    beats: [climax, entrance, confrontation, silent]
+    directive: Let 60 percent of the panel breathe as stark bare paper while one violent wet-brush arc sweeps across the action vector.
+    prompt_cues: "expansive stark white void background, single bold diagonal dry-brush motion arc, high-contrast calligraphic figure silhouette"
+
 lighting_color_recipes:
   - id: single_hue_emotional_wash
     label: Single-Hue Emotional Scene Wash
@@ -180,6 +212,34 @@ lighting_color_recipes:
     beats: [escalation, action, fall, descent]
     directive: Progress dominant lighting hue smoothly from cool upper tiers into warmer high-saturation lower tiers so urgency rises visually down the page.
     prompt_cues: "heightened atmospheric lighting ramp shifting from cool pale upper light into tense saturated warm glow below"
+
+  - id: archival_flat_ligne_claire
+    label: Archival Flat Daylight Harmony
+    styles: [ligne_claire_euro, slice_of_life_indie]
+    beats: [opening, dialogue, travel, chase]
+    directive: Replace murky gradients with crisp unmodulated flat fills of cerulean, ochre, terracotta, and sage separated by crisp uniform ink outlines.
+    prompt_cues: "unmodulated flat matte archival comic colors, sunny ochre cobalt and terracotta palette, crisp uniform ink borders, clean graphic shadow shapes"
+
+  - id: mineral_bokashi_gradient
+    label: Woodblock Bokashi Mineral Wash
+    styles: [ukiyoe_woodblock, watercolor_fable, gouache_impasto_epic]
+    beats: [opening, climax, arrival, epilogue]
+    directive: Sweep sky and sea with soft hand-rubbed mineral pigment gradients (indigo to bone cream, vermilion to dusk plum) framing stark carved silhouettes.
+    prompt_cues: "traditional mineral bokashi sky gradient from deep indigo to warm paper cream, vermilion and ochre flat accents, crisp carved sumi key-lines"
+
+  - id: riso_three_ink_overprint
+    label: Three-Ink Risograph Overprint
+    styles: [risograph_zine, vintage_pulp_halftone]
+    beats: [opening, dialogue, montage, action]
+    directive: Constrain the scene strictly to three spot inks (e.g. fluorescent coral, teal, deep navy) using overlapping halftone screens to build secondary hues.
+    prompt_cues: "strict three-ink risograph overprint palette of coral teal and navy, tactile halftone dot grain, slight authentic print registration offset"
+
+  - id: gouache_chiaroscuro_rim
+    label: Impasto Gouache Sculptural Rim
+    styles: [gouache_impasto_epic, whimsical_fantasy, retro_ova_anime]
+    beats: [splash, entrance, climax, reveal]
+    directive: Lay thick opaque shadowed midground washes behind crisp warm painterly rim highlights carved across silhouettes with confident flat brushwork.
+    prompt_cues: "thick opaque matte gouache brushwork, sculptural warm amber rim light against deep cool slate masses, visible painterly texture"
 
 dialogue_pacing_rules:
   - id: subtext_iceberg_economy

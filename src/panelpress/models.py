@@ -37,6 +37,14 @@ KomaTemplateId = Literal[
     "vertical_drop_3panel",
     "silent_decompression_4panel",
     "inset_bleed_reveal_3panel",
+    "full_bleed_splash_1panel",
+    "manga_4koma_strip",
+    "diagonal_shonen_clash_5panel",
+    "cinematic_9panel_grid",
+    "l_shape_anchor_4panel",
+    "panorama_and_beats_5panel",
+    "dual_parallel_split_6panel",
+    "spotlight_center_5panel",
 ]
 
 PanelType = Literal["character", "environment"]
@@ -841,6 +849,12 @@ PageChromeBorderStyle = Literal[
     "rough_heavy",
     "storybook_frame",
     "rounded_thin",
+    "european_clean",
+    "woodblock_double",
+    "riso_offset",
+    "vintage_ink",
+    "gallery_matte",
+    "brush_raw",
 ]
 
 
