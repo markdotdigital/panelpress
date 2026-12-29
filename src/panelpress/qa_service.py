@@ -709,11 +709,24 @@ _CROWD_EXEMPTION_RE = re.compile(
 )
 
 
+_SKIN_CLONE_EXEMPT_STYLE_RE = re.compile(
+    r"\b(?:"
+    r"pixel\s*art|pixel_art|16[- ]?bit|8[- ]?bit|snes|nes\s+sprite|pixelated|"
+    r"stained[- ]?glass|stained_glass|vitrail|mosaic|"
+    r"cyanotype|blueprint|technical\s+manual|schematic|"
+    r"papercut|paper[- ]?cut|origami|shadowbox|"
+    r"ukiyo[- ]?e|woodblock|risograph|sumi[- ]?e"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
 def _evaluate_extra_face_clone_gate(
     slot: Slot | None,
     face_bboxes: list[tuple[float, float, float, float]] | None,
     *,
     face_detection_method: str | None = None,
+    style_preset: str | None = None,
 ) -> tuple[bool, int, int]:
     """
     Deterministic check for unexpected extra foreground faces (character clones) on bound slots.
@@ -734,9 +747,14 @@ def _evaluate_extra_face_clone_gate(
         *(str(c or "") for c in (slot.chunks or [])),
         str(slot.panel_id or ""),
         str(getattr(slot, "scene_description", "") or ""),
+        str(style_preset or ""),
     ]
     prompt_blob = " ".join(p for p in prompt_parts if p.strip())
     if prompt_blob and _CROWD_EXEMPTION_RE.search(prompt_blob):
+        return False, len(boxes), expected_count
+    # Noisy HSV skin-blob heuristics false-fire on blocky pixel sprites, glowing fire/stone,
+    # stained-glass tesserae, and craft cardstock; real Haar/YuNet/VLM face boxes still gate clones.
+    if face_detection_method == "skin_focal_cluster" and prompt_blob and _SKIN_CLONE_EXEMPT_STYLE_RE.search(prompt_blob):
         return False, len(boxes), expected_count
 
     areas = sorted(
@@ -817,6 +835,8 @@ def _run_panel_ocr_audit(
         return empty
 
     allows_signage = _slot_expects_diegetic_signage(slot)
+    img_w = max(1, int(res.get("width") or 1))
+    img_h = max(1, int(res.get("height") or 1))
     detected_texts: list[str] = []
     boxes: list[tuple[float, float, float, float]] = []
     has_bottom_subtitle = False
@@ -833,8 +853,6 @@ def _run_panel_ocr_audit(
             conf = float(line.get("score") or 0.0)
         except (TypeError, ValueError):
             conf = 0.0
-        if conf < 0.55:
-            continue
         norm_box = line.get("norm_box")
         valid_box: tuple[float, float, float, float] | None = None
         if isinstance(norm_box, (list, tuple)) and len(norm_box) == 4:
@@ -845,11 +863,24 @@ def _run_panel_ocr_audit(
             except (TypeError, ValueError):
                 valid_box = None
 
+        norm_w = (valid_box[2] - valid_box[0]) if valid_box is not None else 0.0
+        norm_h = (valid_box[3] - valid_box[1]) if valid_box is not None else 0.0
+        px_aspect = ((norm_w * img_w) / max(1.0, norm_h * img_h)) if valid_box is not None else 0.0
+
         is_bottom_band = bool(
             valid_box is not None
-            and (valid_box[1] >= 0.72 or (valid_box[3] >= 0.84 and (valid_box[2] - valid_box[0]) >= 0.14))
+            and (valid_box[1] >= 0.72 or (valid_box[3] >= 0.84 and norm_w >= 0.14))
         )
-        if is_bottom_band:
+        # Standard high-confidence bottom subtitles OR lower-confidence horizontal pseudo-glyph
+        # banners/subtitles (4+ glyphs spanning >=14% width with horizontal text-strip aspect >=2.0).
+        is_bottom_pseudo_strip = bool(
+            is_bottom_band
+            and len(alnum) >= 4
+            and conf >= 0.25
+            and norm_w >= 0.14
+            and px_aspect >= 2.0
+        )
+        if is_bottom_band and (conf >= 0.55 or is_bottom_pseudo_strip):
             has_bottom_subtitle = True
             has_baked_text = True
             detected_texts.append(raw_txt)
@@ -910,8 +941,12 @@ def audit_panel_image(
     face_confidence = cv["face_confidence"]
     recommended_crop_center = cv["recommended_crop_center"]
 
+    proj_style_preset = getattr(project, "style_preset", None) if project is not None else None
     cv_clone_triggered, cv_counted_faces, cv_expected_faces = _evaluate_extra_face_clone_gate(
-        slot, all_face_bboxes, face_detection_method=face_method
+        slot,
+        all_face_bboxes,
+        face_detection_method=face_method,
+        style_preset=proj_style_preset,
     )
     if cv_clone_triggered:
         if "unexpected_extra_faces_cv" not in defects:
@@ -1243,7 +1278,10 @@ def audit_panel_image(
                     )
 
     post_clone_triggered, post_counted_faces, post_expected_faces = _evaluate_extra_face_clone_gate(
-        slot, all_face_bboxes, face_detection_method=face_method
+        slot,
+        all_face_bboxes,
+        face_detection_method=face_method,
+        style_preset=proj_style_preset,
     )
     if post_clone_triggered and "unexpected_extra_faces_cv" not in defects:
         defects.append("unexpected_extra_faces_cv")

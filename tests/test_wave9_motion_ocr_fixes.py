@@ -18,9 +18,15 @@ from panelpress.adapters.drawthings_client import compile_drawthings_prompt
 from panelpress.adapters.registry import EngineRegistry
 from panelpress.adapters.tiiny import TIINY_OCR_MODEL, ocr_tiiny_image
 from panelpress.app import create_app
-from panelpress.audio_service import export_audio_drama_mix, parse_dialogue_stage_cues
+from panelpress.audio_service import (
+    audio_cache_key,
+    build_playback_script,
+    export_audio_drama_mix,
+    parse_dialogue_stage_cues,
+)
 from panelpress.compositor.koma import apply_style_print_finish, render_koma_page
 from panelpress.compositor.video_export import (
+    _sample_camera_frame,
     compute_stage_viewport,
     ease_in_out_cubic,
 )
@@ -291,24 +297,62 @@ def test_tiiny_pp_ocr_flags_bottom_subtitles_and_respects_intentional_signage(
     assert "baked_text_ocr" in rep_gib.defects
     assert rep_gib.passed is False
 
-    # Case D: Live parser sanity for ocr_tiiny_image
-    monkeypatch.setattr(
-        "panelpress.adapters.tiiny._http_bytes",
-        lambda *a, **kw: json.dumps(
+    # Case D: Live parser sanity for ocr_tiiny_image — verifies use_layout=False, image-block skip, and poly fallback
+    seen_payloads: list[dict[str, Any]] = []
+
+    def _fake_http_bytes(method: str, url: str, payload: dict[str, Any] | None = None, **kw: Any) -> bytes:
+        if isinstance(payload, dict):
+            seen_payloads.append(payload)
+        return json.dumps(
             {
                 "model": "pp-ocrv6-medium",
                 "data": [
                     {
                         "text": "TESTSUB",
-                        "lines": [{"text": "TESTSUB", "score": 0.95, "box": [64, 576, 576, 620]}],
+                        "lines": [
+                            {"text": "", "score": 0.6, "box": [0, 0, 640, 640], "type": "image"},
+                            {"text": "TESTSUB", "score": 0.95, "box": [64, 576, 576, 620], "type": "text"},
+                            {
+                                "text": "POLYLINE",
+                                "score": 0.88,
+                                "poly": [[128, 520], [512, 520], [512, 560], [128, 560]],
+                                "type": "text",
+                            },
+                        ],
                     }
                 ],
             }
-        ).encode("utf-8"),
-    )
+        ).encode("utf-8")
+
+    monkeypatch.setattr("panelpress.adapters.tiiny._http_bytes", _fake_http_bytes)
     parsed = ocr_tiiny_image("http://127.0.0.1:18843", panel_img)
-    assert parsed["lines"][0]["text"] == "TESTSUB"
+    assert seen_payloads and seen_payloads[0].get("use_layout") is False
+    assert [ln["text"] for ln in parsed["lines"]] == ["TESTSUB", "POLYLINE"]
     assert parsed["lines"][0]["norm_box"] == (0.1, 0.9, 0.9, 0.9688)
+    assert parsed["lines"][1]["norm_box"] == (0.2, 0.8125, 0.8, 0.875)
+
+    # Case E: Bottom-band pseudo-glyph banner (e.g. 5 CJK glyphs at 0.34 confidence, wide strip) IS caught,
+    # while single-character decorative hits and mid-panel low-conf artifacts are NOT false-flagged.
+    reg.register_writer_adapter(
+        "tiiny_ai",
+        _FakeTiinyOcrAdapter(
+            [
+                {"text": "中", "score": 0.92, "norm_box": (0.4, 0.5, 0.55, 0.6)},
+                {"text": "状会舍传渠", "score": 0.336, "norm_box": (0.38, 0.883, 0.61, 0.923)},
+            ]
+        ),  # type: ignore[arg-type]
+    )
+    rep_pseudo = audit_panel_image(
+        image_path=panel_img,
+        slot=slot_clean,
+        config_manager=cm,
+        engine_registry=reg,
+        use_vlm=False,
+        use_ocr=True,
+    )
+    assert rep_pseudo.ocr_baked_text_detected is True
+    assert "baked_subtitle_ocr" in rep_pseudo.defects
+    assert rep_pseudo.ocr_detected_texts == ["状会舍传渠"]
 
 
 # ---------------------------------------------------------------------------
@@ -514,3 +558,171 @@ def test_motion_comic_video_export_e2e_and_error_paths(
     assert "1280x720" in probe_info
     assert "Audio: aac" in probe_info
     assert "stereo" in probe_info
+
+
+# ---------------------------------------------------------------------------
+# 7. Deep Regression Tests for Wave 9 Hardening Fixes
+# ---------------------------------------------------------------------------
+
+
+def test_cast_member_real_fields_gender_and_stylized_skin_clone_gate() -> None:
+    from panelpress.qa_service import _evaluate_extra_face_clone_gate
+
+    # Real CastMember fields (`archetype` + `sheet_notes`) trigger `1boy, solo` even when hair_lock is gender-neutral
+    kane = CastMember(
+        id="c_kane",
+        name="Kane",
+        canonical_hair_lock="short dark hair, scar across brow",
+        default_wardrobe="long grey coat",
+        archetype="Grizzled male detective",
+        sheet_notes="tall rugged man in his 40s",
+    )
+    pos, _ = compile_drawthings_prompt(
+        positive="Kane examining a clue in the alley",
+        negative="worst quality",
+        cast={"c_kane": kane},
+        character_profile_ids=["c_kane"],
+        model_name="nova_anime_xl_f16.ckpt",
+    )
+    assert "1boy, solo" in pos
+    assert "1girl" not in pos
+
+    # Noisy HSV skin_focal_cluster is exempt on blocky pixel art, while vlm_critic still catches real clones
+    px_slot = Slot(
+        slot_id="s1",
+        panel_id="p1_s1",
+        panel_type="character",
+        character_profile_ids=["c_kane"],
+        chunks=["Kane crouching in dungeon", "tunic", "torchlight", "16-bit SNES pixel art RPG illustration"],
+    )
+    two_boxes = [(0.14, 0.14, 0.34, 0.42), (0.64, 0.14, 0.84, 0.42)]
+    trig_skin, _, _ = _evaluate_extra_face_clone_gate(
+        px_slot, two_boxes, face_detection_method="skin_focal_cluster", style_preset="pixel_art_16bit"
+    )
+    assert trig_skin is False
+    trig_vlm, _, _ = _evaluate_extra_face_clone_gate(
+        px_slot, two_boxes, face_detection_method="vlm_critic", style_preset="pixel_art_16bit"
+    )
+    assert trig_vlm is True
+
+
+def test_lettering_strips_stage_cues_and_speed_aware_audio_cache_keys(tmp_path: Path) -> None:
+    panel_png = _make_sample_panel(tmp_path / "bal_panel.png")
+    out_png = tmp_path / "bal_page.png"
+    meta: dict[str, Any] = {}
+    render_koma_page(
+        {
+            "page_number": 1,
+            "template_id": "full_bleed_splash_1panel",
+            "scene_header": "STAGE CUE TEST",
+            "panels": [
+                {
+                    "panel_id": "p1_s1",
+                    "image_path": str(panel_png),
+                    "dialogue": [
+                        {"speaker": "Marcus", "text": "(whispering) Keep low.", "style": "speech"},
+                        {"speaker": "Marcus", "text": "(shouting) Vault door!", "style": "speech"},
+                    ],
+                }
+            ],
+        },
+        out_png,
+        comic_title="CUE TEST",
+        metadata_out=meta,
+    )
+    resolved = meta["panel_lettering"][0]["resolved_balloons"]
+    assert [b["style"] for b in resolved] == ["whisper", "shout"]
+
+    # Speed-aware audio_cache_key: backward compatible at 1.0, distinct at 1.25 / prosody speed
+    k_base = audio_cache_key("kokoro:af_bella", "warm", "Watch out!", style="speech")
+    k_one = audio_cache_key("kokoro:af_bella", "warm", "Watch out!", style="speech", speed=1.0)
+    k_fast = audio_cache_key("kokoro:af_bella", "warm", "Watch out!", style="speech", speed=1.25)
+    assert k_base == k_one
+    assert k_fast != k_base
+
+    client, store, cm, reg = _make_test_app(tmp_path)
+    client.post("/api/projects", json={"slug": "cue-sync", "title": "Cue Sync", "page_count": 1})
+    proj = store.get_project("cue-sync")
+    proj.cast["marcus"] = CastMember(id="marcus", name="Marcus", voice_speed=1.2)
+    proj.pages[0].slots["s1"].balloons = [
+        Balloon(speaker="Marcus", text="(urgently) Watch the ridge?!", style="speech")
+    ]
+    store.save_project(proj)
+    script = build_playback_script(proj, store.project_dir("cue-sync"), config_manager=cm, engine_registry=reg)
+    beat0 = script["beats"][0]
+    assert beat0["text"] == "Watch the ridge?!"
+    assert beat0["prosody_speed_mult"] > 1.05
+    mix = export_audio_drama_mix(
+        slug="cue-sync",
+        project_store=store,
+        config_manager=cm,
+        engine_registry=reg,
+        synthesize_missing=False,
+    )
+    # Burned subtitles receive clean spoken text without raw "(urgently)" stage cues
+    assert "(urgently)" not in mix["beat_timings"][0]["text"].lower()
+    assert mix["beat_timings"][0]["text"] == "Watch the ridge?!"
+
+
+def test_video_viewport_preserves_tall_panels_and_multipage_cache_eviction(tmp_path: Path) -> None:
+    # Tall panel (character_spotlight_3panel s1: 704x1716) in 16:9 landscape must NOT clip top or bottom!
+    tall_bbox = [32 / PAGE_W, 68 / PAGE_H, 736 / PAGE_W, 1784 / PAGE_H]
+    cx, cy, vw, vh = compute_stage_viewport(tall_bbox, (1280, 720))
+    assert abs((vw / vh) - (1280.0 / 720.0)) < 1e-3
+    assert vh >= (1784 - 68) * 1.15
+    # Verify actual sampled pixels preserve bright top & bottom strips of the tall panel inside 1280x720
+    stage = Image.new("RGB", (PAGE_W, PAGE_H), color=(20, 20, 28))
+    d = ImageDraw.Draw(stage)
+    d.rectangle([32, 68, 736, 130], fill=(255, 40, 40))  # Top header band
+    d.rectangle([32, 1720, 736, 1784], fill=(40, 255, 80))  # Bottom edge band
+    frame = _sample_camera_frame(stage, (cx, cy, vw, vh), (1280, 720), zoom_factor=1.0)
+    arr = np.asarray(frame)
+    has_red_top = bool(np.any((arr[:, :, 0] > 200) & (arr[:, :, 1] < 80)))
+    has_green_bot = bool(np.any((arr[:, :, 1] > 200) & (arr[:, :, 0] < 80)))
+    stage.close()
+    frame.close()
+    assert has_red_top and has_green_bot
+
+    # Multi-page export: Page 1 full-bleed (spotlight returns base_st) + Page 2 6-panel (triggers >6 cache evictions) + Page 3
+    client, store, cm, reg = _make_test_app(tmp_path)
+    client.post("/api/projects", json={"slug": "multi-vid", "title": "Multi Vid", "page_count": 3})
+    proj = store.get_project("multi-vid")
+    pdir = store.project_dir("multi-vid")
+    _make_sample_panel(pdir / "panels" / "p1_s1.png", (60, 100, 160))
+    proj.pages[0].template_id = "full_bleed_splash_1panel"
+    proj.pages[0].slots = {
+        "s1": Slot(
+            slot_id="s1",
+            panel_id="p1_s1",
+            balloons=[Balloon(speaker="Hero", text="(whispering) Page one begins.")],
+        )
+    }
+    proj.pages[1].template_id = "asymmetric_6panel_grid"
+    proj.pages[1].slots = {
+        f"s{i}": Slot(
+            slot_id=f"s{i}",
+            panel_id=f"p2_s{i}",
+            balloons=[Balloon(speaker="Hero", text=f"Panel {i}.")],
+        )
+        for i in range(1, 7)
+    }
+    proj.pages[2].template_id = "character_spotlight_3panel"
+    proj.pages[2].slots = {
+        f"s{i}": Slot(
+            slot_id=f"s{i}",
+            panel_id=f"p3_s{i}",
+            balloons=[Balloon(speaker="Hero", text=f"Finale {i}.")],
+        )
+        for i in range(1, 4)
+    }
+    store.save_project(proj)
+
+    r_vid = client.post(
+        "/api/projects/multi-vid/export/video",
+        json={"aspect_ratio": "landscape", "fps": 12, "burn_subtitles": True, "synthesize_missing": False},
+    )
+    assert r_vid.status_code == 200, r_vid.text
+    vb = r_vid.json()
+    assert vb["ok"] is True
+    assert vb["size_bytes"] > 4096
+    assert (pdir / vb["video_path"]).is_file()

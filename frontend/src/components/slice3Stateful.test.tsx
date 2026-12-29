@@ -4686,4 +4686,143 @@ describe("Slice 3 stateful regression tests", () => {
     const link = h.container.querySelector('[data-testid="export-audio-drama-link"]');
     expect(link?.textContent).toContain("MONO");
   });
+
+  it("Wave 9 stateful UI: ComicPlayerModal Motion Comic MP4 export toggles aspect, subtitles, cache-busts <video>, and keeps exported download filename", async () => {
+    const videoExportSpy = vi.spyOn(api, "exportMotionComicVideo").mockResolvedValue({
+      ok: true,
+      slug: "wave9-video-ui",
+      video_path: "exports/wave9-video-ui_motion_comic_portrait.mp4",
+      video_url: "/api/projects/wave9-video-ui/files/exports/wave9-video-ui_motion_comic_portrait.mp4",
+      poster_path: "exports/wave9-video-ui_motion_comic_portrait_poster.jpg",
+      poster_url: "/api/projects/wave9-video-ui/files/exports/wave9-video-ui_motion_comic_portrait_poster.jpg",
+      audio_path: "exports/wave9-video-ui_audio_drama.wav",
+      audio_url: "/api/projects/wave9-video-ui/files/exports/wave9-video-ui_audio_drama.wav",
+      duration_sec: 12.4,
+      width: 720,
+      height: 1280,
+      fps: 24,
+      frame_count: 298,
+      size_bytes: 2621440,
+      aspect_ratio: "portrait",
+      burn_subtitles: true,
+      beat_count: 4,
+      spoken_count: 3,
+      sfx_count: 1,
+      stereo: true,
+      reverb_amount: 0.18,
+      warnings: [],
+    });
+
+    const h = await setupDom();
+    harness = h;
+    const proj: ProjectState = {
+      schema_version: 1,
+      slug: "wave9-video-ui",
+      title: "Wave 9 Video UI",
+      subtitle: "",
+      issue_badge: "ISSUE #01",
+      synopsis: "",
+      autonomy_level: 2,
+      default_image_engine_id: "blueprint-local",
+      default_writer_engine_id: null,
+      cast: {},
+      pages: [
+        {
+          page_number: 1,
+          template_id: "character_spotlight_3panel",
+          scene_header: "S1",
+          cover_meta: null,
+          composite_path: null,
+          slots: {},
+          snapshots: [],
+        },
+      ],
+      chat_history: [],
+      pdf_path: null,
+      continuity_sheet_path: null,
+      created_at: "2026-12-29T00:00:00Z",
+      updated_at: "2026-12-29T00:00:00Z",
+    };
+
+    await act(async () => {
+      h.root.render(
+        <ComicPlayerModal
+          open
+          onClose={() => {}}
+          project={proj}
+          cacheBust={1}
+          pdfUrl="/test.pdf"
+          initialBeats={[
+            {
+              beat_id: "b1",
+              kind: "balloon",
+              page_number: 1,
+              template_id: "character_spotlight_3panel",
+              is_cover: false,
+              cover_role: null,
+              slot_id: "s1",
+              panel_id: "p1_s1",
+              speaker: "Hannah",
+              cast_id: "hannah",
+              style: "whisper",
+              text: "Follow the lantern light.",
+              voice_instruct: "gentle",
+              cache_key: "k1",
+              cached: false,
+              audio_url: null,
+              duration_sec: 2.0,
+              panel_bbox: [0, 0, 0.57, 1],
+              item_coords: [0.1, 0.1, 0.4, 0.3],
+              pan: -0.35,
+              page_image_url: null,
+              panel_image_url: null,
+            },
+          ]}
+        />
+      );
+    });
+
+    // Select 9:16 portrait aspect + enable Burn cinema subtitles
+    const portraitBtn = h.container.querySelector('[data-testid="video-aspect-portrait"]')!;
+    await act(async () => {
+      portraitBtn.click();
+    });
+    const subCheckbox = h.container.querySelector(
+      '[data-testid="video-burn-subtitles"]'
+    ) as MiniHTMLInputElement;
+    await act(async () => {
+      setCheckboxChecked(subCheckbox, true);
+    });
+
+    // Export Motion Comic (.mp4)
+    const vidBtn = h.container.querySelector('[data-testid="export-motion-comic-btn"]')!;
+    await act(async () => {
+      vidBtn.click();
+    });
+
+    expect(videoExportSpy).toHaveBeenCalledWith(
+      "wave9-video-ui",
+      expect.objectContaining({
+        aspect_ratio: "portrait",
+        burn_subtitles: true,
+        stereo: true,
+      })
+    );
+
+    const videoEl = h.container.querySelector('[data-testid="export-motion-comic-preview"]')!;
+    expect(videoEl).not.toBeNull();
+    expect(videoEl.getAttribute("src")).toContain("_motion_comic_portrait.mp4?t=");
+    expect(videoEl.getAttribute("poster")).toContain("_motion_comic_portrait_poster.jpg?t=");
+    expect(videoEl.getAttribute("width")).toBe("720");
+    expect(videoEl.getAttribute("height")).toBe("1280");
+
+    // Switching aspect toggle to 16:9 BEFORE downloading must NOT corrupt the already-exported download filename!
+    const landscapeBtn = h.container.querySelector('[data-testid="video-aspect-landscape"]')!;
+    await act(async () => {
+      landscapeBtn.click();
+    });
+    const dlLink = h.container.querySelector('[data-testid="export-motion-comic-link"]')!;
+    expect(dlLink.getAttribute("download")).toBe("wave9-video-ui_motion_comic_portrait.mp4");
+    expect(dlLink.textContent).toContain("720x1280");
+  });
 });

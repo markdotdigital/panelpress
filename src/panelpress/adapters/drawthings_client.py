@@ -1288,6 +1288,10 @@ def _normalize_cast_entry(entry: CastMember | dict[str, Any]) -> dict[str, Any]:
         return {
             "id": entry.id,
             "name": entry.name,
+            "archetype": str(getattr(entry, "archetype", "") or ""),
+            "personality": str(getattr(entry, "personality", "") or ""),
+            "sheet_notes": str(getattr(entry, "sheet_notes", "") or ""),
+            "relationships": str(getattr(entry, "relationships", "") or ""),
             "role": str(getattr(entry, "role", "") or ""),
             "notes": str(getattr(entry, "notes", "") or ""),
             "voice_description": str(getattr(entry, "voice_description", "") or ""),
@@ -2062,6 +2066,10 @@ def compile_drawthings_prompt(
                     for k in (
                         "chunk1_identity",
                         "chunk2_wardrobe",
+                        "archetype",
+                        "personality",
+                        "sheet_notes",
+                        "relationships",
                         "role",
                         "notes",
                         "voice_description",

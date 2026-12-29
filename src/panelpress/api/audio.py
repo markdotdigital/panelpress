@@ -22,6 +22,7 @@ from panelpress.audio_service import (
     ensure_ambient_bed_wav,
     ensure_sfx_stinger_wav,
     export_audio_drama_mix,
+    parse_dialogue_stage_cues,
     synthesize_text_cached,
 )
 from panelpress.project_store import resolve_safe_repo_path, validate_slug
@@ -308,19 +309,22 @@ def preview_character_voice(
         if member.voice_ref_audio_path:
             ref_audio_path = _resolve_safe_voice_ref_audio(member.voice_ref_audio_path, pdir)
             ref_text = member.voice_ref_text or ""
+    spoken_text, eff_style, prosody_mult = parse_dialogue_stage_cues(
+        body.text, explicit_style=body.style
+    )
     try:
         return synthesize_text_cached(
             project_slug=project.slug,
             project_dir=pdir,
-            text=body.text,
+            text=spoken_text,
             instruct=instruct,
             config_manager=config_manager,
             engine_registry=engine_registry,
             requested_engine_id=body.engine_id or project.default_tts_engine_id,
-            style=body.style,
+            style=eff_style,
             speaker=speaker,
             voice=eff_voice,
-            speed=eff_speed,
+            speed=eff_speed * prosody_mult,
             ref_audio=ref_audio_path,
             ref_text=ref_text,
         )

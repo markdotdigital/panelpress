@@ -18,6 +18,62 @@ from panelpress.models import Balloon, Caption, SfxItem, Slot
 from panelpress.templates_meta import INK_BORDER_COLOR
 
 _SFX_PAREN_QUALIFIER_RE = re.compile(r"\s*\([^)]{1,40}\)")
+_STAGE_CUE_RE = re.compile(
+    r"(?:^|\s)\((whispering|whispers|softly|quietly|hushed|mutters?|muttering|"
+    r"shouting|shouts|yelling|yells|screaming|screams|roars?|"
+    r"thinking|inner\s+voice|to\s+(?:self|himself|herself|themselves)|"
+    r"panting|breathless|urgently|rushing|gasps?|gasping|laughs?|laughing|"
+    r"chuckles?|sighs?|sighing|slowly|sarcastically|dryly|trembling|nervously)\)\s*",
+    re.IGNORECASE,
+)
+
+
+def parse_dialogue_stage_cues(
+    text: str,
+    explicit_style: str = "speech",
+) -> tuple[str, str, float]:
+    """
+    Extract parenthetical stage directions from dialogue so neither comic balloons nor TTS
+    render/speak them verbatim, infer expressive delivery style when the balloon style is
+    default `speech`, and compute an expressive prosody speed multiplier.
+    Returns `(clean_text, effective_style, prosody_speed_mult)`.
+    """
+    raw = str(text or "").strip()
+    norm_style = str(explicit_style or "speech").strip().lower()
+    if norm_style not in {"speech", "whisper", "shout", "thought"}:
+        norm_style = "speech"
+    if not raw:
+        return "", norm_style, 1.0
+
+    cues: list[str] = [m.group(1).strip().lower() for m in _STAGE_CUE_RE.finditer(raw)]
+    cleaned = _STAGE_CUE_RE.sub(" ", raw)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    if not cleaned:
+        cleaned = raw
+
+    inferred_style = norm_style
+    speed_mult = 1.0
+    if cues:
+        cue_blob = " ".join(cues)
+        if norm_style == "speech":
+            if any(k in cue_blob for k in ("whisper", "softly", "quietly", "hushed", "mutter")):
+                inferred_style = "whisper"
+            elif any(k in cue_blob for k in ("shout", "yell", "scream", "roar")):
+                inferred_style = "shout"
+            elif any(k in cue_blob for k in ("think", "inner", "to self", "to himself", "to herself")):
+                inferred_style = "thought"
+        if any(k in cue_blob for k in ("panting", "breathless", "urgently", "rushing", "gasp")):
+            speed_mult *= 1.07
+        elif any(k in cue_blob for k in ("slowly", "sigh", "trembling")):
+            speed_mult *= 0.93
+
+    if "?!" in cleaned or "!?" in cleaned:
+        speed_mult *= 1.04
+    elif cleaned.endswith("...") and inferred_style != "shout":
+        speed_mult *= 0.95
+
+    speed_mult = round(max(0.84, min(1.18, speed_mult)), 3)
+    return cleaned, inferred_style, speed_mult
 _MD_BOLD_RE = re.compile(r"(?<!\*)\*\*(?!\s)([^\s*](?:[^*\n]*?[^\s*])?)\*\*(?!\*)")
 _MD_ITALIC_STAR_RE = re.compile(r"(?<![\w*])\*(?!\s)([^\s*](?:[^*\n]*?[^\s*])?)\*(?![\w*])")
 _MD_BOLD_UNDER_RE = re.compile(r"(?<![\w_])__(?!\s)([^\s_](?:[^_\n]*?[^\s_])?)__(?![\w_])")
@@ -2178,6 +2234,11 @@ def render_panel_lettering(
             if not text:
                 continue
             is_caption = speaker.lower() in ("narrator", "caption", "system")
+            raw_bstyle = str(bubble.get("style") or "speech").strip().lower()
+            if not is_caption:
+                text, bstyle_est, _ = parse_dialogue_stage_cues(text, explicit_style=raw_bstyle)
+            else:
+                bstyle_est = raw_bstyle
             pos = str(bubble.get("position", "auto") or "auto")
             explicit_tail = bubble.get("tail_target")
 
@@ -2201,7 +2262,6 @@ def render_panel_lettering(
                 tail_rel = [float(explicit_tail[0]), float(explicit_tail[1])]
             target_tail_local = (float(tail_rel[0]) * pw, float(tail_rel[1]) * ph)
 
-            bstyle_est = str(bubble.get("style") or "speech").strip().lower()
             is_scalloped_est = bstyle_est in {"shout", "thought"}
             if is_caption:
                 cap_max_w = min(300, int(pw * 0.68)) if pw < 520 else min(390, int(pw * 0.78))
@@ -2336,7 +2396,7 @@ def render_panel_lettering(
             ty = y0 + float(tail_rel[1]) * ph
 
             draw_tail = not is_env_panel or explicit_tail is not None
-            bstyle = str(bubble.get("style") or "speech")
+            bstyle = bstyle_est
             draw_manga_balloon(
                 draw,
                 text,

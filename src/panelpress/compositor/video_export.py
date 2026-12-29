@@ -15,7 +15,7 @@ from PIL import Image, ImageDraw, ImageFilter
 
 from panelpress.compositor.fonts import get_comic_font, measure_text_width
 from panelpress.compositor.koma import render_koma_page
-from panelpress.compositor.lettering import sanitize_comic_text
+from panelpress.compositor.lettering import parse_dialogue_stage_cues, sanitize_comic_text
 from panelpress.project_store import ProjectStore, resolve_safe_repo_path
 from panelpress.templates_meta import PAGE_H, PAGE_W
 
@@ -28,8 +28,8 @@ _ASPECT_DIMENSIONS: dict[str, tuple[int, int]] = {
 }
 
 _THEATER_BG_RGB = (11, 13, 20)
-_STAGE_PAD_X = 480
-_STAGE_PAD_Y = 360
+_STAGE_PAD_X = 0
+_STAGE_PAD_Y = 0
 _VERIFIED_FFMPEG_CACHE: dict[str, bool] = {}
 
 
@@ -94,8 +94,10 @@ def compute_stage_viewport(
     margin_ratio: float = 0.08,
 ) -> tuple[float, float, float, float]:
     """
-    Compute a distortion-free `(cx, cy, vw, vh)` camera viewport in padded stage coordinates
+    Compute a distortion-free `(cx, cy, vw, vh)` camera viewport in stage pixel coordinates
     that cleanly encloses `panel_bbox` with the exact output aspect ratio `out_size`.
+    Because `_sample_camera_frame` samples via subpixel AFFINE transform with `_THEATER_BG_RGB`
+    fill, tall/full-page panels in 16:9 and wide panels in 9:16 are never clipped.
     """
     out_w, out_h = max(64, int(out_size[0])), max(64, int(out_size[1]))
     target_ar = out_w / float(out_h)
@@ -128,38 +130,13 @@ def compute_stage_viewport(
         vh = req_h
         vw = vh * target_ar
 
-    stage_w = float(page_w + 2 * pad_x)
-    stage_h = float(page_h + 2 * pad_y)
-    # Clamp viewport so it never exceeds stage bounds
-    if vw > stage_w:
-        vw = stage_w
-        vh = vw / target_ar
-    if vh > stage_h:
-        vh = stage_h
-        vw = vh * target_ar
-
-    half_w = vw * 0.5
-    half_h = vh * 0.5
-    cx = max(half_w, min(stage_w - half_w, cx))
-    cy = max(half_h, min(stage_h - half_h, cy))
     return (cx, cy, vw, vh)
 
 
 def _mount_page_on_stage(page_rgb: Image.Image) -> Image.Image:
-    stage = Image.new(
-        "RGB",
-        (PAGE_W + 2 * _STAGE_PAD_X, PAGE_H + 2 * _STAGE_PAD_Y),
-        color=_THEATER_BG_RGB,
-    )
     if page_rgb.size != (PAGE_W, PAGE_H):
-        resized = page_rgb.resize((PAGE_W, PAGE_H), Image.Resampling.LANCZOS)
-        try:
-            stage.paste(resized, (_STAGE_PAD_X, _STAGE_PAD_Y))
-        finally:
-            resized.close()
-    else:
-        stage.paste(page_rgb, (_STAGE_PAD_X, _STAGE_PAD_Y))
-    return stage
+        return page_rgb.resize((PAGE_W, PAGE_H), Image.Resampling.LANCZOS)
+    return page_rgb.copy()
 
 
 def _build_spotlight_stage(
@@ -182,10 +159,10 @@ def _build_spotlight_stage(
     mask = Image.new("L", base_stage.size, 0)
     try:
         draw = ImageDraw.Draw(mask)
-        rx0 = int(_STAGE_PAD_X + bx0 * PAGE_W) - 8
-        ry0 = int(_STAGE_PAD_Y + by0 * PAGE_H) - 8
-        rx1 = int(_STAGE_PAD_X + bx1 * PAGE_W) + 8
-        ry1 = int(_STAGE_PAD_Y + by1 * PAGE_H) + 8
+        rx0 = max(0, int(bx0 * PAGE_W) - 8)
+        ry0 = max(0, int(by0 * PAGE_H) - 8)
+        rx1 = min(base_stage.width, int(bx1 * PAGE_W) + 8)
+        ry1 = min(base_stage.height, int(by1 * PAGE_H) + 8)
         draw.rectangle([rx0, ry0, rx1, ry1], fill=255)
         soft_mask = mask.filter(ImageFilter.GaussianBlur(radius=10))
         try:
@@ -204,20 +181,24 @@ def _sample_camera_frame(
     zoom_factor: float = 1.0,
     shake_xy: tuple[float, float] = (0.0, 0.0),
 ) -> Image.Image:
+    """Subpixel-accurate camera sampler with seamless theater-dark fill outside page bounds."""
     cx, cy, vw, vh = viewport
+    out_w, out_h = max(1, int(out_size[0])), max(1, int(out_size[1]))
     eff_zoom = max(0.85, min(1.35, float(zoom_factor)))
     zw = vw / eff_zoom
     zh = vh / eff_zoom
     sx, sy = float(shake_xy[0]), float(shake_xy[1])
-    x0 = max(0.0, min(stage.width - zw, (cx + sx) - zw * 0.5))
-    y0 = max(0.0, min(stage.height - zh, (cy + sy) - zh * 0.5))
-    x1 = min(float(stage.width), x0 + zw)
-    y1 = min(float(stage.height), y0 + zh)
-    crop = stage.crop((int(round(x0)), int(round(y0)), int(round(x1)), int(round(y1))))
-    try:
-        return crop.resize(out_size, Image.Resampling.BILINEAR)
-    finally:
-        crop.close()
+    x0 = (cx + sx) - zw * 0.5
+    y0 = (cy + sy) - zh * 0.5
+    scale_x = zw / float(out_w)
+    scale_y = zh / float(out_h)
+    return stage.transform(
+        (out_w, out_h),
+        Image.Transform.AFFINE,
+        (scale_x, 0.0, x0, 0.0, scale_y, y0),
+        resample=Image.Resampling.BILINEAR,
+        fillcolor=_THEATER_BG_RGB,
+    )
 
 
 def _draw_cinema_subtitle(
@@ -228,7 +209,11 @@ def _draw_cinema_subtitle(
     kind: str,
     font_id: str | None = None,
 ) -> Image.Image:
-    clean_txt = sanitize_comic_text(text).strip()
+    sanitized = sanitize_comic_text(text).strip()
+    if kind == "balloon":
+        clean_txt, _, _ = parse_dialogue_stage_cues(sanitized, explicit_style="speech")
+    else:
+        clean_txt = sanitized
     if not clean_txt or kind in ("silent_panel", "sfx"):
         return frame
 
@@ -432,18 +417,21 @@ def export_motion_comic_video(
     page_stage_cache: dict[int, tuple[Image.Image, Image.Image]] = {}
     spotlight_cache: dict[tuple[int, tuple[float, ...]], Image.Image] = {}
 
-    def _get_page_stages(pn: int) -> tuple[Image.Image, Image.Image]:
+    def _get_page_stages(pn: int, *, pinned_pn: int | None = None) -> tuple[Image.Image, Image.Image]:
         if pn not in page_stage_cache:
-            # Evict stale pages if cache exceeds 2 pages
+            # Evict stale pages if cache exceeds 2 pages (never evicting `pinned_pn`)
             while len(page_stage_cache) >= 2:
-                old_pn = next(iter(page_stage_cache))
+                evict_candidates = [k for k in page_stage_cache if k != pinned_pn]
+                if not evict_candidates:
+                    break
+                old_pn = evict_candidates[0]
                 old_base, old_dim = page_stage_cache.pop(old_pn)
-                old_base.close()
-                old_dim.close()
                 for sk in [k for k in spotlight_cache if k[0] == old_pn]:
                     sp_im = spotlight_cache.pop(sk)
-                    if sp_im is not old_base:
+                    if sp_im is not old_base and sp_im is not old_dim:
                         sp_im.close()
+                old_base.close()
+                old_dim.close()
             page_im = _ensure_page_composite_image(project, pdir, pn)
             try:
                 base_st = _mount_page_on_stage(page_im)
@@ -454,19 +442,28 @@ def export_motion_comic_video(
             page_stage_cache[pn] = (base_st, dim_st)
         return page_stage_cache[pn]
 
-    def _get_spotlight_for_beat(pn: int, bbox: list[float]) -> Image.Image:
-        base_st, dim_st = _get_page_stages(pn)
-        if eff_dim <= 0.01:
-            return base_st
+    def _get_spotlight_for_beat(
+        pn: int,
+        bbox: list[float],
+        *,
+        pinned_pn: int | None = None,
+        pinned_key: tuple[int, tuple[float, ...]] | None = None,
+    ) -> tuple[Image.Image, tuple[int, tuple[float, ...]]]:
+        base_st, dim_st = _get_page_stages(pn, pinned_pn=pinned_pn)
         key = (pn, tuple(round(float(v), 3) for v in bbox[:4]))
+        if eff_dim <= 0.01:
+            return base_st, key
         if key not in spotlight_cache:
             if len(spotlight_cache) >= 6:
-                oldest = next(iter(spotlight_cache))
-                old_im = spotlight_cache.pop(oldest)
-                if old_im is not base_st:
-                    old_im.close()
+                evict_key = next((k for k in spotlight_cache if k != pinned_key), None)
+                if evict_key is not None:
+                    old_im = spotlight_cache.pop(evict_key)
+                    owned_base_ids = {id(b) for b, _ in page_stage_cache.values()}
+                    owned_dim_ids = {id(d) for _, d in page_stage_cache.values()}
+                    if id(old_im) not in owned_base_ids and id(old_im) not in owned_dim_ids:
+                        old_im.close()
             spotlight_cache[key] = _build_spotlight_stage(base_st, dim_st, bbox)
-        return spotlight_cache[key]
+        return spotlight_cache[key], key
 
     # Precompute viewports for each beat
     beat_viewports = [
@@ -519,16 +516,19 @@ def export_motion_comic_video(
         str(tmp_mp4),
     ]
 
+    fade_in_dur = min(0.35, total_dur * 0.20)
+    fade_out_dur = min(0.45, total_dur * 0.25)
     poster_saved = False
     beat_idx = 0
     proc: subprocess.Popen[bytes] | None = None
+    stderr_file = tempfile.TemporaryFile()
     stderr_out = b""
     try:
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=stderr_file,
         )
         if proc.stdin is None:
             raise MotionComicExportError("ffmpeg stdin pipe unavailable")
@@ -543,7 +543,6 @@ def export_motion_comic_video(
             cur_end = max(cur_start + 0.05, float(cur_beat["end_sec"]))
             cur_dur = cur_end - cur_start
             local_t = max(0.0, t_sec - cur_start)
-            progress = max(0.0, min(1.0, local_t / cur_dur))
 
             cur_pn = int(cur_beat["page_number"])
             cur_bbox = list(cur_beat.get("panel_bbox") or [0.0, 0.0, 1.0, 1.0])
@@ -555,7 +554,15 @@ def export_motion_comic_video(
             prev_vp = beat_viewports[beat_idx - 1] if beat_idx > 0 else cur_vp
 
             trans_dur = min(0.42, cur_dur * 0.35)
-            zoom_now = 1.0 + eff_zoom * ease_in_out_cubic(progress)
+            is_same_page_glide = prev_beat is not None and prev_pn == cur_pn and local_t < trans_dur
+            if is_same_page_glide:
+                u = ease_in_out_cubic(local_t / max(1e-4, trans_dur))
+                # Ease smoothly from the previous beat's end zoom into 1.0 (no snap-out jump)
+                zoom_now = (1.0 + eff_zoom) * (1.0 - u) + 1.0 * u
+            else:
+                hold_start = trans_dur if (prev_beat is not None and prev_pn == cur_pn) else 0.0
+                hold_prog = max(0.0, min(1.0, (local_t - hold_start) / max(1e-4, cur_dur - hold_start)))
+                zoom_now = 1.0 + eff_zoom * ease_in_out_cubic(hold_prog)
 
             shake_xy = (0.0, 0.0)
             if sfx_shake and cur_kind == "sfx" and local_t <= 0.36:
@@ -567,12 +574,14 @@ def export_motion_comic_video(
                 )
 
             if prev_beat is not None and prev_pn != cur_pn and local_t < trans_dur:
-                # Cross-dissolve between pages
+                # Cross-dissolve between pages (pin prev page/key so eviction never closes prev_stage)
                 alpha = ease_in_out_cubic(local_t / max(1e-4, trans_dur))
-                prev_stage = _get_spotlight_for_beat(
+                prev_stage, prev_sp_key = _get_spotlight_for_beat(
                     prev_pn, list(prev_beat.get("panel_bbox") or [0.0, 0.0, 1.0, 1.0])
                 )
-                cur_stage = _get_spotlight_for_beat(cur_pn, cur_bbox)
+                cur_stage, _ = _get_spotlight_for_beat(
+                    cur_pn, cur_bbox, pinned_pn=prev_pn, pinned_key=prev_sp_key
+                )
                 f_prev = _sample_camera_frame(prev_stage, prev_vp, (out_w, out_h), zoom_factor=1.0 + eff_zoom)
                 f_cur = _sample_camera_frame(cur_stage, cur_vp, (out_w, out_h), zoom_factor=zoom_now, shake_xy=shake_xy)
                 try:
@@ -582,7 +591,7 @@ def export_motion_comic_video(
                     f_cur.close()
             else:
                 # Smooth cubic camera glide between panels on the same page
-                if prev_beat is not None and prev_pn == cur_pn and local_t < trans_dur:
+                if is_same_page_glide:
                     u = ease_in_out_cubic(local_t / max(1e-4, trans_dur))
                     interp_vp = (
                         prev_vp[0] + (cur_vp[0] - prev_vp[0]) * u,
@@ -592,7 +601,7 @@ def export_motion_comic_video(
                     )
                 else:
                     interp_vp = cur_vp
-                cur_stage = _get_spotlight_for_beat(cur_pn, cur_bbox)
+                cur_stage, _ = _get_spotlight_for_beat(cur_pn, cur_bbox)
                 frame_im = _sample_camera_frame(
                     cur_stage,
                     interp_vp,
@@ -614,12 +623,12 @@ def export_motion_comic_video(
                         frame_im.close()
                         frame_im = subbed
 
-                # Gentle opening fade-in (0.35s) & closing fade-out (0.45s)
+                # Gentle opening fade-in & closing fade-out (clamped safely on short clips)
                 fade = 1.0
-                if t_sec < 0.35:
-                    fade = min(fade, max(0.0, t_sec / 0.35))
-                if (total_dur - t_sec) < 0.45:
-                    fade = min(fade, max(0.0, (total_dur - t_sec) / 0.45))
+                if fade_in_dur > 1e-4 and t_sec < fade_in_dur:
+                    fade = min(fade, max(0.0, t_sec / fade_in_dur))
+                if fade_out_dur > 1e-4 and (total_dur - t_sec) < fade_out_dur:
+                    fade = min(fade, max(0.0, (total_dur - t_sec) / fade_out_dur))
                 if fade < 0.995:
                     arr = np.asarray(frame_im, dtype=np.float32) * fade
                     faded_im = Image.fromarray(np.clip(np.rint(arr), 0, 255).astype(np.uint8), mode="RGB")
@@ -642,8 +651,9 @@ def export_motion_comic_video(
             proc.stdin.close()
         except BrokenPipeError:
             pass
-        stderr_out = proc.stderr.read() if proc.stderr is not None else b""
         rc = proc.wait(timeout=120)
+        stderr_file.seek(0)
+        stderr_out = stderr_file.read()
         if rc != 0 or not tmp_mp4.is_file() or tmp_mp4.stat().st_size < 1024:
             detail = stderr_out.decode("utf-8", errors="replace").strip()
             raise MotionComicExportError(
@@ -659,14 +669,20 @@ def export_motion_comic_video(
             tmp_mp4.unlink(missing_ok=True)
         raise
     finally:
+        stderr_file.close()
+        owned_ids: set[int] = set()
+        for base_st, dim_st in page_stage_cache.values():
+            owned_ids.add(id(base_st))
+            owned_ids.add(id(dim_st))
+        for sp_im in spotlight_cache.values():
+            if id(sp_im) not in owned_ids:
+                try:
+                    sp_im.close()
+                except Exception:
+                    pass
         for base_st, dim_st in page_stage_cache.values():
             base_st.close()
             dim_st.close()
-        for sp_im in spotlight_cache.values():
-            try:
-                sp_im.close()
-            except Exception:
-                pass
 
     size_bytes = out_path.stat().st_size
     return {

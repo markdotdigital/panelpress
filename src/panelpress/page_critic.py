@@ -752,6 +752,7 @@ def audit_composited_page(
             slot_obj,
             qa_rep.all_face_bboxes,
             face_detection_method=qa_rep.face_detection_method,
+            style_preset=getattr(project, "style_preset", None) if project is not None else None,
         )
         if has_clone_defect or clone_triggered:
             expected = len(slot_obj.character_profile_ids or [])

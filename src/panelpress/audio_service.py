@@ -49,7 +49,11 @@ from panelpress.adapters.tiiny import (
     is_tiiny_art_mode_active,
 )
 from panelpress.adapters.writer import extract_json_object
-from panelpress.compositor.lettering import normalize_sfx_text, sanitize_comic_text
+from panelpress.compositor.lettering import (
+    normalize_sfx_text,
+    parse_dialogue_stage_cues,
+    sanitize_comic_text,
+)
 from panelpress.config import ConfigManager
 from panelpress.models import CastMember, EngineConfig, Page, ProjectState, Slot
 from panelpress.project_store import ProjectStore, resolve_safe_repo_path
@@ -100,64 +104,6 @@ _STYLE_SPEED_MULT: dict[str, float] = {
 }
 
 _RADIO_FX_RE = re.compile(r"\b(?:radio|comms?|intercom|headset|helmet|walkie|pa\s+system|broadcast)\b", re.IGNORECASE)
-
-_STAGE_CUE_RE = re.compile(
-    r"(?:^|\s)\((whispering|whispers|softly|quietly|hushed|mutters?|muttering|"
-    r"shouting|shouts|yelling|yells|screaming|screams|roars?|"
-    r"thinking|inner\s+voice|to\s+(?:self|himself|herself|themselves)|"
-    r"panting|breathless|urgently|rushing|gasps?|gasping|laughs?|laughing|"
-    r"chuckles?|sighs?|sighing|slowly|sarcastically|dryly|trembling|nervously)\)\s*",
-    re.IGNORECASE,
-)
-
-
-def parse_dialogue_stage_cues(
-    text: str,
-    explicit_style: str = "speech",
-) -> tuple[str, str, float]:
-    """
-    Extract parenthetical stage directions from dialogue so TTS does not read them aloud,
-    infer expressive delivery style when the balloon style is default `speech`, and compute
-    an expressive prosody speed multiplier.
-    Returns `(spoken_text, effective_style, prosody_speed_mult)`.
-    """
-    raw = str(text or "").strip()
-    norm_style = str(explicit_style or "speech").strip().lower()
-    if norm_style not in {"speech", "whisper", "shout", "thought"}:
-        norm_style = "speech"
-    if not raw:
-        return "", norm_style, 1.0
-
-    cues: list[str] = [m.group(1).strip().lower() for m in _STAGE_CUE_RE.finditer(raw)]
-    cleaned = _STAGE_CUE_RE.sub(" ", raw)
-    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
-    if not cleaned:
-        cleaned = raw
-
-    inferred_style = norm_style
-    speed_mult = 1.0
-    if cues:
-        cue_blob = " ".join(cues)
-        if norm_style == "speech":
-            if any(k in cue_blob for k in ("whisper", "softly", "quietly", "hushed", "mutter")):
-                inferred_style = "whisper"
-            elif any(k in cue_blob for k in ("shout", "yell", "scream", "roar")):
-                inferred_style = "shout"
-            elif any(k in cue_blob for k in ("think", "inner", "to self", "to himself", "to herself")):
-                inferred_style = "thought"
-        if any(k in cue_blob for k in ("panting", "breathless", "urgently", "rushing", "gasp")):
-            speed_mult *= 1.07
-        elif any(k in cue_blob for k in ("slowly", "sigh", "trembling")):
-            speed_mult *= 0.93
-
-    # Subtle punctuation prosody cues when no explicit speed cue already shifted tempo
-    if "?!" in cleaned or "!?" in cleaned:
-        speed_mult *= 1.04
-    elif cleaned.endswith("...") and inferred_style != "shout":
-        speed_mult *= 0.95
-
-    speed_mult = round(max(0.84, min(1.18, speed_mult)), 3)
-    return cleaned, inferred_style, speed_mult
 
 
 def _compute_effective_voice_speed(
@@ -421,9 +367,19 @@ def _estimate_speech_duration(text: str) -> float:
     return round(max(1.4, min(14.0, words * 0.42 + 0.6)), 2)
 
 
-def audio_cache_key(model_id: str, instruct: str, text: str, style: str = "speech") -> str:
+def audio_cache_key(
+    model_id: str,
+    instruct: str,
+    text: str,
+    style: str = "speech",
+    *,
+    speed: float = 1.0,
+) -> str:
     norm_style = str(style or "speech").strip().lower() or "speech"
+    norm_speed = round(max(0.5, min(2.0, float(speed or 1.0))), 2)
     payload = f"{model_id.strip()}|{instruct.strip()}|{text.strip()}|{norm_style}"
+    if abs(norm_speed - 1.0) >= 0.005:
+        payload = f"{payload}|spd={norm_speed:.2f}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
@@ -1509,7 +1465,8 @@ def build_playback_script(
             else:
                 voice_id = None
                 cache_model = resolved_tts_model
-            key = audio_cache_key(cache_model, instruct, spoken_txt, style=norm_style)
+            raw_speed = float(member.voice_speed if member is not None else 1.0) * float(prosody_mult)
+            key = audio_cache_key(cache_model, instruct, spoken_txt, style=norm_style, speed=raw_speed)
             wav_path = audio_dir / f"{key}.wav"
             is_cached = wav_path.is_file() and wav_path.stat().st_size >= 44
             dur = wav_duration_sec(wav_path) if is_cached else 0.0
@@ -2031,7 +1988,7 @@ def synthesize_text_cached(
         cache_model_id = TIINY_TTS_VOICEDESIGN_MODEL
         display_model = TIINY_TTS_VOICEDESIGN_MODEL
 
-    key = audio_cache_key(cache_model_id, clean_instruct, clean_text, style=norm_style)
+    key = audio_cache_key(cache_model_id, clean_instruct, clean_text, style=norm_style, speed=speed)
     audio_dir = project_dir / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
     target_path = audio_dir / f"{key}.wav"
@@ -2145,7 +2102,9 @@ def synthesize_text_cached(
                 if fb_kokoro_eng.adapter == "qwen3_tts":
                     fb_base = fb_kokoro_eng.default_model or QWEN3_TTS_DEFAULT_VOICEDESIGN_MODEL
                     fb_model, fb_cache_model = _qwen3_cache_model_id(fb_base, ref_audio)
-                    fb_key = audio_cache_key(fb_cache_model, clean_instruct, clean_text, style=norm_style)
+                    fb_key = audio_cache_key(
+                        fb_cache_model, clean_instruct, clean_text, style=norm_style, speed=speed
+                    )
                     fb_path = audio_dir / f"{fb_key}.wav"
                     if not force and fb_path.is_file() and fb_path.stat().st_size >= 44:
                         return {
@@ -2194,6 +2153,7 @@ def synthesize_text_cached(
                     clean_instruct,
                     clean_text,
                     style=norm_style,
+                    speed=speed,
                 )
                 fb_path = audio_dir / f"{fb_key}.wav"
                 if not force and fb_path.is_file() and fb_path.stat().st_size >= 44:
@@ -2563,7 +2523,7 @@ def export_audio_drama_mix(
                         "slot_id": str(b_meta.get("slot_id") or "s1"),
                         "panel_id": str(b_meta.get("panel_id") or ""),
                         "speaker": str(b_meta.get("speaker") or ""),
-                        "text": str(b_meta.get("display_text") or b_meta.get("text") or ""),
+                        "text": str(b_meta.get("text") or b_meta.get("display_text") or ""),
                         "style": b_style,
                         "panel_bbox": list(b_meta.get("panel_bbox") or [0.0, 0.0, 1.0, 1.0]),
                         "pan": round(float(pan), 3),
@@ -2666,7 +2626,7 @@ def export_audio_drama_mix(
                         "slot_id": str(b_meta.get("slot_id") or "s1"),
                         "panel_id": str(b_meta.get("panel_id") or ""),
                         "speaker": str(b_meta.get("speaker") or ""),
-                        "text": str(b_meta.get("display_text") or b_meta.get("text") or ""),
+                        "text": str(b_meta.get("text") or b_meta.get("display_text") or ""),
                         "style": b_style,
                         "panel_bbox": list(b_meta.get("panel_bbox") or [0.0, 0.0, 1.0, 1.0]),
                         "pan": round(float(pan), 3),

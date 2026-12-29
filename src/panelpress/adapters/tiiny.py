@@ -1425,6 +1425,9 @@ def ocr_tiiny_image(
     payload = {
         "model": clean_model,
         "image": img_b64,
+        # Disable PP-DocLayoutV3 document-block segmentation so full-bleed comic panels
+        # are never classified as `type="image"` with `ocr_skipped=true`.
+        "use_layout": False,
     }
     url = tiiny_lane_url(base_url, "/v1/ocr", priority=priority, caller=caller)
     headers = tiiny_headers(priority=priority, caller=caller, api_key=api_key, json_content=True)
@@ -1439,6 +1442,8 @@ def ocr_tiiny_image(
     for ln in raw_lines:
         if not isinstance(ln, dict):
             continue
+        if str(ln.get("type") or "").strip().lower() == "image":
+            continue
         txt = str(ln.get("text") or "").strip()
         if not txt:
             continue
@@ -1447,6 +1452,16 @@ def ocr_tiiny_image(
         except (TypeError, ValueError):
             score = 0.0
         box = ln.get("box")
+        if not (isinstance(box, (list, tuple)) and len(box) == 4):
+            poly = ln.get("poly")
+            if isinstance(poly, (list, tuple)) and len(poly) >= 3:
+                try:
+                    xs = [float(pt[0]) for pt in poly if isinstance(pt, (list, tuple)) and len(pt) >= 2]
+                    ys = [float(pt[1]) for pt in poly if isinstance(pt, (list, tuple)) and len(pt) >= 2]
+                    if xs and ys:
+                        box = [min(xs), min(ys), max(xs), max(ys)]
+                except (TypeError, ValueError):
+                    box = None
         norm_box: tuple[float, float, float, float] | None = None
         if isinstance(box, (list, tuple)) and len(box) == 4 and img_w > 0 and img_h > 0:
             try:

@@ -372,9 +372,20 @@ export function ComicPlayerModal({
   const [exportingVideo, setExportingVideo] = useState(false);
   const [exportVideoUrl, setExportVideoUrl] = useState<string | null>(null);
   const [exportVideoPoster, setExportVideoPoster] = useState<string | null>(null);
+  const [exportVideoAspect, setExportVideoAspect] = useState<MotionAspectRatio>("landscape");
   const [exportVideoMeta, setExportVideoMeta] = useState<string | null>(null);
   const [exportVideoDims, setExportVideoDims] = useState<{ w: number; h: number }>({ w: 1280, h: 720 });
   const [exportVideoError, setExportVideoError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setExportMixUrl(null);
+    setExportMixMeta(null);
+    setExportMixError(null);
+    setExportVideoUrl(null);
+    setExportVideoPoster(null);
+    setExportVideoMeta(null);
+    setExportVideoError(null);
+  }, [project.slug]);
   const [autoAdvance, setAutoAdvance] = useState(true);
   const [speed, setSpeed] = useState(1.0);
   const [muted, setMuted] = useState(false);
@@ -1927,7 +1938,9 @@ export function ComicPlayerModal({
                   reverb_amount: reverbAmount,
                   engine_id: selectedTtsEngineId || null,
                 });
-                const dlUrl = res.audio_url || projectFileUrl(project.slug, res.audio_path, Date.now());
+                const bust = Date.now();
+                const rawDl = res.audio_url || projectFileUrl(project.slug, res.audio_path, bust);
+                const dlUrl = rawDl.includes("?") ? `${rawDl}&t=${bust}` : `${rawDl}?t=${bust}`;
                 setExportMixUrl(dlUrl);
                 const chLabel = (res.channels ?? (spatialStereo ? 2 : 1)) === 2 ? "STEREO" : "MONO";
                 setExportMixMeta(
@@ -2013,9 +2026,22 @@ export function ComicPlayerModal({
                     reverb_amount: reverbAmount,
                     engine_id: selectedTtsEngineId || null,
                   });
-                  const vUrl = res.video_url || projectFileUrl(project.slug, res.video_path, Date.now());
+                  const bust = Date.now();
+                  const rawVideo = res.video_url || projectFileUrl(project.slug, res.video_path, bust);
+                  const vUrl = rawVideo.includes("?") ? `${rawVideo}&t=${bust}` : `${rawVideo}?t=${bust}`;
+                  const rawPoster = res.poster_url ?? null;
+                  const pUrl = rawPoster
+                    ? rawPoster.includes("?")
+                      ? `${rawPoster}&t=${bust}`
+                      : `${rawPoster}?t=${bust}`
+                    : null;
                   setExportVideoUrl(vUrl);
-                  setExportVideoPoster(res.poster_url ?? null);
+                  setExportVideoPoster(pUrl);
+                  const effAr =
+                    res.aspect_ratio === "portrait" || res.aspect_ratio === "square"
+                      ? res.aspect_ratio
+                      : "landscape";
+                  setExportVideoAspect(effAr);
                   setExportVideoDims({ w: res.width || 1280, h: res.height || 720 });
                   const mb = (res.size_bytes / (1024 * 1024)).toFixed(1);
                   setExportVideoMeta(
@@ -2050,7 +2076,7 @@ export function ComicPlayerModal({
                 <a
                   data-testid="export-motion-comic-link"
                   href={exportVideoUrl}
-                  download={`${project.slug}_motion_comic_${videoAspect}.mp4`}
+                  download={`${project.slug}_motion_comic_${exportVideoAspect}.mp4`}
                   className="w-full min-h-[32px] px-2.5 rounded-lg bg-emerald-500/15 border border-emerald-400/40 text-[10px] text-emerald-200 flex items-center justify-between gap-2"
                 >
                   <span className="truncate font-medium">Download Motion Comic MP4</span>
