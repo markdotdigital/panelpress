@@ -1180,10 +1180,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "auto_cast_voices",
-        "Automatically assign expressive Audio Drama voice_description profiles to Cast Bible characters in a project.",
+        "Automatically assign expressive Audio Drama voice_description profiles and distinct non-colliding voice_ids to Cast Bible characters.",
         {
             "slug": {"type": "string", "description": "Target project slug."},
-            "overwrite": {"type": "boolean", "description": "Overwrite existing character voice descriptions (default false)."},
+            "overwrite": {"type": "boolean", "description": "Overwrite existing character voice descriptions and voice IDs (default false)."},
         },
         required=["slug"],
         read_only=False,
@@ -1191,6 +1191,191 @@ MCP_TOOLS: list[dict[str, Any]] = [
         idempotent=False,
         open_world=True,
     ),
+    _tool_spec(
+        "list_styles",
+        "List all comic visual style presets (fonts, border chrome, render_mode, reading_direction, SFX colors, and visual DNA).",
+        {},
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "get_craft_recipes",
+        "Return modern comic cinematography, lighting/color-script, dialogue pacing, and page-rhythm craft recipes.",
+        {
+            "style_preset": {"type": "string", "description": "Optional style preset ID to rank matching recipes."},
+            "beat_type": {"type": "string", "description": "Optional dramatic beat (opening, dialogue, clash, climax, decompression)."},
+        },
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "list_engine_models",
+        "List installed and recommended checkpoints/LoRAs for an engine (read-only; never installs or approves engines).",
+        {
+            "engine_id": {"type": "string", "description": "Configured engine ID (e.g. 'mac-drawthings', 'piper-tiiny')."},
+            "include_catalog": {"type": "boolean", "description": "Include downloadable catalog entries (default false for compact output)."},
+        },
+        required=["engine_id"],
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=True,
+    ),
+    _tool_spec(
+        "apply_style_preset",
+        "Atomically apply a named comic style preset (fonts, chrome border, render_mode, reading_direction) to a project.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "style_preset": {"type": "string", "description": "Style preset ID or alias (e.g. 'ligne_claire_euro', 'ukiyoe_woodblock', 'retro_ova_anime')."},
+        },
+        required=["slug", "style_preset"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "render_page",
+        "Render all missing (or targeted) slots on a page in sequence, returning per-slot status/job_ids while honoring human-only approval boundaries.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "page_number": {"type": "integer", "description": "1-based page number to render."},
+            "only_missing": {"type": "boolean", "description": "Skip slots that already have an active render (default true)."},
+            "slot_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of slot IDs (e.g. ['s1', 's3'])."},
+            "engine_id": {"type": "string", "description": "Optional image engine override."},
+            "model": {"type": "string", "description": "Optional checkpoint/model override."},
+            "async_mode": {"type": "boolean", "description": "Queue each slot asynchronously and return job_ids (recommended on slow NPUs/GPUs)."},
+        },
+        required=["slug", "page_number"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=True,
+    ),
+    _tool_spec(
+        "preview_voice",
+        "Synthesize and cache a short voice preview clip for a Cast Bible character or custom voice description.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "text": {"type": "string", "description": "Short sample line to speak."},
+            "cast_id": {"type": "string", "description": "Optional Cast Bible character ID."},
+            "instruct": {"type": "string", "description": "Optional voice design instruction."},
+            "voice": {"type": "string", "description": "Optional explicit voice ID override."},
+            "style": {"type": "string", "enum": ["speech", "thought", "shout", "whisper"], "description": "Delivery style."},
+            "engine_id": {"type": "string", "description": "Optional TTS engine override."},
+        },
+        required=["slug", "text"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=True,
+    ),
+    _tool_spec(
+        "export_audio_drama",
+        "Mix dialogue/captions, foley SFX, and sidechain-ducked ambient beds into a mastered full-issue WAV file under exports/.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "voice_mode": {"type": "string", "enum": ["cast", "single"], "description": "Use cast voices or a single narrator."},
+            "include_sfx": {"type": "boolean", "description": "Include procedural/external foley SFX (default true)."},
+            "include_ambient": {"type": "boolean", "description": "Include crossfaded sidechain-ducked ambient beds (default true)."},
+            "voice_gain": {"type": "number", "description": "Voice mix gain 0.0-2.0 (default 1.0)."},
+            "sfx_gain": {"type": "number", "description": "SFX mix gain 0.0-2.0 (default 0.78)."},
+            "ambient_gain": {"type": "number", "description": "Ambient bed gain 0.0-1.0 (default 0.24)."},
+            "engine_id": {"type": "string", "description": "Optional TTS engine override."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=True,
+    ),
+    _tool_spec(
+        "get_project_diagnostics",
+        "Compile a single readiness summary for a project: cast-sheet coverage, unrendered slots, Page Critic scores, audio beat cache coverage, and exports.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+        },
+        required=["slug"],
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+]
+
+MCP_RESOURCES: list[dict[str, Any]] = [
+    {
+        "uri": "panelpress://catalog/styles",
+        "name": "Style Presets Catalog",
+        "description": "All PanelPress genre style presets (fonts, borders, chrome, SFX colors, visual DNA).",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "panelpress://catalog/templates",
+        "name": "Koma-Wari Templates Catalog",
+        "description": "All B5 1280x1816 Koma-Wari page layout templates and slot geometries.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "panelpress://catalog/craft",
+        "name": "Comic Craft Recipes",
+        "description": "Empirical camera, lighting/color, dialogue pacing, and page-rhythm recipes.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "panelpress://projects",
+        "name": "Studio Projects Index",
+        "description": "Summary list of all comic projects in the workspace.",
+        "mimeType": "application/json",
+    },
+]
+
+MCP_RESOURCE_TEMPLATES: list[dict[str, Any]] = [
+    {
+        "uriTemplate": "panelpress://projects/{slug}",
+        "name": "Comic Project Summary",
+        "description": "Compact state summary for a single comic project.",
+        "mimeType": "application/json",
+    },
+]
+
+MCP_PROMPTS: list[dict[str, Any]] = [
+    {
+        "name": "create_comic_issue",
+        "description": "End-to-end comic production workflow from concept through cast sheets, layout, visual QA, and 300 DPI PDF export.",
+        "arguments": [
+            {"name": "concept", "description": "Story premise or pitch", "required": True},
+            {"name": "style_preset", "description": "Preferred style preset ID", "required": False},
+            {"name": "pages", "description": "Target page count (default 3)", "required": False},
+        ],
+    },
+    {
+        "name": "visual_style_shootout",
+        "description": "Run a controlled multi-style visual benchmark comparing checkpoints, LoRAs, and comic presets.",
+        "arguments": [
+            {"name": "prompt", "description": "Shared subject/scene prompt", "required": True},
+            {"name": "engine_id", "description": "Image engine ID to benchmark", "required": False},
+        ],
+    },
+    {
+        "name": "audit_and_polish_issue",
+        "description": "Inspect diagnostics, Page Critic scores, and rendered PNGs, then repair weak panels and lettering.",
+        "arguments": [
+            {"name": "slug", "description": "Target project slug", "required": True},
+        ],
+    },
+    {
+        "name": "produce_audio_drama",
+        "description": "Auto-cast distinct voices, synthesize dialogue/SFX/ambient stems, and export a mastered full-issue WAV.",
+        "arguments": [
+            {"name": "slug", "description": "Target project slug", "required": True},
+            {"name": "engine_id", "description": "Optional TTS engine ID", "required": False},
+        ],
+    },
 ]
 
 
@@ -1317,7 +1502,11 @@ class PanelPressMCPServer:
                 "id": req_id,
                 "result": {
                     "protocolVersion": negotiated,
-                    "capabilities": {"tools": {"listChanged": False}},
+                    "capabilities": {
+                        "tools": {"listChanged": False},
+                        "resources": {"listChanged": False},
+                        "prompts": {"listChanged": False},
+                    },
                     "serverInfo": {"name": "panelpress", "version": __version__},
                     "instructions": SERVER_INSTRUCTIONS,
                 },
@@ -1326,6 +1515,45 @@ class PanelPressMCPServer:
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
         if method == "tools/list":
             return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+        if method == "resources/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": MCP_RESOURCES}}
+        if method == "resources/templates/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"resourceTemplates": MCP_RESOURCE_TEMPLATES}}
+        if method == "resources/read":
+            uri = params.get("uri") if isinstance(params, dict) else None
+            if not isinstance(uri, str) or not uri.strip():
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Invalid params: 'uri' is required"},
+                }
+            res_out = await self.read_resource(uri.strip())
+            if res_out is None:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32002, "message": f"Resource not found: {uri!r}"},
+                }
+            return {"jsonrpc": "2.0", "id": req_id, "result": res_out}
+        if method == "prompts/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": MCP_PROMPTS}}
+        if method == "prompts/get":
+            p_name = params.get("name") if isinstance(params, dict) else None
+            p_args = (params.get("arguments") or {}) if isinstance(params, dict) else {}
+            if not isinstance(p_name, str) or not p_name.strip():
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Invalid params: 'name' is required"},
+                }
+            pr_out = self.get_prompt(p_name.strip(), p_args if isinstance(p_args, dict) else {})
+            if pr_out is None:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": f"Unknown prompt: {p_name!r}"},
+                }
+            return {"jsonrpc": "2.0", "id": req_id, "result": pr_out}
         if method == "tools/call":
             if not isinstance(params, dict) or not isinstance(params.get("name"), str):
                 return {
@@ -1462,6 +1690,28 @@ class PanelPressMCPServer:
                     _, pdata, _ = await self._request_json(client, "POST", f"/api/engines/{eid}/probe")
                     results.append(pdata if isinstance(pdata, dict) else {"engine_id": eid, "raw": pdata})
             return _text_result({"ok": True, "probed": results})
+
+        if name == "list_styles":
+            _, data, is_err = await self._request_json(client, "GET", "/api/style-presets")
+            return _text_result(data, is_error=is_err)
+
+        if name == "get_craft_recipes":
+            qparams = {k: v for k, v in args.items() if k in {"style_preset", "beat_type"} and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "GET", "/api/craft/recipes", params=qparams or None
+            )
+            return _text_result(data, is_error=is_err)
+
+        if name == "list_engine_models":
+            engine_id = _validate_identifier(args.get("engine_id"), name="engine_id")
+            inc_cat = bool(args.get("include_catalog", False))
+            _, data, is_err = await self._request_json(
+                client,
+                "GET",
+                f"/api/engines/{engine_id}/models",
+                params={"include_catalog": str(inc_cat).lower()},
+            )
+            return _text_result(data, is_error=is_err)
 
         if name == "list_templates":
             _, data, is_err = await self._request_json(client, "GET", "/api/health")
@@ -2126,7 +2376,254 @@ class PanelPressMCPServer:
                 data = _strip_project_blob(data)
             return _text_result(data, is_error=is_err)
 
+        if name == "apply_style_preset":
+            preset = str(args.get("style_preset") or "").strip()
+            if not preset:
+                raise ValueError("style_preset is required")
+            _, data, is_err = await self._request_json(
+                client,
+                "PATCH",
+                f"/api/projects/{slug}",
+                json_body={"style_preset": preset},
+            )
+            if not is_err and isinstance(data, dict) and isinstance(data.get("project"), dict):
+                data = {**data, "project": _summarize_project(data["project"])}
+            return _text_result(data, is_error=is_err)
+
+        if name == "render_page":
+            page_num = _clamp_int(args.get("page_number"), default=1, lo=1, hi=500, name="page_number")
+            only_missing = bool(args.get("only_missing", True))
+            req_slots = args.get("slot_ids")
+            async_mode = bool(args.get("async_mode", False))
+            _, proj_data, p_err = await self._request_json(client, "GET", f"/api/projects/{slug}")
+            if p_err or not isinstance(proj_data, dict):
+                return _text_result(proj_data, is_error=True)
+            proj_obj = proj_data.get("project") if isinstance(proj_data.get("project"), dict) else proj_data
+            target_page = next((p for p in (proj_obj.get("pages") or []) if p.get("page_number") == page_num), None)
+            if target_page is None:
+                return _text_result({"ok": False, "error": f"Page {page_num} not found"}, is_error=True)
+            slots_dict = target_page.get("slots") or {}
+            chosen_ids = (
+                [str(s).strip() for s in req_slots if str(s).strip() in slots_dict]
+                if isinstance(req_slots, list) and req_slots
+                else list(slots_dict.keys())
+            )
+            results: list[dict[str, Any]] = []
+            for sid in chosen_ids:
+                sdata = slots_dict[sid]
+                if only_missing and sdata.get("active_render_id"):
+                    results.append({"slot_id": sid, "skipped": True, "reason": "already_rendered"})
+                    continue
+                body: dict[str, Any] = {"page_number": page_num, "async_mode": async_mode}
+                if args.get("engine_id"):
+                    body["engine_id"] = str(args["engine_id"]).strip()
+                if args.get("model"):
+                    body["model"] = str(args["model"]).strip()
+                _, rdata, r_err = await self._request_json(
+                    client, "POST", f"/api/projects/{slug}/slots/{sid}/render", json_body=body
+                )
+                results.append({"slot_id": sid, "ok": not r_err, "result": _strip_project_blob(rdata)})
+                if isinstance(rdata, dict) and rdata.get("approval_needed"):
+                    break
+            return _text_result({"ok": True, "slug": slug, "page_number": page_num, "results": results})
+
+        if name == "preview_voice":
+            text = str(args.get("text") or "").strip()
+            if not text:
+                raise ValueError("text is required")
+            payload = {k: v for k, v in args.items() if k != "slug" and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/playback/voice-preview", json_body=payload
+            )
+            return _text_result(data, is_error=is_err)
+
+        if name == "export_audio_drama":
+            payload = {k: v for k, v in args.items() if k != "slug" and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/playback/export-mix", json_body=payload
+            )
+            return _text_result(data, is_error=is_err)
+
+        if name == "get_project_diagnostics":
+            _, proj_data, p_err = await self._request_json(client, "GET", f"/api/projects/{slug}")
+            if p_err or not isinstance(proj_data, dict):
+                return _text_result(proj_data, is_error=True)
+            proj_obj = proj_data.get("project") if isinstance(proj_data.get("project"), dict) else proj_data
+            cast_items = list((proj_obj.get("cast") or {}).values())
+            cast_with_sheets = sum(1 for c in cast_items if c.get("sheet_paths"))
+            total_slots = 0
+            rendered_slots = 0
+            qa_passed_slots = 0
+            pages_diag: list[dict[str, Any]] = []
+            for p in proj_obj.get("pages") or []:
+                sdict = p.get("slots") or {}
+                p_rendered = 0
+                p_qa_pass = 0
+                for s in sdict.values():
+                    total_slots += 1
+                    active_id = s.get("active_render_id")
+                    if active_id:
+                        rendered_slots += 1
+                        p_rendered += 1
+                        act_r = next((r for r in (s.get("renders") or []) if r.get("render_id") == active_id), None)
+                        qa = (act_r or {}).get("qa_report") or {}
+                        if qa.get("pass") or qa.get("passed"):
+                            qa_passed_slots += 1
+                            p_qa_pass += 1
+                critic = p.get("critic_report") or {}
+                pages_diag.append(
+                    {
+                        "page_number": p.get("page_number"),
+                        "template_id": p.get("template_id"),
+                        "rendered": f"{p_rendered}/{len(sdict)}",
+                        "qa_passed": f"{p_qa_pass}/{len(sdict)}",
+                        "composited": bool(p.get("composite_path")),
+                        "critic_score": critic.get("score"),
+                        "critic_passed": critic.get("passed"),
+                    }
+                )
+            _, pb_data, pb_err = await self._request_json(client, "GET", f"/api/projects/{slug}/playback/script")
+            audio_diag = (
+                {
+                    "spoken_count": pb_data.get("spoken_count"),
+                    "cached_count": pb_data.get("cached_count"),
+                    "estimated_duration_sec": pb_data.get("estimated_duration_sec"),
+                }
+                if (not pb_err and isinstance(pb_data, dict))
+                else None
+            )
+            return _text_result(
+                {
+                    "ok": True,
+                    "slug": slug,
+                    "title": proj_obj.get("title"),
+                    "render_mode": proj_obj.get("render_mode"),
+                    "reading_direction": proj_obj.get("reading_direction"),
+                    "cast_sheets": f"{cast_with_sheets}/{len(cast_items)}",
+                    "slots_rendered": f"{rendered_slots}/{total_slots}",
+                    "slots_qa_passed": f"{qa_passed_slots}/{total_slots}",
+                    "pages": pages_diag,
+                    "audio": audio_diag,
+                    "exports": {
+                        "pdf_path": proj_obj.get("pdf_path"),
+                        "cbz_path": proj_obj.get("cbz_path"),
+                        "webtoon_zip_path": proj_obj.get("webtoon_zip_path"),
+                    },
+                }
+            )
+
         raise ValueError(f"Unhandled tool {name!r}")
+
+    async def read_resource(self, uri: str) -> dict[str, Any] | None:
+        client = await self._get_client()
+        if uri == "panelpress://catalog/styles":
+            _, data, is_err = await self._request_json(client, "GET", "/api/style-presets")
+            return None if is_err else {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(data, indent=2)}]}
+        if uri == "panelpress://catalog/templates":
+            _, data, is_err = await self._request_json(client, "GET", "/api/health")
+            payload = {"templates": (data or {}).get("koma_templates", {})} if isinstance(data, dict) else {}
+            return None if is_err else {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(payload, indent=2)}]}
+        if uri == "panelpress://catalog/craft":
+            _, data, is_err = await self._request_json(client, "GET", "/api/craft/recipes")
+            return None if is_err else {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(data, indent=2)}]}
+        if uri == "panelpress://projects":
+            _, data, is_err = await self._request_json(client, "GET", "/api/projects")
+            return None if is_err else {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(data, indent=2)}]}
+        if uri.startswith("panelpress://projects/"):
+            raw_slug = uri.removeprefix("panelpress://projects/").strip()
+            try:
+                clean_slug = validate_slug(raw_slug)
+            except ValueError:
+                return None
+            _, data, is_err = await self._request_json(client, "GET", f"/api/projects/{clean_slug}")
+            if is_err or not isinstance(data, dict):
+                return None
+            proj_obj = data.get("project") if isinstance(data.get("project"), dict) else data
+            return {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(_summarize_project(proj_obj), indent=2)}]}
+        return None
+
+    def get_prompt(self, name: str, args: dict[str, Any]) -> dict[str, Any] | None:
+        if name == "create_comic_issue":
+            concept = str(args.get("concept") or "An atmospheric sci-fi mystery").strip()
+            style = str(args.get("style_preset") or "ligne_claire_euro").strip()
+            pages = str(args.get("pages") or "3").strip()
+            return {
+                "description": f"Create a {pages}-page comic in style '{style}'",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": (
+                                f"Create a polished {pages}-page comic issue for: {concept}.\n"
+                                f"1. Call list_engines(probe=true), list_styles, and list_templates.\n"
+                                f"2. Create project and apply style_preset='{style}'.\n"
+                                "3. Upsert Cast Bible entries and render QA-verified turnaround sheets first.\n"
+                                "4. Populate layouts via update_page_slots (using dynamic SFX sfx_style & concise 4-13 word balloons).\n"
+                                "5. Run lint_script -> render_page -> composite_page -> run_page_critic -> inspect_image on every page.\n"
+                                "6. Export 300 DPI PDF, auto_cast_voices, and export_audio_drama."
+                            ),
+                        },
+                    }
+                ],
+            }
+        if name == "visual_style_shootout":
+            prompt = str(args.get("prompt") or "Detective standing in sunlit clocktower plaza").strip()
+            eng = str(args.get("engine_id") or "mac-drawthings").strip()
+            return {
+                "description": "Compare checkpoints and styles on a shared prompt",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": (
+                                f"Run a visual shootout on engine '{eng}' using prompt: {prompt}.\n"
+                                "Call list_engine_models(include_catalog=false), list_styles, and get_craft_recipes, "
+                                "render one slot per style/model variant, and compare them visually via inspect_image."
+                            ),
+                        },
+                    }
+                ],
+            }
+        if name == "audit_and_polish_issue":
+            slug = str(args.get("slug") or "").strip()
+            return {
+                "description": f"Audit and polish '{slug}'",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": (
+                                f"Call get_project_diagnostics(slug='{slug}') and lint_script(slug='{slug}', auto_clean=true). "
+                                "Inspect every composited page with inspect_image, fix weak panels/balloons/SFX, re-composite, and re-verify Page Critic >= 90."
+                            ),
+                        },
+                    }
+                ],
+            }
+        if name == "produce_audio_drama":
+            slug = str(args.get("slug") or "").strip()
+            eng = str(args.get("engine_id") or "").strip()
+            return {
+                "description": f"Produce mastered Audio Drama for '{slug}'",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": (
+                                f"Call auto_cast_voices(slug='{slug}') to assign distinct character voices"
+                                + (f" targeting engine '{eng}'" if eng else "")
+                                + f", verify with get_playback_script(slug='{slug}'), preview leads with preview_voice, "
+                                f"and call export_audio_drama(slug='{slug}') to mix dialogue + foley SFX + ducked ambient beds."
+                            ),
+                        },
+                    }
+                ],
+            }
+        return None
 
 
 async def run_stdio_loop(

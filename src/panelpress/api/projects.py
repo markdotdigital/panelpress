@@ -171,6 +171,7 @@ def _resolve_default_writer_engine_id(
 
 
 @router.get("/api/style-presets", response_model=StylePresetsResponse)
+@router.get("/api/styles", response_model=StylePresetsResponse)
 def get_style_presets() -> dict[str, Any]:
     return {"ok": True, "presets": list_style_presets()}
 

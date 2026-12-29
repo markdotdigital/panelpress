@@ -1,6 +1,6 @@
 ---
 name: panelpress
-description: Drive PanelPress Studio officially via MCP (`panelpress mcp` or `POST /mcp`, 50 tools) to create/update/delete projects, manage Cast Bibles & turnaround character sheets, orchestrate the Longform Chapter Engine (Location Bible, outlines, continuity, chapter runner, sequel cloning), coordinate with the built-in Director (`director_chat` / `director_turn` / `cancel_director_turn`), run async renders & masked inpaints (`async_mode=true` + `get_job_status` / `cancel_job`), audit/autofix/lock/crop slots, synthesize Audio Drama playback, visually QA every cell via `inspect_image`, run Page Critic, and export 300 DPI Tankobon PDFs, CBZs, and Webtoons.
+description: Drive PanelPress Studio officially via MCP (`panelpress mcp` or `POST /mcp`, 60 tools + Resources + Prompts) to discover 20 comic styles, 24 Koma-Wari templates, and craft recipes, create/update/delete projects, manage Cast Bibles & turnaround character sheets, orchestrate the Longform Chapter Engine, coordinate with the built-in Director, run async renders/batch pages & masked inpaints, audit/autofix/lock/crop slots, synthesize distinct-voice Audio Dramas & export mastered WAV mixes, visually QA every cell via `inspect_image`, and export 300 DPI Tankobon PDFs, CBZs, and Webtoons.
 ---
 
 # PanelPress Studio Agent Skill
@@ -91,11 +91,28 @@ Use these tools to produce multi-page chapters with persistent locations, scene 
 Turn any scripted comic issue into an interactive voice-acted audio drama:
 1. **Auto-Cast Voices:** Call `auto_cast_voices(slug, overwrite=false)` to assign expressive `voice_description` profiles to cast members lacking one.
 2. **Compile Playback Script:** Call `get_playback_script(slug, voice_mode="cast", include_sfx=true, start_page=1)` to retrieve ordered dialogue, narration, SFX, and ambient mood beats.
-3. **Synthesize Stems:** Call `synthesize_playback(slug, beat_id=... | beat_ids=[...])` to generate cached TTS dialogue, SFX stingers, and ambient beds.
+   - Synthesize Stems: Call `synthesize_playback(slug, beat_id=... | beat_ids=[...])` to generate cached TTS dialogue, SFX stingers, and ambient beds.
+   - Preview Voices & Export Mastered Mix: Call `preview_voice(slug, voice_id=..., text=..., speed=...)` to audition voices on the active TTS engine, and `export_audio_drama(slug, bgm_gain=..., sfx_gain=..., voice_gain=...)` to render a crossfaded, sidechain-ducked WAV mix (`exports/{slug}_audio_drama.wav`).
 
 ---
 
-## 5. Protected Node Human-Only Safety Boundary
+## 5. Discovery Tools, Resources & Prompts (60 Tools Total)
+
+- **Catalog & Diagnostics Tools:**
+  - `list_styles()` (REST: `GET /api/styles` or `GET /api/style-presets`) — inspect all 20 comic style presets, border chromes, SFX defaults, and paper tint hints.
+  - `get_craft_recipes(style_preset?)` — read camera, lighting, and shot-framing recipes.
+  - `list_engine_models(engine_id, style_preset?)` — inspect installed models and style-matched recommendations on an engine.
+  - `apply_style_preset(slug, style_preset)` — apply a preset's palette, chrome border, fonts, and SFX defaults across a project.
+  - `render_page(slug, page_number, ...)` — render all unrendered/unlocked slots on a page and composite.
+  - `get_project_diagnostics(slug)` — summarize slot render coverage, lock state, QA warnings, cast voice assignments, and export readiness.
+- **MCP Resources (`resources/list`, `resources/read`):**
+  - `panelpress://styles`, `panelpress://templates`, `panelpress://craft-recipes`, `panelpress://projects`, and template `panelpress://projects/{slug}`.
+- **MCP Prompts (`prompts/list`, `prompts/get`):**
+  - `create_comic_issue`, `visual_style_shootout`, `audit_and_polish_issue`, `produce_audio_drama`.
+
+---
+
+## 6. Protected Node Human-Only Safety Boundary
 
 - PanelPress enforces human-only UI approval for protected local GPUs and paid cloud engines (`X-Agent-Caller` / `X-Tool-Caller` calls to `/api/engines/{id}/approval`, `POST/PATCH/DELETE /api/engines`, and `POST /api/onboarding/apply` return HTTP `403`, and MCP never exposes engine CRUD or approval tools).
 - If `render_slot`, `render_cast_sheet`, `render_location_sheet`, or `inpaint_slot` returns `status="approval_needed"`:

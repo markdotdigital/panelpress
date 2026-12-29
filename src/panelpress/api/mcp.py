@@ -16,7 +16,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 
 from panelpress import __version__
 from panelpress.api.responses import McpDiscoveryResponse
-from panelpress.mcp_server import MCP_TOOLS, build_mcp_server_for_app
+from panelpress.mcp_server import MCP_PROMPTS, MCP_RESOURCES, MCP_TOOLS, build_mcp_server_for_app
 
 router = APIRouter(tags=["mcp"])
 
@@ -188,8 +188,19 @@ def build_llms_txt() -> str:
         "put_chapter_outline and get_chapter_continuity / put_chapter_continuity, orchestrate multi-page runs with "
         "start_chapter -> get_chapter_status -> greenlight_chapter / pause_chapter / resume_chapter / cancel_chapter, and "
         "branch sequels via clone_chapter.\n"
-        "4. Audio Drama Playback: Auto-assign cast voices with auto_cast_voices, compile beat scripts via get_playback_script, "
-        "and synthesize cached dialogue/SFX/ambient stems via synthesize_playback.\n"
+        "4. Audio Drama Playback: Auto-assign distinct cast voices with auto_cast_voices, preview with preview_voice, "
+        "compile beat scripts via get_playback_script, synthesize stems via synthesize_playback, and export a mastered "
+        "full-issue WAV mix with export_audio_drama.\n"
+        "5. Styles, Craft & Diagnostics: Discover all 20 styles (list_styles / apply_style_preset), 24 Koma-Wari layouts "
+        "(list_templates), empirical cinematography recipes (get_craft_recipes), engine models (list_engine_models), "
+        "batch page renders (render_page), and unified issue readiness (get_project_diagnostics).\n"
+        "\n"
+        "## MCP Resources & Prompts\n"
+        + "\n".join(f"- Resource {r['uri']}: {r['description']}" for r in MCP_RESOURCES)
+        + "\n- Resource template panelpress://projects/{slug}: Compact state summary for one project."
+        + "\n"
+        + "\n".join(f"- Prompt {p['name']}: {p['description']}" for p in MCP_PROMPTS)
+        + "\n"
         "\n"
         "## Async Jobs & Cancellation\n"
         "- Pass `async_mode=true` to `render_slot`, `inpaint_slot`, `render_cast_sheet`, or `render_location_sheet` to receive HTTP 202 / `job_id` immediately.\n"
@@ -250,6 +261,8 @@ def mcp_discovery(request: Request) -> JSONResponse:
             "version": __version__,
             "tools_count": len(MCP_TOOLS),
             "tools": [t["name"] for t in MCP_TOOLS],
+            "resources_count": len(MCP_RESOURCES),
+            "prompts_count": len(MCP_PROMPTS),
         },
         headers=headers,
     )
