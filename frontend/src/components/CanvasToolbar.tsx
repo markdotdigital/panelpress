@@ -11,14 +11,70 @@ import {
   Grid,
   Layers,
   MoreHorizontal,
+  Palette,
   Play,
   ScrollText,
   ShieldCheck,
   Sparkles,
   Users,
 } from "lucide-react";
-import type { ChapterProductionJob, EngineEntry, EngineModelEntry } from "../types/api";
+import type {
+  ChapterProductionJob,
+  EngineEntry,
+  EngineModelEntry,
+  PageChromeBorderStyle,
+  PageChromeConfig,
+  PrintFinishMode,
+} from "../types/api";
 import { filterImageCheckpoints, isNonImageModelName, shortModelLabel } from "../utils/slice3";
+
+const PRINT_FINISH_OPTIONS: Array<{ value: PrintFinishMode; label: string }> = [
+  { value: "none", label: "None (Clean Digital)" },
+  { value: "auto", label: "Auto (Match Style)" },
+  { value: "bw_screentone", label: "B&W Manga Screentone" },
+  { value: "risograph_overprint", label: "Risograph Overprint" },
+  { value: "vintage_ben_day", label: "Vintage Ben-Day Halftone" },
+  { value: "retro_ova_halation", label: "Retro OVA Halation" },
+  { value: "ukiyoe_washi", label: "Ukiyo-e Washi Fibers" },
+  { value: "sumie_ink_wash", label: "Sumi-e Ink Wash" },
+  { value: "gouache_canvas", label: "Gouache Canvas Tooth" },
+  { value: "pixel_crisp", label: "16-Bit Pixel Crisp" },
+  { value: "cathedral_glow", label: "Cathedral Stained Glow" },
+  { value: "cyanotype_print", label: "Cyanotype Blueprint" },
+  { value: "woodcut_relief", label: "Woodcut Linocut Relief" },
+  { value: "miniature_tiltshift", label: "Miniature Tilt-Shift" },
+  { value: "gold_foil_emboss", label: "Art Deco Gold Foil" },
+  { value: "charcoal_vellum", label: "Charcoal Laid Vellum" },
+  { value: "vhs_chromatic_bloom", label: "VHS Chromatic Bloom" },
+  { value: "gilded_parchment", label: "Gilded Codex Parchment" },
+];
+
+const BORDER_STYLE_OPTIONS: Array<{ value: PageChromeBorderStyle; label: string }> = [
+  { value: "clean_ink", label: "Clean Ink" },
+  { value: "noir_heavy", label: "Noir Heavy" },
+  { value: "neon_tech", label: "Neon Tech" },
+  { value: "sleek_editorial", label: "Sleek Editorial" },
+  { value: "rough_heavy", label: "Rough Heavy" },
+  { value: "storybook_frame", label: "Storybook Frame" },
+  { value: "rounded_thin", label: "Rounded Thin" },
+  { value: "european_clean", label: "European Clean" },
+  { value: "woodblock_double", label: "Woodblock Double" },
+  { value: "riso_offset", label: "Riso Offset" },
+  { value: "vintage_ink", label: "Vintage Ink" },
+  { value: "gallery_matte", label: "Gallery Matte" },
+  { value: "brush_raw", label: "Brush Raw" },
+  { value: "nouveau_gilded", label: "Nouveau Gilded" },
+  { value: "pixel_bevel", label: "Pixel Bevel" },
+  { value: "shadowbox_cut", label: "Shadowbox Cut" },
+  { value: "stained_glass_lead", label: "Stained Glass Lead" },
+  { value: "cyanotype_grid", label: "Cyanotype Grid" },
+  { value: "woodcut_carved", label: "Woodcut Carved" },
+  { value: "clay_diorama", label: "Clay Diorama" },
+  { value: "art_deco_gilded", label: "Art Deco Gilded" },
+  { value: "charcoal_deckle", label: "Charcoal Deckle" },
+  { value: "vaporwave_chrome", label: "Vaporwave Chrome" },
+  { value: "codex_filigree", label: "Codex Filigree" },
+];
 
 interface CanvasToolbarProps {
   isCover: boolean;
@@ -59,6 +115,8 @@ interface CanvasToolbarProps {
   onOpenCoverMeta: () => void;
   onToggleBadges?: () => void;
   onToggleRawArt?: () => void;
+  pageChrome?: PageChromeConfig | null;
+  onUpdatePageChrome?: (patch: Partial<PageChromeConfig>) => void;
 }
 
 export function CanvasToolbar({
@@ -100,6 +158,8 @@ export function CanvasToolbar({
   onOpenCoverMeta,
   onToggleBadges,
   onToggleRawArt,
+  pageChrome,
+  onUpdatePageChrome,
 }: CanvasToolbarProps) {
   const selectableModels = filterImageCheckpoints(imageEngineModels ?? []);
   const effectiveActiveImageModel =
@@ -109,7 +169,10 @@ export function CanvasToolbar({
 
   const moreRef = useRef<HTMLDetailsElement | null>(null);
   const summaryRef = useRef<HTMLElement | null>(null);
+  const chromeRef = useRef<HTMLDetailsElement | null>(null);
+  const chromeSummaryRef = useRef<HTMLElement | null>(null);
   const [alignRight, setAlignRight] = useState(false);
+  const [chromeAlignRight, setChromeAlignRight] = useState(false);
 
   const closeMoreMenu = () => {
     if (moreRef.current) {
@@ -121,15 +184,24 @@ export function CanvasToolbar({
     if (typeof document === "undefined") return;
     const onPointerDown = (e: Event) => {
       const el = moreRef.current;
-      if (!el || !el.open) return;
-      if (!el.contains(e.target as Node)) {
+      if (el && el.open && !el.contains(e.target as Node)) {
         el.open = false;
+      }
+      const cel = chromeRef.current;
+      if (cel && cel.open && !cel.contains(e.target as Node)) {
+        cel.open = false;
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && moreRef.current?.open) {
-        moreRef.current.open = false;
-        summaryRef.current?.focus();
+      if (e.key === "Escape") {
+        if (moreRef.current?.open) {
+          moreRef.current.open = false;
+          summaryRef.current?.focus();
+        }
+        if (chromeRef.current?.open) {
+          chromeRef.current.open = false;
+          chromeSummaryRef.current?.focus();
+        }
       }
     };
     document.addEventListener("pointerdown", onPointerDown);
@@ -337,6 +409,112 @@ export function CanvasToolbar({
           <BookOpen className="w-3.5 h-3.5 text-[#E5484D]" />
           <span>Cover Meta</span>
         </button>
+      )}
+
+      {onUpdatePageChrome && pageChrome && (
+        <details
+          ref={chromeRef}
+          data-testid="toolbar-chrome-menu"
+          className="relative shrink-0"
+          onToggle={(e) => {
+            const el = e.currentTarget;
+            if (el.open && chromeSummaryRef.current && typeof window !== "undefined") {
+              const rect = chromeSummaryRef.current.getBoundingClientRect();
+              setChromeAlignRight(rect.left + 260 > window.innerWidth);
+            }
+          }}
+        >
+          <summary
+            ref={chromeSummaryRef}
+            data-testid="toolbar-chrome-toggle"
+            title="Live Print Finish & Panel Border Preview"
+            className="min-h-[34px] min-w-[34px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-[11px] font-medium text-[#E6E8EC] flex items-center gap-1 cursor-pointer select-none list-none [&::-webkit-details-marker]:hidden"
+          >
+            <Palette className="w-3.5 h-3.5 text-[#00CEC9]" />
+            <span>Finish</span>
+            {pageChrome.print_finish && pageChrome.print_finish !== "none" && (
+              <span
+                aria-hidden="true"
+                className="w-1.5 h-1.5 rounded-full bg-[#00CEC9] shrink-0"
+              />
+            )}
+            <ChevronDown className="w-3 h-3 text-[#8C93A3]" />
+          </summary>
+
+          <div
+            className={`absolute top-full mt-1.5 ${
+              chromeAlignRight ? "right-0" : "left-0"
+            } w-64 p-3 rounded-xl bg-[#12141A] border border-white/[0.12] shadow-2xl z-30 space-y-2.5`}
+          >
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8C93A3]">
+              Live Print Finish &amp; Frame
+            </div>
+
+            <label className="block space-y-1">
+              <span className="text-[11px] text-[#E6E8EC]">Print Finish (16 tactile grades)</span>
+              <select
+                data-testid="toolbar-print-finish-select"
+                aria-label="Print Finish"
+                disabled={Boolean(busyAction)}
+                value={pageChrome.print_finish ?? "none"}
+                onChange={(e) =>
+                  onUpdatePageChrome({ print_finish: e.target.value as PrintFinishMode })
+                }
+                className="w-full min-h-[34px] px-2 rounded-lg bg-[#181B22] border border-white/[0.1] text-[11px] text-[#E6E8EC] cursor-pointer"
+              >
+                {PRINT_FINISH_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-[11px] text-[#E6E8EC]">Panel Border Style (24 frames)</span>
+              <select
+                data-testid="toolbar-border-style-select"
+                aria-label="Border Style"
+                disabled={Boolean(busyAction)}
+                value={pageChrome.border_style ?? "clean_ink"}
+                onChange={(e) =>
+                  onUpdatePageChrome({ border_style: e.target.value as PageChromeBorderStyle })
+                }
+                className="w-full min-h-[34px] px-2 rounded-lg bg-[#181B22] border border-white/[0.1] text-[11px] text-[#E6E8EC] cursor-pointer"
+              >
+                {BORDER_STYLE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="block space-y-1">
+              <div className="flex items-center justify-between text-[11px] text-[#E6E8EC]">
+                <span>Border Width</span>
+                <span className="font-mono text-[10px] text-[#00CEC9]">
+                  {pageChrome.border_width}px
+                </span>
+              </div>
+              <input
+                type="range"
+                data-testid="toolbar-border-width-slider"
+                aria-label="Panel border width"
+                aria-valuetext={`${pageChrome.border_width} pixels`}
+                disabled={Boolean(busyAction)}
+                min={1}
+                max={12}
+                step={1}
+                value={pageChrome.border_width}
+                onChange={(e) =>
+                  onUpdatePageChrome({ border_width: Number(e.target.value) })
+                }
+                className="w-full accent-[#00CEC9] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00CEC9]"
+              />
+            </label>
+          </div>
+        </details>
       )}
 
       <details

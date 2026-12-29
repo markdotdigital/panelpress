@@ -107,3 +107,12 @@ Ran a third zero-disk ephemeral cloud GPU burst (`runpod-e2ee`, 1x NVIDIA A40 48
 | **RMS / Peak** | Pre-mastered `0.095` RMS / `<= 0.48` peak | Raw `0.135–0.176` RMS / `0.60–0.65` peak |
 
 **Architectural Decision:** Ship `score_synth.py` v1 (10 genre-mapped stereo underscore themes) as the instant zero-VRAM default 4th channel in Watch Mode, Audio Drama WAV, and Motion Comic MP4 (sidechain-ducked beneath speech), while supporting an opt-in external neural music HTTP hook (`extra.music_endpoint`) for dedicated GPU MusicGen deployments.
+
+## 8. Round 6 Ephemeral Cloud GPU Lab #4 — Live `OpenAIImageAdapter` ↔ `diffusers_worker.py` Execution & Multi-Model Hot-Swap
+
+Ran a fourth zero-disk ephemeral cloud GPU burst (1x NVIDIA A40 48 GB, `volumeInGb=0`, `24 GiB` `/dev/shm` tmpfs, Ed25519 SSH tunnel only, immediate teardown verified `Active Pods: 0`):
+
+- **End-to-End Adapter Execution:** Served PanelPress's clean-room `src/panelpress/diffusers_worker.py` (`panelpress diffusers-worker`) on the A40 pod over an SSH tunnel and invoked it directly via PanelPress's `OpenAIImageAdapter` (`GET /v1/models` + `POST /v1/images/generations` forwarding `num_inference_steps`, `guidance_scale`, `negative_prompt`, `seed`, and native Koma-Wari slot resolutions).
+- **`Alpha-VLLM/Lumina-Image-2.0` (`Lumina2Pipeline`, 28 steps, CFG 4.0):** Rendered 10 production showcase panels across 5 Vaporwave Radial Impact slots (`768x960` / `768x832`) and 5 Botanical Illuminated Codex Golden Spiral slots (`1152x832` down to `576x768`). Cold load + first image `41.67s`; warm renders **`6.22s–12.74s` GPU** (`6.69s–13.47s` wall), peak VRAM `11,161–12,360 MiB`, zero baked text.
+- **Live VRAM Eviction & Hot-Swap to `PixArt-alpha/PixArt-Sigma-XL-2-1024-MS` (`PixArtSigmaPipeline`, 20 steps, CFG 4.5):** After evicting `Lumina2Pipeline` and clearing `/dev/shm/hf_cache`, the same worker process hot-swapped live via `model="pixart_sigma_1024"`: cold load + first `1024x1024` frame `28.81s`, warm `1024x1024` render **`4.50s` GPU (`5.19s` wall)** at `12,878 MiB` peak VRAM.
+- **`lodestones/Chroma1-HD` Sizing Discovery:** Unquantized `bf16` weights + T5-XXL encoder exceed `24 GiB` tmpfs (`os error 28: No space left on device` on a `24 GiB` `/dev/shm` container); full-precision Chroma1-HD requires `>= 32 GiB` `/dev/shm` or quantized NF4/FP8 weights. Registered `chroma_1_hd`, `lumina_image_2_0`, `playground_v2_5`, `animagine_xl_4_0`, `pixart_sigma_1024`, and `sd_3_5_medium` with `openai_image` runtime compatibility and `provider_model_id` mappings in `model_registry.yaml`.

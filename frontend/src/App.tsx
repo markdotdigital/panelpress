@@ -2798,6 +2798,19 @@ export function App() {
                 onOpenCoverMeta={() => setCoverModalOpen(true)}
                 onToggleBadges={() => setShowCanvasBadges((v) => !v)}
                 onToggleRawArt={() => setShowRawArt((v) => !v)}
+                pageChrome={project.page_chrome}
+                onUpdatePageChrome={(patch) => {
+                  void handlePatchProject(project.slug, {
+                    page_chrome: {
+                      ...project.page_chrome,
+                      ...patch,
+                    },
+                  })
+                    .then(() => {
+                      pushToast("success", "Updated live print finish & panel frame");
+                    })
+                    .catch((err) => handleApiError(err, "Failed to update print finish/frame"));
+                }}
               />
 
               {(activePage.composite_path || activePage.critic_report) && (

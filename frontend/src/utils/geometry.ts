@@ -305,6 +305,44 @@ export function computeBalloonTailPolygon(rect: NormRect, tailTarget: NormPoint)
 }
 
 /**
+ * Computes an SVG percentage polygon string (in 0..100 viewBox space) for a pinched
+ * comic double-balloon bridge neck connecting two linked balloons.
+ */
+export function computeBalloonBridgePolygon(rectA: NormRect, rectB: NormRect): string {
+  const ax = (rectA[0] + rectA[2]) / 2;
+  const ay = (rectA[1] + rectA[3]) / 2;
+  const bx = (rectB[0] + rectB[2]) / 2;
+  const by = (rectB[1] + rectB[3]) / 2;
+  const dx = bx - ax;
+  const dy = by - ay;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 0.005) return "";
+  const ux = dx / dist;
+  const uy = dy / dist;
+  const px = -uy;
+  const py = ux;
+
+  const midX = (ax + bx) / 2;
+  const midY = (ay + by) / 2;
+  const endHalf = clamp(
+    Math.min(rectA[2] - rectA[0], rectA[3] - rectA[1], rectB[2] - rectB[0], rectB[3] - rectB[1]) * 0.14,
+    0.012,
+    0.032
+  );
+  const waistHalf = endHalf * 0.65;
+
+  const pts: Array<[number, number]> = [
+    [ax + px * endHalf, ay + py * endHalf],
+    [midX + px * waistHalf, midY + py * waistHalf],
+    [bx + px * endHalf, by + py * endHalf],
+    [bx - px * endHalf, by - py * endHalf],
+    [midX - px * waistHalf, midY - py * waistHalf],
+    [ax - px * endHalf, ay - py * endHalf],
+  ];
+  return pts.map(([x, y]) => `${round4(x * 100)},${round4(y * 100)}`).join(" ");
+}
+
+/**
  * Inverts a mask canvas ImageData buffer in-place (active alpha > 127 <-> inactive transparent)
  * using the studio crimson overlay color (#E5484D) and returns the new active pixel count.
  */

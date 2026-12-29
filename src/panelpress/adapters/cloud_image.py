@@ -107,6 +107,15 @@ _PROVIDER_MODEL_ALIASES: dict[str, dict[str, str]] = {
         "cloud_flux_kontext": "flux-kontext-pro",
         "cloud_flux_2": "flux-2-pro",
         "cloud_gemini_image": "google/gemini-2.5-flash-image",
+        "lumina_image_2_0": "Alpha-VLLM/Lumina-Image-2.0",
+        "lumina-image-2.0": "Alpha-VLLM/Lumina-Image-2.0",
+        "chroma_1_hd": "lodestones/Chroma1-HD",
+        "chroma1-hd": "lodestones/Chroma1-HD",
+        "animagine_xl_4_0": "cagliostrolab/animagine-xl-4.0",
+        "playground_v2_5": "playgroundai/playground-v2.5-1024px-aesthetic",
+        "pixart_sigma_1024": "PixArt-alpha/PixArt-Sigma-XL-2-1024-MS",
+        "sd_3_5_medium": "stabilityai/stable-diffusion-3.5-medium",
+        "flux_1_schnell": "black-forest-labs/FLUX.1-schnell",
     },
 }
 

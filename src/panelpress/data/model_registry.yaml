@@ -680,13 +680,17 @@ models:
     asset_kind: checkpoint
     aliases:
       - "chroma_1_hd_r0.1_q8p.ckpt"
+      - "lodestones/Chroma1-HD"
+      - "Chroma1-HD"
     patterns:
       - "chroma_1"
       - "chroma-1"
+      - "chroma1"
       - "chroma"
     min_vram_gb: 10.0
     footprint_gb: 10.0
     max_refs: 0
+    provider_model_id: "lodestones/Chroma1-HD"
     lora_format: flux
     prompt_syntax: natural_prose
     sampler_defaults:
@@ -694,19 +698,22 @@ models:
       comfy_sampler: "dpmpp_2m"
       comfy_scheduler: "karras"
       steps: 26
-      cfg_scale: 5.0
+      cfg_scale: 4.5
       clip_skip: 1
       shift: 1.0
       hires_fix: false
       resolution_dependent_shift: true
       negative_prompt_supported: true
     recommended_genres:
-      anime: 84
-      color_shonen: 84
-      photoreal: 82
-      whimsical_fantasy: 84
-      bw_noir_manga: 80
-      charsheet: 85
+      anime: 88
+      color_shonen: 88
+      photoreal: 86
+      whimsical_fantasy: 90
+      bw_noir_manga: 84
+      vaporwave_dreamscape: 94
+      botanical_illuminated_codex: 93
+      art_deco_gilded_noir: 92
+      charsheet: 86
     supports_inpaint: true
     supports_kontext: false
     supports_multi_ref: false
@@ -714,11 +721,12 @@ models:
     runtime_compatibility:
       - draw_things_grpc
       - comfyui
+      - openai_image
     comfyui_workflow_template: flux_lora_gguf.json
     purpose_tags: ["anime", "graphic_novel", "photoreal", "bw_manga"]
     style_tags: ["anime", "graphic_novel", "photoreal", "bw_manga"]
-    rank_score: 75
-    recommended_for: "Versatile CFG-steerable anime & comic style"
+    rank_score: 48
+    recommended_for: "Apache-2.0 8.9B CFG-steerable FLUX-derived DiT — strong anime, fantasy, vaporwave & comic framing"
 
   # =========================================================================
   # SDXL + Anime / Cartoon Family
@@ -2288,6 +2296,7 @@ models:
     min_vram_gb: 10.0
     footprint_gb: 6.5
     max_refs: 1
+    provider_model_id: "cagliostrolab/animagine-xl-4.0"
     lora_format: pony_sdxl
     prompt_syntax: booru_tags
     sampler_defaults:
@@ -2320,6 +2329,7 @@ models:
       - comfyui
       - runpod_serverless
       - draw_things_grpc
+      - openai_image
     comfyui_workflow_template: sdxl_illustrious_lora_ipa.json
     purpose_tags: ["anime", "bw_manga", "graphic_novel"]
     style_tags: ["anime", "bw_manga", "graphic_novel"]
@@ -2756,6 +2766,7 @@ models:
     min_vram_gb: 10.0
     footprint_gb: 6.5
     max_refs: 0
+    provider_model_id: "playgroundai/playground-v2.5-1024px-aesthetic"
     lora_format: sdxl
     prompt_syntax: hybrid_sdxl
     sampler_defaults:
@@ -2791,6 +2802,7 @@ models:
       - comfyui
       - runpod_serverless
       - draw_things_grpc
+      - openai_image
     comfyui_workflow_template: sdxl_illustrious_lora_ipa.json
     purpose_tags: ["graphic_novel", "photoreal", "cyberpunk"]
     style_tags: ["graphic_novel", "photoreal", "cyberpunk"]
@@ -2812,6 +2824,7 @@ models:
     min_vram_gb: 12.0
     footprint_gb: 5.8
     max_refs: 0
+    provider_model_id: "PixArt-alpha/PixArt-Sigma-XL-2-1024-MS"
     lora_format: none
     prompt_syntax: natural_prose
     sampler_defaults:
@@ -2841,6 +2854,7 @@ models:
       - comfyui
       - runpod_serverless
       - draw_things_grpc
+      - openai_image
     purpose_tags: ["graphic_novel", "fast_turbo"]
     style_tags: ["graphic_novel", "fast_turbo"]
     rank_score: 42
@@ -2862,6 +2876,7 @@ models:
     min_vram_gb: 12.2
     footprint_gb: 10.5
     max_refs: 0
+    provider_model_id: "Alpha-VLLM/Lumina-Image-2.0"
     lora_format: none
     prompt_syntax: natural_prose
     sampler_defaults:
@@ -2893,8 +2908,59 @@ models:
       - comfyui
       - runpod_serverless
       - draw_things_grpc
+      - openai_image
     purpose_tags: ["graphic_novel", "photoreal", "cyberpunk"]
     style_tags: ["graphic_novel", "photoreal", "cyberpunk"]
     rank_score: 38
     recommended_for: "Apache-2.0 2.6B Gemma-2 Flow-Matching DiT (11.3s/img on A40, 12.1 GB VRAM) — excels at Art Deco, Charcoal Vellum, Vaporwave & Botanical Codex"
     drawthings_version: lumina2
+
+  - id: sd_3_5_medium
+    display_name: "Stable Diffusion 3.5 Medium (MMDiT-X)"
+    family: sd3
+    arch_group: sd3_5
+    asset_kind: checkpoint
+    aliases:
+      - "stabilityai/stable-diffusion-3.5-medium"
+      - "sd3.5_medium.safetensors"
+    patterns:
+      - "sd_3_5_medium"
+      - "sd3.5_medium"
+      - "stable-diffusion-3.5-medium"
+    min_vram_gb: 12.0
+    footprint_gb: 9.5
+    max_refs: 0
+    provider_model_id: "stabilityai/stable-diffusion-3.5-medium"
+    lora_format: none
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "Euler A Trailing"
+      comfy_sampler: "euler"
+      comfy_scheduler: "sgm_uniform"
+      steps: 28
+      cfg_scale: 4.5
+      clip_skip: 1
+      shift: 3.0
+      hires_fix: false
+      resolution_dependent_shift: false
+      negative_prompt_supported: true
+    recommended_genres:
+      photoreal: 93
+      cyberpunk_hyperreal: 92
+      vaporwave_dreamscape: 94
+      botanical_illuminated_codex: 93
+      gouache_impasto_epic: 92
+      art_deco_gilded_noir: 92
+      ligne_claire_euro: 90
+    supports_inpaint: true
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - comfyui
+      - openai_image
+      - runpod_serverless
+    purpose_tags: ["graphic_novel", "photoreal", "cyberpunk"]
+    style_tags: ["graphic_novel", "photoreal", "cyberpunk"]
+    rank_score: 43
+    recommended_for: "2.5B MMDiT-X multi-resolution model with strong typography and architectural composition"

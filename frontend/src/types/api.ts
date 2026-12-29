@@ -92,6 +92,7 @@ export interface Balloon {
   coords: NormRect | null;
   lock_coords: boolean;
   tail_target: NormPoint | null;
+  linked_to?: string | null;
 }
 
 export interface Caption {
@@ -103,6 +104,7 @@ export interface Caption {
 }
 
 export type SfxStyle =
+  | "auto"
   | "classic_burst"
   | "impact_burst"
   | "kinetic_slant"
@@ -120,6 +122,7 @@ export interface SfxItem {
   angle?: number;
   sfx_style?: SfxStyle;
   scale?: number;
+  curve?: number;
 }
 
 export interface VlmQaReport {

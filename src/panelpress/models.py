@@ -185,6 +185,13 @@ class Balloon(BaseModel):
     coords: tuple[float, float, float, float] | None = None
     lock_coords: bool = False
     tail_target: tuple[float, float] | None = None
+    linked_to: str | None = None
+
+    @field_validator("linked_to", mode="before")
+    @classmethod
+    def _clean_linked_to(cls, v: Any) -> str | None:
+        s = str(v or "").strip()
+        return s or None
 
     @field_validator("style", mode="before")
     @classmethod
@@ -238,6 +245,14 @@ class SfxItem(BaseModel):
     angle: float | None = Field(default=None, ge=-45.0, le=45.0)
     sfx_style: SfxStyle = "auto"
     scale: float = Field(default=1.0, ge=0.5, le=2.0)
+    curve: float = Field(default=0.0, ge=-1.0, le=1.0)
+
+    @field_validator("curve", mode="before")
+    @classmethod
+    def _clean_curve(cls, v: Any) -> float:
+        if v is None or v == "":
+            return 0.0
+        return float(v)
 
     @field_validator("coords")
     @classmethod

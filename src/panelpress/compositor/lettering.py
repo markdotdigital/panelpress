@@ -286,6 +286,92 @@ def _thought_cloud_puffs(
     return puffs
 
 
+def draw_balloon_bridge(
+    draw: ImageDraw.ImageDraw,
+    box_a: tuple[float, float, float, float],
+    box_b: tuple[float, float, float, float],
+    *,
+    style_a: str = "speech",
+    style_b: str = "speech",
+) -> None:
+    """
+    Draw a comic-authentic connected bridge neck joining two linked balloons.
+    - `thought`: chain of crisp connecting thought bubbles between the two clouds.
+    - `whisper`: soft dashed neck connecting the two balloons.
+    - `speech` / `shout`: seamless pinched white bridge channel with ink border walls
+      that fuse cleanly across both balloon perimeters without a dividing black seam.
+    """
+    ax = (box_a[0] + box_a[2]) * 0.5
+    ay = (box_a[1] + box_a[3]) * 0.5
+    bx = (box_b[0] + box_b[2]) * 0.5
+    by = (box_b[1] + box_b[3]) * 0.5
+    dx = bx - ax
+    dy = by - ay
+    dist = math.hypot(dx, dy)
+    if dist < 8.0:
+        return
+
+    ux, uy = dx / dist, dy / dist
+    px, py = -uy, ux
+
+    arx = max(8.0, (box_a[2] - box_a[0]) * 0.5)
+    ary = max(8.0, (box_a[3] - box_a[1]) * 0.5)
+    brx = max(8.0, (box_b[2] - box_b[0]) * 0.5)
+    bry = max(8.0, (box_b[3] - box_b[1]) * 0.5)
+
+    # Distance from each ellipse center to its perimeter along unit vector u
+    da_rim = 1.0 / max(1e-5, math.hypot(ux / arx, uy / ary))
+    db_rim = 1.0 / max(1e-5, math.hypot(ux / brx, uy / bry))
+
+    st_a = str(style_a or "speech").strip().lower()
+    st_b = str(style_b or "speech").strip().lower()
+
+    if st_a == "thought" or st_b == "thought":
+        start_d = max(0.0, da_rim + 4.0)
+        end_d = max(start_d + 6.0, dist - db_rim - 4.0)
+        for frac, rad in ((0.2, 5.5), (0.5, 4.5), (0.8, 5.5)):
+            d_pt = start_d + (end_d - start_d) * frac
+            cx_d = ax + ux * d_pt
+            cy_d = ay + uy * d_pt
+            draw.ellipse(
+                [cx_d - rad, cy_d - rad, cx_d + rad, cy_d + rad],
+                fill="#ffffff",
+                outline=INK_BORDER_COLOR,
+                width=2,
+            )
+        return
+
+    # Penetrate 5px inside each perimeter so the white channel erases the dividing border cleanly
+    d_in_a = max(0.0, da_rim - 5.0)
+    d_in_b = min(dist, max(d_in_a + 4.0, dist - db_rim + 5.0))
+    d_rim_a = max(0.0, da_rim - 1.0)
+    d_rim_b = min(dist, max(d_rim_a + 2.0, dist - db_rim + 1.0))
+    d_mid = 0.5 * (d_in_a + d_in_b)
+
+    neck_end = max(8.0, min(14.0, min(arx, ary, brx, bry) * 0.24))
+    neck_waist = max(5.5, neck_end * 0.68)
+
+    p_a_pos = (ax + ux * d_in_a + px * neck_end, ay + uy * d_in_a + py * neck_end)
+    p_m_pos = (ax + ux * d_mid + px * neck_waist, ay + uy * d_mid + py * neck_waist)
+    p_b_pos = (ax + ux * d_in_b + px * neck_end, ay + uy * d_in_b + py * neck_end)
+    p_b_neg = (ax + ux * d_in_b - px * neck_end, ay + uy * d_in_b - py * neck_end)
+    p_m_neg = (ax + ux * d_mid - px * neck_waist, ay + uy * d_mid - py * neck_waist)
+    p_a_neg = (ax + ux * d_in_a - px * neck_end, ay + uy * d_in_a - py * neck_end)
+
+    draw.polygon([p_a_pos, p_m_pos, p_b_pos, p_b_neg, p_m_neg, p_a_neg], fill="#ffffff")
+
+    # Stroke only the exterior edges between the two balloon rims
+    r_a_pos = (ax + ux * d_rim_a + px * neck_end, ay + uy * d_rim_a + py * neck_end)
+    r_b_pos = (ax + ux * d_rim_b + px * neck_end, ay + uy * d_rim_b + py * neck_end)
+    r_a_neg = (ax + ux * d_rim_a - px * neck_end, ay + uy * d_rim_a - py * neck_end)
+    r_b_neg = (ax + ux * d_rim_b - px * neck_end, ay + uy * d_rim_b - py * neck_end)
+
+    edge_col = "#475569" if (st_a == "whisper" or st_b == "whisper") else INK_BORDER_COLOR
+    edge_w = 2 if (st_a == "whisper" or st_b == "whisper") else 3
+    draw.line([r_a_pos, p_m_pos, r_b_pos], fill=edge_col, width=edge_w)
+    draw.line([r_a_neg, p_m_neg, r_b_neg], fill=edge_col, width=edge_w)
+
+
 def draw_manga_balloon(
     draw: ImageDraw.ImageDraw,
     text: str,
@@ -301,6 +387,8 @@ def draw_manga_balloon(
     reach_exact_tail: bool = False,
     use_explicit_box: bool = False,
     is_bw: bool = False,
+    *,
+    draw_text: bool = True,
 ) -> None:
     """
     Draw an expressive comic balloon (`speech`, `shout`, `thought`, `whisper`) with a crisp
@@ -461,6 +549,9 @@ def draw_manga_balloon(
             draw.line([edge_p1, tip], fill=tail_color, width=tail_w)
             draw.line([edge_p2, tip], fill=tail_color, width=tail_w)
 
+    if not draw_text:
+        return
+
     # Render centered dialogue text strictly inside [x0, y0, x1, y1] with style-safe margin
     is_scalloped = bstyle in {"shout", "thought"}
     h_pad_large = max(62, int(bw * 0.34)) if is_scalloped else 36
@@ -515,6 +606,81 @@ def draw_manga_balloon(
     start_y = max(y0 + min_y_pad, y0 + ((y1 - y0) - total_h) / 2.0)
     text_fill = "#334155" if bstyle == "whisper" else INK_BORDER_COLOR
 
+    min_x_pad = max(24.0, bw * 0.17) if is_scalloped else 10.0
+    for idx, line in enumerate(lines):
+        lw = measure_text_width(font, line)
+        lx = max(x0 + min_x_pad, min(x1 - lw - min_x_pad, x0 + (bw - lw) / 2.0))
+        draw.text((lx, start_y + idx * line_h), line, font=font, fill=text_fill)
+
+
+def _draw_balloon_text_only(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    bbox: tuple[float, float, float, float],
+    *,
+    dialogue_font: str | None = None,
+    style: str = "speech",
+    use_explicit_box: bool = False,
+) -> None:
+    """Render centered dialogue text inside an already-drawn balloon body."""
+    x0, y0, x1, y1 = [float(v) for v in bbox]
+    bw = x1 - x0
+    bh = y1 - y0
+    bstyle = str(style or "speech").strip().lower()
+    if bstyle not in {"speech", "thought", "shout", "whisper"}:
+        bstyle = "speech"
+    is_scalloped = bstyle in {"shout", "thought"}
+    h_pad_large = max(62, int(bw * 0.34)) if is_scalloped else 36
+    h_pad_small = max(56, int(bw * 0.32)) if is_scalloped else 30
+    v_pad = max(34.0, bh * 0.32) if is_scalloped else 18.0
+    init_size = 13 if bstyle == "whisper" else (24 if use_explicit_box else 15)
+    font = get_comic_font(init_size, bold=True, font_id=dialogue_font)
+    line_h = 16 if bstyle == "whisper" else (30 if use_explicit_box else 19)
+    max_text_w = max(44, int(bw - h_pad_large))
+    lines = wrap_vertical_manga_text(text, font, max_text_w)
+    if bstyle == "whisper":
+        size_ladder = (
+            ((18, 22), (15, 19), (13, 16), (11, 14), (10, 12), (9, 11), (8, 10))
+            if use_explicit_box
+            else ((13, 16), (11, 14), (10, 12), (9, 11), (8, 10))
+        )
+    elif use_explicit_box:
+        size_ladder = (
+            (24, 30),
+            (20, 25),
+            (17, 22),
+            (15, 19),
+            (13, 16),
+            (11, 14),
+            (10, 12),
+            (9, 11),
+            (8, 10),
+        )
+    else:
+        size_ladder = ((15, 19), (13, 16), (11, 14), (10, 12), (9, 11), (8, 10))
+    for cand_size, cand_lh in size_ladder:
+        cand_font = get_comic_font(cand_size, bold=True, font_id=dialogue_font)
+        cand_w = max(40, int(bw - (h_pad_large if cand_size >= 15 else h_pad_small)))
+        cand_lines = wrap_vertical_manga_text(text, cand_font, cand_w)
+        font = cand_font
+        line_h = cand_lh
+        lines = cand_lines
+        if len(lines) * line_h <= max(16.0, bh - v_pad) and all(
+            measure_text_width(font, ln) <= cand_w + 2 for ln in lines
+        ):
+            break
+
+    max_lines = max(1, int(max(16.0, bh - v_pad + 4.0) // line_h))
+    if len(lines) > max_lines:
+        lines = list(lines[:max_lines])
+        if lines and not lines[-1].endswith("..."):
+            tail_ln = lines[-1].rstrip(" .,-;:")
+            lines[-1] = f"{tail_ln}..." if tail_ln else "..."
+
+    total_h = len(lines) * line_h
+    min_y_pad = (v_pad * 0.5) if is_scalloped else 7.0
+    start_y = max(y0 + min_y_pad, y0 + ((y1 - y0) - total_h) / 2.0)
+    text_fill = "#334155" if bstyle == "whisper" else INK_BORDER_COLOR
     min_x_pad = max(24.0, bw * 0.17) if is_scalloped else 10.0
     for idx, line in enumerate(lines):
         lw = measure_text_width(font, line)
@@ -579,6 +745,54 @@ def _build_starburst_poly(cx: float, cy: float, rx: float, ry: float, points: in
     return pts
 
 
+def _draw_styled_text_glyph(
+    target_patch: Image.Image,
+    text: str,
+    x: float,
+    y: float,
+    font: ImageFont.ImageFont | ImageFont.FreeTypeFont,
+    *,
+    eff_style: str,
+    is_bw: bool,
+    fill_color: str,
+    effective_border: str,
+) -> None:
+    """Render styled SFX text (glow, echo, drop-shadow, ink outline, core fill) onto an RGBA patch."""
+    pdraw = ImageDraw.Draw(target_patch)
+    if eff_style == "neon_glow" and not is_bw:
+        glow_col = fill_color if fill_color.startswith("#") and len(fill_color) == 7 else "#22D3EE"
+        r, g, b = int(glow_col[1:3], 16), int(glow_col[3:5], 16), int(glow_col[5:7], 16)
+        for rad, alpha in ((8, 55), (5, 95)):
+            for dx in (-rad, 0, rad):
+                for dy in (-rad, 0, rad):
+                    if dx == 0 and dy == 0:
+                        continue
+                    pdraw.text((x + dx, y + dy), text, font=font, fill=(r, g, b, alpha))
+
+    if eff_style == "kinetic_slant":
+        echo_fill = (180, 180, 180, 130) if is_bw else (255, 255, 255, 110)
+        pdraw.text((x + 7, y - 2), text, font=font, fill=echo_fill)
+
+    shadow_offset = 2 if eff_style == "whisper_float" else (5 if eff_style == "noir_ink" else 4)
+    shadow_alpha = 150 if eff_style == "whisper_float" else 235
+    for dx in range(-2, 3):
+        for dy in range(-2, 3):
+            pdraw.text(
+                (x + dx + shadow_offset, y + dy + shadow_offset),
+                text,
+                font=font,
+                fill=(0, 0, 0, shadow_alpha),
+            )
+
+    stroke_w = 2 if eff_style == "whisper_float" else (4 if eff_style == "noir_ink" else 3)
+    for dx in range(-stroke_w, stroke_w + 1):
+        for dy in range(-stroke_w, stroke_w + 1):
+            if dx * dx + dy * dy <= stroke_w * stroke_w:
+                pdraw.text((x + dx, y + dy), text, font=font, fill=effective_border)
+
+    pdraw.text((x, y), text, font=font, fill=fill_color)
+
+
 def draw_sfx(
     draw: ImageDraw.ImageDraw,
     text: str,
@@ -592,9 +806,10 @@ def draw_sfx(
     sfx_style: str = "auto",
     angle: float | None = None,
     scale: float = 1.0,
+    curve: float = 0.0,
     render_mode: str = "color",
 ) -> tuple[float, float, float, float] | None:
-    """Draw dynamic rotated/styled comic SFX onto the canvas with ink stroke and effects."""
+    """Draw dynamic rotated/curved/styled comic SFX onto the canvas with ink stroke and effects."""
     cx, cy = center
     clean_text = normalize_sfx_text(text)
     if not clean_text:
@@ -611,6 +826,7 @@ def draw_sfx(
         eff_scale = min(eff_scale, 0.85)
     eff_angle = float(angle) if angle is not None else _resolve_auto_sfx_angle(clean_text, eff_style)
     eff_angle = max(-45.0, min(45.0, eff_angle))
+    eff_curve = max(-1.0, min(1.0, float(curve or 0.0)))
 
     base_font, base_h, base_w = _fit_sfx_font_and_size(clean_text, max_width=max_width, sfx_font=sfx_font)
     scaled_size = max(14, min(72, int(round(base_h * eff_scale))))
@@ -620,9 +836,10 @@ def draw_sfx(
     effective_border = outline_color or border_color or INK_BORDER_COLOR
     fill_color = "#FFFFFF" if is_bw else (color or "#fd79a8")
 
-    # Render onto a padded RGBA patch so rotation and bursts composite crisply without clipping
+    # Render onto a padded RGBA patch so rotation, curves, and bursts composite crisply
+    arc_amp = abs(eff_curve) * max(16.0, min(w * 0.24, h * 1.45)) if len(clean_text) >= 2 else 0.0
     pad_x = int(max(44, w * 0.42))
-    pad_y = int(max(40, h * 0.95))
+    pad_y = int(max(44, h * 0.95 + arc_amp + 16.0))
     patch_w = max(64, int(math.ceil(w + pad_x * 2)))
     patch_h = max(64, int(math.ceil(h + pad_y * 2)))
     patch = Image.new("RGBA", (patch_w, patch_h), (0, 0, 0, 0))
@@ -631,48 +848,65 @@ def draw_sfx(
     tx, ty = pcx - w * 0.5, pcy - h * 0.5
 
     if eff_style == "impact_burst":
-        burst_outer = _build_starburst_poly(pcx, pcy + 2, w * 0.62 + 18, h * 0.98 + 14, points=14)
-        burst_inner = _build_starburst_poly(pcx, pcy + 2, w * 0.52 + 10, h * 0.80 + 8, points=14)
+        burst_outer = _build_starburst_poly(pcx, pcy + 2, w * 0.62 + 18, h * 0.98 + 14 + arc_amp * 0.4, points=14)
+        burst_inner = _build_starburst_poly(pcx, pcy + 2, w * 0.52 + 10, h * 0.80 + 8 + arc_amp * 0.3, points=14)
         pdraw.polygon(burst_outer, fill="#FFFFFF" if is_bw else "#FEF08A", outline=effective_border, width=3)
         pdraw.polygon(burst_inner, fill="#E5E7EB" if is_bw else "#F97316")
 
-    if eff_style == "neon_glow" and not is_bw:
-        # Soft translucent outer glow rings
-        glow_col = fill_color if fill_color.startswith("#") and len(fill_color) == 7 else "#22D3EE"
-        r, g, b = int(glow_col[1:3], 16), int(glow_col[3:5], 16), int(glow_col[5:7], 16)
-        for rad, alpha in ((8, 55), (5, 95)):
-            for dx in (-rad, 0, rad):
-                for dy in (-rad, 0, rad):
-                    if dx == 0 and dy == 0:
-                        continue
-                    pdraw.text((tx + dx, ty + dy), clean_text, font=font, fill=(r, g, b, alpha))
+    if abs(eff_curve) >= 0.05 and len(clean_text) >= 2:
+        # True per-character curved arc lettering with tangent rotation
+        advances = [max(4.0, float(measure_text_width(font, ch))) for ch in clean_text]
+        total_adv = max(1.0, sum(advances))
+        half_span = total_adv * 0.5
+        signed_amp = eff_curve * max(16.0, min(total_adv * 0.24, h * 1.45))
+        cursor_x = 0.0
+        for ch, adv in zip(clean_text, advances, strict=True):
+            char_mid_x = cursor_x + adv * 0.5
+            cursor_x += adv
+            if ch.isspace():
+                continue
+            u = (char_mid_x - half_span) / max(1.0, half_span)  # [-1..1]
+            # Positive curve -> upward arch (vertex higher at center u=0); negative -> downward swoop
+            y_off = -signed_amp * (1.0 - u * u) + signed_amp * 0.35
+            slope = (2.0 * signed_amp * u) / max(12.0, half_span)
+            glyph_rot = max(-42.0, min(42.0, -math.degrees(math.atan(slope))))
 
-    if eff_style == "kinetic_slant":
-        # Stylized speed-echo ghost behind main word
-        echo_fill = (180, 180, 180, 130) if is_bw else (255, 255, 255, 110)
-        pdraw.text((tx + 7, ty - 2), clean_text, font=font, fill=echo_fill)
-
-    # Drop shadow
-    shadow_offset = 2 if eff_style == "whisper_float" else (5 if eff_style == "noir_ink" else 4)
-    shadow_alpha = 150 if eff_style == "whisper_float" else 235
-    for dx in range(-2, 3):
-        for dy in range(-2, 3):
-            pdraw.text(
-                (tx + dx + shadow_offset, ty + dy + shadow_offset),
-                clean_text,
-                font=font,
-                fill=(0, 0, 0, shadow_alpha),
+            g_pad = max(18, int(round(h * 0.45)))
+            gw = max(24, int(math.ceil(adv + g_pad * 2)))
+            gh = max(24, int(math.ceil(h + g_pad * 2)))
+            g_tile = Image.new("RGBA", (gw, gh), (0, 0, 0, 0))
+            _draw_styled_text_glyph(
+                g_tile,
+                ch,
+                g_pad,
+                g_pad,
+                font,
+                eff_style=eff_style,
+                is_bw=is_bw,
+                fill_color=fill_color,
+                effective_border=effective_border,
             )
-
-    # Ink stroke outline
-    stroke_w = 2 if eff_style == "whisper_float" else (4 if eff_style == "noir_ink" else 3)
-    for dx in range(-stroke_w, stroke_w + 1):
-        for dy in range(-stroke_w, stroke_w + 1):
-            if dx * dx + dy * dy <= stroke_w * stroke_w:
-                pdraw.text((tx + dx, ty + dy), clean_text, font=font, fill=effective_border)
-
-    # Core fill
-    pdraw.text((tx, ty), clean_text, font=font, fill=fill_color)
+            if abs(glyph_rot) >= 0.5:
+                g_rot = g_tile.rotate(glyph_rot, resample=Image.Resampling.BICUBIC, expand=True)
+                g_tile.close()
+            else:
+                g_rot = g_tile
+            gx = int(round(pcx - half_span + char_mid_x - g_rot.width * 0.5))
+            gy = int(round(pcy + y_off - g_rot.height * 0.5))
+            patch.alpha_composite(g_rot, (max(0, min(patch_w - g_rot.width, gx)), max(0, min(patch_h - g_rot.height, gy))))
+            g_rot.close()
+    else:
+        _draw_styled_text_glyph(
+            patch,
+            clean_text,
+            tx,
+            ty,
+            font,
+            eff_style=eff_style,
+            is_bw=is_bw,
+            fill_color=fill_color,
+            effective_border=effective_border,
+        )
 
     if abs(eff_angle) >= 0.5:
         rotated = patch.rotate(eff_angle, resample=Image.Resampling.BICUBIC, expand=True)
@@ -2277,6 +2511,7 @@ def render_panel_lettering(
             not in ("narrator", "caption", "system")
         )
 
+        planned_balloons: list[dict[str, Any]] = []
         for raw_bubble in raw_dialogue_list:
             bubble = _coerce_balloon_dict(raw_bubble, default_speaker)
             speaker = str(bubble.get("speaker", "") or "")
@@ -2455,33 +2690,108 @@ def render_panel_lettering(
 
             draw_tail = not is_env_panel or explicit_tail is not None
             bstyle = bstyle_est
-            draw_manga_balloon(
-                draw,
-                text,
-                speaker,
-                canvas_box,
-                (tx, ty),
-                eye_guard_bbox=eye_guard_canvas,
-                extra_eye_guard_bboxes=all_eye_guards_canvas[1:],
-                accent_color=accent_color,
-                draw_tail=draw_tail,
-                dialogue_font=dialogue_font,
-                style=bstyle,
-                reach_exact_tail=explicit_tail is not None,
-                use_explicit_box=resolved_pos == "coords",
-                is_bw=str(render_mode or "color").strip().lower() == "bw_manga",
-            )
-            resolved_balloons.append(
+            bal_id = str(bubble.get("id") or "").strip() or None
+            linked_to = str(bubble.get("linked_to") or "").strip() or None
+            planned_balloons.append(
                 {
+                    "id": bal_id,
+                    "linked_to": linked_to,
+                    "is_caption": is_caption,
                     "speaker": speaker,
+                    "text": text,
                     "style": bstyle,
                     "requested_position": pos,
                     "resolved_position": resolved_pos,
                     "draw_tail": draw_tail,
-                    "tail_target_norm": [round(float(tail_rel[0]), 3), round(float(tail_rel[1]), 3)],
-                    "tail_target_canvas": [round(tx, 1), round(ty, 1)],
-                    "local_bbox": [round(v, 1) for v in local_box],
-                    "canvas_bbox": [round(v, 1) for v in canvas_box],
+                    "has_explicit_tail": explicit_tail is not None,
+                    "tail_rel": [float(tail_rel[0]), float(tail_rel[1])],
+                    "tail_canvas": (tx, ty),
+                    "local_box": local_box,
+                    "canvas_box": canvas_box,
+                }
+            )
+
+        # Resolve connected double-balloon bridges (`linked_to` referencing another balloon id in this slot)
+        by_id: dict[str, dict[str, Any]] = {
+            pb["id"]: pb
+            for pb in planned_balloons
+            if pb["id"] and not pb["is_caption"]
+        }
+        bridge_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        seen_bridge_keys: set[tuple[str, str]] = set()
+        for pb in planned_balloons:
+            if pb["is_caption"] or not pb["linked_to"]:
+                continue
+            target_pb = by_id.get(pb["linked_to"])
+            if target_pb is None or target_pb is pb:
+                continue
+            pair_key = tuple(sorted((str(pb["id"] or ""), str(target_pb["id"] or ""))))
+            if pair_key in seen_bridge_keys:
+                continue
+            seen_bridge_keys.add(pair_key)
+            bridge_pairs.append((target_pb, pb))
+            # Suppress redundant duplicate tail on the linked secondary balloon when same speaker & no explicit tail
+            if (
+                not pb["has_explicit_tail"]
+                and pb["speaker"].strip().lower() == target_pb["speaker"].strip().lower()
+            ):
+                pb["draw_tail"] = False
+
+        is_bw_flag = str(render_mode or "color").strip().lower() == "bw_manga"
+        has_bridges = bool(bridge_pairs)
+        for pb in planned_balloons:
+            draw_manga_balloon(
+                draw,
+                pb["text"],
+                pb["speaker"],
+                pb["canvas_box"],
+                pb["tail_canvas"],
+                eye_guard_bbox=eye_guard_canvas,
+                extra_eye_guard_bboxes=all_eye_guards_canvas[1:],
+                accent_color=accent_color,
+                draw_tail=pb["draw_tail"],
+                dialogue_font=dialogue_font,
+                style=pb["style"],
+                reach_exact_tail=pb["has_explicit_tail"],
+                use_explicit_box=pb["resolved_position"] == "coords",
+                is_bw=is_bw_flag,
+                draw_text=(not has_bridges) or pb["is_caption"],
+            )
+
+        if has_bridges:
+            for pb_a, pb_b in bridge_pairs:
+                draw_balloon_bridge(
+                    draw,
+                    pb_a["canvas_box"],
+                    pb_b["canvas_box"],
+                    style_a=pb_a["style"],
+                    style_b=pb_b["style"],
+                )
+            for pb in planned_balloons:
+                if not pb["is_caption"]:
+                    _draw_balloon_text_only(
+                        draw,
+                        pb["text"],
+                        pb["canvas_box"],
+                        dialogue_font=dialogue_font,
+                        style=pb["style"],
+                        use_explicit_box=pb["resolved_position"] == "coords",
+                    )
+
+        for pb in planned_balloons:
+            resolved_balloons.append(
+                {
+                    "id": pb["id"],
+                    "linked_to": pb["linked_to"],
+                    "speaker": pb["speaker"],
+                    "style": pb["style"],
+                    "requested_position": pb["requested_position"],
+                    "resolved_position": pb["resolved_position"],
+                    "draw_tail": pb["draw_tail"],
+                    "tail_target_norm": [round(pb["tail_rel"][0], 3), round(pb["tail_rel"][1], 3)],
+                    "tail_target_canvas": [round(pb["tail_canvas"][0], 1), round(pb["tail_canvas"][1], 1)],
+                    "local_bbox": [round(v, 1) for v in pb["local_box"]],
+                    "canvas_bbox": [round(v, 1) for v in pb["canvas_box"]],
                 }
             )
 
@@ -2671,6 +2981,7 @@ def render_panel_lettering(
                     or INK_BORDER_COLOR
                 )
             )
+            sfx_curve = max(-1.0, min(1.0, float(sfx_item.get("curve") or 0.0)))
             draw_sfx(
                 draw,
                 clean_sfx,
@@ -2682,6 +2993,7 @@ def render_panel_lettering(
                 sfx_style=str(sfx_item.get("sfx_style") or "auto"),
                 angle=sfx_item.get("angle"),
                 scale=float(sfx_item.get("scale") or 1.0),
+                curve=sfx_curve,
                 render_mode=render_mode,
             )
             resolved_sfx.append(
@@ -2689,6 +3001,7 @@ def render_panel_lettering(
                     "text": clean_sfx,
                     "requested_position": s_pos,
                     "resolved_position": chosen_pos,
+                    "curve": round(sfx_curve, 2),
                     "canvas_bbox": [round(v, 1) for v in chosen_box],
                 }
             )

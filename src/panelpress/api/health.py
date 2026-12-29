@@ -96,6 +96,9 @@ def get_health(
             "saliency_balloon_placement": True,
             "storyboard_wizard": True,
             "series_clone": True,
+            "open_model_diffusers_worker": True,
+            "connected_balloons": True,
+            "curved_sfx": True,
         },
     }
 
