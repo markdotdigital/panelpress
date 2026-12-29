@@ -218,6 +218,21 @@ _RECOMMENDED_CHECKPOINT_SPECS: dict[str, tuple[int, tuple[str, ...], str]] = {
         ("photoreal", "cyberpunk", "fast_turbo"),
         "4-step fast FLUX.1 drafts",
     ),
+    "anima_turbo_1.0_q8p.ckpt": (
+        48,
+        ("anime", "graphic_novel", "fast_turbo"),
+        "Fast 2B Cosmos-based anime, retro OVA & stylized comic illustration",
+    ),
+    "anima_aesthetic_1.1_q8p.ckpt": (
+        53,
+        ("anime", "graphic_novel"),
+        "High-aesthetic 2B Cosmos-based anime & illustration",
+    ),
+    "animagine-xl-4.0-opt.safetensors": (
+        46,
+        ("anime", "bw_manga", "graphic_novel"),
+        "Top-scoring SDXL checkpoint for Ligne Claire, Ukiyo-e, Retro OVA & Sumi-e",
+    ),
 }
 
 # Curated recommended LoRAs: (rank_score, style_tags, recommended_for)
@@ -281,6 +296,26 @@ _RECOMMENDED_LORA_SPECS: dict[str, tuple[int, tuple[str, ...], str]] = {
         70,
         ("fast_turbo", "utility"),
         "Distilled turbo LoRA for FLUX.2 dev",
+    ),
+    "ccxl_mucha_art_style_lora_f16.ckpt": (
+        32,
+        ("graphic_novel", "anime"),
+        "Art Nouveau Mucha ornamental framing & ink linework (SDXL)",
+    ),
+    "papercut_sdxl_lora_f16.ckpt": (
+        36,
+        ("graphic_novel",),
+        "Layered cut-paper diorama storybook illustration (SDXL)",
+    ),
+    "pixel_art_xl_v1.1_lora_f16.ckpt": (
+        38,
+        ("graphic_novel", "cyberpunk"),
+        "Crisp 16-bit pixel-art comic panels (SDXL)",
+    ),
+    "ghibli_cartoon_art_lora_f16.ckpt": (
+        42,
+        ("anime", "graphic_novel"),
+        "Soft hand-painted Ghibli-inspired storybook cel look (FLUX.1)",
     ),
 }
 
@@ -929,8 +964,10 @@ def classify_model_family(filename: str, version: str = "") -> str:
             return "qwen"
         if spec.family in {"illustrious", "pony", "noobai", "sdxl"}:
             return "sdxl"
-        if spec.family in {"z_image", "ideogram", "krea", "minimax", "ernie", "hidream"}:
+        if spec.family in {"z_image", "ideogram", "krea", "minimax", "ernie", "hidream", "anima"}:
             return spec.family
+    if "anima" in low or "cosmos2.5" in low:
+        return "anima"
     if "kontext" in low:
         return "kontext"
     if "qwen" in low:
@@ -2795,3 +2832,43 @@ def download_engine_model(
     )
     res["asset_kind"] = matched_kind
     return sanitize_for_json(res)
+
+
+def recommend_models_for_style(
+    engine: EngineConfig,
+    style_preset: str | None,
+    *,
+    registry: EngineRegistry,
+    vram_gb: float | None = None,
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    """Rank installed models on `engine` for a canonical style preset or genre alias."""
+    from panelpress.style_presets import resolve_style_preset
+
+    resolved = resolve_style_preset(style_preset)
+    genre_key = str(resolved["id"]) if resolved is not None else str(style_preset or "").strip()
+    if not genre_key:
+        return []
+    listed = list_engine_models(
+        engine,
+        registry=registry,
+        include_catalog=False,
+        include_video=False,
+        genre=genre_key,
+        vram_gb=vram_gb,
+    )
+    installed_files = [
+        str(m.get("file") or "").strip()
+        for m in (listed.get("models") or [])
+        if isinstance(m, dict) and m.get("installed") and m.get("file")
+    ]
+    recs = recommend_models(
+        genre=genre_key,
+        vram_gb=vram_gb,
+        runtime=engine.adapter,
+        installed_models=installed_files,
+        asset_kind="checkpoint",
+        include_uninstalled=False,
+        limit=max(1, int(limit)),
+    )
+    return [r.model_dump(mode="json") for r in recs]

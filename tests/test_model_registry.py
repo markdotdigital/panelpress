@@ -802,3 +802,112 @@ def test_drawthings_honors_registry_defaults_when_knobs_untracked_and_asset_kind
     assert g3["cfg_scale"] == 2.2
     assert g3["sampler"] == "Euler A Trailing"
 
+
+def test_wave1_anima_loras_and_seven_new_style_recommendations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from panelpress.adapters import drawthings_grpc
+    from panelpress.model_manager import recommend_models_for_style
+
+    clear_model_registry_cache()
+    reg = get_model_registry()
+    for required_id in (
+        "anima_turbo_1_0",
+        "anima_aesthetic_1_1",
+        "animagine_xl_4_0",
+        "ccxl_mucha_art_style",
+        "papercut_sdxl",
+        "pixel_art_xl_v1_1",
+        "ghibli_cartoon_art",
+    ):
+        assert reg.get(required_id) is not None, f"Missing spec {required_id}"
+
+    assert classify_model_family("anima_turbo_1.0_q8p.ckpt", "cosmos2.5_2b") == "anima"
+    assert "anima_turbo_1.0_q8p.ckpt" in drawthings_grpc.PACK_MODEL_SPECS["models"]
+    for lora_file in (
+        "pixel_art_xl_v1.1_lora_f16.ckpt",
+        "papercut_sdxl_lora_f16.ckpt",
+        "ccxl_mucha_art_style_lora_f16.ckpt",
+        "qwen_edit_2509_relight_lora_f16.ckpt",
+        "qwen_edit_2509_multiple_angles_lora_f16.ckpt",
+    ):
+        assert lora_file in drawthings_grpc.PACK_MODEL_SPECS["loras"]
+
+    ovr = drawthings_grpc.build_auto_metadata_override(
+        model="anima_turbo_1.0_q8p.ckpt",
+        loras=[{"file": "ccxl_mucha_art_style_lora_f16.ckpt", "weight": 0.85}],
+        inventory={"models": [], "loras": []},
+    )
+    assert ovr is not None and len(ovr) > 10
+
+    knobs = drawthings_client.normalize_drawthings_knobs(model="anima_turbo_1.0_q8p.ckpt")
+    assert knobs["sampler"] == "Euler A Trailing"
+    assert knobs["steps"] == 10
+    assert knobs["cfg_scale"] == 1.0
+    assert knobs["clip_skip"] == 1
+    assert knobs["shift"] == 3.0
+    assert knobs["resolution_dependent_shift"] is False
+
+    new_styles = (
+        "ligne_claire_euro",
+        "ukiyoe_woodblock",
+        "retro_ova_anime",
+        "risograph_zine",
+        "vintage_pulp_halftone",
+        "gouache_impasto_epic",
+        "sumie_brush_scroll",
+    )
+    for sid in new_styles:
+        recs = recommend_models(genre=sid, include_uninstalled=True, limit=5)
+        assert recs and recs[0].genre_score >= 90, f"Weak recs for {sid}: {recs}"
+
+    # Top recommendation for Ligne Claire should include flux_3_klein or animagine_xl_4_0
+    lc_ids = {r.spec_id for r in recommend_models(genre="ligne_claire_euro", include_uninstalled=True, limit=3)}
+    assert "flux_3_klein" in lc_ids or "animagine_xl_4_0" in lc_ids
+
+    # API ?style_preset= alias on GET /api/engines/{id}/models + recommend_models_for_style
+    client = _make_client(
+        tmp_path,
+        monkeypatch,
+        engines_yaml=[
+            {
+                "id": "dt-styles",
+                "name": "DT Styles",
+                "role": "image",
+                "adapter": "draw_things_grpc",
+                "endpoint": "127.0.0.1:7859",
+                "default_model": "flux_3_klein_q8p.ckpt",
+                "enabled": True,
+            }
+        ],
+    )
+    registry = client.app.state.engine_registry
+    monkeypatch.setattr(
+        registry,
+        "cached_probe",
+        lambda _eng: EngineProbeResult(
+            engine_id="dt-styles",
+            adapter="draw_things_grpc",
+            status="online",
+            online=True,
+            inventory={
+                "models": [
+                    {"file": "flux_3_klein_q8p.ckpt", "version": "flux3_5b"},
+                    {"file": "anima_turbo_1.0_q8p.ckpt", "version": "cosmos2.5_2b"},
+                ]
+            },
+        ),
+    )
+    eng = client.app.state.config_manager.get_engine("dt-styles")
+    ranked = recommend_models_for_style(eng, "ligne_claire", registry=registry, limit=2)
+    assert ranked and ranked[0]["spec_id"] == "flux_3_klein"
+
+    resp = client.get(
+        "/api/engines/dt-styles/models?include_catalog=false&style_preset=ligne_claire_euro"
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert any(m["file"] == "flux_3_klein_q8p.ckpt" for m in body["models"])
+
+

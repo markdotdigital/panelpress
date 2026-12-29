@@ -678,6 +678,7 @@ _MODERN_DIT_TOKENS: tuple[str, ...] = (
     "ernie_image",
     "ernie-image",
     "hidream",
+    "anima",
 )
 
 
@@ -698,6 +699,7 @@ def _is_modern_dit_model(model_name: str | None) -> bool:
                 "ernie",
                 "hidream",
                 "z_image",
+                "anima",
                 "cloud",
             }
     except Exception:
@@ -799,6 +801,8 @@ def normalize_drawthings_knobs(
     is_hidream = bool("hidream" in m_low)
     is_hidream_fast = is_hidream and "fast" in m_low
     is_hidream_dev = is_hidream and "dev" in m_low
+    is_anima = bool("anima" in m_low)
+    is_anima_turbo = is_anima and "turbo" in m_low
 
     has_lightning = any(
         "lightning" in str((lora.get("file") if isinstance(lora, dict) else "") or "").lower()
@@ -824,6 +828,7 @@ def normalize_drawthings_knobs(
         and not is_minimax_h3
         and not is_ernie_image
         and not is_hidream
+        and not is_anima
         and not has_lightning
         and not has_dmd2
         and ("wai_shuffle_noob" in m_low or "v_pred" in m_low or "vpred" in m_low)
@@ -840,6 +845,7 @@ def normalize_drawthings_knobs(
         or is_flux2_dev
         or is_ernie_image
         or is_hidream
+        or is_anima
         or is_vpred_sdxl
         or has_lightning
     ):
@@ -883,6 +889,10 @@ def normalize_drawthings_knobs(
         default_steps = 28
     elif is_hidream:
         default_steps = 32
+    elif is_anima_turbo:
+        default_steps = 10
+    elif is_anima:
+        default_steps = 32
     elif is_qwen21_turbo or is_zimage_turbo or has_lightning:
         default_steps = 8
     elif is_vpred_sdxl or is_zimage_base:
@@ -907,8 +917,11 @@ def normalize_drawthings_knobs(
         or is_ernie_turbo
         or is_hidream_fast
         or is_hidream_dev
+        or is_anima_turbo
     ):
         default_cfg = 1.0
+    elif is_anima:
+        default_cfg = 4.5
     elif is_flux3_base or is_ideogram4 or is_flux2_klein_base or is_ernie_image or is_hidream:
         default_cfg = 4.0
     elif is_zimage_base or is_krea2:
@@ -933,6 +946,7 @@ def normalize_drawthings_knobs(
         or is_minimax_h3
         or is_ernie_image
         or is_hidream
+        or is_anima
     ):
         default_shift = 3.0
     else:
@@ -974,7 +988,15 @@ def normalize_drawthings_knobs(
     eff_hires = bool(hires_fix)
     eff_upscaler = str(upscaler or "").strip() or None
     eff_rds = resolution_dependent_shift
-    no_rds_family = is_qwen21_turbo or is_flux3_klein or is_ideogram46 or is_ideogram4 or is_krea2 or is_minimax_h3
+    no_rds_family = (
+        is_qwen21_turbo
+        or is_flux3_klein
+        or is_ideogram46
+        or is_ideogram4
+        or is_krea2
+        or is_minimax_h3
+        or is_anima
+    )
     if eff_rds is None:
         if reg_spec is not None and reg_spec.sampler_defaults.resolution_dependent_shift is not None and not is_flux3_base:
             eff_rds = bool(reg_spec.sampler_defaults.resolution_dependent_shift)
@@ -1038,6 +1060,25 @@ def normalize_drawthings_knobs(
                 eff_shift = 3.0
             if eff_sampler in ("DPM++ 2M AYS", "DPM++ 2M Karras", ""):
                 eff_sampler = "DDIM Trailing"
+            eff_clip = 1
+            eff_rds = False
+            eff_hires = False
+            eff_upscaler = None
+        elif is_anima:
+            if is_anima_turbo:
+                if eff_steps > 16 or eff_steps < 4:
+                    eff_steps = 10
+                if eff_cfg > 2.0:
+                    eff_cfg = 1.0
+            else:
+                if eff_steps < 16:
+                    eff_steps = 32
+                if eff_cfg < 2.0:
+                    eff_cfg = 4.5
+            if eff_shift <= 1.2:
+                eff_shift = 3.0
+            if eff_sampler in ("DPM++ 2M AYS", "DPM++ 2M Karras", ""):
+                eff_sampler = "Euler A Trailing"
             eff_clip = 1
             eff_rds = False
             eff_hires = False

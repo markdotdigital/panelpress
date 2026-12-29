@@ -1339,6 +1339,42 @@ PACK_MODEL_SPECS: dict[str, dict[str, Any]] = {
             "_community": False,
             "_companions": ("qwen_3_vl_4b_instruct_q8p.ckpt", "flux_1_vae_f16.ckpt"),
         },
+        "anima_turbo_1.0_q8p.ckpt": {
+            "name": "Anima Turbo 1.0 (8-bit)",
+            "file": "anima_turbo_1.0_q8p.ckpt",
+            "version": "cosmos2.5_2b",
+            "autoencoder": "qwen_image_vae_f16.ckpt",
+            "text_encoder": "qwen_3_0.6b_q8p.ckpt",
+            "clip_encoder": "anima_turbo_1.0_q8p.ckpt",
+            "default_scale": 16,
+            "hires_fix_scale": 32,
+            "upcast_attention": False,
+            "high_precision_autoencoder": False,
+            "padded_text_encoding_length": 512,
+            "prefix": "",
+            "objective": {"u": {"condition_scale": 1}},
+            "media_type": "image",
+            "_community": True,
+            "_companions": ("qwen_image_vae_f16.ckpt", "qwen_3_0.6b_q8p.ckpt"),
+        },
+        "anima_aesthetic_1.1_q8p.ckpt": {
+            "name": "Anima Aesthetic 1.1 (8-bit)",
+            "file": "anima_aesthetic_1.1_q8p.ckpt",
+            "version": "cosmos2.5_2b",
+            "autoencoder": "qwen_image_vae_f16.ckpt",
+            "text_encoder": "qwen_3_0.6b_q8p.ckpt",
+            "clip_encoder": "anima_aesthetic_1.1_q8p.ckpt",
+            "default_scale": 16,
+            "hires_fix_scale": 32,
+            "upcast_attention": False,
+            "high_precision_autoencoder": False,
+            "padded_text_encoding_length": 512,
+            "prefix": "",
+            "objective": {"u": {"condition_scale": 1}},
+            "media_type": "image",
+            "_community": True,
+            "_companions": ("qwen_image_vae_f16.ckpt", "qwen_3_0.6b_q8p.ckpt"),
+        },
     },
     "loras": {
         "fooocus_inpaint_v2.6_lora_q8p.ckpt": {
@@ -1373,6 +1409,51 @@ PACK_MODEL_SPECS: dict[str, dict[str, Any]] = {
             "name": "Fix Hands Slider",
             "file": "fix_hands_slider_lora_f16.ckpt",
             "version": "sdxl_base_v0.9",
+            "prefix": "",
+            "is_lo_ha": False,
+            "_community": True,
+            "_companions": (),
+        },
+        "pixel_art_xl_v1.1_lora_f16.ckpt": {
+            "name": "Pixel Art XL v1.1",
+            "file": "pixel_art_xl_v1.1_lora_f16.ckpt",
+            "version": "sdxl_base_v0.9",
+            "prefix": "",
+            "is_lo_ha": False,
+            "_community": True,
+            "_companions": (),
+        },
+        "papercut_sdxl_lora_f16.ckpt": {
+            "name": "Papercut SDXL",
+            "file": "papercut_sdxl_lora_f16.ckpt",
+            "version": "sdxl_base_v0.9",
+            "prefix": "papercut ",
+            "is_lo_ha": False,
+            "_community": True,
+            "_companions": (),
+        },
+        "ccxl_mucha_art_style_lora_f16.ckpt": {
+            "name": "CCXL-Mucha Art Style",
+            "file": "ccxl_mucha_art_style_lora_f16.ckpt",
+            "version": "sdxl_base_v0.9",
+            "prefix": "ccxl-mucha ",
+            "is_lo_ha": False,
+            "_community": True,
+            "_companions": (),
+        },
+        "qwen_edit_2509_relight_lora_f16.ckpt": {
+            "name": "Qwen Edit Relight",
+            "file": "qwen_edit_2509_relight_lora_f16.ckpt",
+            "version": "qwen_image",
+            "prefix": "",
+            "is_lo_ha": False,
+            "_community": True,
+            "_companions": (),
+        },
+        "qwen_edit_2509_multiple_angles_lora_f16.ckpt": {
+            "name": "Qwen Edit Multiple Angles",
+            "file": "qwen_edit_2509_multiple_angles_lora_f16.ckpt",
+            "version": "qwen_image",
             "prefix": "",
             "is_lo_ha": False,
             "_community": True,
@@ -2794,13 +2875,14 @@ def generate_on_drawthings_grpc(
         or "krea2" in chosen_low
         or chosen_ver == "krea_2"
     )
+    is_anima = "anima" in chosen_low or chosen_ver == "cosmos2.5_2b"
     is_qwen21_non_turbo = (
         ("qwen_image_2.1" in chosen_low or "qwen-image-2.1" in chosen_low)
         and "turbo" not in chosen_low
         and "lightning" not in chosen_low
     )
     if resolution_dependent_shift is None:
-        if is_ideogram46 or is_krea2:
+        if is_ideogram46 or is_krea2 or is_anima:
             eff_res_dep_shift = False
         elif is_qwen21_non_turbo:
             eff_res_dep_shift = True
@@ -2811,11 +2893,13 @@ def generate_on_drawthings_grpc(
     else:
         eff_res_dep_shift = bool(resolution_dependent_shift)
     if tiled_decoding is None:
-        eff_tiled_decoding = False if (is_ideogram46 or is_krea2) else True
+        eff_tiled_decoding = False if (is_ideogram46 or is_krea2 or is_anima) else True
     else:
         eff_tiled_decoding = bool(tiled_decoding)
-    eff_zero_neg = bool(is_ideogram46 or (is_krea2 and float(cfg_scale) <= 1.0))
-    eff_speed_up_guidance = False if (is_ideogram46 or is_krea2) else True
+    eff_zero_neg = bool(
+        is_ideogram46 or ((is_krea2 or is_anima) and float(cfg_scale) <= 1.0)
+    )
+    eff_speed_up_guidance = False if (is_ideogram46 or is_krea2 or is_anima) else True
 
     config_fbs = build_generation_configuration_fbs(
         width=width,

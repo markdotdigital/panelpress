@@ -663,6 +663,7 @@ def get_engine_models(
     include_video: bool = Query(default=False),
     refresh_catalog: bool = Query(default=False),
     genre: str | None = Query(default=None),
+    style_preset: str | None = Query(default=None),
     vram_gb: float | None = Query(default=None, ge=0.0),
 ) -> dict[str, Any]:
     config_manager = request.app.state.config_manager
@@ -689,7 +690,7 @@ def get_engine_models(
         include_catalog=include_catalog,
         include_video=include_video,
         refresh_catalog=refresh_catalog,
-        genre=genre,
+        genre=style_preset or genre,
         vram_gb=eff_vram,
     )
 

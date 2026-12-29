@@ -143,6 +143,13 @@ _CANONICAL_GENRE_FALLBACKS: dict[str, tuple[str, ...]] = {
     "charsheet": ("charsheet", "cast_adherence"),
     "environment": ("environment", "photoreal"),
     "shonen_action": ("shonen_action", "color_shonen", "anime"),
+    "ligne_claire_euro": ("ligne_claire_euro", "whimsical_fantasy", "slice_of_life_indie", "graphic_novel"),
+    "ukiyoe_woodblock": ("ukiyoe_woodblock", "anime", "whimsical_fantasy", "graphic_novel"),
+    "retro_ova_anime": ("retro_ova_anime", "anime", "color_shonen", "cyberpunk_hyperreal"),
+    "risograph_zine": ("risograph_zine", "slice_of_life_indie", "vice_sunset_gta", "graphic_novel"),
+    "vintage_pulp_halftone": ("vintage_pulp_halftone", "vice_sunset_gta", "color_shonen", "graphic_novel"),
+    "gouache_impasto_epic": ("gouache_impasto_epic", "whimsical_fantasy", "horror_occult", "photoreal"),
+    "sumie_brush_scroll": ("sumie_brush_scroll", "bw_noir_manga", "manga_bw", "anime"),
 }
 
 
