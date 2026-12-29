@@ -259,7 +259,7 @@ describe("Wave 12 Studio UI/UX upgrades", () => {
     expect(srcRef.current).toBe("");
   });
 
-  it("renders TopBar Storyboard Wizard button when project is active", () => {
+  it("renders TopBar Storyboard Wizard button on all viewports including mobile", () => {
     const html = renderToStaticMarkup(
       <TopBar
         project={makeProject()}
@@ -274,5 +274,34 @@ describe("Wave 12 Studio UI/UX upgrades", () => {
     );
     expect(html).toContain('data-testid="topbar-storyboard-btn"');
     expect(html).toContain("Storyboard");
+    expect(html).not.toMatch(/data-testid="topbar-storyboard-btn"[^>]*hidden sm:flex/);
+  });
+
+  it("renders Episode Reel picker for >12 projects with active project pinned first", () => {
+    const active = makeProject({ slug: "proj-15", title: "Active Project Fifteen" });
+    const manyProjects: ProjectSummary[] = Array.from({ length: 15 }, (_, idx) => ({
+      slug: `proj-${idx + 1}`,
+      title: idx === 14 ? "Active Project Fifteen" : `Chapter ${idx + 1}`,
+      subtitle: "",
+      issue_badge: `CH ${idx + 1}`,
+      page_count: 1,
+      autonomy_level: 2,
+      created_at: "2026-12-29T00:00:00Z",
+      updated_at: "2026-12-29T00:00:00Z",
+    }));
+    const html = renderToStaticMarkup(
+      <ComicPlayerModal
+        open={true}
+        onClose={() => {}}
+        project={active}
+        projects={manyProjects}
+        cacheBust={1}
+        pdfUrl="/api/projects/proj-15/files/exports/out.pdf"
+      />
+    );
+    expect(html).toContain("1/12 selected");
+    expect(html).toContain("Active Project Fifteen");
+    expect(html).toContain("Chapter 14");
+    expect(html.indexOf("Active Project Fifteen")).toBeLessThan(html.indexOf("Chapter 1"));
   });
 });

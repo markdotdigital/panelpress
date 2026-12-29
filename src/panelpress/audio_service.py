@@ -1417,6 +1417,24 @@ def _resolve_beat_location_and_mood(
     return loc_id, raw_mood
 
 
+def resolve_music_score_engine(config_manager: ConfigManager | None) -> EngineConfig | None:
+    """Return the first enabled engine advertising an opted-in external `extra.music_endpoint`."""
+    if config_manager is None:
+        return None
+    try:
+        engines = list(config_manager.load().engines)
+    except Exception:
+        return None
+    for eng in engines:
+        if not getattr(eng, "enabled", False):
+            continue
+        extra = getattr(eng, "extra", None) or {}
+        ep = str(extra.get("music_endpoint") or "").strip()
+        if ep.startswith(("http://", "https://")):
+            return eng
+    return None
+
+
 def build_playback_script(
     project: ProjectState,
     project_dir: Path,
@@ -1500,6 +1518,8 @@ def build_playback_script(
             }
         return ambient_beds[map_key]
 
+    music_score_engine = resolve_music_score_engine(config_manager)
+
     def _get_music_meta(raw_mood: str, scene_hint: str = "") -> dict[str, Any]:
         eff_theme = infer_music_theme(
             style_preset=getattr(project, "style_preset", None),
@@ -1509,7 +1529,13 @@ def build_playback_script(
             explicit_theme=music_theme,
         )
         if eff_theme not in music_beds:
-            score = ensure_music_score_wav(project.slug, project_dir, eff_theme, stereo=True)
+            score = ensure_music_score_wav(
+                project.slug,
+                project_dir,
+                eff_theme,
+                stereo=True,
+                music_engine=music_score_engine,
+            )
             music_beds[eff_theme] = score
         return music_beds[eff_theme]
 
@@ -2708,6 +2734,7 @@ def export_audio_drama_mix(
     stereo: bool = True,
     reverb_amount: float = 0.18,
     page_numbers: list[int] | None = None,
+    output_path: Path | None = None,
 ) -> dict[str, Any]:
     """Mix dialogue/captions, foley SFX, sidechain-ducked ambient beds & adaptive musical score into a mastered spatial WAV."""
     project = project_store.get_project(slug)
@@ -2940,7 +2967,12 @@ def export_audio_drama_mix(
                         bed_r = amb_src[pos_r] * float(ambient_gain)
                         prev_url = timeline_chunks[idx - 1][1] if idx > 0 else amb_url
                         if idx > 0 and prev_url != amb_url:
-                            xf = min(span // 4, int(0.04 * sr))
+                            xf_out = min(cursor, int(0.05 * sr))
+                            if xf_out > 1:
+                                fade_out = np.linspace(1.0, 0.0, xf_out)
+                                amb_l[cursor - xf_out : cursor] *= fade_out
+                                amb_r[cursor - xf_out : cursor] *= fade_out
+                            xf = min(span // 4, int(0.05 * sr))
                             if xf > 1:
                                 ramp = np.linspace(0.0, 1.0, xf)
                                 bed_l[:xf] *= ramp
@@ -2964,6 +2996,11 @@ def export_audio_drama_mix(
                             seg_mr = ms_r[m_pos] * float(music_gain)
                             prev_mus = str(timeline_chunks[idx - 1][6].get("music_bed_url") or "") if idx > 0 else mus_url
                             if idx > 0 and prev_mus != mus_url:
+                                xf_out = min(cursor, int(0.08 * sr))
+                                if xf_out > 1:
+                                    fade_out = np.linspace(1.0, 0.0, xf_out)
+                                    mus_l[cursor - xf_out : cursor] *= fade_out
+                                    mus_r[cursor - xf_out : cursor] *= fade_out
                                 xf = min(span // 4, int(0.08 * sr))
                                 if xf > 1:
                                     ramp = np.linspace(0.0, 1.0, xf)
@@ -3066,7 +3103,10 @@ def export_audio_drama_mix(
                         bed_slice = amb_src[pos_idx] * float(ambient_gain)
                         prev_url = timeline_chunks[idx - 1][1] if idx > 0 else amb_url
                         if idx > 0 and prev_url != amb_url:
-                            xf = min(span // 4, int(0.04 * sr))
+                            xf_out = min(cursor, int(0.05 * sr))
+                            if xf_out > 1:
+                                amb_track[cursor - xf_out : cursor] *= np.linspace(1.0, 0.0, xf_out)
+                            xf = min(span // 4, int(0.05 * sr))
                             if xf > 1:
                                 bed_slice[:xf] *= np.linspace(0.0, 1.0, xf)
                         amb_track[cursor : cursor + span] += bed_slice
@@ -3087,6 +3127,9 @@ def export_audio_drama_mix(
                             seg_m = m_mono[m_pos] * float(music_gain)
                             prev_mus = str(timeline_chunks[idx - 1][6].get("music_bed_url") or "") if idx > 0 else mus_url
                             if idx > 0 and prev_mus != mus_url:
+                                xf_out = min(cursor, int(0.08 * sr))
+                                if xf_out > 1:
+                                    mus_track[cursor - xf_out : cursor] *= np.linspace(1.0, 0.0, xf_out)
                                 xf = min(span // 4, int(0.08 * sr))
                                 if xf > 1:
                                     seg_m[:xf] *= np.linspace(0.0, 1.0, xf)
@@ -3118,8 +3161,16 @@ def export_audio_drama_mix(
             n_frames = int(master.size)
 
     page_suffix = build_page_range_suffix(selected_pages)
-    out_rel = f"exports/{project.slug}_audio_drama{page_suffix}.wav"
-    out_path = exports_dir / f"{project.slug}_audio_drama{page_suffix}.wav"
+    if output_path is not None:
+        out_path = Path(output_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            out_rel = str(out_path.relative_to(pdir)).replace("\\", "/")
+        except ValueError:
+            out_rel = str(out_path)
+    else:
+        out_rel = f"exports/{project.slug}_audio_drama{page_suffix}.wav"
+        out_path = exports_dir / f"{project.slug}_audio_drama{page_suffix}.wav"
     _atomic_write_bytes(out_path, _encode_pcm16_wav(master, sample_rate=sr, nchannels=nch))
     dur = round(float(n_frames) / float(sr), 3)
     return {

@@ -1379,6 +1379,7 @@ export async function synthesizePlaybackBeats(
     include_sfx?: boolean;
     start_page?: number;
     engine_id?: string | null;
+    music_theme?: string | null;
     force?: boolean;
   }
 ): Promise<SynthesizeBeatResult & { results?: SynthesizeBeatResult[] }> {

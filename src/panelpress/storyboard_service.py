@@ -26,7 +26,7 @@ _STYLE_SYNONYMS: dict[str, str] = {
 }
 
 _SCENE_HEADER_RE = re.compile(
-    r"^(?:#{1,3}\s*)?(?:SCENE|PAGE|ACT)\s*(?:\d+\s*)?[:\-—]\s*(.+)$",
+    r"^(?:#{1,3}\s*)?(?:SCENE|PAGE|ACT)\s*(?:(\d+)\s*(?:[:\-—]\s*(.*)|(\[.*\])?)?|(?:[:\-—]\s*(.+)))$",
     re.IGNORECASE,
 )
 _BRACKET_TAG_RE = re.compile(r"\[\s*([a-zA-Z_]+)\s*[:=]\s*([^\]]+?)\s*\]")
@@ -37,6 +37,53 @@ _DIALOGUE_INLINE_RE = re.compile(
     re.IGNORECASE,
 )
 _PANEL_PREFIX_RE = re.compile(r"^(?:[-*•]\s*|(?:panel|p|beat)\s*\d+\s*[:.)\-]\s*|\d+\s*[.)\-]\s*)", re.IGNORECASE)
+
+_SHOT_SCALE_SYNONYMS: dict[str, str] = {
+    "wide_shot": "wide_shot",
+    "wide": "wide_shot",
+    "establishing": "wide_shot",
+    "extreme_wide": "wide_shot",
+    "long_shot": "wide_shot",
+    "full_shot": "wide_shot",
+    "panorama": "wide_shot",
+    "medium_shot": "medium_shot",
+    "medium": "medium_shot",
+    "mid": "medium_shot",
+    "mid_shot": "medium_shot",
+    "two_shot": "medium_shot",
+    "medium_close_up": "medium_close_up",
+    "medium_closeup": "medium_close_up",
+    "mcu": "medium_close_up",
+    "bust": "medium_close_up",
+    "close_up": "close_up",
+    "closeup": "close_up",
+    "close": "close_up",
+    "portrait": "close_up",
+    "tight": "close_up",
+    "extreme_close_up": "extreme_close_up",
+    "extreme_closeup": "extreme_close_up",
+    "ecu": "extreme_close_up",
+    "macro": "extreme_close_up",
+}
+
+
+def _normalize_shot_scale(raw: Any) -> str | None:
+    """Normalize human screenplay shot-scale phrases into canonical `Slot.shot_scale` literals."""
+    txt = str(raw or "").strip().lower()
+    if not txt:
+        return None
+    slug = re.sub(r"[\s\-]+", "_", txt)
+    if slug in _SHOT_SCALE_SYNONYMS:
+        return _SHOT_SCALE_SYNONYMS[slug]
+    if "extreme" in txt and ("close" in txt or "ecu" in txt):
+        return "extreme_close_up"
+    if ("medium" in txt or "mid" in txt) and "close" in txt:
+        return "medium_close_up"
+    if "close" in txt or "tight" in txt or "portrait" in txt:
+        return "close_up"
+    if "wide" in txt or "establish" in txt or "panoram" in txt or "long" in txt:
+        return "wide_shot"
+    return "medium_shot"
 
 
 def choose_storyboard_template(
@@ -121,7 +168,8 @@ def parse_script_text_to_scenes(script_text: str) -> list[dict[str, Any]]:
             continue
         m_hdr = _SCENE_HEADER_RE.match(line)
         if m_hdr:
-            title_raw = m_hdr.group(1).strip()
+            scene_num_str = (m_hdr.group(1) or "").strip()
+            title_raw = (m_hdr.group(2) or m_hdr.group(3) or m_hdr.group(4) or "").strip()
             pacing = ""
             tpl = ""
             loc = ""
@@ -135,22 +183,26 @@ def parse_script_text_to_scenes(script_text: str) -> list[dict[str, Any]]:
                 elif k in ("location", "location_id"):
                     loc = v
             clean_title = _BRACKET_TAG_RE.sub("", title_raw).strip(" -—:")
-            cur_scene = _start_scene(clean_title or f"Scene {len(scenes) + 1}", pacing, tpl, loc)
+            default_title = f"Scene {scene_num_str}" if scene_num_str else f"Scene {len(scenes) + 1}"
+            cur_scene = _start_scene(clean_title or default_title, pacing, tpl, loc)
             continue
 
         if cur_scene is None:
             cur_scene = _start_scene("Scene 1")
 
         # Extract optional inline bracket tags on the beat line ([SFX: ...], [CAST: ...], [SHOT: ...])
-        sfx_val = ""
+        sfx_vals: list[str] = []
+        sfx_seen_lower: set[str] = set()
         cast_ids: list[str] = []
         shot_scale = ""
         beat_loc = ""
         for tag_m in _BRACKET_TAG_RE.finditer(line):
             k = tag_m.group(1).strip().lower()
             v = tag_m.group(2).strip()
-            if k == "sfx" and not sfx_val:
-                sfx_val = v
+            if k == "sfx" and v:
+                if v.lower() not in sfx_seen_lower:
+                    sfx_seen_lower.add(v.lower())
+                    sfx_vals.append(v)
             elif k in ("cast", "cast_ids", "characters"):
                 cast_ids.extend([c.strip() for c in v.split(",") if c.strip()])
             elif k in ("shot", "shot_scale"):
@@ -165,9 +217,7 @@ def parse_script_text_to_scenes(script_text: str) -> list[dict[str, Any]]:
         segments = [seg.strip() for seg in clean_line.split("|") if seg.strip()]
         desc_parts: list[str] = []
         caption_val = ""
-        speaker_val = ""
-        dialogue_val = ""
-        dialogue_style = "speech"
+        dialogues: list[dict[str, str]] = []
 
         for idx, seg in enumerate(segments):
             cap_m = _CAPTION_INLINE_RE.match(seg)
@@ -176,39 +226,54 @@ def parse_script_text_to_scenes(script_text: str) -> list[dict[str, Any]]:
                 continue
             sfx_m = _SFX_INLINE_RE.match(seg)
             if sfx_m:
-                sfx_val = sfx_m.group(1).strip().strip('"“”')
+                sv = sfx_m.group(1).strip().strip('"“”')
+                if sv and sv.lower() not in sfx_seen_lower:
+                    sfx_seen_lower.add(sv.lower())
+                    sfx_vals.append(sv)
                 continue
             if idx > 0 or len(segments) == 1:
                 dlg_m = _DIALOGUE_INLINE_RE.match(seg)
                 if dlg_m and (idx > 0 or '"' in seg or "“" in seg):
                     cand_spk = dlg_m.group(1).strip()
                     if cand_spk.lower() not in ("panel", "beat", "scene", "caption", "sfx"):
-                        speaker_val = cand_spk
                         raw_st = str(dlg_m.group(2) or "speech").strip().lower()
-                        dialogue_style = _STYLE_SYNONYMS.get(raw_st, "speech")
-                        dialogue_val = dlg_m.group(3).strip()
+                        dialogues.append(
+                            {
+                                "speaker": cand_spk,
+                                "text": dlg_m.group(3).strip(),
+                                "style": _STYLE_SYNONYMS.get(raw_st, "speech"),
+                            }
+                        )
                         continue
             desc_parts.append(seg)
 
+        first_speaker = dialogues[0]["speaker"] if dialogues else ""
         description = " — ".join(desc_parts).strip() or (
-            f"{speaker_val} speaks dramatically" if speaker_val else "Expressive comic panel beat"
+            f"{first_speaker} speaks dramatically" if first_speaker else "Expressive comic panel beat"
         )
         beat_obj: dict[str, Any] = {
             "description": description,
             "subject_pose": description,
         }
-        if dialogue_val:
-            beat_obj["speaker"] = speaker_val or "Hero"
-            beat_obj["dialogue"] = dialogue_val
-            beat_obj["dialogue_style"] = dialogue_style
+        if len(dialogues) == 1:
+            beat_obj["speaker"] = dialogues[0]["speaker"] or "Hero"
+            beat_obj["dialogue"] = dialogues[0]["text"]
+            beat_obj["dialogue_style"] = dialogues[0]["style"]
+        elif len(dialogues) > 1:
+            beat_obj["speaker"] = dialogues[0]["speaker"] or "Hero"
+            beat_obj["balloons"] = dialogues
         if caption_val:
             beat_obj["caption"] = caption_val
-        if sfx_val:
-            beat_obj["sfx"] = sfx_val
+        if len(sfx_vals) == 1:
+            beat_obj["sfx"] = sfx_vals[0]
+        elif len(sfx_vals) > 1:
+            beat_obj["sfx"] = sfx_vals
         if cast_ids:
             beat_obj["cast_ids"] = cast_ids
         if shot_scale:
-            beat_obj["shot_scale"] = shot_scale
+            norm_shot = _normalize_shot_scale(shot_scale)
+            if norm_shot:
+                beat_obj["shot_scale"] = norm_shot
         if beat_loc:
             beat_obj["location_id"] = beat_loc
         cur_scene["beats"].append(beat_obj)
@@ -322,9 +387,19 @@ def _build_slot_for_beat(
         if str(c).strip() and (not cast_ids_known or str(c).strip() in cast_ids_known)
     ]
     if not cast_ids and cast_name_to_id:
-        spk_low = str(beat.get("speaker") or "").strip().lower()
-        if spk_low and spk_low in cast_name_to_id:
-            cast_ids = [cast_name_to_id[spk_low]]
+        candidate_speakers: list[str] = []
+        if beat.get("speaker"):
+            candidate_speakers.append(str(beat.get("speaker") or ""))
+        if isinstance(beat.get("balloons"), list):
+            for rb in beat["balloons"]:
+                if isinstance(rb, dict) and rb.get("speaker"):
+                    candidate_speakers.append(str(rb.get("speaker") or ""))
+        for raw_spk in candidate_speakers:
+            spk_low = raw_spk.strip().lower()
+            if spk_low and spk_low in cast_name_to_id:
+                cid_match = cast_name_to_id[spk_low]
+                if cid_match not in cast_ids:
+                    cast_ids.append(cid_match)
     raw_pt = str(beat.get("panel_type") or ("character" if cast_ids else "environment")).strip().lower()
     panel_type: Any = raw_pt if raw_pt in {"character", "environment"} else ("character" if cast_ids else "environment")
 
@@ -391,11 +466,29 @@ def _build_slot_for_beat(
         "sfx": sfx_items,
     }
     if beat.get("shot_scale"):
-        slot_kwargs["shot_scale"] = str(beat["shot_scale"]).strip()
+        norm_shot = _normalize_shot_scale(beat["shot_scale"])
+        if norm_shot:
+            slot_kwargs["shot_scale"] = norm_shot
     eff_loc = str(beat.get("location_id") or scene_loc or "").strip()
     if eff_loc:
         slot_kwargs["location_id"] = eff_loc
     return Slot.model_validate(slot_kwargs)
+
+
+def _page_one_is_reusable(project: ProjectState, replace_existing_empty: bool) -> bool:
+    if not replace_existing_empty or len(project.pages) != 1:
+        return False
+    p1_slots = list(project.pages[0].slots.values())
+    has_content = any(
+        s.active_render_id
+        or bool(s.renders)
+        or any(str(c or "").strip() for c in (s.chunks or []))
+        or bool(s.balloons)
+        or bool(s.captions)
+        or bool(s.sfx)
+        for s in p1_slots
+    )
+    return not has_content
 
 
 def scaffold_storyboard_for_project(
@@ -419,22 +512,52 @@ def scaffold_storyboard_for_project(
             raise ValueError(f"Unknown style_preset {style_preset!r}")
 
     if dry_run:
-        return {
-            "ok": True,
-            "slug": clean_slug,
-            "dry_run": True,
-            "pages_storyboarded": len(planned),
-            "pages": [
+        project = project_store.get_project(clean_slug)
+        can_reuse_p1 = _page_one_is_reusable(project, replace_existing_empty)
+        cast_known = set(project.cast.keys())
+        cast_name_to_id: dict[str, str] = {}
+        for cid, member in project.cast.items():
+            cast_name_to_id[cid.lower()] = cid
+            if member.name and member.name.strip():
+                cast_name_to_id[member.name.strip().lower()] = cid
+                cast_name_to_id.setdefault(member.name.strip().split()[0].lower(), cid)
+        next_page_num = max([p.page_number for p in project.pages] + [0]) + 1
+        reused_p1 = False
+        preview_pages: list[dict[str, Any]] = []
+        for item in planned:
+            if not reused_p1 and can_reuse_p1:
+                reused_p1 = True
+                page_num = project.pages[0].page_number
+            else:
+                page_num = next_page_num
+                next_page_num += 1
+            # Validate every beat against the exact Slot Pydantic schema in dry-run too
+            for s_idx, sid in enumerate(item["slot_ids"]):
+                if s_idx < len(item["beats"]):
+                    _build_slot_for_beat(
+                        slot_id=sid,
+                        page_number=page_num,
+                        beat=item["beats"][s_idx],
+                        scene_loc=item["location_id"],
+                        cast_ids_known=cast_known,
+                        cast_name_to_id=cast_name_to_id,
+                    )
+            preview_pages.append(
                 {
-                    "page_number": idx + 1,
+                    "page_number": page_num,
                     "template_id": item["template_id"],
                     "scene_header": item["title"],
                     "slot_count": len(item["beats"]),
                     "template_slot_capacity": item["slot_count"],
                     "beats": item["beats"],
                 }
-                for idx, item in enumerate(planned)
-            ],
+            )
+        return {
+            "ok": True,
+            "slug": clean_slug,
+            "dry_run": True,
+            "pages_storyboarded": len(preview_pages),
+            "pages": preview_pages,
         }
 
     with project_store.get_lock(clean_slug):
@@ -443,17 +566,7 @@ def scaffold_storyboard_for_project(
         if style_preset and str(style_preset).strip():
             applied_style = _apply_style_preset_to_project(project, str(style_preset).strip())
 
-        can_reuse_p1 = False
-        if replace_existing_empty and len(project.pages) == 1:
-            p1_slots = list(project.pages[0].slots.values())
-            has_content = any(
-                s.active_render_id
-                or any(str(c or "").strip() for c in (s.chunks or []))
-                or bool(s.balloons)
-                or bool(s.captions)
-                for s in p1_slots
-            )
-            can_reuse_p1 = not has_content
+        can_reuse_p1 = _page_one_is_reusable(project, replace_existing_empty)
 
         cast_known = set(project.cast.keys())
         cast_name_to_id: dict[str, str] = {}

@@ -912,6 +912,7 @@ class PlaybackSynthesizeResponse(BaseModel):
     beat_id: str
     audio_url: str | None = None
     ambient_bed_url: str | None = None
+    music_bed_url: str | None = None
     cache_key: str | None = None
     duration_sec: float | None = None
     cached: bool | None = None

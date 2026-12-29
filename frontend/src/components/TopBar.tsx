@@ -104,7 +104,7 @@ export function TopBar({
             data-testid="topbar-storyboard-btn"
             aria-label="Open Script-to-Storyboard Wizard"
             title="Script-to-Storyboard Wizard"
-            className="hidden sm:flex min-h-[40px] min-w-[40px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0"
+            className="flex min-h-[40px] min-w-[40px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0"
           >
             <Clapperboard className="w-3.5 h-3.5 text-[#00CEC9] shrink-0" />
             <span className="hidden lg:inline text-xs font-medium text-[#E6E8EC]">Storyboard</span>

@@ -315,11 +315,19 @@ export function StoryboardWizardModal({
                         </div>
                         {pg.beats && pg.beats.length > 0 && (
                           <ul className="space-y-0.5 pt-0.5">
-                            {pg.beats.slice(0, 3).map((b, bIdx) => (
-                              <li key={bIdx} className="text-[10px] text-[#A6ADBC] truncate">
-                                {bIdx + 1}. {b.dialogue ? `${b.speaker || "Hero"}: "${b.dialogue}"` : b.description}
-                              </li>
-                            ))}
+                            {pg.beats.slice(0, 3).map((b, bIdx) => {
+                              const firstBal = b.balloons?.[0];
+                              const linePreview = b.dialogue
+                                ? `${b.speaker || "Hero"}: "${b.dialogue}"`
+                                : firstBal?.text
+                                  ? `${firstBal.speaker || b.speaker || "Hero"}: "${firstBal.text}"`
+                                  : b.description;
+                              return (
+                                <li key={bIdx} className="text-[10px] text-[#A6ADBC] truncate">
+                                  {bIdx + 1}. {linePreview}
+                                </li>
+                              );
+                            })}
                           </ul>
                         )}
                       </div>

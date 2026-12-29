@@ -1875,7 +1875,9 @@ def export_episode_reel(
     if req.async_mode:
         try:
             store.get_project(clean_slug)
-            if req.chapter_slugs:
+            if req.chapter_slugs is not None:
+                if len(req.chapter_slugs) == 0:
+                    raise ValueError("chapter_slugs must contain at least one project slug when provided.")
                 for raw_ch in req.chapter_slugs:
                     ch_clean = validate_slug(str(raw_ch).strip())
                     store.get_project(ch_clean)

@@ -512,3 +512,370 @@ def test_storyboard_beat_list_sfx_prompt_and_style_aliases(tmp_path: Path) -> No
         ("Aurelia", "whisper", "Listen closely."),
     ]
 
+
+def test_wave12_score_loop_seam_continuity_cache_isolation_and_crossfade_smoothness(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """All 10 themes loop cleanly at 4s/8s, cache keys isolate duration/endpoint, external music_endpoint is wired,
+    and theme transitions fade out the outgoing score to eliminate step clicks."""
+    from panelpress.models import LocationProfile
+    from panelpress.score_synth import ensure_music_score_wav
+
+    # 1. Zero loop-boundary click across all 10 themes at both 4.0s and 8.0s
+    for dur in (4.0, 8.0):
+        for theme in SCORE_THEMES:
+            raw = synthesize_music_score_wav(theme, duration_sec=dur, sample_rate=24000, stereo=True)
+            with wave.open(io.BytesIO(raw), "rb") as wf:
+                arr = np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2").reshape(-1, 2).astype(np.float64) / 32768.0
+            seam_jump = float(np.max(np.abs(arr[-1] - arr[0])))
+            p995 = float(np.percentile(np.max(np.abs(np.diff(arr, axis=0)), axis=1), 99.5))
+            assert seam_jump <= max(0.025, p995 * 2.4), (
+                f"Loop seam discontinuity on {theme} ({dur}s): {seam_jump:.4f} vs p99.5 {p995:.4f}"
+            )
+
+    # 2. Duration cache isolation
+    pdir = tmp_path / "cache_proj"
+    m4 = ensure_music_score_wav("cache-proj", pdir, "cyber_synthwave", duration_sec=4.0)
+    m8 = ensure_music_score_wav("cache-proj", pdir, "cyber_synthwave", duration_sec=8.0)
+    assert abs(m4["duration_sec"] - 4.0) < 0.05
+    assert abs(m8["duration_sec"] - 8.0) < 0.05
+    assert m4["cache_key"] != m8["cache_key"]
+
+    # 3. External music_endpoint actually wired through build_playback_script + corrupt response fallback
+    app = create_app(
+        projects_dir=tmp_path / "projects",
+        config_path=tmp_path / "studio.yaml",
+        local_config_path=tmp_path / "studio.local.yaml",
+    )
+    called_eps: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    ext_wav = _tone_wav(330.0, 2.0)
+
+    def _fake_urlopen(req, timeout=25.0):  # noqa: ARG001
+        called_eps.append(req.full_url)
+        return _FakeResp(ext_wav)
+
+    import urllib.request
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    app.state.config_manager.upsert_engine(
+        EngineConfig(
+            id="neural-music",
+            name="Neural Score",
+            role="tts",
+            adapter="openai_tts",
+            enabled=True,
+            endpoint="http://127.0.0.1:9001/v1",
+            extra={"music_endpoint": "http://127.0.0.1:9002/score", "music_model": "musicgen-small"},
+        )
+    )
+    proj = ProjectState(
+        slug="xfade-proj",
+        title="Untitled",
+        style_preset=None,
+        locations={
+            "loc_a": LocationProfile(id="loc_a", name="Alley", ambient_mood="noir_jazz_lounge"),
+            "loc_b": LocationProfile(id="loc_b", name="Cathedral", ambient_mood="cathedral_organ"),
+        },
+        pages=[
+            Page(
+                page_number=1,
+                template_id="full_bleed_splash_1panel",
+                slots={"s1": Slot(slot_id="s1", panel_id="p1_s1", location_id="loc_a", captions=[Caption(text="Jazz scene.")])},
+            ),
+            Page(
+                page_number=2,
+                template_id="full_bleed_splash_1panel",
+                slots={"s1": Slot(slot_id="s1", panel_id="p2_s1", location_id="loc_b", captions=[Caption(text="Organ scene.")])},
+            ),
+        ],
+    )
+    app.state.project_store.save_project(proj)
+    xpdir = app.state.project_store.project_dir("xfade-proj")
+    script = build_playback_script(
+        proj,
+        xpdir,
+        config_manager=app.state.config_manager,
+        engine_registry=app.state.engine_registry,
+    )
+    assert called_eps and called_eps[0] == "http://127.0.0.1:9002/score"
+    assert script["music_beds"]["art_deco_jazz"]["model"] == "musicgen-small"
+
+    # Disable external engine so procedural stereo themes test crossfade smoothness
+    app.state.config_manager.upsert_engine(
+        EngineConfig(
+            id="neural-music",
+            name="Neural Score",
+            role="tts",
+            adapter="openai_tts",
+            enabled=False,
+            endpoint="http://127.0.0.1:9001/v1",
+            extra={"music_endpoint": "http://127.0.0.1:9002/score"},
+        )
+    )
+    mix = export_audio_drama_mix(
+        slug="xfade-proj",
+        project_store=app.state.project_store,
+        config_manager=app.state.config_manager,
+        engine_registry=app.state.engine_registry,
+        include_ambient=False,
+        include_music=True,
+        music_gain=0.5,
+        synthesize_missing=False,
+        stereo=True,
+    )
+    timings = mix["beat_timings"]
+    with wave.open(str(xpdir / mix["audio_path"]), "rb") as wf:
+        sr = wf.getframerate()
+        arr = np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2").reshape(-1, 2).astype(np.float64) / 32768.0
+    boundary = int(round(timings[1]["start_sec"] * sr))
+    step_at_boundary = float(np.max(np.abs(arr[boundary] - arr[boundary - 1])))
+    assert step_at_boundary < 0.04, f"Hard click at music crossfade boundary: {step_at_boundary:.4f}"
+
+    # Verify /playback/synthesize forwards music_theme and regenerates missing WAV on disk
+    client = TestClient(app)
+    r_syn = client.post(
+        "/api/projects/xfade-proj/playback/synthesize",
+        json={"beat_id": "b_0001", "music_theme": "edo_shamisen"},
+    )
+    assert r_syn.status_code == 200
+    mus_url = r_syn.json()["music_bed_url"]
+    mus_fname = mus_url.rsplit("/files/audio/", 1)[-1]
+    mus_file = xpdir / "audio" / mus_fname
+    assert mus_file.is_file()
+    mus_file.unlink()
+    r_syn2 = client.post(
+        "/api/projects/xfade-proj/playback/synthesize",
+        json={"beat_id": "b_0001", "music_theme": "edo_shamisen"},
+    )
+    assert r_syn2.status_code == 200
+    assert mus_file.is_file()
+
+
+def test_wave12_episode_reel_preserves_standalone_exports_cancellation_and_empty_slugs(
+    tmp_path: Path,
+) -> None:
+    """Episode Reel must NEVER overwrite standalone chapter exports, must report include_music=False
+    when music_gain=0, reject chapter_slugs=[], and abort cleanly on cancel_event."""
+    import threading
+
+    import pytest
+
+    from panelpress.adapters.cloud_image import RenderCancelledError
+
+    app = create_app(
+        projects_dir=tmp_path / "projects",
+        config_path=tmp_path / "studio.yaml",
+        local_config_path=tmp_path / "studio.local.yaml",
+    )
+    for slug, title, text in (
+        ("iso-ch1", "Isolated Ch 1", "Standalone title-card chapter."),
+        ("iso-ch2", "Isolated Ch 2", ""),
+    ):
+        proj = ProjectState(
+            slug=slug,
+            title=title,
+            style_preset="art_deco_gilded_noir",
+            pages=[
+                Page(
+                    page_number=1,
+                    template_id="full_bleed_splash_1panel",
+                    slots={
+                        "s1": Slot(
+                            slot_id="s1",
+                            panel_id="p1_s1",
+                            captions=[Caption(text=text)] if text else [],
+                        )
+                    },
+                )
+            ],
+        )
+        pdir = app.state.project_store.project_dir(slug)
+        _make_rich_panel(pdir / "panels" / "p1_s1.png")
+        app.state.project_store.save_project(proj)
+
+    client = TestClient(app)
+    for async_flag in (False, True):
+        r_empty = client.post(
+            "/api/projects/iso-ch1/export/episode-reel",
+            json={"chapter_slugs": [], "async_mode": async_flag},
+        )
+        assert r_empty.status_code == 400
+
+    if not resolve_ffmpeg_binary():
+        return
+
+    mc1 = export_motion_comic_video(
+        slug="iso-ch1",
+        project_store=app.state.project_store,
+        config_manager=app.state.config_manager,
+        engine_registry=app.state.engine_registry,
+        fps=12,
+        include_title_card=True,
+        title_card_sec=2.0,
+        include_music=True,
+        synthesize_missing=False,
+    )
+    pdir1 = app.state.project_store.project_dir("iso-ch1")
+    mp4_before = (pdir1 / mc1["video_path"]).read_bytes()
+    srt_before = (pdir1 / mc1["srt_path"]).read_text(encoding="utf-8")
+    wav_before = (pdir1 / mc1["audio_path"]).read_bytes()
+    assert "00:00:02,000" in srt_before
+
+    reel = export_episode_reel_video(
+        primary_slug="iso-ch1",
+        chapter_slugs=["iso-ch1", "iso-ch2"],
+        project_store=app.state.project_store,
+        config_manager=app.state.config_manager,
+        engine_registry=app.state.engine_registry,
+        fps=12,
+        include_chapter_bumpers=True,
+        bumper_sec=1.0,
+        include_music=True,
+        music_gain=0.0,
+        synthesize_missing=False,
+    )
+    assert reel["ok"] is True
+    assert reel["include_music"] is False
+    # Standalone chapter 1 exports must be byte-for-byte untouched!
+    assert (pdir1 / mc1["video_path"]).read_bytes() == mp4_before
+    assert (pdir1 / mc1["srt_path"]).read_text(encoding="utf-8") == srt_before
+    assert (pdir1 / mc1["audio_path"]).read_bytes() == wav_before
+    # No leftover staging directories
+    assert not list((pdir1 / "exports").glob(".ep_reel_stage_*"))
+
+    # Pre-cancelled event aborts cleanly without leaving staging artifacts
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+    with pytest.raises(RenderCancelledError):
+        export_episode_reel_video(
+            primary_slug="iso-ch1",
+            chapter_slugs=["iso-ch1", "iso-ch2"],
+            project_store=app.state.project_store,
+            config_manager=app.state.config_manager,
+            engine_registry=app.state.engine_registry,
+            fps=12,
+            synthesize_missing=False,
+            cancel_event=cancel_ev,
+        )
+    assert not list((pdir1 / "exports").glob(".ep_reel_stage_*"))
+
+
+def test_wave12_storyboard_parser_hardening_and_dry_run_parity(tmp_path: Path) -> None:
+    """Natural [SHOT: ...] phrases, multi-dialogue, multi-SFX, colon-free SCENE headers,
+    SFX-protected Page 1 reuse, and accurate dry-run page numbers all work end-to-end."""
+    store = ProjectStore(tmp_path / "projects")
+    store.create_project(slug="sb-hard", title="Hardening Test", page_count=1, include_covers=False)
+
+    script = (
+        "SCENE 1\n"
+        '- Rooftop standoff [SHOT: dramatic close] | KIRA: "Freeze!" | RIVAL (shout): "Never!" [SFX: BOOM] [SFX: CRASH]\n'
+        "SCENE 2 [pacing: radial]\n"
+        "- Flashback spire [SHOT: cinematic wide]\n"
+    )
+    scenes = parse_script_text_to_scenes(script)
+    assert len(scenes) == 2
+    assert scenes[0]["title"] == "Scene 1"
+    assert scenes[0]["beats"][0]["shot_scale"] == "close_up"
+    assert len(scenes[0]["beats"][0]["balloons"]) == 2
+    assert scenes[0]["beats"][0]["sfx"] == ["BOOM", "CRASH"]
+    assert scenes[1]["beats"][0]["shot_scale"] == "wide_shot"
+
+    # Put SFX on Page 1 -> must NOT be overwritten when replace_existing_empty=True
+    p0 = store.get_project("sb-hard")
+    p0.pages[0].slots["s1"].sfx.append(SfxItem(text="PING!"))
+    store.save_project(p0)
+
+    # dry_run must predict appended page numbers [2, 3] accurately (not [1, 2])
+    dry = scaffold_storyboard_for_project(
+        project_store=store,
+        slug="sb-hard",
+        script_text=script,
+        replace_existing_empty=True,
+        dry_run=True,
+    )
+    assert [pg["page_number"] for pg in dry["pages"]] == [2, 3]
+
+    built = scaffold_storyboard_for_project(
+        project_store=store,
+        slug="sb-hard",
+        script_text=script,
+        replace_existing_empty=True,
+        dry_run=False,
+    )
+    assert [pg["page_number"] for pg in built["pages"]] == [2, 3]
+    saved = store.get_project("sb-hard")
+    assert len(saved.pages) == 3
+    assert [x.text for x in saved.pages[0].slots["s1"].sfx] == ["PING!"]
+    p2_s1 = saved.pages[1].slots["s1"]
+    assert p2_s1.shot_scale == "close_up"
+    assert [(b.speaker, b.style, b.text) for b in p2_s1.balloons] == [
+        ("KIRA", "speech", "Freeze!"),
+        ("RIVAL", "shout", "Never!"),
+    ]
+    assert [x.text for x in p2_s1.sfx] == ["BOOM", "CRASH"]
+
+
+def test_wave12_skin_clone_exemption_art_deco_and_anamorphic_balloon_clearance() -> None:
+    """HSV skin_focal_cluster must not false-fire on gilded Art Deco / parchment / charcoal styles
+    while real Haar/VLM face boxes still gate clones; ultra-wide strips keep generous face clearance."""
+    from panelpress.qa_service import _evaluate_extra_face_clone_gate
+
+    slot = Slot(
+        slot_id="s2",
+        panel_id="p1_s2",
+        panel_type="character",
+        character_profile_ids=["aurelia"],
+        chunks=["Aurelia with brass key", "emerald velvet coat", "art deco sunburst", "gold leaf"],
+    )
+    two_boxes = [(0.22, 0.18, 0.56, 0.46), (0.41, 0.38, 0.78, 0.85)]
+
+    # Noisy HSV skin_focal_cluster is exempt on gilded Art Deco
+    trig_skin, _, _ = _evaluate_extra_face_clone_gate(
+        slot, two_boxes, face_detection_method="skin_focal_cluster", style_preset="art_deco_gilded_noir"
+    )
+    assert trig_skin is False
+
+    # Real VLM or Haar cascade clone detection remains strictly enforced!
+    trig_vlm, _, _ = _evaluate_extra_face_clone_gate(
+        slot, two_boxes, face_detection_method="vlm_critic", style_preset="art_deco_gilded_noir"
+    )
+    assert trig_vlm is True
+
+    # Ultra-wide anamorphic strip (1216x411, aspect ~2.96) keeps >= 40px horizontal clearance from face
+    strip = Image.new("RGB", (1216, 411), (240, 236, 228))
+    face_norm = [0.42, 0.18, 0.56, 0.72]  # centered head (px: x=510..681)
+    _, box = resolve_balloon_placement(
+        strip,
+        bw=240.0,
+        bh=92.0,
+        is_caption=False,
+        requested_pos="auto",
+        is_closeup=False,
+        face_info={
+            "face_bbox": face_norm,
+            "eye_band_bbox": [0.43, 0.28, 0.55, 0.46],
+            "all_face_bboxes": [face_norm],
+            "all_eye_band_bboxes": [[0.43, 0.28, 0.55, 0.46]],
+        },
+        placed_boxes=[],
+        text="Midnight settles across the silent riverfront.",
+    )
+    fx0, fx1 = face_norm[0] * 1216.0, face_norm[2] * 1216.0
+    horiz_gap = max(fx0 - box[2], box[0] - fx1)
+    assert horiz_gap >= 40.0, f"Anamorphic balloon too close to hairline/head (gap={horiz_gap:.1f}px, box={box})"
+
+

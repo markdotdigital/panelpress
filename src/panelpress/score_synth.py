@@ -212,10 +212,23 @@ def infer_music_theme(
     return "noir_detective" if str(render_mode or "").strip().lower() == "bw_manga" else "quiet_melancholy"
 
 
-def music_cache_key(theme: str, *, stereo: bool = True) -> str:
+def music_cache_key(
+    theme: str,
+    *,
+    stereo: bool = True,
+    duration_sec: float = 8.0,
+    music_endpoint: str | None = None,
+) -> str:
     norm = normalize_music_theme(theme) or "noir_detective"
     ch_tag = "st" if stereo else "mo"
-    digest = hashlib.sha256(f"{SCORE_SYNTH_VERSION}|{norm}|{ch_tag}".encode()).hexdigest()[:12]
+    dur_val = round(max(2.0, min(16.0, float(duration_sec))), 2)
+    ep = str(music_endpoint or "").strip().rstrip("/")
+    parts = [SCORE_SYNTH_VERSION, norm, ch_tag]
+    if abs(dur_val - 8.0) > 1e-4:
+        parts.append(f"d{dur_val:.2f}")
+    if ep:
+        parts.append(f"ep:{ep}")
+    digest = hashlib.sha256("|".join(parts).encode()).hexdigest()[:12]
     return f"score_{digest}"
 
 
@@ -462,12 +475,18 @@ def synthesize_music_score_wav(
         roots = [45, 41, 48, 43]
         chords = [(57, 60, 64), (53, 57, 60), (60, 64, 67), (55, 59, 62)]
         bar_len = dur / 4.0
-        # Seamless periodic shimmer pad (A2 + E3)
+        # Seamless periodic shimmer pad (A2 + E3) with integer-cycle detune locking
         f_a = _lock_freq(110.0, dur)
         f_e = _lock_freq(164.81, dur)
+        f_e_det = _lock_freq(f_e * 1.003, dur)
+        if abs(f_e_det - f_e) < 1e-6:
+            f_e_det = f_e + (1.0 / dur)
+        f_a_det = _lock_freq(f_a * 0.997, dur)
+        if abs(f_a_det - f_a) < 1e-6:
+            f_a_det = max(1.0 / dur, f_a - (1.0 / dur))
         lfo = 0.7 + 0.3 * np.sin(2.0 * np.pi * (1.0 / dur) * t)
-        pad_l = (0.14 * np.sin(2.0 * np.pi * f_a * t) + 0.09 * np.sin(2.0 * np.pi * (f_e * 1.003) * t)) * lfo
-        pad_r = (0.14 * np.sin(2.0 * np.pi * (f_a * 0.997) * t) + 0.09 * np.sin(2.0 * np.pi * f_e * t)) * lfo
+        pad_l = (0.14 * np.sin(2.0 * np.pi * f_a * t) + 0.09 * np.sin(2.0 * np.pi * f_e_det * t)) * lfo
+        pad_r = (0.14 * np.sin(2.0 * np.pi * f_a_det * t) + 0.09 * np.sin(2.0 * np.pi * f_e * t)) * lfo
         buf_l += pad_l
         buf_r += pad_r
         for b_i, (root, chord) in enumerate(zip(roots, chords, strict=True)):
@@ -634,7 +653,9 @@ def _try_synthesize_external_music(
         with urllib.request.urlopen(req, timeout=25.0) as resp:
             raw = resp.read()
         if len(raw) >= 44 and raw[:4] == b"RIFF":
-            return raw, str(extra.get("music_model") or "external_neural_music")
+            with wave.open(io.BytesIO(raw), "rb") as wf:
+                if wf.getsampwidth() == 2 and wf.getframerate() >= 8000 and wf.getnframes() > 0:
+                    return raw, str(extra.get("music_model") or "external_neural_music")
     except Exception:
         return None
     return None
@@ -667,7 +688,12 @@ def ensure_music_score_wav(
 ) -> dict[str, Any]:
     """Ensure a deterministic loopable musical score WAV exists in `project_dir/audio/`."""
     norm = normalize_music_theme(theme) or "noir_detective"
-    key = music_cache_key(norm, stereo=stereo)
+    ext_ep = ""
+    if music_engine is not None and getattr(music_engine, "enabled", False):
+        cand_ep = str((getattr(music_engine, "extra", None) or {}).get("music_endpoint") or "").strip().rstrip("/")
+        if cand_ep.startswith(("http://", "https://")):
+            ext_ep = cand_ep
+    key = music_cache_key(norm, stereo=stereo, duration_sec=duration_sec, music_endpoint=ext_ep or None)
     target_path = project_dir / "audio" / f"{key}.wav"
     existed = target_path.is_file() and target_path.stat().st_size >= 44
     used_model = f"procedural_score_{SCORE_SYNTH_VERSION}"
@@ -678,6 +704,8 @@ def ensure_music_score_wav(
         else:
             wav_bytes = synthesize_music_score_wav(norm, duration_sec=duration_sec, stereo=stereo)
         _atomic_write(target_path, wav_bytes)
+    elif ext_ep:
+        used_model = str((getattr(music_engine, "extra", None) or {}).get("music_model") or "external_neural_music")
     dur = float(duration_sec)
     try:
         with wave.open(str(target_path), "rb") as wf:

@@ -461,8 +461,13 @@ export function ComicPlayerModal({
   const [reverbAmount, setReverbAmount] = useState(0.18);
   const [reelChapters, setReelChapters] = useState<string[]>(() => [project.slug]);
   const [exportingReel, setExportingReel] = useState(false);
+  const [exportReelJobId, setExportReelJobId] = useState<string | null>(null);
+  const [exportReelProgressPct, setExportReelProgressPct] = useState<number | null>(null);
+  const [exportReelStageText, setExportReelStageText] = useState<string>("");
+  const reelPollActiveRef = useRef(false);
   const [exportReelUrl, setExportReelUrl] = useState<string | null>(null);
   const [exportReelSrtUrl, setExportReelSrtUrl] = useState<string | null>(null);
+  const [exportReelVttUrl, setExportReelVttUrl] = useState<string | null>(null);
   const [exportReelMeta, setExportReelMeta] = useState<string | null>(null);
   const [exportReelError, setExportReelError] = useState<string | null>(null);
   const [exportingMix, setExportingMix] = useState(false);
@@ -492,13 +497,16 @@ export function ComicPlayerModal({
   useEffect(() => {
     if (!open) {
       videoPollActiveRef.current = false;
+      reelPollActiveRef.current = false;
     }
     return () => {
       videoPollActiveRef.current = false;
+      reelPollActiveRef.current = false;
     };
   }, [open]);
 
   useEffect(() => {
+    reelPollActiveRef.current = false;
     setExportMixUrl(null);
     setExportMixMeta(null);
     setExportMixError(null);
@@ -514,8 +522,12 @@ export function ComicPlayerModal({
     setExportVideoMeta(null);
     setExportVideoError(null);
     setReelChapters([project.slug]);
+    setExportReelJobId(null);
+    setExportReelProgressPct(null);
+    setExportReelStageText("");
     setExportReelUrl(null);
     setExportReelSrtUrl(null);
+    setExportReelVttUrl(null);
     setExportReelMeta(null);
     setExportReelError(null);
   }, [project.slug]);
@@ -728,6 +740,8 @@ export function ComicPlayerModal({
     [open, project.slug, voiceMode, singleInstruct, includeSfx, initialPageNumber, selectedTtsEngineId, musicTheme]
   );
 
+  const musicThemePrevRef = useRef<string>(musicTheme);
+
   useEffect(() => {
     if (!open) {
       stopAllAudio();
@@ -749,7 +763,15 @@ export function ComicPlayerModal({
       stopAllAudio();
       clearHudTimer();
     };
-  }, [open, project.slug, voiceMode, includeSfx, selectedTtsEngineId, musicTheme]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [open, project.slug, voiceMode, includeSfx, selectedTtsEngineId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Swapping musical score theme refreshes music_bed_url in place without resetting activeIndex or stopping playback
+  useEffect(() => {
+    if (musicThemePrevRef.current === musicTheme) return;
+    musicThemePrevRef.current = musicTheme;
+    if (!open) return;
+    void loadScript(true);
+  }, [open, musicTheme, loadScript]);
 
   const activeBeat = beats[activeIndex] ?? null;
 
@@ -771,6 +793,7 @@ export function ComicPlayerModal({
           single_voice_instruct: voiceMode === "single" ? singleInstruct : "",
           include_sfx: includeSfx,
           engine_id: selectedTtsEngineId || null,
+          music_theme: musicTheme || null,
         });
         const items: SynthesizeBeatResult[] = res.results ?? [res];
         setAudioUrls((prev) => {
@@ -873,6 +896,7 @@ export function ComicPlayerModal({
             single_voice_instruct: voiceMode === "single" ? singleInstruct : "",
             include_sfx: includeSfx,
             engine_id: selectedTtsEngineId || null,
+            music_theme: musicTheme || null,
           });
           if (cancelled) return;
           url = res.audio_url ?? null;
@@ -1202,6 +1226,7 @@ export function ComicPlayerModal({
             single_voice_instruct: voiceMode === "single" ? singleInstruct : "",
             include_sfx: includeSfx,
             engine_id: selectedTtsEngineId || null,
+            music_theme: musicTheme || null,
           });
           const items: SynthesizeBeatResult[] = res.results ?? [res];
           setAudioUrls((prev) => {
@@ -1274,6 +1299,7 @@ export function ComicPlayerModal({
         single_voice_instruct: voiceMode === "single" ? singleInstruct : "",
         include_sfx: includeSfx,
         engine_id: selectedTtsEngineId || null,
+        music_theme: musicTheme || null,
       });
       const item: SynthesizeBeatResult = res.results?.[0] ?? res;
       if (item.audio_url) {
@@ -2483,99 +2509,168 @@ export function ComicPlayerModal({
                   Multi-Chapter Episode Reel
                 </span>
                 <span className="font-mono text-[#00CEC9]">
-                  {reelChapters.length} selected
+                  {reelChapters.length}/12 selected
                 </span>
               </div>
-              <div className="max-h-24 overflow-y-auto space-y-1 pr-1">
-                {projects.slice(0, 12).map((item) => {
+              <div className="max-h-28 overflow-y-auto space-y-1 pr-1">
+                {[
+                  ...projects.filter((p) => p.slug === project.slug),
+                  ...projects.filter((p) => p.slug !== project.slug),
+                ].map((item) => {
                   const checked = reelChapters.includes(item.slug);
+                  const atCap = !checked && reelChapters.length >= 12;
                   return (
                     <label
                       key={item.slug}
-                      className="flex items-center gap-1.5 text-[10px] text-[#C5CBD8] cursor-pointer"
+                      className={`flex items-center gap-1.5 text-[10px] ${
+                        atCap ? "text-[#6B7280] cursor-not-allowed" : "text-[#C5CBD8] cursor-pointer"
+                      }`}
                     >
                       <input
                         type="checkbox"
                         checked={checked}
+                        disabled={atCap}
                         onChange={(e) => {
                           setReelChapters((prev) =>
                             e.target.checked
-                              ? Array.from(new Set([...prev, item.slug]))
+                              ? Array.from(new Set([...prev, item.slug])).slice(0, 12)
                               : prev.filter((s) => s !== item.slug)
                           );
                         }}
-                        className="h-3.5 w-3.5 accent-[#00CEC9] cursor-pointer"
+                        className="h-3.5 w-3.5 accent-[#00CEC9] cursor-pointer disabled:opacity-40"
                       />
                       <span className="truncate">{item.title}</span>
                     </label>
                   );
                 })}
               </div>
-              <button
-                type="button"
-                data-testid="export-episode-reel-btn"
-                disabled={exportingReel || reelChapters.length === 0}
-                onClick={async () => {
-                  setExportingReel(true);
-                  setExportReelError(null);
-                  try {
-                    const initial = await exportEpisodeReel(project.slug, {
-                      chapter_slugs: reelChapters,
-                      aspect_ratio: videoAspect,
-                      burn_subtitles: videoSubtitles,
-                      include_chapter_bumpers: true,
-                      voice_mode: voiceMode,
-                      include_sfx: includeSfx,
-                      include_ambient: ambientEnabled,
-                      include_music: musicEnabled,
-                      voice_gain: voiceGain,
-                      sfx_gain: sfxGain,
-                      ambient_gain: ambientGain,
-                      music_gain: musicGain,
-                      music_theme: musicTheme || null,
-                      stereo: spatialStereo,
-                      reverb_amount: reverbAmount,
-                      engine_id: selectedTtsEngineId || null,
-                      async_mode: true,
-                    });
-                    let finalRes: ExportEpisodeReelResponse | null = initial.video_url
-                      ? (initial as ExportEpisodeReelResponse)
-                      : null;
-                    if (!finalRes && initial.job_id) {
-                      while (openRef.current) {
-                        const st = await fetchJobStatus<ExportEpisodeReelResponse>(initial.job_id);
-                        if (st.status === "completed") {
-                          finalRes = st.result ?? null;
-                          break;
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid="export-episode-reel-btn"
+                  disabled={exportingReel || reelChapters.length === 0}
+                  onClick={async () => {
+                    setExportingReel(true);
+                    setExportReelError(null);
+                    setExportReelProgressPct(0);
+                    setExportReelStageText("Starting Episode Reel stitch...");
+                    reelPollActiveRef.current = true;
+                    try {
+                      const initial = await exportEpisodeReel(project.slug, {
+                        chapter_slugs: reelChapters,
+                        aspect_ratio: videoAspect,
+                        burn_subtitles: videoSubtitles,
+                        include_chapter_bumpers: true,
+                        voice_mode: voiceMode,
+                        include_sfx: includeSfx,
+                        include_ambient: ambientEnabled,
+                        include_music: musicEnabled,
+                        voice_gain: voiceGain,
+                        sfx_gain: sfxGain,
+                        ambient_gain: ambientGain,
+                        music_gain: musicGain,
+                        music_theme: musicTheme || null,
+                        stereo: spatialStereo,
+                        reverb_amount: reverbAmount,
+                        engine_id: selectedTtsEngineId || null,
+                        async_mode: true,
+                      });
+                      if (!reelPollActiveRef.current) return;
+                      let finalRes: ExportEpisodeReelResponse | null = initial.video_url
+                        ? (initial as ExportEpisodeReelResponse)
+                        : null;
+                      if (!finalRes && initial.job_id) {
+                        const jid = initial.job_id;
+                        setExportReelJobId(jid);
+                        while (reelPollActiveRef.current) {
+                          const st = await fetchJobStatus<ExportEpisodeReelResponse>(jid);
+                          if (!reelPollActiveRef.current) break;
+                          if (typeof st.progress_pct === "number") {
+                            setExportReelProgressPct(st.progress_pct);
+                          }
+                          setExportReelStageText(st.detail || st.stage || "Stitching Episode Reel...");
+                          if (st.status === "completed") {
+                            setExportReelProgressPct(100);
+                            finalRes = st.result ?? null;
+                            if (!finalRes) {
+                              setExportReelError("Episode Reel completed without video metadata.");
+                            }
+                            break;
+                          }
+                          if (st.status === "cancelled") {
+                            setExportReelError("Episode Reel export cancelled.");
+                            break;
+                          }
+                          if (st.status === "approval_needed" || st.approval_needed) {
+                            setExportReelError(st.error || "Engine approval required for Episode Reel.");
+                            break;
+                          }
+                          if (st.status === "failed" || st.status !== "running") {
+                            throw new Error(st.error || "Episode Reel export failed");
+                          }
+                          await new Promise((r) => window.setTimeout(r, 500));
                         }
-                        if (st.status === "failed" || st.status === "cancelled") {
-                          throw new Error(st.error || "Episode Reel export failed");
-                        }
-                        await new Promise((r) => window.setTimeout(r, 500));
                       }
+                      if (finalRes && reelPollActiveRef.current) {
+                        const bust = Date.now();
+                        const vUrl = finalRes.video_url.includes("?")
+                          ? `${finalRes.video_url}&t=${bust}`
+                          : `${finalRes.video_url}?t=${bust}`;
+                        setExportReelUrl(vUrl);
+                        setExportReelSrtUrl(finalRes.srt_url ? `${finalRes.srt_url}?t=${bust}` : null);
+                        setExportReelVttUrl(finalRes.vtt_url ? `${finalRes.vtt_url}?t=${bust}` : null);
+                        setExportReelMeta(
+                          `${finalRes.chapter_count}ch · ${finalRes.duration_sec.toFixed(1)}s · ${(finalRes.size_bytes / (1024 * 1024)).toFixed(1)}MB`
+                        );
+                      }
+                    } catch (err) {
+                      if (reelPollActiveRef.current) {
+                        setExportReelError(err instanceof Error ? err.message : "Episode Reel stitch failed");
+                      }
+                    } finally {
+                      if (reelPollActiveRef.current) {
+                        setExportingReel(false);
+                        setExportReelJobId(null);
+                      }
+                      reelPollActiveRef.current = false;
                     }
-                    if (finalRes) {
-                      const bust = Date.now();
-                      const vUrl = finalRes.video_url.includes("?")
-                        ? `${finalRes.video_url}&t=${bust}`
-                        : `${finalRes.video_url}?t=${bust}`;
-                      setExportReelUrl(vUrl);
-                      setExportReelSrtUrl(finalRes.srt_url ? `${finalRes.srt_url}?t=${bust}` : null);
-                      setExportReelMeta(
-                        `${finalRes.chapter_count}ch · ${finalRes.duration_sec.toFixed(1)}s · ${(finalRes.size_bytes / (1024 * 1024)).toFixed(1)}MB`
-                      );
+                  }}
+                  className="flex-1 min-h-[34px] px-2.5 rounded-lg bg-fuchsia-500/20 hover:bg-fuchsia-500/30 border border-fuchsia-400/45 text-[11px] font-medium text-[#E6E8EC] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <Layers className="w-3.5 h-3.5 text-fuchsia-300" aria-hidden="true" />
+                  <span>{exportingReel ? "Stitching Episode Reel..." : "Stitch Episode Reel (.mp4)"}</span>
+                </button>
+                {exportingReel && exportReelJobId && (
+                  <button
+                    type="button"
+                    data-testid="cancel-episode-reel-btn"
+                    onClick={() => void cancelBackgroundJob(exportReelJobId)}
+                    className="min-h-[34px] px-2.5 rounded-lg bg-[#E5484D]/20 hover:bg-[#E5484D]/35 border border-[#E5484D]/50 text-[11px] font-medium text-[#E6E8EC] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                )}
+              </div>
+              {exportingReel && (
+                <div className="space-y-1" role="status" aria-live="polite" data-testid="episode-reel-progress">
+                  <progress
+                    className="studio-progress w-full h-2"
+                    aria-label="Episode Reel export progress"
+                    max={100}
+                    value={
+                      exportReelProgressPct !== null && exportReelProgressPct > 0
+                        ? exportReelProgressPct
+                        : undefined
                     }
-                  } catch (err) {
-                    setExportReelError(err instanceof Error ? err.message : "Episode Reel stitch failed");
-                  } finally {
-                    setExportingReel(false);
-                  }
-                }}
-                className="w-full min-h-[34px] px-2.5 rounded-lg bg-fuchsia-500/20 hover:bg-fuchsia-500/30 border border-fuchsia-400/45 text-[11px] font-medium text-[#E6E8EC] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-              >
-                <Layers className="w-3.5 h-3.5 text-fuchsia-300" aria-hidden="true" />
-                <span>{exportingReel ? "Stitching Episode Reel..." : "Stitch Episode Reel (.mp4)"}</span>
-              </button>
+                  />
+                  <div className="flex items-center justify-between text-[10px] text-[#A6ADBC]">
+                    <span className="truncate">{exportReelStageText || "Stitching..."}</span>
+                    {exportReelProgressPct !== null && (
+                      <span className="font-mono shrink-0">{Math.round(exportReelProgressPct)}%</span>
+                    )}
+                  </div>
+                </div>
+              )}
               {exportReelUrl && (
                 <div className="flex items-center gap-1.5">
                   <a
@@ -2594,6 +2689,16 @@ export function ComicPlayerModal({
                       className="min-h-[30px] px-2 rounded-lg bg-white/[0.05] border border-white/[0.1] text-[10px] font-mono text-[#C5CBD8] flex items-center"
                     >
                       .srt
+                    </a>
+                  )}
+                  {exportReelVttUrl && (
+                    <a
+                      data-testid="export-episode-reel-vtt-link"
+                      href={exportReelVttUrl}
+                      download={`${project.slug}_episode_reel_${videoAspect}.vtt`}
+                      className="min-h-[30px] px-2 rounded-lg bg-white/[0.05] border border-white/[0.1] text-[10px] font-mono text-[#C5CBD8] flex items-center"
+                    >
+                      .vtt
                     </a>
                   )}
                 </div>

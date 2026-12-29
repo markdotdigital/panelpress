@@ -715,7 +715,10 @@ _SKIN_CLONE_EXEMPT_STYLE_RE = re.compile(
     r"stained[- ]?glass|stained_glass|vitrail|mosaic|"
     r"cyanotype|blueprint|technical\s+manual|schematic|"
     r"papercut|paper[- ]?cut|origami|shadowbox|"
-    r"ukiyo[- ]?e|woodblock|risograph|sumi[- ]?e"
+    r"ukiyo[- ]?e|woodblock|woodcut|linocut|risograph|sumi[- ]?e|"
+    r"art[- _]?deco|art[- _]?nouveau|gilded|gold[- ]?leaf|champagne\s+brass|"
+    r"botanical[- _]?illuminated|illuminated\s+codex|parchment|vellum|charcoal|"
+    r"claymation|stop[- ]?motion|polymer\s+clay"
     r")\b",
     re.IGNORECASE,
 )

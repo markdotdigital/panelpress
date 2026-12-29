@@ -1726,8 +1726,9 @@ export interface StoryboardPreviewPage {
     description?: string;
     speaker?: string;
     dialogue?: string;
+    balloons?: Array<{ speaker?: string; text?: string; style?: string }>;
     caption?: string;
-    sfx?: string;
+    sfx?: string | string[];
   }>;
 }
 

@@ -32,6 +32,7 @@ from panelpress.audio_service import (
     get_audio_catalog,
     parse_dialogue_stage_cues,
     resolve_beat_tts_engine_id,
+    resolve_music_score_engine,
     synthesize_text_cached,
 )
 from panelpress.project_store import resolve_safe_repo_path, validate_slug
@@ -62,6 +63,7 @@ class SynthesizeRequest(BaseModel):
     include_sfx: bool = True
     start_page: int = Field(default=1, ge=1)
     engine_id: str | None = None
+    music_theme: str | None = None
     force: bool = False
 
 
@@ -201,6 +203,7 @@ def synthesize_playback_beats(
         )
 
     eff_engine_id = body.engine_id or project.default_tts_engine_id
+    music_score_engine = resolve_music_score_engine(config_manager)
     script = build_playback_script(
         project,
         pdir,
@@ -211,6 +214,7 @@ def synthesize_playback_beats(
         config_manager=config_manager,
         engine_registry=engine_registry,
         requested_engine_id=eff_engine_id,
+        music_theme=body.music_theme,
     )
     beat_map = {b["beat_id"]: b for b in script["beats"]}
 
@@ -236,12 +240,18 @@ def synthesize_playback_beats(
             )
             amb_url = amb_meta["audio_url"]
         mus_url = beat.get("music_bed_url")
-        if not mus_url:
+        mus_file_ok = False
+        if isinstance(mus_url, str) and "/files/audio/" in mus_url:
+            mus_fname = mus_url.rsplit("/files/audio/", 1)[-1]
+            mus_path = pdir / "audio" / mus_fname
+            mus_file_ok = mus_path.is_file() and mus_path.stat().st_size >= 44
+        if not mus_url or not mus_file_ok:
             mus_meta = ensure_music_score_wav(
                 project.slug,
                 pdir,
                 str(beat.get("music_theme") or "noir_detective"),
                 stereo=True,
+                music_engine=music_score_engine,
             )
             mus_url = mus_meta["audio_url"]
         if beat["kind"] == "sfx":
@@ -330,6 +340,7 @@ def synthesize_playback_beats(
         "beat_id": primary["beat_id"],
         "audio_url": primary.get("audio_url"),
         "ambient_bed_url": primary.get("ambient_bed_url"),
+        "music_bed_url": primary.get("music_bed_url"),
         "cache_key": primary.get("cache_key"),
         "duration_sec": primary.get("duration_sec"),
         "cached": primary.get("cached"),

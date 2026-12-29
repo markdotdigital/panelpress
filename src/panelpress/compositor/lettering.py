@@ -1475,6 +1475,7 @@ def resolve_balloon_placement(
     pad = 12.0
     bw = min(float(bw), max(96.0, pw - 2 * pad))
     bh = min(float(bh), max(44.0, ph - 2 * pad))
+    is_ultrawide_strip = (float(pw) / max(1.0, float(ph))) >= 2.1
 
     raw_faces = face_info.get("all_face_bboxes") or (
         [face_info["face_bbox"]] if face_info.get("face_bbox") else []
@@ -1538,13 +1539,14 @@ def resolve_balloon_placement(
         head_y0 = max(pad, min(ph - bh - pad, gy0 - 0.12 * gh))
 
         # Head-adjacent speech balloon candidates (beside & above speaker's head)
+        head_gap = max(44.0, min(68.0, 0.05 * float(pw))) if is_ultrawide_strip else 14.0
         if not is_caption:
-            if gx0 - 14.0 - bw >= pad:
-                bx0 = max(pad, gx0 - 14.0 - bw)
+            if gx0 - head_gap - bw >= pad:
+                bx0 = max(pad, gx0 - head_gap - bw)
                 candidates["beside_head_left"] = (bx0, head_y0, bx0 + bw, head_y0 + bh)
                 candidates["above_head_left"] = (bx0, pad, bx0 + bw, pad + bh)
-            if gx1 + 14.0 + bw <= pw - pad:
-                bx0 = min(pw - pad - bw, gx1 + 14.0)
+            if gx1 + head_gap + bw <= pw - pad:
+                bx0 = min(pw - pad - bw, gx1 + head_gap)
                 candidates["beside_head_right"] = (bx0, head_y0, bx0 + bw, head_y0 + bh)
                 candidates["above_head_right"] = (bx0, pad, bx0 + bw, pad + bh)
 
@@ -1661,11 +1663,18 @@ def resolve_balloon_placement(
 
         max_face_ov = 0.0
         for fp in faces_px:
-            # Extend head guard upward so balloons never sit on top of hats, hair crowns, ears, or tiaras
+            # Extend head guard upward (and laterally on ultra-wide strips) so balloons
+            # never abut hairlines, hats, crowns, ears, or tiaras.
             fh_fp = max(20.0, fp[3] - fp[1])
             fw_fp = max(20.0, fp[2] - fp[0])
             crown_pad = min(0.16 * ph, 0.38 * fh_fp) if not is_caption else 0.0
-            guarded_fp = (fp[0], max(0.0, fp[1] - crown_pad), fp[2], fp[3])
+            side_pad = min(0.04 * float(pw), 0.22 * fw_fp) if (is_ultrawide_strip and not is_caption) else 0.0
+            guarded_fp = (
+                max(0.0, fp[0] - side_pad),
+                max(0.0, fp[1] - crown_pad),
+                min(float(pw), fp[2] + side_pad),
+                fp[3],
+            )
             f_inter = _rect_intersection_area(box, guarded_fp)
             if f_inter > 0.0:
                 f_ov = f_inter / max(1.0, min(b_area, _rect_area(guarded_fp)))
