@@ -1612,8 +1612,13 @@ export function App() {
 
     const isBlueprint =
       engineMeta?.adapter === "blueprint" || targetEngine === "blueprint-local";
+    const hiddenInsetSet = new Set(
+      activeTemplateMeta?.is_cover && activePage.cover_meta?.hide_inset
+        ? activeTemplateMeta.inset_slots ?? []
+        : []
+    );
     const unlockedSlots = Object.values(activePage.slots).filter(
-      (s) => !s.locked && s.approval_state !== "approved"
+      (s) => !hiddenInsetSet.has(s.slot_id) && !s.locked && s.approval_state !== "approved"
     );
     const hasPrompt = (s: Slot) => s.chunks.some((c) => Boolean(c && c.trim()));
     const baseCandidates = opts?.slotIds

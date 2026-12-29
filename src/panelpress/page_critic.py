@@ -407,7 +407,7 @@ def _run_vlm_spread_critic(
             chat_kwargs: dict[str, Any] = {
                 "model": model_id,
                 "temperature": 0.1,
-                "max_tokens": 1024 if qwen4_tiiny else 768,
+                "max_tokens": 2048 if qwen4_tiiny else 768,
                 "priority": "interactive",
                 "json_mode": (eng.adapter in {"ollama", "openai_compat", "openrouter", "mlx_local"}),
             }
@@ -418,6 +418,10 @@ def _run_vlm_spread_critic(
             reply = adapter.chat(eng, messages, **chat_kwargs)
             raw_text = str(reply.get("content") or reply.get("raw_content") or "")
             parsed = extract_json_object(raw_text)
+            if not isinstance(parsed, dict) or not any(
+                k in parsed for k in ("cross_panel_consistency_ok", "issues", "notes")
+            ):
+                continue
             used_model = str(reply.get("model") or model_id)
             return parsed, used_model
         except TiinyBusyError:
@@ -964,13 +968,36 @@ def audit_composited_page(
             config_manager=config_manager,
             engine_registry=engine_registry,
         )
-        if isinstance(vlm_parsed, dict) and used_vlm_model:
+        if (
+            isinstance(vlm_parsed, dict)
+            and any(k in vlm_parsed for k in ("cross_panel_consistency_ok", "issues", "notes"))
+            and used_vlm_model
+        ):
             mode = "vlm_hybrid"
             vlm_model = used_vlm_model
+            raw_vlm_issues = vlm_parsed.get("issues")
+            parsed_vlm_issues: list[PageCriticIssue] = []
+            if isinstance(raw_vlm_issues, list):
+                for raw_iss in raw_vlm_issues[:6]:
+                    if isinstance(raw_iss, dict) and str(raw_iss.get("message") or "").strip():
+                        parsed_vlm_issues.append(
+                            PageCriticIssue(
+                                code=str(raw_iss.get("code") or "vlm_spread_note"),
+                                severity="warning",
+                                slot_id=raw_iss.get("slot_id"),
+                                message=str(raw_iss["message"]).strip(),
+                                details={"source": "vlm_hybrid", "vlm_model": used_vlm_model},
+                            )
+                        )
+            vlm_flagged_drift = any(
+                iss.code == "cross_panel_consistency_drift" for iss in parsed_vlm_issues
+            )
             vlm_cons = vlm_parsed.get("cross_panel_consistency_ok")
-            if isinstance(vlm_cons, bool) and not vlm_cons:
+            if (isinstance(vlm_cons, bool) and not vlm_cons) or vlm_flagged_drift:
                 cross_panel_consistency_ok = False
-                if not any(iss.code == "cross_panel_consistency_drift" for iss in issues):
+                if not vlm_flagged_drift and not any(
+                    iss.code == "cross_panel_consistency_drift" for iss in issues
+                ):
                     issues.append(
                         PageCriticIssue(
                             code="cross_panel_consistency_drift",
@@ -1000,19 +1027,8 @@ def audit_composited_page(
                     notes_parts.append(
                         "VLM spread inspection confirmed character continuity across dramatic lighting contrast."
                     )
-            raw_vlm_issues = vlm_parsed.get("issues")
-            if isinstance(raw_vlm_issues, list):
-                for raw_iss in raw_vlm_issues[:6]:
-                    if isinstance(raw_iss, dict) and str(raw_iss.get("message") or "").strip():
-                        issues.append(
-                            PageCriticIssue(
-                                code=str(raw_iss.get("code") or "vlm_spread_note"),
-                                severity="warning",
-                                slot_id=raw_iss.get("slot_id"),
-                                message=str(raw_iss["message"]).strip(),
-                                details={"source": "vlm_hybrid"},
-                            )
-                        )
+            if parsed_vlm_issues:
+                issues.extend(parsed_vlm_issues)
             vlm_note = str(vlm_parsed.get("notes") or "").strip()
             if vlm_note:
                 notes_parts.append(vlm_note)

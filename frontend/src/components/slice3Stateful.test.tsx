@@ -4825,4 +4825,278 @@ describe("Slice 3 stateful regression tests", () => {
     expect(dlLink.getAttribute("download")).toBe("wave9-video-ui_motion_comic_portrait.mp4");
     expect(dlLink.textContent).toContain("720x1280");
   });
+
+  it("recovers cleanly from spreadOverridePage when advancing beats paused and respects RTL spread order", async () => {
+    const h = await setupDom();
+    harness = h;
+    const makePg = (n: number, tpl: Page["template_id"]): Page => ({
+      page_number: n,
+      template_id: tpl,
+      scene_header: `Page ${n}`,
+      cover_meta: null,
+      composite_path: `pages/page_${String(n).padStart(3, "0")}.png`,
+      critic_report: null,
+      snapshots: [],
+      slots: {},
+    });
+    const rtlProj: ProjectState = {
+      ...makeProject(),
+      slug: "wave15-rtl-spread",
+      reading_direction: "rtl",
+      pages: [
+        makePg(1, "front_cover_hero"),
+        makePg(2, "establishing_5panel"),
+        makePg(3, "turning_point_4panel"),
+        makePg(4, "back_cover_dossier"),
+      ],
+    };
+    vi.spyOn(api, "getPlaybackScript").mockResolvedValue({
+      ok: true,
+      slug: "wave15-rtl-spread",
+      title: "RTL Spread Test",
+      reading_direction: "rtl",
+      voice_mode: "cast",
+      tts_model: "kokoro",
+      beat_count: 2,
+      spoken_count: 2,
+      cached_count: 0,
+      estimated_duration_sec: 4,
+      beats: [
+        {
+          beat_id: "b1",
+          kind: "cover_title",
+          page_number: 1,
+          template_id: "front_cover_hero",
+          is_cover: true,
+          cover_role: "front",
+          slot_id: "s1",
+          panel_id: "p1_s1",
+          speaker: "Narrator",
+          cast_id: null,
+          style: "speech",
+          text: "Issue #01",
+          voice_instruct: "",
+          cache_key: "k1",
+          cached: false,
+          audio_url: null,
+          duration_sec: 2.0,
+          panel_bbox: [0, 0, 1, 1],
+          item_coords: null,
+          pan: 0,
+          page_image_url: null,
+          panel_image_url: null,
+        },
+        {
+          beat_id: "b2",
+          kind: "balloon",
+          page_number: 2,
+          template_id: "establishing_5panel",
+          is_cover: false,
+          cover_role: null,
+          slot_id: "s1",
+          panel_id: "p2_s1",
+          speaker: "Lyra",
+          cast_id: "lyra",
+          style: "speech",
+          text: "Eclipse frozen.",
+          voice_instruct: "",
+          cache_key: "k2",
+          cached: false,
+          audio_url: null,
+          duration_sec: 2.0,
+          panel_bbox: [0, 0, 0.5, 0.5],
+          item_coords: null,
+          pan: -0.2,
+          page_image_url: null,
+          panel_image_url: null,
+        },
+      ],
+    });
+
+    await act(async () => {
+      h.root.render(
+        <ComicPlayerModal
+          open
+          onClose={() => {}}
+          project={rtlProj}
+          cacheBust={1}
+          initialPageNumber={1}
+          initialViewMode="spread"
+          pdfUrl="/test.pdf"
+        />
+      );
+    });
+
+    // Jump directly to Back Cover (Page 4, spread pill 2) which has NO beats -> sets spreadOverridePage=4
+    const bcPill = h.container.querySelector('[data-testid="spread-pill-2"]')!;
+    expect(bcPill).not.toBeNull();
+    await act(async () => {
+      bcPill.click();
+    });
+    expect(h.container.querySelector('[data-testid="spread-page-4"]')).not.toBeNull();
+
+    // Clicking Next Beat while paused must clear spreadOverridePage and advance view to Spread 2–3!
+    const nextBeatBtn = h.container.querySelector('[data-testid="player-next-beat"]')!;
+    await act(async () => {
+      nextBeatBtn.click();
+    });
+    expect(h.container.querySelector('[data-testid="spread-page-4"]')).toBeNull();
+    expect(h.container.querySelector('[data-testid="spread-page-2"]')).not.toBeNull();
+    expect(h.container.querySelector('[data-testid="spread-page-3"]')).not.toBeNull();
+    expect(h.container.querySelector('[data-testid="player-topbar-page-badge"]')?.textContent).toBe("2–3");
+  });
+
+  it("polls async Export-All jobs and blocks stale-slug overwrite when switching projects mid-polish", async () => {
+    const h = await setupDom();
+    harness = h;
+    const projA: ProjectState = { ...makeProject(), slug: "wave15-proj-a" };
+    const projB: ProjectState = { ...makeProject(), slug: "wave15-proj-b" };
+    const onProjectUpdated = vi.fn();
+
+    vi.spyOn(api, "fetchProjectDiagnostics").mockImplementation(async (slug) => ({
+      ok: true,
+      slug,
+      title: slug,
+      subtitle: "",
+      render_mode: "color",
+      reading_direction: "ltr",
+      style_preset: "retro_ova_anime",
+      autonomy_level: 2,
+      telemetry_enabled: true,
+      readiness_score: 100,
+      status: "ready",
+      cast_sheets: "1/1",
+      location_sheets: "1/1",
+      slots_rendered: "1/1",
+      slots_qa_passed: "1/1",
+      ocr_warning_count: 0,
+      cast: { total: 1, with_sheets: 1, missing_sheet_ids: [], items: [] },
+      locations: { total: 1, with_sheets: 1, missing_sheet_ids: [], items: [] },
+      pages: [],
+      continuity: {
+        current_time_of_day: "",
+        weather: "",
+        active_location_id: null,
+        character_states: {},
+        plot_facts: [],
+        plot_facts_count: 0,
+        last_updated_page: 1,
+        chapter_outline_count: 0,
+      },
+      audio: { spoken_count: 0, cached_count: 0, sfx_cue_count: 0, estimated_duration_sec: 0, ready_pct: 100 },
+      active_jobs: [],
+      exports: {
+        pdf_path: null,
+        cbz_path: null,
+        webtoon_zip_path: null,
+        continuity_sheet_path: null,
+        audio_drama_path: null,
+        video_exports: [],
+        video_exports_count: 0,
+      },
+      issues_total: 0,
+      issues: [],
+    }));
+    vi.spyOn(api, "fetchRecentTelemetry").mockResolvedValue({
+      ok: true,
+      count: 0,
+      events: [],
+    });
+
+    const exportSpy = vi.spyOn(api, "exportAllIssueFormats").mockResolvedValue({
+      ok: true,
+      status: "running",
+      job_id: "exall_test99",
+      slug: "wave15-proj-a",
+      poll_url: "/api/jobs/exall_test99",
+    } as unknown as Awaited<ReturnType<typeof api.exportAllIssueFormats>>);
+    const jobSpy = vi.spyOn(api, "fetchJobStatus").mockResolvedValue({
+      ok: true,
+      job_id: "exall_test99",
+      kind: "export_all",
+      status: "completed",
+      slug: "wave15-proj-a",
+      progress_pct: 100,
+      stage: "completed",
+      detail: "Exported 4 format(s)",
+      result: {
+        ok: true,
+        slug: "wave15-proj-a",
+        page_count: 1,
+        formats_exported: ["pdf", "cbz", "webtoon", "continuity"],
+        warnings: [],
+        project: projA,
+      },
+    });
+
+    let resolveStalePolish: ((v: Awaited<ReturnType<typeof api.autoPolishIssue>>) => void) | null = null;
+    vi.spyOn(api, "autoPolishIssue").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveStalePolish = resolve;
+        })
+    );
+
+    await act(async () => {
+      h.root.render(
+        <TelemetryDrawer
+          open
+          onClose={() => {}}
+          activeProject={projA}
+          initialTab="diagnostics"
+          onProjectUpdated={onProjectUpdated}
+        />
+      );
+    });
+
+    // Click Export All Formats -> triggers async_mode: true & polls job to completion
+    const expBtn = h.container.querySelector('[data-testid="cockpit-export-all-btn"]')!;
+    await act(async () => {
+      expBtn.click();
+    });
+    expect(exportSpy).toHaveBeenCalledWith(
+      "wave15-proj-a",
+      expect.objectContaining({ include_covers: true, async_mode: true })
+    );
+    expect(jobSpy).toHaveBeenCalledWith("exall_test99");
+    expect(onProjectUpdated).toHaveBeenCalledTimes(1);
+    expect(h.container.querySelector('[data-testid="cockpit-issue-action-status"]')?.textContent).toContain(
+      "PDF, CBZ, WEBTOON, CONTINUITY"
+    );
+
+    // Now start Polish Issue on projA, then switch activeProject to projB before it resolves!
+    onProjectUpdated.mockClear();
+    const polishBtn = h.container.querySelector('[data-testid="cockpit-polish-issue-btn"]')!;
+    await act(async () => {
+      polishBtn.click();
+    });
+    await act(async () => {
+      h.root.render(
+        <TelemetryDrawer
+          open
+          onClose={() => {}}
+          activeProject={projB}
+          initialTab="diagnostics"
+          onProjectUpdated={onProjectUpdated}
+        />
+      );
+    });
+    await act(async () => {
+      resolveStalePolish?.({
+        ok: true,
+        slug: "wave15-proj-a",
+        pages_polished: 1,
+        page_numbers: [1],
+        total_fixes: 0,
+        total_ocr_fixes: 0,
+        all_passed: true,
+        min_score: 100,
+        avg_score: 100,
+        pages: [],
+        project: projA,
+      });
+    });
+    // Must NOT overwrite projB with stale projA!
+    expect(onProjectUpdated).not.toHaveBeenCalled();
+  });
 });

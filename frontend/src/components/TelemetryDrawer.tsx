@@ -19,6 +19,7 @@ import {
   cancelBackgroundJob,
   clearRecentTelemetry,
   exportAllIssueFormats,
+  fetchJobStatus,
   fetchProjectDiagnostics,
   fetchRecentTelemetry,
   projectFileUrl,
@@ -134,9 +135,12 @@ export function TelemetryDrawer({
   const [diagError, setDiagError] = useState<string | null>(null);
   const [issuePolishBusy, setIssuePolishBusy] = useState(false);
   const [exportAllBusy, setExportAllBusy] = useState(false);
+  const [exportIncludeMedia, setExportIncludeMedia] = useState(false);
   const [issueActionStatus, setIssueActionStatus] = useState<string | null>(null);
   const [cancellingJobId, setCancellingJobId] = useState<string | null>(null);
   const diagReqSeqRef = useRef(0);
+  const issueActionSeqRef = useRef(0);
+  const activeSlugRef = useRef<string | null>(activeProject?.slug ?? null);
   const tabRefs = useRef<Record<CockpitTab, HTMLButtonElement | null>>({
     activity: null,
     diagnostics: null,
@@ -144,15 +148,65 @@ export function TelemetryDrawer({
   });
 
   const activeSlug = activeProject?.slug ?? null;
+  activeSlugRef.current = activeSlug;
   const effectiveSlug = scope === "project" && activeSlug ? activeSlug : null;
 
-  // Never display stale diagnostics from a previously opened project
+  // Never display stale diagnostics or apply in-flight issue actions from a previously opened project
   useEffect(() => {
     diagReqSeqRef.current += 1;
+    issueActionSeqRef.current += 1;
     setDiagnostics(null);
     setDiagError(null);
     setIssueActionStatus(null);
+    setIssuePolishBusy(false);
+    setExportAllBusy(false);
   }, [activeSlug]);
+
+  useEffect(() => {
+    return () => {
+      issueActionSeqRef.current += 1;
+    };
+  }, []);
+
+  const pollIssueJob = useCallback(
+    async <TResult,>(
+      jobId: string,
+      reqSlug: string,
+      seq: number,
+      fallbackLabel: string
+    ): Promise<TResult | null> => {
+      for (let attempt = 0; attempt < 600; attempt += 1) {
+        if (issueActionSeqRef.current !== seq || activeSlugRef.current !== reqSlug) {
+          return null;
+        }
+        const st = await fetchJobStatus<TResult>(jobId);
+        if (issueActionSeqRef.current !== seq || activeSlugRef.current !== reqSlug) {
+          return null;
+        }
+        const pct =
+          typeof st.progress_pct === "number" ? ` (${Math.round(st.progress_pct)}%)` : "";
+        if (st.detail) {
+          setIssueActionStatus(`${st.detail}${pct}`);
+        } else {
+          setIssueActionStatus(`${fallbackLabel}${pct}`);
+        }
+        if (st.status === "completed") {
+          return (st.result ?? null) as TResult | null;
+        }
+        if (st.status === "approval_needed") {
+          throw new Error(
+            st.error || `${fallbackLabel} paused: human approval required for Protected Node engine`
+          );
+        }
+        if (st.status === "failed" || st.status === "cancelled") {
+          throw new Error(st.error || `${fallbackLabel} ${st.status}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 450));
+      }
+      throw new Error(`${fallbackLabel} timed out while waiting for background job`);
+    },
+    []
+  );
 
   useEffect(() => {
     if (open) {
@@ -641,69 +695,138 @@ export function TelemetryDrawer({
 
               {/* Issue-Wide Quick Actions */}
               {activeSlug && (
-                <div className="flex items-center gap-2 flex-wrap">
-                  <button
-                    type="button"
-                    data-testid="cockpit-polish-issue-btn"
-                    disabled={issuePolishBusy || exportAllBusy}
-                    onClick={async () => {
-                      setIssuePolishBusy(true);
-                      setDiagError(null);
-                      setIssueActionStatus(null);
-                      try {
-                        const res = await autoPolishIssue(activeSlug, {
-                          use_vlm: false,
-                          save_snapshot: true,
-                        });
-                        if (res.project) onProjectUpdated?.(res.project);
-                        const msg = `Polished ${res.pages_polished} page(s) · avg ${res.avg_score}/100 · ${res.total_fixes} fix(es)`;
-                        setIssueActionStatus(msg);
-                        onToast?.("success", msg);
-                        await loadDiagnostics();
-                      } catch (err) {
-                        const msg = err instanceof Error ? err.message : "Issue auto-polish failed";
-                        setDiagError(msg);
-                        onToast?.("error", msg);
-                      } finally {
-                        setIssuePolishBusy(false);
-                      }
-                    }}
-                    className="flex-1 min-h-[36px] px-2.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 text-xs font-medium text-emerald-200 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-                  >
-                    <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                    <span>{issuePolishBusy ? "Polishing Issue..." : "Polish Issue"}</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="cockpit-export-all-btn"
-                    disabled={exportAllBusy || issuePolishBusy}
-                    onClick={async () => {
-                      setExportAllBusy(true);
-                      setDiagError(null);
-                      setIssueActionStatus(null);
-                      try {
-                        const res = await exportAllIssueFormats(activeSlug, {
-                          include_covers: true,
-                        });
-                        if (res.project) onProjectUpdated?.(res.project);
-                        const fmts = (res.formats_exported ?? []).join(", ").toUpperCase();
-                        const msg = `Exported ${res.page_count}-page bundle (${fmts})`;
-                        setIssueActionStatus(msg);
-                        onToast?.("success", msg);
-                        await loadDiagnostics();
-                      } catch (err) {
-                        const msg = err instanceof Error ? err.message : "Export bundle failed";
-                        setDiagError(msg);
-                        onToast?.("error", msg);
-                      } finally {
-                        setExportAllBusy(false);
-                      }
-                    }}
-                    className="flex-1 min-h-[36px] px-2.5 rounded-lg bg-[#00CEC9]/15 hover:bg-[#00CEC9]/25 border border-[#00CEC9]/40 text-xs font-medium text-[#00CEC9] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-                  >
-                    <FileDown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                    <span>{exportAllBusy ? "Exporting Bundle..." : "Export All Formats"}</span>
-                  </button>
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      data-testid="cockpit-polish-issue-btn"
+                      disabled={issuePolishBusy || exportAllBusy}
+                      onClick={async () => {
+                        const reqSlug = activeSlug;
+                        const seq = ++issueActionSeqRef.current;
+                        setIssuePolishBusy(true);
+                        setDiagError(null);
+                        setIssueActionStatus("Starting issue-wide auto-polish...");
+                        try {
+                          const init = await autoPolishIssue(reqSlug, {
+                            use_vlm: false,
+                            save_snapshot: true,
+                            async_mode: true,
+                          });
+                          if (issueActionSeqRef.current !== seq || activeSlugRef.current !== reqSlug) {
+                            return;
+                          }
+                          const res = init.job_id
+                            ? await pollIssueJob<typeof init>(
+                                init.job_id,
+                                reqSlug,
+                                seq,
+                                "Issue auto-polish"
+                              )
+                            : init;
+                          if (
+                            !res ||
+                            issueActionSeqRef.current !== seq ||
+                            activeSlugRef.current !== reqSlug
+                          ) {
+                            return;
+                          }
+                          if (res.project) onProjectUpdated?.(res.project);
+                          const msg = `Polished ${res.pages_polished} page(s) · avg ${res.avg_score}/100 · ${res.total_fixes} fix(es)`;
+                          setIssueActionStatus(msg);
+                          onToast?.("success", msg);
+                          await loadDiagnostics();
+                        } catch (err) {
+                          if (issueActionSeqRef.current !== seq || activeSlugRef.current !== reqSlug) {
+                            return;
+                          }
+                          const msg = err instanceof Error ? err.message : "Issue auto-polish failed";
+                          setDiagError(msg);
+                          setIssueActionStatus(null);
+                          onToast?.("error", msg);
+                        } finally {
+                          if (issueActionSeqRef.current === seq && activeSlugRef.current === reqSlug) {
+                            setIssuePolishBusy(false);
+                          }
+                        }
+                      }}
+                      className="flex-1 min-h-[36px] px-2.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 text-xs font-medium text-emerald-200 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>{issuePolishBusy ? "Polishing Issue..." : "Polish Issue"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="cockpit-export-all-btn"
+                      disabled={exportAllBusy || issuePolishBusy}
+                      onClick={async () => {
+                        const reqSlug = activeSlug;
+                        const seq = ++issueActionSeqRef.current;
+                        setExportAllBusy(true);
+                        setDiagError(null);
+                        setIssueActionStatus("Starting all-format issue export...");
+                        try {
+                          const init = await exportAllIssueFormats(reqSlug, {
+                            include_covers: true,
+                            include_audio_drama: exportIncludeMedia,
+                            include_motion_comic: exportIncludeMedia,
+                            async_mode: true,
+                          });
+                          if (issueActionSeqRef.current !== seq || activeSlugRef.current !== reqSlug) {
+                            return;
+                          }
+                          const res = init.job_id
+                            ? await pollIssueJob<typeof init>(
+                                init.job_id,
+                                reqSlug,
+                                seq,
+                                "All-format export"
+                              )
+                            : init;
+                          if (
+                            !res ||
+                            issueActionSeqRef.current !== seq ||
+                            activeSlugRef.current !== reqSlug
+                          ) {
+                            return;
+                          }
+                          if (res.project) onProjectUpdated?.(res.project);
+                          const fmts = (res.formats_exported ?? []).join(", ").toUpperCase();
+                          const msg = `Exported ${res.page_count}-page bundle (${fmts})`;
+                          setIssueActionStatus(msg);
+                          onToast?.("success", msg);
+                          await loadDiagnostics();
+                        } catch (err) {
+                          if (issueActionSeqRef.current !== seq || activeSlugRef.current !== reqSlug) {
+                            return;
+                          }
+                          const msg = err instanceof Error ? err.message : "Export bundle failed";
+                          setDiagError(msg);
+                          setIssueActionStatus(null);
+                          onToast?.("error", msg);
+                        } finally {
+                          if (issueActionSeqRef.current === seq && activeSlugRef.current === reqSlug) {
+                            setExportAllBusy(false);
+                          }
+                        }
+                      }}
+                      className="flex-1 min-h-[36px] px-2.5 rounded-lg bg-[#00CEC9]/15 hover:bg-[#00CEC9]/25 border border-[#00CEC9]/40 text-xs font-medium text-[#00CEC9] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <FileDown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>{exportAllBusy ? "Exporting Bundle..." : "Export All Formats"}</span>
+                    </button>
+                  </div>
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-[#8C93A3] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      data-testid="cockpit-export-multimedia-toggle"
+                      checked={exportIncludeMedia}
+                      disabled={exportAllBusy || issuePolishBusy}
+                      onChange={(e) => setExportIncludeMedia(e.target.checked)}
+                      className="accent-[#00CEC9] cursor-pointer"
+                    />
+                    <span>Include Audio Drama WAV &amp; Motion Comic MP4 in export bundle</span>
+                  </label>
                 </div>
               )}
 
@@ -990,7 +1113,13 @@ export function TelemetryDrawer({
                         exp.path && activeSlug ? (
                           <a
                             key={exp.label}
-                            href={projectFileUrl(activeSlug, exp.path)}
+                            href={projectFileUrl(
+                              activeSlug,
+                              exp.path,
+                              activeProject?.updated_at
+                                ? Date.parse(activeProject.updated_at) || undefined
+                                : undefined
+                            )}
                             target="_blank"
                             rel="noopener noreferrer"
                             className="px-2 py-0.5 rounded border bg-emerald-500/15 border-emerald-400/40 text-emerald-300 hover:bg-emerald-500/25 inline-flex items-center gap-1"

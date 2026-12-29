@@ -592,3 +592,187 @@ def test_wave15_page_critic_vlm_reconciles_rgb_lighting_heuristic(
     )
     assert vlm_fail_rep.cross_panel_consistency_ok is False
     assert vlm_fail_rep.passed is False
+
+    # Truncated VLM output returning empty `{}` must NOT falsely set mode="vlm_hybrid"
+    monkeypatch.setattr(
+        page_critic,
+        "_run_vlm_spread_critic",
+        lambda **_kw: ({}, "qwen4-truncated"),
+    )
+    empty_vlm_rep = audit_composited_page(
+        page,
+        page_img,
+        {},
+        project=proj,
+        project_dir=pdir,
+        config_manager=object(),
+        engine_registry=object(),
+        use_vlm=True,
+    )
+    assert empty_vlm_rep.mode == "deterministic_local"
+    assert empty_vlm_rep.vlm_model is None
+    assert empty_vlm_rep.cross_panel_consistency_ok is False
+
+    # Contradictory VLM output (cross_panel_consistency_ok=True PLUS a VLM drift issue) must NOT falsely pass
+    monkeypatch.setattr(
+        page_critic,
+        "_run_vlm_spread_critic",
+        lambda **_kw: (
+            {
+                "cross_panel_consistency_ok": True,
+                "notes": "Almost consistent except coat color.",
+                "issues": [
+                    {
+                        "code": "cross_panel_consistency_drift",
+                        "slot_id": "s2",
+                        "message": "Lyra's coat shifted from navy to crimson.",
+                    }
+                ],
+            },
+            "test-vlm",
+        ),
+    )
+    contradictory_rep = audit_composited_page(
+        page,
+        page_img,
+        {},
+        project=proj,
+        project_dir=pdir,
+        config_manager=object(),
+        engine_registry=object(),
+        use_vlm=True,
+    )
+    assert contradictory_rep.mode == "vlm_hybrid"
+    assert contradictory_rep.cross_panel_consistency_ok is False
+    assert contradictory_rep.passed is False
+
+
+def test_wave15_vlm_spread_critic_skips_empty_json_candidate_and_raises_qwen4_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from panelpress import page_critic
+    from panelpress.models import EngineConfig
+
+    page_img = tmp_path / "page_002.png"
+    _seed_png(page_img, (80, 90, 110))
+    page = Page(page_number=2, template_id="establishing_5panel")
+
+    eng1 = EngineConfig(
+        id="tiiny-qwen4",
+        name="Tiiny",
+        role="both",
+        adapter="tiiny_ai",
+        endpoint="http://127.0.0.1:9999",
+        default_model="orcarouter/Qwen4-35B-A3B-Uncensored",
+    )
+    eng2 = EngineConfig(
+        id="fallback-lm",
+        name="Fallback",
+        role="writer",
+        adapter="openai_compat",
+        endpoint="http://127.0.0.1:9998",
+        default_model="fallback-vlm",
+    )
+    calls: list[dict[str, Any]] = []
+
+    class _Adapter1:
+        def chat(self, _eng: Any, _msgs: Any, **kwargs: Any) -> dict[str, Any]:
+            calls.append({"eng": "tiiny", **kwargs})
+            # Simulate truncated <think> with no JSON object
+            return {"content": "<think>Inspecting panel 1...", "model": eng1.default_model}
+
+    class _Adapter2:
+        def chat(self, _eng: Any, _msgs: Any, **kwargs: Any) -> dict[str, Any]:
+            calls.append({"eng": "fallback", **kwargs})
+            return {
+                "content": '{"cross_panel_consistency_ok": true, "notes": "Clean spread", "issues": []}',
+                "model": eng2.default_model,
+            }
+
+    class _Reg:
+        def get_writer_adapter(self, adapter_name: str) -> Any:
+            return _Adapter1() if adapter_name == "tiiny_ai" else _Adapter2()
+
+    monkeypatch.setattr(
+        "panelpress.qa_service._discover_vlm_candidates",
+        lambda _cm, _er: ([(eng1, eng1.default_model), (eng2, eng2.default_model)], {}, "ok"),
+    )
+    monkeypatch.setattr("panelpress.qa_service.is_tiiny_art_mode_active", lambda: False)
+
+    parsed, used = page_critic._run_vlm_spread_critic(
+        page=page,
+        page_image_path=page_img,
+        adjacent_page=None,
+        project_dir=tmp_path,
+        config_manager=object(),
+        engine_registry=_Reg(),
+    )
+    assert len(calls) == 2
+    assert calls[0]["max_tokens"] == 2048
+    assert used == "fallback-vlm"
+    assert parsed == {"cross_panel_consistency_ok": True, "notes": "Clean spread", "issues": []}
+
+
+def test_wave15_dedup_page_numbers_webtoon_pages_covers_progress_and_chapter_steps(
+    tmp_path: Path,
+) -> None:
+    from panelpress.api.pages_export import IssueAutoPolishBody, _execute_auto_polish_issue
+
+    app = create_app(
+        config_path=tmp_path / "studio.yaml",
+        local_config_path=tmp_path / "studio.local.yaml",
+        projects_dir=tmp_path / "projects",
+    )
+    with TestClient(app) as client:
+        _build_7page_issue(app, "wave15-edge-cases", hide_cover_insets=True)
+
+        # Duplicate page_numbers in export/all must be deduplicated cleanly (2 pages, not 3!)
+        dup_exp = client.post(
+            "/api/projects/wave15-edge-cases/export/all",
+            json={"page_numbers": [1, 1, 2], "include_covers": True},
+        )
+        assert dup_exp.status_code == 200
+        dup_data = dup_exp.json()
+        assert dup_data["page_count"] == 2
+        assert dup_data["pdf"]["page_count"] == 2
+        assert dup_data["cbz"]["page_count"] == 2
+
+        # Webtoon mode="pages" with include_covers=False skips front & back covers
+        wt_pages_inc = client.post(
+            "/api/projects/wave15-edge-cases/export/webtoon",
+            json={"width": 800, "slice_height": 1280, "mode": "pages", "include_covers": True},
+        ).json()
+        wt_pages_exc = client.post(
+            "/api/projects/wave15-edge-cases/export/webtoon",
+            json={"width": 800, "slice_height": 1280, "mode": "pages", "include_covers": False},
+        ).json()
+        assert wt_pages_inc["total_height"] >= wt_pages_exc["total_height"] + 1800
+
+        # Subset issue auto-polish progress reports "Page 7 (2/2)", never "Page 7/2"
+        progress_events: list[dict[str, Any]] = []
+        _execute_auto_polish_issue(
+            app_state=app.state,
+            clean_slug="wave15-edge-cases",
+            req=IssueAutoPolishBody(page_numbers=[1, 7], use_vlm=False),
+            progress_cb=progress_events.append,
+        )
+        details = [str(ev.get("detail") or "") for ev in progress_events]
+        assert any("Page 7 (2/2)" in d for d in details), details
+        assert not any("Page 7/2" in d for d in details), details
+
+        # ChapterProductionManager._estimate_total_steps excludes hidden cover inset slots s2
+        proj = app.state.project_store.get_project("wave15-edge-cases")
+        pdir = app.state.project_store.project_dir("wave15-edge-cases")
+        steps = app.state.chapter_manager._estimate_total_steps(
+            proj,
+            pdir,
+            page_start=None,
+            page_end=None,
+            run_qa=True,
+            run_audio=False,
+            export_pdf=False,
+            force_rerender=False,
+            completed_slots=set(),
+        )
+        # 0 missing sheets + 0 pending renders + 23 visible QA slots + 7 composite steps = 30 (NOT 32!)
+        assert steps == 30

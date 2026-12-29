@@ -179,21 +179,32 @@ export function B5Canvas({
   const longPressTimerRef = useRef<number | null>(null);
   const longPressFiredRef = useRef(false);
 
-  // Letter mode local drafts
-  const activeSlot: Slot | undefined = page.slots[activeSlotId] ?? Object.values(page.slots)[0];
-  const resolvedSlotId = activeSlot?.slot_id ?? "s1";
+  const hideCoverInset = Boolean(templateMeta.is_cover && page.cover_meta?.hide_inset);
 
   const slotMetaList: KomaSlotMeta[] = useMemo(() => {
     const base = templateMeta.slots.filter((s) => !s.is_inset);
-    const insets = templateMeta.slots.filter((s) => s.is_inset);
+    const insets = hideCoverInset ? [] : templateMeta.slots.filter((s) => s.is_inset);
     return [...base, ...insets];
-  }, [templateMeta]);
+  }, [templateMeta, hideCoverInset]);
+
+  // Letter mode local drafts
+  const hiddenInsetIds = useMemo(
+    () => new Set(hideCoverInset ? templateMeta.inset_slots ?? [] : []),
+    [hideCoverInset, templateMeta.inset_slots]
+  );
+  const firstVisibleSlotId = slotMetaList[0]?.slot_id ?? "s1";
+  const activeSlot: Slot | undefined =
+    (!hiddenInsetIds.has(activeSlotId) ? page.slots[activeSlotId] : undefined) ??
+    page.slots[firstVisibleSlotId] ??
+    Object.values(page.slots)[0];
+  const resolvedSlotId = activeSlot?.slot_id ?? firstVisibleSlotId;
 
   const activeSlotMeta = useMemo(
     () =>
-      templateMeta.slots.find((s) => s.slot_id === resolvedSlotId) ??
+      slotMetaList.find((s) => s.slot_id === resolvedSlotId) ??
+      slotMetaList[0] ??
       templateMeta.slots[0],
-    [templateMeta, resolvedSlotId]
+    [slotMetaList, templateMeta, resolvedSlotId]
   );
 
   const [letterBalloons, setLetterBalloons] = useState<Balloon[]>(() =>

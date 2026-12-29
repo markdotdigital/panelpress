@@ -6,6 +6,7 @@ import {
   formatSpreadLabel,
   orderSpreadForDisplay,
 } from "../components/ComicPlayerModal";
+import { B5Canvas } from "../components/B5Canvas";
 import { TopBar } from "../components/TopBar";
 import { TelemetryDrawer } from "../components/TelemetryDrawer";
 import { PageStrip } from "../components/PageStrip";
@@ -173,9 +174,21 @@ describe("Wave 15 Issue-Scale Spread Reader, Cover Inset Hygiene & Cockpit Actio
     // Single-page covers stay unchanged in both directions
     expect(orderSpreadForDisplay(pairs[0], "rtl").map((p) => p.page_number)).toEqual([1]);
     expect(orderSpreadForDisplay(pairs[4], "rtl").map((p) => p.page_number)).toEqual([7]);
+
+    // Mobile single-page flipbook mode steps 1 page at a time across all 7 pages
+    const mobileLeaves = buildSpreadPairs(ltrIssue.pages, { singlePage: true });
+    expect(mobileLeaves.map((p) => p.map((pg) => pg.page_number))).toEqual([
+      [1],
+      [2],
+      [3],
+      [4],
+      [5],
+      [6],
+      [7],
+    ]);
   });
 
-  it("opens ComicPlayerModal directly in 2-Page Spread Reader with RTL leaf ordering and scrubber", () => {
+  it("opens ComicPlayerModal directly in 2-Page Spread Reader with RTL leaf ordering, footer-stacked scrubber, and spread badge", () => {
     const rtlIssue = make7PageIssue("rtl");
     const html = renderToStaticMarkup(
       <ComicPlayerModal
@@ -196,6 +209,15 @@ describe("Wave 15 Issue-Scale Spread Reader, Cover Inset Hygiene & Cockpit Actio
     expect(html).toContain('data-testid="spread-pill-4"');
     expect(html).toContain('data-testid="spread-zoom-toggle"');
     expect(html).toContain('data-testid="player-topbar-view-toggle"');
+    // Topbar badge reflects the active spread ("2–3"), not just "P2"
+    expect(html).toMatch(/data-testid="player-topbar-page-badge"[^>]*>2–3</);
+    // Scrubber sits inside <footer> cleanly ABOVE player-watch-hud (never buried behind footer!)
+    const footerStart = html.indexOf("<footer");
+    const scrubberIdx = html.indexOf('data-testid="spread-scrubber"');
+    const watchHudIdx = html.indexOf('data-testid="player-watch-hud"');
+    expect(footerStart).toBeGreaterThan(-1);
+    expect(scrubberIdx).toBeGreaterThan(footerStart);
+    expect(watchHudIdx).toBeGreaterThan(scrubberIdx);
     // In RTL spread 2-3, Page 3 appears before Page 2 in DOM (left-to-right visual flow)
     const idxP3 = html.indexOf('data-testid="spread-page-3"');
     const idxP2 = html.indexOf('data-testid="spread-page-2"');
@@ -233,6 +255,94 @@ describe("Wave 15 Issue-Scale Spread Reader, Cover Inset Hygiene & Cockpit Actio
     );
     expect(cockpitHtml).toContain('data-testid="cockpit-polish-issue-btn"');
     expect(cockpitHtml).toContain('data-testid="cockpit-export-all-btn"');
+    expect(cockpitHtml).toContain('data-testid="cockpit-export-multimedia-toggle"');
+  });
+
+  it("hides hidden cover inset s2 on interactive B5Canvas when cover_meta.hide_inset is true", () => {
+    const issue = make7PageIssue("ltr");
+    const coverTpl: KomaTemplateMeta = {
+      description: "Front Cover",
+      is_cover: true,
+      cover_role: "front",
+      slot_count: 2,
+      inset_slots: ["s2"],
+      slots: [
+        {
+          slot_id: "s1",
+          role: "cover_hero",
+          bbox: [32, 68, 1248, 1784],
+          polygon: [
+            [32, 68],
+            [1248, 68],
+            [1248, 1784],
+            [32, 1784],
+          ],
+          is_inset: false,
+          native_size: [1024, 1408],
+        },
+        {
+          slot_id: "s2",
+          role: "cover_inset",
+          bbox: [820, 1180, 1210, 1620],
+          polygon: [
+            [820, 1180],
+            [1210, 1180],
+            [1210, 1620],
+            [820, 1620],
+          ],
+          is_inset: true,
+          native_size: [512, 512],
+        },
+      ],
+    };
+
+    const hiddenHtml = renderToStaticMarkup(
+      <B5Canvas
+        slug={issue.slug}
+        page={issue.pages[0]}
+        templateMeta={coverTpl}
+        mode="view"
+        activeSlotId="s1"
+        renderProgress={{}}
+        engines={[]}
+        defaultImageEngineId="blueprint-local"
+        cacheBust={1}
+        onSelectSlot={vi.fn()}
+        onSwipePage={vi.fn()}
+        onToggleSlotLock={vi.fn()}
+        onCommitLettering={vi.fn()}
+        onExitLetterMode={vi.fn()}
+        onSubmitInpaint={vi.fn()}
+      />
+    );
+    expect(hiddenHtml).toContain('data-testid="panel-slot-s1"');
+    expect(hiddenHtml).not.toContain('data-testid="panel-slot-s2"');
+
+    // When hide_inset is false, inset s2 IS visible
+    const shownPage: Page = {
+      ...issue.pages[0],
+      cover_meta: { ...issue.pages[0].cover_meta!, hide_inset: false },
+    };
+    const shownHtml = renderToStaticMarkup(
+      <B5Canvas
+        slug={issue.slug}
+        page={shownPage}
+        templateMeta={coverTpl}
+        mode="view"
+        activeSlotId="s1"
+        renderProgress={{}}
+        engines={[]}
+        defaultImageEngineId="blueprint-local"
+        cacheBust={1}
+        onSelectSlot={vi.fn()}
+        onSwipePage={vi.fn()}
+        onToggleSlotLock={vi.fn()}
+        onCommitLettering={vi.fn()}
+        onExitLetterMode={vi.fn()}
+        onSubmitInpaint={vi.fn()}
+      />
+    );
+    expect(shownHtml).toContain('data-testid="panel-slot-s2"');
   });
 
   it("excludes hidden cover inset s2 from PageStrip uncomposited slot count badge", () => {

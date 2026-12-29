@@ -112,8 +112,14 @@ export function computeCinemaCameraTransform(bbox: NormRect, zoomEnabled = true)
   return `scale(${scale}) translate3d(${dx.toFixed(2)}%, ${dy.toFixed(2)}%, 0)`;
 }
 
-export function buildSpreadPairs(pages: Page[]): Page[][] {
+export function buildSpreadPairs(
+  pages: Page[],
+  opts?: { singlePage?: boolean }
+): Page[][] {
   const sorted = [...pages].sort((a, b) => a.page_number - b.page_number);
+  if (opts?.singlePage) {
+    return sorted.map((p) => [p]);
+  }
   const pairs: Page[][] = [];
   let idx = 0;
   if (sorted.length > 0 && sorted[0].template_id === "front_cover_hero") {
@@ -460,6 +466,25 @@ export function ComicPlayerModal({
   const [viewMode, setViewMode] = useState<CinemaViewMode>(initialViewMode);
   const [spreadOverridePage, setSpreadOverridePage] = useState<number | null>(null);
   const [spreadZoomed, setSpreadZoomed] = useState(false);
+  const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return false;
+    }
+    return window.matchMedia("(max-width: 639px)").matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(max-width: 639px)");
+    setIsNarrowViewport(mq.matches);
+    const onChange = (ev: MediaQueryListEvent) => setIsNarrowViewport(ev.matches);
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onChange);
+      return () => mq.removeEventListener("change", onChange);
+    }
+    mq.addListener(onChange);
+    return () => mq.removeListener(onChange);
+  }, []);
   const [zoomFocus, setZoomFocus] = useState(true);
   const [showGuides, setShowGuides] = useState(false);
   const [showCaptions, setShowCaptions] = useState(true);
@@ -524,6 +549,10 @@ export function ComicPlayerModal({
   const [exportVideoMeta, setExportVideoMeta] = useState<string | null>(null);
   const [exportVideoDims, setExportVideoDims] = useState<{ w: number; h: number }>({ w: 1280, h: 720 });
   const [exportVideoError, setExportVideoError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setScriptReadingDir(null);
+  }, [project.slug, project.reading_direction]);
 
   useEffect(() => {
     if (open) {
@@ -889,6 +918,7 @@ export function ComicPlayerModal({
     (delta: number) => {
       stopBeatAudio();
       setProgressPct(0);
+      setSpreadOverridePage(null);
       setActiveIndex((cur) => {
         const next = cur + delta;
         if (next < 0) return 0;
@@ -915,6 +945,7 @@ export function ComicPlayerModal({
       if (nextIdx >= 0) {
         stopBeatAudio();
         setProgressPct(0);
+        setSpreadOverridePage(null);
         setActiveIndex(nextIdx);
       }
     },
@@ -1193,7 +1224,10 @@ export function ComicPlayerModal({
 
   const effectiveReadingDir: ReadingDirection =
     scriptReadingDir ?? project.reading_direction ?? "ltr";
-  const spreadPairs = useMemo(() => buildSpreadPairs(project.pages), [project.pages]);
+  const spreadPairs = useMemo(
+    () => buildSpreadPairs(project.pages, { singlePage: isNarrowViewport }),
+    [project.pages, isNarrowViewport]
+  );
   const activePageNum = spreadOverridePage ?? activeBeat?.page_number ?? initialPageNumber;
   const activeSpreadIndex = useMemo(() => {
     const found = spreadPairs.findIndex((pair) =>
@@ -1216,9 +1250,10 @@ export function ComicPlayerModal({
       const targetPair = spreadPairs[clamped];
       if (!targetPair || targetPair.length === 0) return;
       const targetPageNum = targetPair[0].page_number;
+      const targetPageSet = new Set(targetPair.map((p) => p.page_number));
       stopBeatAudio();
       setProgressPct(0);
-      const beatIdx = beats.findIndex((b) => b.page_number === targetPageNum);
+      const beatIdx = beats.findIndex((b) => targetPageSet.has(b.page_number));
       if (beatIdx >= 0) {
         setSpreadOverridePage(null);
         setActiveIndex(beatIdx);
@@ -1524,6 +1559,7 @@ export function ComicPlayerModal({
   const isChromeVisible = hudVisible || settingsOpen || !isPlaying;
   const shouldShowCaption = Boolean(
     showCaptions &&
+      !(viewMode === "spread" && !isPlaying) &&
       activeBeat &&
       beatDisplay &&
       (beatDisplay.isSfx || Boolean((activeBeat.text || "").trim()))
@@ -1701,7 +1737,8 @@ export function ComicPlayerModal({
           <div
             data-testid="player-spread-stage"
             data-reading-direction={effectiveReadingDir}
-            className="w-full h-full flex flex-col items-center justify-center relative px-2 sm:px-14 pt-12 pb-28"
+            data-spread-layout={isNarrowViewport ? "single" : "double"}
+            className="w-full h-full flex flex-col items-center justify-center relative px-2 sm:px-16 pt-14 pb-44 sm:pb-44"
           >
             {/* Left / Right Edge Page-Turn Controls (LTR/RTL aware) */}
             {spreadPairs.length > 1 && (() => {
@@ -1730,7 +1767,7 @@ export function ComicPlayerModal({
                     }
                     title={leftIsNext ? "Next spread (Left arrow)" : "Previous spread (Left arrow)"}
                     onClick={() => jumpSpread(leftDelta)}
-                    className="absolute left-2 sm:left-4 top-1/2 -translate-y-1/2 z-20 min-h-[44px] min-w-[44px] rounded-full bg-black/70 hover:bg-black/90 border border-white/[0.16] text-white/90 hover:text-white disabled:opacity-25 disabled:cursor-not-allowed flex items-center justify-center shadow-xl cursor-pointer transition-colors"
+                    className="absolute left-1.5 sm:left-4 top-1/2 -translate-y-1/2 z-20 min-h-[44px] min-w-[44px] rounded-full bg-black/60 sm:bg-black/75 hover:bg-black/90 border border-white/[0.16] text-white/90 hover:text-white disabled:opacity-25 disabled:cursor-not-allowed flex items-center justify-center shadow-xl cursor-pointer transition-colors"
                   >
                     <ChevronLeft className="w-5 h-5" aria-hidden="true" />
                   </button>
@@ -1746,7 +1783,7 @@ export function ComicPlayerModal({
                     }
                     title={leftIsNext ? "Previous spread (Right arrow)" : "Next spread (Right arrow)"}
                     onClick={() => jumpSpread(rightDelta)}
-                    className="absolute right-2 sm:right-4 top-1/2 -translate-y-1/2 z-20 min-h-[44px] min-w-[44px] rounded-full bg-black/70 hover:bg-black/90 border border-white/[0.16] text-white/90 hover:text-white disabled:opacity-25 disabled:cursor-not-allowed flex items-center justify-center shadow-xl cursor-pointer transition-colors"
+                    className="absolute right-1.5 sm:right-4 top-1/2 -translate-y-1/2 z-20 min-h-[44px] min-w-[44px] rounded-full bg-black/60 sm:bg-black/75 hover:bg-black/90 border border-white/[0.16] text-white/90 hover:text-white disabled:opacity-25 disabled:cursor-not-allowed flex items-center justify-center shadow-xl cursor-pointer transition-colors"
                   >
                     <ChevronRight className="w-5 h-5" aria-hidden="true" />
                   </button>
@@ -1756,15 +1793,20 @@ export function ComicPlayerModal({
 
             {/* Open Book Spread Container */}
             <div
-              className={`w-full flex-1 min-h-0 flex items-center justify-center ${
-                spreadZoomed ? "overflow-auto" : "overflow-hidden"
+              role={spreadZoomed ? "region" : undefined}
+              aria-label={spreadZoomed ? "Zoomed comic spread" : undefined}
+              tabIndex={spreadZoomed ? 0 : undefined}
+              className={`w-full flex-1 min-h-0 flex ${
+                spreadZoomed
+                  ? "overflow-auto items-start justify-start p-2"
+                  : "overflow-hidden items-center justify-center"
               }`}
             >
               <div
                 data-testid="player-spread-book"
-                className={`relative flex items-center justify-center transition-transform duration-300 ${
+                className={`relative flex items-center justify-center transition-all duration-300 ${
                   orderedActiveSpread.length === 2 ? "gap-0.5 sm:gap-1" : "gap-0"
-                } ${spreadZoomed ? "scale-[1.45] origin-top my-auto" : "h-full"}`}
+                } ${spreadZoomed ? "h-[115dvh] shrink-0 mx-auto" : "h-full max-w-full"}`}
               >
                 {orderedActiveSpread.map((pg, idxInSpread) => {
                   const pUrl = pg.composite_path
@@ -1798,12 +1840,20 @@ export function ComicPlayerModal({
                           setSpreadOverridePage(pg.page_number);
                         }
                       }}
-                      className={`relative h-full max-h-[78dvh] max-w-[46vw] aspect-[1280/1816] overflow-hidden border transition-all cursor-pointer bg-[#12141A] ${
+                      className={`relative aspect-[1280/1816] shrink-0 overflow-hidden border transition-all cursor-pointer bg-[#12141A] ${
+                        spreadZoomed
+                          ? "h-full w-auto"
+                          : isPaired
+                          ? "h-full w-auto max-h-full max-w-[44dvw]"
+                          : isNarrowViewport
+                          ? "w-[88dvw] max-h-full h-auto"
+                          : "h-full w-auto max-h-full max-w-[88dvw]"
+                      } ${
                         isLeftLeaf
                           ? "rounded-l-lg rounded-r-[2px]"
                           : isRightLeaf
                           ? "rounded-r-lg rounded-l-[2px]"
-                          : "rounded-lg max-w-[90vw]"
+                          : "rounded-lg"
                       } ${
                         isCurrentPg
                           ? "border-[#E5484D]/80 shadow-[0_0_28px_rgba(229,72,77,0.28)]"
@@ -1833,7 +1883,7 @@ export function ComicPlayerModal({
                           className="pointer-events-none absolute inset-y-0 left-0 w-5 bg-gradient-to-r from-black/45 to-transparent"
                         />
                       )}
-                      <span className="pointer-events-none absolute bottom-1.5 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded-full bg-black/70 border border-white/15 text-[10px] font-mono text-white/85">
+                      <span className="pointer-events-none absolute bottom-1.5 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded-full bg-black/75 border border-white/15 text-[10px] font-mono text-white/90 whitespace-nowrap">
                         {pgLabel}
                       </span>
                     </button>
@@ -1841,55 +1891,6 @@ export function ComicPlayerModal({
                 })}
               </div>
             </div>
-
-            {/* Bottom Spread Scrubber & Zoom Bar */}
-            {spreadPairs.length > 0 && (
-              <nav
-                data-watch-chrome="true"
-                data-testid="spread-scrubber"
-                aria-label="Issue spreads"
-                className="mt-2 flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-[#0E1015]/85 backdrop-blur-md border border-white/[0.12] max-w-full overflow-x-auto no-scrollbar"
-              >
-                <span className="text-[10px] font-mono text-white/60 px-1 shrink-0">
-                  {formatSpreadLabel(activeSpread)} ({activeSpreadIndex + 1}/{spreadPairs.length})
-                </span>
-                <div className="flex items-center gap-1 shrink-0">
-                  {spreadPairs.map((pair, sIdx) => {
-                    const active = sIdx === activeSpreadIndex;
-                    const compact = formatSpreadLabel(pair, true);
-                    const full = formatSpreadLabel(pair, false);
-                    return (
-                      <button
-                        key={pair.map((p) => p.page_number).join("-")}
-                        type="button"
-                        data-testid={`spread-pill-${sIdx}`}
-                        aria-label={`Jump to ${full}`}
-                        aria-current={active ? "page" : undefined}
-                        onClick={() => jumpToSpreadIndex(sIdx)}
-                        className={`min-h-[28px] px-2 rounded-full text-[10px] font-mono font-semibold cursor-pointer transition-colors ${
-                          active
-                            ? "bg-[#E5484D] text-white"
-                            : "bg-white/[0.06] hover:bg-white/[0.14] text-white/75"
-                        }`}
-                      >
-                        {compact}
-                      </button>
-                    );
-                  })}
-                </div>
-                <button
-                  type="button"
-                  data-testid="spread-zoom-toggle"
-                  aria-pressed={spreadZoomed}
-                  aria-label={spreadZoomed ? "Reset spread zoom" : "Zoom into spread"}
-                  title="Toggle Spread Zoom (Z)"
-                  onClick={() => setSpreadZoomed((z) => !z)}
-                  className="min-h-[28px] px-2 rounded-full bg-white/[0.08] hover:bg-white/[0.16] text-[10px] font-mono text-white/85 aria-pressed:bg-[#00CEC9]/20 aria-pressed:text-[#00CEC9] cursor-pointer shrink-0"
-                >
-                  {spreadZoomed ? "1.5x" : "Fit"}
-                </button>
-              </nav>
-            )}
           </div>
         )}
       </div>
@@ -1916,8 +1917,13 @@ export function ComicPlayerModal({
           >
             {project.title}
           </h1>
-          <span className="text-[11px] font-mono text-white/70 shrink-0 drop-shadow">
-            P{activePageNum}
+          <span
+            data-testid="player-topbar-page-badge"
+            className="text-[11px] font-mono text-white/70 shrink-0 drop-shadow"
+          >
+            {viewMode === "spread" && activeSpread.length > 0
+              ? formatSpreadLabel(activeSpread, true)
+              : `P${activePageNum}`}
           </span>
           {(scriptReadingDir ?? project.reading_direction) === "rtl" && (
             <span
@@ -3274,6 +3280,59 @@ export function ComicPlayerModal({
           </div>
         )}
 
+        {viewMode === "spread" && spreadPairs.length > 0 && (
+          <nav
+            data-watch-chrome="true"
+            data-testid="spread-scrubber"
+            aria-label="Issue spreads"
+            className={`pointer-events-auto flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-[#0E1015]/90 backdrop-blur-md border border-white/[0.14] shadow-xl max-w-full overflow-x-auto no-scrollbar transition-all duration-200 ${
+              isChromeVisible
+                ? "opacity-100 translate-y-0"
+                : "opacity-0 translate-y-2 pointer-events-none"
+            }`}
+          >
+            <span className="text-[10px] font-mono text-white/65 px-1 shrink-0">
+              <span className="hidden sm:inline">{formatSpreadLabel(activeSpread)} </span>(
+              {activeSpreadIndex + 1}/{spreadPairs.length})
+            </span>
+            <div className="flex items-center gap-1 shrink-0">
+              {spreadPairs.map((pair, sIdx) => {
+                const active = sIdx === activeSpreadIndex;
+                const compact = formatSpreadLabel(pair, true);
+                const full = formatSpreadLabel(pair, false);
+                return (
+                  <button
+                    key={pair.map((p) => p.page_number).join("-")}
+                    type="button"
+                    data-testid={`spread-pill-${sIdx}`}
+                    aria-label={`Jump to ${full}`}
+                    aria-current={active ? "page" : undefined}
+                    onClick={() => jumpToSpreadIndex(sIdx)}
+                    className={`min-h-[30px] sm:min-h-[28px] px-2.5 sm:px-2 rounded-full text-[10px] font-mono font-semibold cursor-pointer transition-colors ${
+                      active
+                        ? "bg-[#E5484D] text-white"
+                        : "bg-white/[0.06] hover:bg-white/[0.14] text-white/75"
+                    }`}
+                  >
+                    {compact}
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              data-testid="spread-zoom-toggle"
+              aria-pressed={spreadZoomed}
+              aria-label={spreadZoomed ? "Reset spread zoom" : "Zoom into spread"}
+              title="Toggle Spread Zoom (Z)"
+              onClick={() => setSpreadZoomed((z) => !z)}
+              className="min-h-[30px] sm:min-h-[28px] px-2.5 sm:px-2 rounded-full bg-white/[0.08] hover:bg-white/[0.16] text-[10px] font-mono text-white/85 aria-pressed:bg-[#00CEC9]/20 aria-pressed:text-[#00CEC9] cursor-pointer shrink-0"
+            >
+              {spreadZoomed ? "1.5x" : "Fit"}
+            </button>
+          </nav>
+        )}
+
         <div
           data-testid="player-watch-hud"
           role="toolbar"
@@ -3310,6 +3369,7 @@ export function ComicPlayerModal({
                       onClick={() => {
                         stopBeatAudio();
                         setProgressPct(0);
+                        setSpreadOverridePage(null);
                         setActiveIndex(idx);
                         wakeHud();
                       }}
@@ -3333,6 +3393,7 @@ export function ComicPlayerModal({
                   onChange={(e) => {
                     stopBeatAudio();
                     setProgressPct(0);
+                    setSpreadOverridePage(null);
                     setActiveIndex(Number(e.target.value));
                     wakeHud();
                   }}
@@ -3356,8 +3417,12 @@ export function ComicPlayerModal({
                 aria-label="Previous page"
                 title="Previous page (Shift+Left)"
                 onClick={() => {
-                  jumpPage(-1);
-                  wakeHud();
+                  if (viewMode === "spread") {
+                    jumpSpread(-1);
+                  } else {
+                    jumpPage(-1);
+                    wakeHud();
+                  }
                 }}
                 className="hidden sm:flex min-h-[38px] min-w-[38px] rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-white/90 items-center justify-center cursor-pointer"
               >
@@ -3416,8 +3481,12 @@ export function ComicPlayerModal({
                 aria-label="Next page"
                 title="Next page (Shift+Right)"
                 onClick={() => {
-                  jumpPage(1);
-                  wakeHud();
+                  if (viewMode === "spread") {
+                    jumpSpread(1);
+                  } else {
+                    jumpPage(1);
+                    wakeHud();
+                  }
                 }}
                 className="hidden sm:flex min-h-[38px] min-w-[38px] rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-white/90 items-center justify-center cursor-pointer"
               >

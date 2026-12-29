@@ -518,6 +518,7 @@ def _render_webtoon_panel_block(
             reading_direction=project.reading_direction,
             render_mode=project.render_mode,
             accent_color=project.page_chrome.header_accent_color,
+            cast_names={cid: m.name for cid, m in project.cast.items()},
         )
     finally:
         panel_im.close()
@@ -575,7 +576,11 @@ def export_project_webtoon(
     blocks: list[Image.Image] = []
     try:
         if mode == "pages":
-            for p_path in composited_page_paths:
+            for idx, p_path in enumerate(composited_page_paths):
+                if not include_covers and idx < len(pages):
+                    tpl_meta = KOMA_TEMPLATES.get(resolve_template_id(pages[idx].template_id), {})
+                    if tpl_meta.get("cover_role") in ("front", "back"):
+                        continue
                 with Image.open(p_path) as im:
                     rgb = im.convert("RGB")
                     new_h = max(1, int(round(rgb.height * (width / float(max(1, rgb.width))))))

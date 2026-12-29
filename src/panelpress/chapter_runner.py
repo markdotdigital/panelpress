@@ -210,7 +210,9 @@ class ChapterProductionManager:
         pending_renders = 0
         qa_slots = 0
         for p in pages:
-            for sl in p.slots.values():
+            for sid, sl in p.slots.items():
+                if is_hidden_cover_inset_slot(p, sid):
+                    continue
                 qa_slots += 1
                 if sl.locked or sl.approval_state == "approved":
                     continue
@@ -633,6 +635,7 @@ class ChapterProductionManager:
                 reading_direction=fresh.reading_direction,
                 page_chrome=fresh.page_chrome,
                 harmonize_tones=fresh.tone_harmonization,
+                cast_names={cid: m.name for cid, m in fresh.cast.items()},
             )
             fresh_pg.composite_path = f"pages/{page_out.name}"
             saved = self.project_store.save_project(fresh)
@@ -1285,6 +1288,8 @@ class ChapterProductionManager:
                 autofix_candidates: list[tuple[str, int, str, str]] = []
                 for pg in pages:
                     for sid, sl in pg.slots.items():
+                        if is_hidden_cover_inset_slot(pg, sid):
+                            continue
                         if not _has_valid_active_render(sl, pdir):
                             continue
                         if sl.panel_id in audited_set:

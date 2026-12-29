@@ -1269,7 +1269,7 @@ def _execute_auto_polish_issue(
                     {
                         "progress_pct": round(min(99.0, overall), 1),
                         "stage": f"page_{_pn}_{prog.get('stage') or 'polish'}",
-                        "detail": f"Page {_pn}/{total}: {prog.get('detail') or 'polishing'}",
+                        "detail": f"Page {_pn} ({_idx + 1}/{total}): {prog.get('detail') or 'polishing'}",
                     }
                 )
 
@@ -1361,6 +1361,12 @@ def auto_polish_issue_endpoint(
     if req.async_mode:
         store = request.app.state.project_store
         project = store.get_project(clean_slug)
+        if not project.pages:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot auto-polish a project with 0 pages",
+            )
+        queued_count = len(project.pages)
         if req.page_numbers is not None:
             if not req.page_numbers:
                 raise HTTPException(
@@ -1368,12 +1374,18 @@ def auto_polish_issue_endpoint(
                     detail="page_numbers cannot be empty",
                 )
             existing = {p.page_number for p in project.pages}
+            deduped_pns: list[int] = []
+            seen_pns: set[int] = set()
             for pn in req.page_numbers:
                 if pn not in existing:
                     raise HTTPException(
                         status_code=status.HTTP_404_NOT_FOUND,
                         detail=f"Page {pn} not found in project {clean_slug!r}",
                     )
+                if pn not in seen_pns:
+                    seen_pns.add(pn)
+                    deduped_pns.append(pn)
+            queued_count = len(deduped_pns)
         job_id = f"ipol_{uuid4().hex[:10]}"
         mgr = get_job_manager(request)
         sync_req = req.model_copy(update={"async_mode": False})
@@ -1407,7 +1419,7 @@ def auto_polish_issue_endpoint(
                 "kind": "auto_polish_issue",
                 "slug": clean_slug,
                 "stage": "queued",
-                "detail": f"Queued issue-wide auto-polish ({len(project.pages)} page(s))",
+                "detail": f"Queued issue-wide auto-polish ({queued_count} page(s))",
             },
             fn=_run_issue_polish,
             thread_name=f"panelpress-issue-polish-{job_id}",
@@ -1689,13 +1701,16 @@ def export_cbz(
                 )
             by_num = {p.page_number: p for p in project.pages}
             selected_pages: list[Page] = []
+            seen_pnums: set[int] = set()
             for pnum in req.page_numbers:
                 if pnum not in by_num:
                     raise HTTPException(
                         status_code=status.HTTP_404_NOT_FOUND,
                         detail=f"Page {pnum} not found in project {clean_slug!r}",
                     )
-                selected_pages.append(by_num[pnum])
+                if pnum not in seen_pnums:
+                    seen_pnums.add(pnum)
+                    selected_pages.append(by_num[pnum])
         else:
             selected_pages = list(project.pages)
 
@@ -1816,13 +1831,16 @@ def export_webtoon(
                 )
             by_num = {p.page_number: p for p in project.pages}
             selected_pages: list[Page] = []
+            seen_pnums: set[int] = set()
             for pnum in req.page_numbers:
                 if pnum not in by_num:
                     raise HTTPException(
                         status_code=status.HTTP_404_NOT_FOUND,
                         detail=f"Page {pnum} not found in project {clean_slug!r}",
                     )
-                selected_pages.append(by_num[pnum])
+                if pnum not in seen_pnums:
+                    seen_pnums.add(pnum)
+                    selected_pages.append(by_num[pnum])
         else:
             selected_pages = list(project.pages)
 
@@ -1848,6 +1866,7 @@ def export_webtoon(
                         reading_direction=project.reading_direction,
                         page_chrome=project.page_chrome,
                         harmonize_tones=project.tone_harmonization,
+                        cast_names={cid: m.name for cid, m in project.cast.items()},
                     )
                     page.composite_path = f"pages/{page_out.name}"
                 except (UnidentifiedImageError, OSError) as exc:
@@ -2016,13 +2035,16 @@ def _execute_export_all_formats(
                 )
             by_num = {p.page_number: p for p in project.pages}
             selected_pages: list[Page] = []
+            seen_pnums: set[int] = set()
             for pnum in req.page_numbers:
                 if pnum not in by_num:
                     raise HTTPException(
                         status_code=status.HTTP_404_NOT_FOUND,
                         detail=f"Page {pnum} not found in project {clean_slug!r}",
                     )
-                selected_pages.append(by_num[pnum])
+                if pnum not in seen_pnums:
+                    seen_pnums.add(pnum)
+                    selected_pages.append(by_num[pnum])
         else:
             selected_pages = list(project.pages)
 
@@ -2320,6 +2342,12 @@ def export_all_issue_formats_endpoint(
     if req.async_mode:
         store = request.app.state.project_store
         project = store.get_project(clean_slug)
+        if not project.pages:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot export formats for a project with 0 pages",
+            )
+        queued_count = len(project.pages)
         if req.page_numbers is not None:
             if not req.page_numbers:
                 raise HTTPException(
@@ -2327,12 +2355,18 @@ def export_all_issue_formats_endpoint(
                     detail="page_numbers cannot be empty",
                 )
             existing = {p.page_number for p in project.pages}
+            deduped_pns: list[int] = []
+            seen_pns: set[int] = set()
             for pn in req.page_numbers:
                 if pn not in existing:
                     raise HTTPException(
                         status_code=status.HTTP_404_NOT_FOUND,
                         detail=f"Page {pn} not found in project {clean_slug!r}",
                     )
+                if pn not in seen_pns:
+                    seen_pns.add(pn)
+                    deduped_pns.append(pn)
+            queued_count = len(deduped_pns)
         job_id = f"exall_{uuid4().hex[:10]}"
         mgr = get_job_manager(request)
         sync_req = req.model_copy(update={"async_mode": False})
@@ -2361,7 +2395,7 @@ def export_all_issue_formats_endpoint(
                 "kind": "export_all",
                 "slug": clean_slug,
                 "stage": "queued",
-                "detail": f"Queued all-format export bundle ({len(project.pages)} page(s))",
+                "detail": f"Queued all-format export bundle ({queued_count} page(s))",
             },
             fn=_run_export_all,
             thread_name=f"panelpress-export-all-{job_id}",
