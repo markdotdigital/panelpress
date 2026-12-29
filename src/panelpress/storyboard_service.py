@@ -309,7 +309,7 @@ def _build_slot_for_beat(
     cast_ids_known: set[str],
     cast_name_to_id: dict[str, str] | None = None,
 ) -> Slot:
-    desc = str(beat.get("description") or "").strip()
+    desc = str(beat.get("description") or beat.get("prompt") or "").strip()
     chunks = [
         str(beat.get("subject_pose") or desc or "Expressive comic story beat").strip(),
         str(beat.get("wardrobe_props") or "").strip(),
@@ -329,9 +329,22 @@ def _build_slot_for_beat(
     panel_type: Any = raw_pt if raw_pt in {"character", "environment"} else ("character" if cast_ids else "environment")
 
     balloons: list[Balloon] = []
+    raw_balloons = beat.get("balloons")
+    if isinstance(raw_balloons, list):
+        for raw_b in raw_balloons:
+            if isinstance(raw_b, dict) and str(raw_b.get("text") or "").strip():
+                b_style_raw = str(raw_b.get("style") or raw_b.get("dialogue_style") or "speech").strip().lower()
+                balloons.append(
+                    Balloon(
+                        speaker=str(raw_b.get("speaker") or (cast_ids[0] if cast_ids else "Hero")).strip(),
+                        text=str(raw_b["text"]).strip(),
+                        style=_STYLE_SYNONYMS.get(b_style_raw, "speech"),
+                        position=str(raw_b.get("position") or "auto").strip() or "auto",
+                    )
+                )
     dlg = str(beat.get("dialogue") or "").strip()
     if dlg:
-        raw_dstyle = str(beat.get("dialogue_style") or "speech").strip().lower()
+        raw_dstyle = str(beat.get("dialogue_style") or beat.get("style") or "speech").strip().lower()
         norm_dstyle: Any = _STYLE_SYNONYMS.get(raw_dstyle, "speech")
         balloons.append(
             Balloon(
@@ -346,9 +359,26 @@ def _build_slot_for_beat(
     if cap:
         captions.append(Caption(text=cap, position="top"))
     sfx_items: list[SfxItem] = []
-    raw_sfx = str(beat.get("sfx") or "").strip()
-    if raw_sfx:
-        sfx_items.append(SfxItem(text=raw_sfx, position="auto"))
+    raw_sfx_val = beat.get("sfx")
+    if isinstance(raw_sfx_val, (list, tuple)):
+        for entry in raw_sfx_val:
+            if isinstance(entry, dict):
+                txt = str(entry.get("text") or "").strip()
+                if txt:
+                    sfx_items.append(
+                        SfxItem(
+                            text=txt,
+                            position=str(entry.get("position") or "auto").strip() or "auto",
+                        )
+                    )
+            else:
+                txt = str(entry or "").strip()
+                if txt:
+                    sfx_items.append(SfxItem(text=txt, position="auto"))
+    elif raw_sfx_val is not None:
+        raw_sfx = str(raw_sfx_val).strip()
+        if raw_sfx:
+            sfx_items.append(SfxItem(text=raw_sfx, position="auto"))
 
     slot_kwargs: dict[str, Any] = {
         "slot_id": slot_id,

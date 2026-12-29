@@ -26,6 +26,7 @@ from panelpress.compositor.video_export import (
 from panelpress.mcp_server import MCP_RESOURCES, MCP_TOOLS, build_mcp_server_for_app
 from panelpress.model_registry import get_model_registry
 from panelpress.models import Balloon, Caption, EngineConfig, Page, ProjectState, SfxItem, Slot
+from panelpress.project_store import ProjectStore
 from panelpress.score_synth import (
     SCORE_THEMES,
     infer_music_theme,
@@ -473,3 +474,41 @@ def test_wave12_episode_reel_stitcher_and_mcp_68_tools(tmp_path: Path, monkeypat
         assert len(res_payload["music_themes"]) == 10
 
     asyncio.run(_check_mcp())
+
+
+def test_storyboard_beat_list_sfx_prompt_and_style_aliases(tmp_path: Path) -> None:
+    """List-formatted SFX, prompt/style aliases, and explicit balloons normalize cleanly without Python repr brackets."""
+    store = ProjectStore(tmp_path / "projects")
+    store.create_project(slug="sb-alias-test", title="Alias Test", page_count=1, include_covers=False)
+    res = scaffold_storyboard_for_project(
+        project_store=store,
+        slug="sb-alias-test",
+        scenes=[
+            {
+                "title": "Alias Scene",
+                "template_id": "cinematic_flashback_4panel",
+                "beats": [
+                    {
+                        "prompt": "Rain-slick Art Deco observatory spire at twilight",
+                        "speaker": "Aurelia",
+                        "dialogue": "Listen closely.",
+                        "style": "whisper",
+                        "sfx": ["WIND", {"text": "CHIME", "position": "top_left"}],
+                        "balloons": [{"speaker": "Julian", "text": "Already heard it.", "style": "thought"}],
+                    }
+                ],
+            }
+        ],
+    )
+    assert res["ok"] is True
+    proj = store.get_project("sb-alias-test")
+    s1 = proj.pages[0].slots["s1"]
+    assert s1.chunks[0] == "Rain-slick Art Deco observatory spire at twilight"
+    assert [x.text for x in s1.sfx] == ["WIND", "CHIME"]
+    assert s1.sfx[1].position == "top_left"
+    assert not any("[" in x.text or "'" in x.text for x in s1.sfx)
+    assert [(b.speaker, b.style, b.text) for b in s1.balloons] == [
+        ("Julian", "thought", "Already heard it."),
+        ("Aurelia", "whisper", "Listen closely."),
+    ]
+
