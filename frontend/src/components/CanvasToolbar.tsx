@@ -220,6 +220,7 @@ export function CanvasToolbar({
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (typeof document !== "undefined" && document.querySelector("dialog[open]")) return;
         if (moreRef.current?.open) {
           moreRef.current.open = false;
           summaryRef.current?.focus();

@@ -6,7 +6,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Body, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 from PIL import Image, UnidentifiedImageError
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from panelpress.api.errors import CENTRALIZED_ALL_SUBCLASSES
 from panelpress.api.responses import (
@@ -402,7 +402,7 @@ def qa_slot_endpoint(
 
 
 class SlotAutofixRequest(BaseModel):
-    page_number: int | None = None
+    page_number: int | None = Field(default=None, ge=1)
     engine_id: str | None = None
     override_locked: bool = False
 
@@ -522,13 +522,27 @@ def slot_shootout_endpoint(
             )
         initial_engine_id: str | None = None
         initial_adapter_type: str | None = None
-        try:
-            first_eng, _ = svc._resolve_engine(resolved_req.candidates[0].engine_id, slot, project)
-            initial_engine_id = first_eng.id
-            initial_adapter_type = first_eng.adapter
-        except Exception:
-            pass
         job_id = f"sjob_{uuid4().hex[:10]}"
+        for cand_idx, cand in enumerate(resolved_req.candidates):
+            cand_eng, cand_adapter = svc._resolve_engine(cand.engine_id, slot, project)
+            cand_model = cand.model or slot.model or cand_eng.default_model
+            if is_video_model_name(cand_model):
+                raise ValueError(
+                    f"Video model {cand_model!r} is rejected for still panel rendering"
+                )
+            if cand_idx == 0:
+                initial_engine_id = cand_eng.id
+                initial_adapter_type = cand_eng.adapter
+            svc._check_protected_node(
+                engine=cand_eng,
+                adapter=cand_adapter,
+                model_name=cand_model,
+                panel_id=slot.panel_id,
+                job_id=job_id,
+                slug=clean_slug,
+                slot_id=slot.slot_id,
+                page_number=page.page_number,
+            )
         mgr = get_job_manager(request)
         sync_req = resolved_req.model_copy(
             update={"async_mode": False, "page_number": page.page_number}

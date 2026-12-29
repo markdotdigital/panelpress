@@ -127,13 +127,13 @@ _HEADER_AUTH_RE = re.compile(
 
 
 def is_native_openai_endpoint(endpoint: str | None) -> bool:
-    """Return True if `endpoint` targets OpenAI's official host or is omitted (defaults to OpenAI)."""
+    """Return True if `endpoint` targets OpenAI's official HTTPS host or is omitted (defaults to OpenAI)."""
     raw = str(endpoint or "").strip()
     if not raw:
         return True
     parsed = urllib.parse.urlparse(raw)
     host = (parsed.hostname or "").lower()
-    return host == "api.openai.com" or "api.openai.com" in raw.lower()
+    return parsed.scheme.lower() == "https" and host == "api.openai.com"
 
 
 def resolve_secret_env(
@@ -875,8 +875,13 @@ def download_image_bytes(
     if target_url.startswith("data:"):
         return decode_image_data_uri(target_url)
 
+    parsed_target = urllib.parse.urlparse(target_url)
+    if parsed_target.scheme.lower() not in {"http", "https"} or not parsed_target.netloc:
+        raise ValueError(
+            f"Refusing to download image from non-HTTP(S) URL scheme: {parsed_target.scheme!r}"
+        )
     origin_host = urllib.parse.urlparse(str(engine_endpoint or "")).netloc.lower()
-    target_host = urllib.parse.urlparse(target_url).netloc.lower()
+    target_host = parsed_target.netloc.lower()
     dl_headers: dict[str, str] = {}
     if origin_host and target_host == origin_host and headers:
         dl_headers = {

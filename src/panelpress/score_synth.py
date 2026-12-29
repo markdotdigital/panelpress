@@ -151,10 +151,10 @@ _AMBIENT_TO_THEME: dict[str, str] = {
 
 _THEME_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("art_deco_jazz", ("art_deco", "deco", "jazz", "gatsby", "lounge", "swing", "1920", "speakeasy", "brass")),
-    ("chiptune_16bit", ("pixel", "16bit", "8bit", "chiptune", "arcade", "dungeon", "retro game", "rpg")),
+    ("chiptune_16bit", ("pixel", "16bit", "8bit", "chiptune", "arcade", "dungeon", "retro_game", "rpg")),
     ("edo_shamisen", ("ukiyoe", "sumie", "edo", "samurai", "shogun", "shamisen", "koto", "katana", "kyoto")),
     ("gothic_cathedral", ("stained_glass", "cathedral", "gothic", "horror", "occult", "vampire", "chapel", "crypt", "organ")),
-    ("cyber_synthwave", ("cyber", "synth", "vaporwave", "neon", "orbital", "mech", "sci-fi", "scifi", "android", "hacker")),
+    ("cyber_synthwave", ("cyber", "synth", "vaporwave", "neon", "orbital", "mech", "sci_fi", "scifi", "android", "hacker")),
     ("shonen_heroic", ("shonen", "hero", "battle", "action", "fight", "clash", "tournament", "superhero")),
     ("whimsical_storybook", ("whimsical", "storybook", "fairy", "claymation", "papercut", "botanical", "codex", "fable", "magic")),
     ("tense_thriller", ("thriller", "blueprint", "heist", "countdown", "spy", "infiltrat", "interrogat", "trap")),
@@ -624,6 +624,27 @@ def synthesize_music_score_wav(
     return _encode_wav_pcm16(mono, sr, 1)
 
 
+def _is_safe_external_audio_url(raw_url: str) -> bool:
+    import ipaddress
+    import urllib.parse
+
+    parsed = urllib.parse.urlparse(str(raw_url or "").strip())
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower().strip(".")
+    if host in {"metadata.google.internal", "metadata.goog", "instance-data"}:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+            return False
+    except ValueError:
+        pass
+    return True
+
+
 def _try_synthesize_external_music(
     theme: str,
     *,
@@ -635,13 +656,18 @@ def _try_synthesize_external_music(
         return None
     import urllib.request
 
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+            raise ValueError(f"Redirects are not allowed for external music endpoint (HTTP {code})")
+
     extra = getattr(music_engine, "extra", None) or {}
     custom_ep = str(extra.get("music_endpoint") or "").strip().rstrip("/")
-    if not custom_ep.startswith(("http://", "https://")):
+    if not _is_safe_external_audio_url(custom_ep):
         return None
     meta = next((item for item in SCORE_THEME_CATALOG if item["id"] == theme), None)
     desc = meta["description"] if meta else theme.replace("_", " ")
     prompt = f"seamless instrumental comic book underscore, {theme.replace('_', ' ')}: {desc}"
+    max_music_bytes = 20 * 1024 * 1024
     try:
         payload = json.dumps({"prompt": prompt, "theme": theme, "duration_sec": float(duration_sec)}).encode("utf-8")
         req = urllib.request.Request(
@@ -650,11 +676,22 @@ def _try_synthesize_external_music(
             headers={"Content-Type": "application/json", "Accept": "audio/wav"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=25.0) as resp:
-            raw = resp.read()
+        opener = urllib.request.build_opener(_NoRedirect())
+        with opener.open(req, timeout=25.0) as resp:
+            raw = resp.read(max_music_bytes + 1)
+        if len(raw) > max_music_bytes:
+            return None
         if len(raw) >= 44 and raw[:4] == b"RIFF":
             with wave.open(io.BytesIO(raw), "rb") as wf:
-                if wf.getsampwidth() == 2 and wf.getframerate() >= 8000 and wf.getnframes() > 0:
+                sr = wf.getframerate()
+                nch = wf.getnchannels()
+                nf = wf.getnframes()
+                if (
+                    wf.getsampwidth() == 2
+                    and nch in (1, 2)
+                    and 8000 <= sr <= 96000
+                    and 0 < nf <= sr * 60
+                ):
                     return raw, str(extra.get("music_model") or "external_neural_music")
     except Exception:
         return None

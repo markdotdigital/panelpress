@@ -91,9 +91,13 @@ def _auth_headers(
 
 
 def _is_native_openai(base_url: str, model: str) -> bool:
-    base_low = str(base_url or "").lower()
     model_low = str(model or "").strip().lower()
-    return "api.openai.com" in base_low or model_low.startswith(("gpt-image-", "dall-e-"))
+    try:
+        parsed = urllib.parse.urlparse(str(base_url or "").strip())
+        is_openai_host = parsed.scheme.lower() == "https" and (parsed.hostname or "").lower() == "api.openai.com"
+    except Exception:
+        is_openai_host = False
+    return is_openai_host or model_low.startswith(("gpt-image-", "dall-e-"))
 
 
 def _snap_openai_size(width: int, height: int, model: str) -> str:

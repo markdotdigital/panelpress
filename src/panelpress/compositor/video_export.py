@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import re
@@ -90,7 +91,10 @@ def ease_in_out_cubic(t: float) -> float:
 
 def format_srt_timestamp(seconds: float) -> str:
     """Format a non-negative timestamp in seconds to SubRip `HH:MM:SS,mmm`."""
-    total_ms = max(0, int(round(float(seconds) * 1000.0)))
+    raw = float(seconds)
+    if not math.isfinite(raw):
+        raw = 0.0
+    total_ms = max(0, int(round(raw * 1000.0)))
     hrs, rem = divmod(total_ms, 3_600_000)
     mins, rem = divmod(rem, 60_000)
     secs, ms = divmod(rem, 1000)
@@ -99,7 +103,10 @@ def format_srt_timestamp(seconds: float) -> str:
 
 def format_vtt_timestamp(seconds: float) -> str:
     """Format a non-negative timestamp in seconds to WebVTT `HH:MM:SS.mmm`."""
-    total_ms = max(0, int(round(float(seconds) * 1000.0)))
+    raw = float(seconds)
+    if not math.isfinite(raw):
+        raw = 0.0
+    total_ms = max(0, int(round(raw * 1000.0)))
     hrs, rem = divmod(total_ms, 3_600_000)
     mins, rem = divmod(rem, 60_000)
     secs, ms = divmod(rem, 1000)
@@ -352,6 +359,8 @@ def _ensure_page_composite_image(
     project: Any,
     pdir: Path,
     page_number: int,
+    *,
+    project_lock: threading.Lock | None = None,
 ) -> Image.Image:
     page = next((p for p in project.pages if p.page_number == page_number), None)
     if page is None:
@@ -366,20 +375,30 @@ def _ensure_page_composite_image(
     out_png = pdir / "pages" / f"page_{page.page_number:03d}.png"
     out_png.parent.mkdir(parents=True, exist_ok=True)
     cast_names = {cid: m.name for cid, m in (project.cast or {}).items()}
-    render_koma_page(
-        page,
-        out_png,
-        comic_title=project.title,
-        project_root=pdir,
-        dialogue_font=project.dialogue_font,
-        sfx_font=project.sfx_font,
-        title_font=project.title_font,
-        render_mode=project.render_mode,
-        reading_direction=project.reading_direction,
-        page_chrome=project.page_chrome,
-        harmonize_tones=project.tone_harmonization,
-        cast_names=cast_names,
-    )
+    ctx = project_lock if project_lock is not None else contextlib.nullcontext()
+    with ctx:
+        fd, tmp_name = tempfile.mkstemp(prefix=".comp_", suffix=".png", dir=str(out_png.parent))
+        os.close(fd)
+        tmp_png = Path(tmp_name)
+        try:
+            render_koma_page(
+                page,
+                tmp_png,
+                comic_title=project.title,
+                project_root=pdir,
+                dialogue_font=project.dialogue_font,
+                sfx_font=project.sfx_font,
+                title_font=project.title_font,
+                render_mode=project.render_mode,
+                reading_direction=project.reading_direction,
+                page_chrome=project.page_chrome,
+                harmonize_tones=project.tone_harmonization,
+                cast_names=cast_names,
+            )
+            os.replace(tmp_png, out_png)
+        except Exception:
+            tmp_png.unlink(missing_ok=True)
+            raise
     with Image.open(out_png) as im:
         return im.convert("RGB")
 
@@ -637,6 +656,7 @@ def export_motion_comic_video(
     ambient_gain: float = 0.24,
     music_gain: float = 0.22,
     music_theme: str | None = None,
+    chapter_music_themes: dict[str, str] | None = None,
     beat_gap_sec: float = 0.34,
     synthesize_missing: bool = True,
     requested_engine_id: str | None = None,
@@ -712,11 +732,15 @@ def export_motion_comic_video(
     # 1. Master the Spatial Stereo Audio Drama WAV + exact beat timing ledger
     from panelpress.audio_service import build_page_range_suffix, export_audio_drama_mix
 
-    staged_wav_path = (
-        exports_dir / f"{project.slug}_audio_drama_staged.wav"
-        if output_dir is not None
-        else None
-    )
+    staged_wav_path: Path | None = None
+    owns_staged_wav = False
+    if output_dir is not None:
+        staged_wav_path = exports_dir / f"{project.slug}_audio_drama_staged.wav"
+    else:
+        sw_fd, sw_name = tempfile.mkstemp(prefix=".mux_audio_", suffix=".wav", dir=str(exports_dir))
+        os.close(sw_fd)
+        staged_wav_path = Path(sw_name)
+        owns_staged_wav = True
     audio_meta = export_audio_drama_mix(
         slug=slug,
         project_store=project_store,
@@ -782,6 +806,19 @@ def export_motion_comic_video(
         timings[-1]["end_sec"] = audio_dur
 
     page_suffix = build_page_range_suffix(selected_pages)
+    if owns_staged_wav and staged_wav_path is not None and staged_wav_path.is_file():
+        pub_wav_rel = f"exports/{project.slug}_audio_drama{page_suffix}.wav"
+        pub_wav_path = pdir / pub_wav_rel
+        pub_wav_path.parent.mkdir(parents=True, exist_ok=True)
+        pw_fd, pw_tmp = tempfile.mkstemp(prefix=".pub_audio_", suffix=".wav", dir=str(pub_wav_path.parent))
+        os.close(pw_fd)
+        try:
+            shutil.copy2(staged_wav_path, pw_tmp)
+            os.replace(pw_tmp, pub_wav_path)
+            audio_meta["audio_path"] = pub_wav_rel
+            audio_meta["audio_url"] = f"/api/projects/{project.slug}/files/{pub_wav_rel}"
+        except Exception:
+            Path(pw_tmp).unlink(missing_ok=True)
     comic_frames = max(1, int(math.ceil(audio_dur * eff_fps)))
     total_frames = title_frames + comic_frames
     if output_dir is not None:
@@ -939,6 +976,7 @@ def export_motion_comic_video(
         if proc.stdin is None:
             raise MotionComicExportError("ffmpeg stdin pipe unavailable")
 
+        pipe_broken = False
         if title_frames > 0:
             _emit_progress(
                 "title_card",
@@ -969,6 +1007,7 @@ def export_motion_comic_video(
                 try:
                     proc.stdin.write(tc_im.tobytes())
                 except BrokenPipeError:
+                    pipe_broken = True
                     break
                 finally:
                     tc_im.close()
@@ -983,7 +1022,7 @@ def export_motion_comic_video(
                         frames_total=total_frames,
                     )
 
-        for frame_i in range(comic_frames):
+        for frame_i in (range(comic_frames) if not pipe_broken else range(0)):
             _raise_if_cancelled("Motion Comic export cancelled during frame encoding")
             t_sec = frame_i / float(eff_fps)
             while beat_idx + 1 < len(timings) and t_sec >= float(timings[beat_idx]["end_sec"]):
@@ -1116,7 +1155,19 @@ def export_motion_comic_video(
             proc.stdin.close()
         except BrokenPipeError:
             pass
-        rc = proc.wait(timeout=120)
+        encode_deadline = time.monotonic() + 120.0
+        while True:
+            _raise_if_cancelled("Motion Comic export cancelled during finalize")
+            try:
+                rc = proc.wait(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= encode_deadline:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    raise MotionComicExportError(
+                        "ffmpeg Motion Comic encode timed out after 120s"
+                    ) from None
         stderr_file.seek(0)
         stderr_out = stderr_file.read()
         if rc != 0 or not tmp_mp4.is_file() or tmp_mp4.stat().st_size < 1024:
@@ -1125,6 +1176,7 @@ def export_motion_comic_video(
                 f"ffmpeg Motion Comic encode failed (exit {rc}): {detail[:400] or 'empty output'}"
             )
 
+        _raise_if_cancelled("Motion Comic export cancelled before commit")
         os.replace(tmp_mp4, out_path)
     except Exception:
         if proc is not None and proc.poll() is None:
@@ -1139,6 +1191,8 @@ def export_motion_comic_video(
             title_backdrop.close()
         if tmp_mux_wav is not None and tmp_mux_wav.exists():
             tmp_mux_wav.unlink(missing_ok=True)
+        if owns_staged_wav and staged_wav_path is not None and staged_wav_path.exists():
+            staged_wav_path.unlink(missing_ok=True)
         owned_ids: set[int] = set()
         for base_st, dim_st in page_stage_cache.values():
             owned_ids.add(id(base_st))
@@ -1324,10 +1378,30 @@ def _render_chapter_bumper_mp4(
             )
             try:
                 proc.stdin.write(fr.tobytes())
+            except BrokenPipeError:
+                break
             finally:
                 fr.close()
-        proc.stdin.close()
-        rc = proc.wait(timeout=60)
+        try:
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        bumper_deadline = time.monotonic() + 60.0
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                proc.kill()
+                proc.wait(timeout=5)
+                from panelpress.adapters.cloud_image import RenderCancelledError
+
+                raise RenderCancelledError("Episode reel cancelled during chapter bumper finalize")
+            try:
+                rc = proc.wait(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= bumper_deadline:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    raise MotionComicExportError("Chapter bumper encode timed out after 60s") from None
         if rc != 0 or not out_mp4.is_file() or out_mp4.stat().st_size < 512:
             stderr_file.seek(0)
             detail = stderr_file.read().decode("utf-8", errors="replace").strip()[:300]
@@ -1366,6 +1440,7 @@ def export_episode_reel_video(
     ambient_gain: float = 0.24,
     music_gain: float = 0.22,
     music_theme: str | None = None,
+    chapter_music_themes: dict[str, str] | None = None,
     beat_gap_sec: float = 0.34,
     synthesize_missing: bool = True,
     requested_engine_id: str | None = None,
@@ -1404,20 +1479,42 @@ def export_episode_reel_video(
             if cs not in resolved_slugs:
                 resolved_slugs.append(cs)
     else:
-        series_id = str(getattr(primary_proj, "series_id", "") or "").strip()
-        if series_id:
-            siblings: list[tuple[int, str]] = []
-            for summary in project_store.list_projects():
-                try:
-                    cand = project_store.get_project(summary["slug"])
-                except Exception:
+        # Walk parent_project_slug lineage to find root ancestor and all sibling/descendant chapters
+        all_projs: dict[str, Any] = {}
+        for summary in project_store.list_projects():
+            try:
+                cand = project_store.get_project(summary["slug"])
+                all_projs[cand.slug] = cand
+            except Exception:
+                continue
+        all_projs.setdefault(clean_primary, primary_proj)
+        root_slug = clean_primary
+        seen_up: set[str] = {root_slug}
+        while True:
+            cur_p = all_projs.get(root_slug)
+            parent_s = str(getattr(cur_p, "parent_project_slug", "") or "").strip()
+            if not parent_s or parent_s in seen_up or parent_s not in all_projs:
+                break
+            seen_up.add(parent_s)
+            root_slug = parent_s
+        # Collect root + all descendants via BFS
+        family: list[tuple[int, str]] = []
+        visited: set[str] = {root_slug}
+        queue: list[str] = [root_slug]
+        while queue:
+            cur_s = queue.pop(0)
+            cur_p = all_projs.get(cur_s)
+            if cur_p is not None:
+                ch_num = int(getattr(cur_p, "series_chapter_number", 1) or 1)
+                family.append((ch_num, cur_p.slug))
+            for cand_slug, cand_p in all_projs.items():
+                if cand_slug in visited:
                     continue
-                if str(getattr(cand, "series_id", "") or "").strip() == series_id:
-                    siblings.append((int(getattr(cand, "chapter_number", 1) or 1), cand.slug))
-            siblings.sort(key=lambda item: (item[0], item[1]))
-            resolved_slugs = [slug for _, slug in siblings[:12]]
-        if not resolved_slugs:
-            resolved_slugs = [clean_primary]
+                if str(getattr(cand_p, "parent_project_slug", "") or "").strip() == cur_s:
+                    visited.add(cand_slug)
+                    queue.append(cand_slug)
+        family.sort(key=lambda item: (item[0], item[1]))
+        resolved_slugs = [s for _, s in family[:12]] or [clean_primary]
 
     if not resolved_slugs:
         raise ValueError("At least one chapter slug is required to export an Episode Reel.")
@@ -1474,7 +1571,12 @@ def export_episode_reel_video(
             if include_chapter_bumpers:
                 b_path = stage_dir / f"bumper_{ch_idx + 1:02d}.mp4"
                 first_pn = ch_proj.pages[0].page_number if ch_proj.pages else 1
-                first_im = _ensure_page_composite_image(ch_proj, ch_dir, first_pn)
+                first_im = _ensure_page_composite_image(
+                    ch_proj,
+                    ch_dir,
+                    first_pn,
+                    project_lock=project_store.get_lock(ch_proj.slug),
+                )
                 try:
                     accent_hex = getattr(ch_proj.page_chrome, "header_accent_color", None) or "#E5484D"
                     b_dur_est = _render_chapter_bumper_mp4(
@@ -1499,6 +1601,11 @@ def export_episode_reel_video(
                 segment_paths.append(b_path)
                 running_offset_sec += b_dur_actual
 
+            ch_music_theme = (
+                (chapter_music_themes or {}).get(ch_proj.slug)
+                or music_theme
+                or getattr(ch_proj, "default_music_theme", None)
+            )
             ch_stage_dir = stage_dir / f"ch_{ch_idx + 1:02d}"
             ch_res = export_motion_comic_video(
                 slug=ch_proj.slug,
@@ -1520,7 +1627,7 @@ def export_episode_reel_video(
                 sfx_gain=sfx_gain,
                 ambient_gain=ambient_gain,
                 music_gain=music_gain,
-                music_theme=music_theme,
+                music_theme=ch_music_theme,
                 beat_gap_sec=beat_gap_sec,
                 synthesize_missing=synthesize_missing,
                 requested_engine_id=requested_engine_id,
@@ -1568,7 +1675,7 @@ def export_episode_reel_video(
         tmp_mp4 = Path(tmp_name)
 
         n_seg = len(segment_paths)
-        cmd = [ffmpeg_bin, "-y", "-loglevel", "error"]
+        cmd = [ffmpeg_bin, "-nostdin", "-y", "-loglevel", "error"]
         for seg in segment_paths:
             cmd.extend(["-i", str(seg)])
         filter_parts: list[str] = []
@@ -1611,7 +1718,12 @@ def export_episode_reel_video(
         stderr_file = tempfile.TemporaryFile()
         stitch_proc: subprocess.Popen[bytes] | None = None
         try:
-            stitch_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=stderr_file)
+            stitch_proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr_file,
+            )
             deadline = time.monotonic() + 300.0
             while True:
                 if cancel_event is not None and cancel_event.is_set():
@@ -1651,8 +1763,15 @@ def export_episode_reel_video(
             shutil.copy2(first_poster_src, poster_path)
 
         srt_text, vtt_text, cue_count = build_subtitle_sidecars(all_timings, time_offset_sec=0.0)
-        srt_path.write_text(srt_text, encoding="utf-8")
-        vtt_path.write_text(vtt_text, encoding="utf-8")
+        for target_p, content in ((srt_path, srt_text), (vtt_path, vtt_text)):
+            s_fd, s_tmp = tempfile.mkstemp(prefix=".sub_", suffix=target_p.suffix, dir=str(exports_dir))
+            try:
+                with os.fdopen(s_fd, "w", encoding="utf-8") as sf:
+                    sf.write(content)
+                os.replace(s_tmp, target_p)
+            except Exception:
+                Path(s_tmp).unlink(missing_ok=True)
+                raise
         size_bytes = out_path.stat().st_size
         final_dur = _probe_media_duration_sec(ffmpeg_bin, out_path, running_offset_sec)
 

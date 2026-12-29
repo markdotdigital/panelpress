@@ -66,7 +66,7 @@ export function StyleShootoutModal({
 }: StyleShootoutModalProps) {
   const titleId = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const pollActiveRef = useRef(false);
+  const pollSeqRef = useRef(0);
   const presets = stylePresets && stylePresets.length > 0 ? stylePresets : DEFAULT_STYLE_PRESETS;
   const checkpointModels = filterImageCheckpoints(installedModels);
 
@@ -85,12 +85,14 @@ export function StyleShootoutModal({
 
   useEffect(() => {
     if (!open) {
-      pollActiveRef.current = false;
+      pollSeqRef.current += 1;
+      setRunning(false);
+      setJobId(null);
     }
     return () => {
-      pollActiveRef.current = false;
+      pollSeqRef.current += 1;
     };
-  }, [open]);
+  }, [open, slot.slot_id]);
 
   useEffect(() => {
     const dlg = dialogRef.current;
@@ -169,9 +171,9 @@ export function StyleShootoutModal({
   };
 
   const handleRunShootout = async () => {
-    pollActiveRef.current = true;
     setRunning(true);
     setError(null);
+    const mySeq = ++pollSeqRef.current;
     setResult(null);
     setProgressPct(0);
     setStageText("Launching A/B Style & Model Shootout...");
@@ -192,7 +194,7 @@ export function StyleShootoutModal({
         async_mode: true,
       });
 
-      if (!pollActiveRef.current) return;
+      if (pollSeqRef.current !== mySeq) return;
       if (Array.isArray(resp.candidates)) {
         setResultCacheBust(Date.now());
         setResult(resp as SlotShootoutResponse);
@@ -206,9 +208,9 @@ export function StyleShootoutModal({
       } else if (resp.job_id) {
         const jid = resp.job_id;
         setJobId(jid);
-        while (pollActiveRef.current) {
+        while (pollSeqRef.current === mySeq) {
           const st = await fetchJobStatus<SlotShootoutResponse>(jid);
-          if (!pollActiveRef.current) break;
+          if (pollSeqRef.current !== mySeq) break;
           if (typeof st.progress_pct === "number") {
             setProgressPct(st.progress_pct);
           }
@@ -241,15 +243,14 @@ export function StyleShootoutModal({
         }
       }
     } catch (err) {
-      if (pollActiveRef.current) {
+      if (pollSeqRef.current === mySeq) {
         setError(err instanceof Error ? err.message : "A/B Shootout failed");
       }
     } finally {
-      if (pollActiveRef.current) {
+      if (pollSeqRef.current === mySeq) {
         setRunning(false);
         setJobId(null);
       }
-      pollActiveRef.current = false;
     }
   };
 

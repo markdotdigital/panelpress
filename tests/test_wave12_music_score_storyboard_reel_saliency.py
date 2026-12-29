@@ -553,7 +553,7 @@ def test_wave12_score_loop_seam_continuity_cache_isolation_and_crossfade_smoothn
         def __init__(self, body: bytes) -> None:
             self._body = body
 
-        def read(self) -> bytes:
+        def read(self, _n: int = -1) -> bytes:
             return self._body
 
         def __enter__(self):
@@ -568,9 +568,14 @@ def test_wave12_score_loop_seam_continuity_cache_isolation_and_crossfade_smoothn
         called_eps.append(req.full_url)
         return _FakeResp(ext_wav)
 
+    class _FakeOpener:
+        def open(self, req, timeout=25.0):
+            return _fake_urlopen(req, timeout=timeout)
+
     import urllib.request
 
     monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_a, **_kw: _FakeOpener())
     app.state.config_manager.upsert_engine(
         EngineConfig(
             id="neural-music",

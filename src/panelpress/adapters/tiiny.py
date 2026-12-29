@@ -1946,15 +1946,24 @@ def generate_tiiny_image(
     if isinstance(item0, dict) and item0.get("b64_json"):
         raw_bytes = base64.b64decode(item0["b64_json"])
     elif isinstance(item0, dict) and item0.get("url"):
-        img_url = str(item0["url"])
+        img_url = str(item0["url"]).strip()
         if img_url.startswith("/"):
             img_url = f"{base_url.rstrip('/')}{img_url}"
-        req = urllib.request.Request(
-            img_url,
-            headers=tiiny_headers(priority=priority, caller=caller, api_key=api_key, json_content=False),
+        parsed_img = urllib.parse.urlparse(img_url)
+        if parsed_img.scheme.lower() not in {"http", "https"} or not parsed_img.netloc:
+            raise ValueError(f"Refusing to fetch image from non-HTTP(S) URL scheme: {parsed_img.scheme!r}")
+        origin_netloc = urllib.parse.urlparse(base_url).netloc.lower()
+        dl_headers = (
+            tiiny_headers(priority=priority, caller=caller, api_key=api_key, json_content=False)
+            if origin_netloc and parsed_img.netloc.lower() == origin_netloc
+            else {}
         )
+        req = urllib.request.Request(img_url, headers=dl_headers)
+        max_image_bytes = 50 * 1024 * 1024
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw_bytes = resp.read()
+            raw_bytes = resp.read(max_image_bytes + 1)
+        if len(raw_bytes) > max_image_bytes:
+            raise RuntimeError("Tiiny image download exceeded 50 MiB limit.")
 
     if not raw_bytes:
         raise RuntimeError("Tiiny image response returned empty image bytes.")

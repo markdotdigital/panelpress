@@ -1464,8 +1464,9 @@ def run_slot_qa(
     page, slot = project_store.resolve_slot(
         project, slot_id_or_panel_id, page_number=req.page_number
     )
+    target_rid = str(getattr(req, "render_id", None) or "").strip() or slot.active_render_id
     active_render = next(
-        (r for r in slot.renders if r.render_id == slot.active_render_id),
+        (r for r in slot.renders if r.render_id == target_rid),
         slot.renders[-1] if slot.renders else None,
     )
     if active_render is None:

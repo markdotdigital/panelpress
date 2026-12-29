@@ -583,7 +583,7 @@ def draw_manga_balloon(
             a1 = (2.0 * math.pi * (i + 1)) / segs
             p_start = (cx + (bw * 0.48) * math.cos(a0), cy + (bh * 0.48) * math.sin(a0))
             p_end = (cx + (bw * 0.48) * math.cos(a1), cy + (bh * 0.48) * math.sin(a1))
-            draw.line([p_start, p_end], fill="#475569", width=2)
+            draw.line([p_start, p_end], fill=("#525252" if is_bw else "#475569"), width=2)
     else:
         draw.rounded_rectangle(
             [x0, y0, x1, y1],
@@ -621,7 +621,7 @@ def draw_manga_balloon(
             draw.polygon([p1, p2, tip], fill="#ffffff")
             edge_p1 = (bx + px * (half_base - 1.5), by + py * (half_base - 1.5))
             edge_p2 = (bx - px * (half_base - 1.5), by - py * (half_base - 1.5))
-            tail_color = "#475569" if bstyle == "whisper" else INK_BORDER_COLOR
+            tail_color = ("#525252" if is_bw else "#475569") if bstyle == "whisper" else INK_BORDER_COLOR
             tail_w = 2 if bstyle == "whisper" else 3
             draw.line([edge_p1, tip], fill=tail_color, width=tail_w)
             draw.line([edge_p2, tip], fill=tail_color, width=tail_w)
@@ -636,6 +636,7 @@ def draw_manga_balloon(
         dialogue_font=dialogue_font,
         style=bstyle,
         use_explicit_box=use_explicit_box,
+        is_bw=is_bw,
     )
 
 
@@ -647,6 +648,7 @@ def _draw_balloon_text_only(
     dialogue_font: str | None = None,
     style: str = "speech",
     use_explicit_box: bool = False,
+    is_bw: bool = False,
 ) -> None:
     """Render centered dialogue text inside an already-drawn balloon body."""
     x0, y0, x1, y1 = [float(v) for v in bbox]
@@ -706,7 +708,7 @@ def _draw_balloon_text_only(
     total_h = len(lines) * line_h
     min_y_pad = (v_pad * 0.5) if is_scalloped else 7.0
     start_y = max(y0 + min_y_pad, y0 + ((y1 - y0) - total_h) / 2.0)
-    text_fill = "#334155" if bstyle == "whisper" else INK_BORDER_COLOR
+    text_fill = ("#333333" if is_bw else "#334155") if bstyle == "whisper" else INK_BORDER_COLOR
     min_x_pad = max(24.0, bw * 0.17) if is_scalloped else 10.0
     for idx, line in enumerate(lines):
         lw = measure_text_width(font, line)
@@ -2768,6 +2770,15 @@ def render_panel_lettering(
         }
         bridge_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
         seen_bridge_keys: set[tuple[int, int]] = set()
+        # Track connected components via union-find so cycles of length >= 3 always keep at least one tail
+        uf_parent = list(range(len(planned_balloons)))
+
+        def _uf_find(x: int) -> int:
+            while uf_parent[x] != x:
+                uf_parent[x] = uf_parent[uf_parent[x]]
+                x = uf_parent[x]
+            return x
+
         for idx_pb, pb in enumerate(planned_balloons):
             if pb["is_caption"] or not pb["linked_to"]:
                 continue
@@ -2782,12 +2793,25 @@ def render_panel_lettering(
                 continue
             seen_bridge_keys.add(pair_key)
             bridge_pairs.append((target_pb, pb))
+            ra, rb = _uf_find(idx_pb), _uf_find(target_idx)
+            if ra != rb:
+                uf_parent[ra] = rb
             # Suppress redundant duplicate tail on the linked secondary balloon when same speaker & no explicit tail
             if (
                 not pb["has_explicit_tail"]
                 and pb["speaker"].strip().lower() == target_pb["speaker"].strip().lower()
             ):
                 pb["draw_tail"] = False
+
+        # Guarantee every linked component retains at least one balloon tail
+        comp_nodes: dict[int, list[dict[str, Any]]] = {}
+        for idx_pb, pb in enumerate(planned_balloons):
+            if pb["is_caption"]:
+                continue
+            comp_nodes.setdefault(_uf_find(idx_pb), []).append(pb)
+        for members in comp_nodes.values():
+            if len(members) >= 2 and not any(m.get("draw_tail") for m in members):
+                members[0]["draw_tail"] = True
 
         is_bw_flag = str(render_mode or "color").strip().lower() == "bw_manga"
         has_bridges = bool(bridge_pairs)
@@ -2828,6 +2852,7 @@ def render_panel_lettering(
                         dialogue_font=dialogue_font,
                         style=pb["style"],
                         use_explicit_box=pb["resolved_position"] == "coords",
+                        is_bw=is_bw_flag,
                     )
 
         for pb in planned_balloons:

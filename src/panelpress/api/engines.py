@@ -257,6 +257,7 @@ def probe_engine(request: Request, engine_id: str) -> dict[str, Any]:
 
 @router.post("/api/engines/{engine_id}/reset-wedged", response_model=EngineResetWedgedResponse)
 def reset_engine_wedged(request: Request, engine_id: str) -> dict[str, Any]:
+    _enforce_engine_mutation_boundary(request)
     config_manager = request.app.state.config_manager
     registry = request.app.state.engine_registry
     sse_bus = request.app.state.sse_bus
@@ -717,6 +718,7 @@ def load_engine_model_endpoint(
     engine_id: str,
     body: EngineModelLoadRequest,
 ) -> Any:
+    _enforce_engine_mutation_boundary(request)
     config_manager = request.app.state.config_manager
     registry = request.app.state.engine_registry
     sse_bus = request.app.state.sse_bus
@@ -750,6 +752,7 @@ def unload_engine_model_endpoint(
     engine_id: str,
     body: EngineModelUnloadRequest | None = Body(default=None),
 ) -> dict[str, Any]:
+    _enforce_engine_mutation_boundary(request)
     config_manager = request.app.state.config_manager
     registry = request.app.state.engine_registry
     sse_bus = request.app.state.sse_bus
@@ -787,6 +790,7 @@ def download_engine_model_endpoint(
     engine_id: str,
     body: EngineModelDownloadRequest,
 ) -> Any:
+    _enforce_engine_mutation_boundary(request)
     config_manager = request.app.state.config_manager
     registry = request.app.state.engine_registry
     sse_bus = request.app.state.sse_bus

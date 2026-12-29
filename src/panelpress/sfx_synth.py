@@ -40,13 +40,14 @@ _DETAILED_SFX_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("explosion", ("KABOOM", "KA-BOOM", "KRA-KOOM", "KRAKOOM", "BOOM", "BLAST", "DETONAT")),
     ("glass_shatter", ("SHATTER", "SPLINTER", "BREAK", "TINKLE", "GLASS")),
     ("blade_metal", ("SHING", "CLANG", "CLASH", "SLASH", "SLICE", "SWING", "PARRY", "SWORD", "RAPIER")),
-    ("electric_zap", ("KZZZT", "ZZZT", "BZZT", "ZAP", "SPARK", "TZZT", "ELECTR", "ARC", "SURGE")),
-    ("thunder", ("THUNDER", "RUMBLE")),
-    ("engine_roar", ("VWOOOM", "VROOM", "ROAR", "MOTOR", "TURBO", "ENGINE", "REV")),
     (
         "magic_shimmer",
         ("SHIMMER", "ARCANE", "SPELL", "PORTAL", "WARP", "TELEPORT", "AURA", "CONJURE", "MYSTIC", "SPARKLE"),
     ),
+    ("footstep_patter", ("PATTER", "STEP", "SHUFFLE", "TRUDGE", "MARCH", "CLOP")),
+    ("electric_zap", ("KZZZT", "ZZZT", "BZZT", "ZAP", "SPARK", "TZZT", "ELECTR", "ARC", "SURGE")),
+    ("thunder", ("THUNDER", "RUMBLE")),
+    ("engine_roar", ("VWOOOM", "VROOM", "ROAR", "MOTOR", "TURBO", "ENGINE", "REV")),
     (
         "crowd_applause",
         ("APPLAUSE", "CHEER", "CLAP", "OVATION", "CHANT", "BRAVO", "CROWD"),
@@ -64,7 +65,6 @@ _DETAILED_SFX_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("creak_scrape", ("CREAK", "GROAN", "SCRAPE", "SCRATCH", "SCREECH", "SQUEAK", "SQUEAL", "SHRIEK", "GRIND")),
     ("chime_bell", ("CHIME", "DING", "DONG", "RING", "BELL", "TWINKLE", "GLINT", "TINK", "GONG")),
     ("tech_ping", ("PING", "BLIP", "BEEP", "BUZZ", "HUM", "PULSE", "ZING", "SONAR", "RADAR")),
-    ("footstep_patter", ("PATTER", "STEP", "SHUFFLE", "TRUDGE", "MARCH", "CLOP")),
     (
         "breath_vocal",
         ("GASP", "SIGH", "PANT", "HUFF", "GRUNT", "GROWL", "SNARL", "COUGH", "YELP", "SOB", "SHHH", "SHH", "TCH", "TSK", "HMPH", "HEH", "CHOMP", "MUNCH", "GULP", "WHOA", "YAWN", "BARK", "SNORT", "SNICKER", "SNIFF", "ACK", "AGH", "AARGH", "AHH", "UGH"),
@@ -360,6 +360,18 @@ def synthesize_sfx_stinger_wav(
         formant = _bandpass_fft(train, sr, 420.0 * pitch_m, 1650.0 * pitch_m)
         env = np.sin(np.pi * t / dur) ** 0.75 * (0.6 + 0.4 * np.sin(2.0 * np.pi * 6.5 * t))
         sig = formant * env * 2.2
+
+    elif "HUM" in clean or "DRONE" in clean:
+        dur, n, t = _time(0.95)
+        f0 = 110.0 * pitch_m
+        vib = 1.0 + 0.012 * np.sin(2.0 * np.pi * 3.5 * t)
+        drone = (
+            0.55 * np.sin(2.0 * np.pi * f0 * vib * t)
+            + 0.28 * np.sin(2.0 * np.pi * (f0 * 1.5) * t)
+            + 0.14 * np.sin(2.0 * np.pi * (f0 * 2.0) * t)
+        )
+        env = np.minimum(1.0, t / 0.09) * np.exp(-np.maximum(0.0, t - 0.18) * 1.6)
+        sig = _lowpass_fft(drone + rng.normal(0.0, 0.03, size=n), sr, 620.0) * env
 
     elif category == "chime_bell":
         dur, n, t = _time(0.95)

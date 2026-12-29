@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Eye,
@@ -373,6 +373,36 @@ export function CastBibleModal({
     }
     return merged;
   };
+
+  const auditionAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  useEffect(() => {
+    if (!open && auditionAudioRef.current) {
+      auditionAudioRef.current.pause();
+      auditionAudioRef.current = null;
+    }
+    return () => {
+      if (auditionAudioRef.current) {
+        auditionAudioRef.current.pause();
+        auditionAudioRef.current = null;
+      }
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (typeof document !== "undefined" && document.querySelector("dialog[open]")) return;
+      if (lightboxSheet) {
+        setLightboxSheet(null);
+        return;
+      }
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose, lightboxSheet]);
 
   if (!open) return null;
 
@@ -1693,7 +1723,13 @@ export function CastBibleModal({
                                 cfg_weight: member.voice_cfg_weight ?? 0.5,
                               });
                               if (res.audio_url && typeof Audio !== "undefined") {
-                                const audio = new Audio(`${res.audio_url}?cb=${Date.now()}`);
+                                if (auditionAudioRef.current) {
+                                  auditionAudioRef.current.pause();
+                                  auditionAudioRef.current = null;
+                                }
+                                const sep = res.audio_url.includes("?") ? "&" : "?";
+                                const audio = new Audio(`${res.audio_url}${sep}cb=${Date.now()}`);
+                                auditionAudioRef.current = audio;
                                 await audio.play();
                               } else if (
                                 typeof window !== "undefined" &&
@@ -1752,18 +1788,6 @@ export function CastBibleModal({
                             }
                             className="w-full min-h-[32px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
                           />
-                          <datalist id="panelpress-tts-voice-ids">
-                            <option value="af_heart" />
-                            <option value="af_bella" />
-                            <option value="af_nova" />
-                            <option value="am_michael" />
-                            <option value="am_echo" />
-                            <option value="bm_george" />
-                            <option value="bf_emma" />
-                            <option value="warm" />
-                            <option value="narrator" />
-                            <option value="bright" />
-                          </datalist>
                         </div>
                         <div>
                           <label
@@ -2816,6 +2840,18 @@ export function CastBibleModal({
           />
         </div>
       )}
+      <datalist id="panelpress-tts-voice-ids">
+        <option value="af_heart" />
+        <option value="af_bella" />
+        <option value="af_nova" />
+        <option value="am_michael" />
+        <option value="am_echo" />
+        <option value="bm_george" />
+        <option value="bf_emma" />
+        <option value="warm" />
+        <option value="narrator" />
+        <option value="bright" />
+      </datalist>
     </div>
   );
 }

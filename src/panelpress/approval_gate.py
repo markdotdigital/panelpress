@@ -761,7 +761,6 @@ class ProtectedNodeGate:
         stop_watch = threading.Event()
 
         with self._lock:
-            self._cancel_expiry_timer_unlocked(engine_id)
             rev_ev = self._revoke_events.setdefault(engine_id, threading.Event())
             children = self._active_cancel_events.setdefault(engine_id, set())
             children.add(eff)

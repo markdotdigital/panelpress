@@ -111,7 +111,7 @@ function make7PageIssue(readingDirection: "ltr" | "rtl" = "ltr"): ProjectState {
     writing_pacing: "co_write",
     default_image_engine_id: "blueprint-local",
     default_writer_engine_id: null,
-    default_tts_engine_id: "tower-kokoro",
+    default_tts_engine_id: "local-kokoro",
     cast: {},
     locations: {},
     chapter_outline: [],

@@ -22,7 +22,7 @@ from panelpress.models import (
 )
 from panelpress.project_store import validate_slug
 from panelpress.qa_service import run_slot_qa
-from panelpress.render_service import RenderService, SlotLockedError
+from panelpress.render_service import EngineUnavailableError, RenderService, SlotLockedError
 from panelpress.style_presets import resolve_style_preset
 
 
@@ -34,7 +34,20 @@ class ShootoutCandidateSpec(BaseModel):
     loras: list[dict[str, Any]] | None = None
     steps: int | None = Field(default=None, ge=1, le=100)
     cfg_scale: float | None = Field(default=None, ge=0.0, le=30.0)
-    seed: int | None = Field(default=None, ge=0)
+    seed: int | None = Field(default=None, ge=0, le=2_147_483_647)
+
+
+_SHOOTOUT_LOCKS_GUARD = threading.Lock()
+_SHOOTOUT_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_shootout_lock(slug: str) -> threading.Lock:
+    with _SHOOTOUT_LOCKS_GUARD:
+        lk = _SHOOTOUT_LOCKS.get(slug)
+        if lk is None:
+            lk = threading.Lock()
+            _SHOOTOUT_LOCKS[slug] = lk
+        return lk
 
 
 class SlotShootoutRequest(BaseModel):
@@ -82,10 +95,10 @@ def run_slot_shootout(
     candidate side-by-side so the creator or agent can 1-click promote the winner.
     """
     clean_slug = validate_slug(slug)
-    store = render_service.project_store
-    sse_bus = render_service.sse_bus
 
-    # Fail fast on any unknown style_preset before mutating state or touching GPU queues
+    # Fail fast on any unknown style_preset or unsafe LoRA spec before mutating state or touching GPU queues
+    import math as _math
+
     resolved_presets: list[dict[str, Any] | None] = []
     for cand in req.candidates:
         raw_sp = str(cand.style_preset or "").strip()
@@ -96,6 +109,53 @@ def run_slot_shootout(
             resolved_presets.append(preset_obj)
         else:
             resolved_presets.append(None)
+        if cand.loras is not None:
+            for item in cand.loras:
+                if not isinstance(item, dict):
+                    raise ValueError("Invalid LoRA specification in shootout candidate")
+                lfile = str(item.get("file") or "").strip()
+                if lfile and (".." in lfile or "/" in lfile or "\\" in lfile):
+                    raise ValueError(f"Unsafe LoRA filename {lfile!r} in shootout candidate")
+                if "weight" in item and item["weight"] is not None:
+                    lw = float(item["weight"])
+                    if not _math.isfinite(lw) or lw < -2.0 or lw > 3.0:
+                        raise ValueError(f"LoRA weight {lw!r} out of allowed range [-2.0, 3.0]")
+
+    shootout_lock = _get_shootout_lock(clean_slug)
+    if not shootout_lock.acquire(blocking=False):
+        raise EngineUnavailableError(
+            f"Another A/B shootout is already running on project {clean_slug!r}; wait for it to finish."
+        )
+    try:
+        return _run_slot_shootout_locked(
+            clean_slug=clean_slug,
+            slot_id_or_panel_id=slot_id_or_panel_id,
+            req=req,
+            resolved_presets=resolved_presets,
+            render_service=render_service,
+            cancel_event=cancel_event,
+            progress_cb=progress_cb,
+            job_id=job_id,
+            on_engine_start=on_engine_start,
+        )
+    finally:
+        shootout_lock.release()
+
+
+def _run_slot_shootout_locked(
+    *,
+    clean_slug: str,
+    slot_id_or_panel_id: str,
+    req: SlotShootoutRequest,
+    resolved_presets: list[dict[str, Any] | None],
+    render_service: RenderService,
+    cancel_event: threading.Event | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    job_id: str | None = None,
+    on_engine_start: Callable[[str, str], None] | None = None,
+) -> dict[str, Any]:
+    store = render_service.project_store
+    sse_bus = render_service.sse_bus
 
     with store.get_lock(clean_slug):
         project = store.get_project(clean_slug)

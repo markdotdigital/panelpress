@@ -4,7 +4,10 @@ export const B5_WIDTH = 1280;
 export const B5_HEIGHT = 1816;
 
 export function clamp(val: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, val));
+  const lo = Math.min(min, max);
+  const hi = Math.max(min, max);
+  if (!Number.isFinite(val)) return lo;
+  return Math.max(lo, Math.min(hi, val));
 }
 
 export function round4(val: number): number {
@@ -256,20 +259,26 @@ export function resizeNormRect(
   minW = 0.12,
   minH = 0.08
 ): NormRect {
+  const dx = Number.isFinite(dxNorm) ? dxNorm : 0;
+  const dy = Number.isFinite(dyNorm) ? dyNorm : 0;
   let [x0, y0, x1, y1] = startRect;
   if (corner === "nw" || corner === "sw") {
-    x0 = clamp(startRect[0] + dxNorm, 0, startRect[2] - minW);
+    const upper = Math.max(0, Math.min(startRect[2], startRect[2] - minW));
+    x0 = clamp(startRect[0] + dx, 0, upper);
   }
   if (corner === "ne" || corner === "se") {
-    x1 = clamp(startRect[2] + dxNorm, startRect[0] + minW, 1);
+    const lower = Math.min(1, Math.max(startRect[0], startRect[0] + minW));
+    x1 = clamp(startRect[2] + dx, lower, 1);
   }
   if (corner === "nw" || corner === "ne") {
-    y0 = clamp(startRect[1] + dyNorm, 0, startRect[3] - minH);
+    const upper = Math.max(0, Math.min(startRect[3], startRect[3] - minH));
+    y0 = clamp(startRect[1] + dy, 0, upper);
   }
   if (corner === "sw" || corner === "se") {
-    y1 = clamp(startRect[3] + dyNorm, startRect[1] + minH, 1);
+    const lower = Math.min(1, Math.max(startRect[1], startRect[1] + minH));
+    y1 = clamp(startRect[3] + dy, lower, 1);
   }
-  return [round4(x0), round4(y0), round4(x1), round4(y1)];
+  return [round4(clamp(x0, 0, 1)), round4(clamp(y0, 0, 1)), round4(clamp(x1, 0, 1)), round4(clamp(y1, 0, 1))];
 }
 
 export function nudgeNormRect(rect: NormRect, dx: number, dy: number): NormRect {

@@ -34,7 +34,7 @@ from typing import Any, Protocol
 
 import numpy as np
 from fastapi import FastAPI, Header, HTTPException, status
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, Field
 
 try:
@@ -137,18 +137,26 @@ def validate_worker_model_id(
 
 
 def decode_data_uri_image(raw_uri: str, *, mode: str | None = "RGB") -> Image.Image:
+    max_decode_bytes = 25 * 1024 * 1024
     raw = str(raw_uri or "").strip()
     if raw.startswith("data:"):
         if "base64," not in raw:
             raise ValueError("Invalid data URI: missing base64 marker")
         raw = raw.split("base64,", 1)[1].strip()
+    if len(raw) > ((max_decode_bytes * 4) // 3) + 64:
+        raise ValueError("Image payload exceeds maximum allowed size (25 MiB)")
     try:
         blob = base64.b64decode(raw, validate=True)
     except (binascii.Error, ValueError) as exc:
         raise ValueError(f"Invalid base64 image payload: {exc}") from exc
-    with Image.open(io.BytesIO(blob)) as im:
-        im.load()
-        return im.convert(mode).copy() if mode is not None else im.copy()
+    if len(blob) > max_decode_bytes:
+        raise ValueError("Image payload exceeds maximum allowed size (25 MiB)")
+    try:
+        with Image.open(io.BytesIO(blob)) as im:
+            im.load()
+            return im.convert(mode).copy() if mode is not None else im.copy()
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as exc:
+        raise ValueError(f"Invalid or unreadable image payload: {exc}") from exc
 
 
 def validate_worker_mask_image(mask_raw: Image.Image) -> Image.Image:
@@ -721,11 +729,11 @@ class TorchDiffusersBackend:
 
 class OpenAIImageGenerationBody(BaseModel):
     model: str | None = None
-    prompt: str = Field(min_length=1)
-    negative_prompt: str | None = None
+    prompt: str = Field(min_length=1, max_length=16000)
+    negative_prompt: str | None = Field(default=None, max_length=8000)
     size: str | None = "1024x1024"
     n: int = Field(default=1, ge=1, le=4)
-    seed: int | None = None
+    seed: int | None = Field(default=None, ge=0, le=2_147_483_647)
     num_inference_steps: int | None = Field(default=None, ge=1, le=120)
     guidance_scale: float | None = Field(default=None, ge=0.0, le=30.0)
     sampler: str | None = None
@@ -785,12 +793,20 @@ def create_diffusers_worker_app(
             )
 
     @app.get("/health")
-    def health() -> dict[str, Any]:
+    def health(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        snap = dict(worker_backend.status_snapshot())
+        if key_env:
+            expected = (os.environ.get(key_env) or "").strip()
+            raw_hdr = str(authorization or "").strip()
+            token = raw_hdr[7:].strip() if raw_hdr.lower().startswith("bearer ") else ""
+            is_authed = bool(expected and token and secrets.compare_digest(token, expected))
+            if not is_authed:
+                snap.pop("cache_dir", None)
         return {
             "ok": True,
             "models": worker_backend.list_models(),
             "auth_required": bool(key_env),
-            **worker_backend.status_snapshot(),
+            **snap,
         }
 
     @app.get("/v1/models")

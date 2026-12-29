@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import wave
 from pathlib import Path
 from typing import Any, Literal
 
+import anyio
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from panelpress.api.errors import CENTRALIZED_VALUE_EXCEPTIONS
 from panelpress.api.responses import (
@@ -100,6 +104,16 @@ class ExportAudioDramaRequest(BaseModel):
     stereo: bool = True
     reverb_amount: float = Field(default=0.18, ge=0.0, le=0.6)
     page_numbers: list[int] | None = Field(default=None, max_length=64)
+
+    @field_validator("page_numbers")
+    @classmethod
+    def _check_page_numbers(cls, v: list[int] | None) -> list[int] | None:
+        if v is None:
+            return None
+        for pn in v:
+            if pn < 1:
+                raise ValueError("page_numbers entries must be >= 1")
+        return v
 
 
 _VOICE_REF_MAX_BYTES = 15 * 1024 * 1024
@@ -498,9 +512,27 @@ def export_audio_drama_endpoint(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
+def _validate_pcm_wav_bytes(raw: bytes) -> None:
+    try:
+        with wave.open(io.BytesIO(raw), "rb") as wf:
+            nch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            sr = wf.getframerate()
+            nf = wf.getnframes()
+    except Exception as exc:
+        raise ValueError(f"Invalid or corrupt WAV file: {exc}") from exc
+    if sw != 2 or nch not in (1, 2) or not (8000 <= sr <= 96000) or nf <= 0:
+        raise ValueError(
+            "WAV reference audio must be 16-bit PCM mono/stereo (8–96 kHz) with non-zero duration."
+        )
+    if nf > sr * 60:
+        raise ValueError("WAV reference audio exceeds maximum duration of 60 seconds.")
+
+
 def _maybe_transcode_voice_ref_to_wav(raw: bytes, ext: str, mime: str) -> tuple[bytes, str, str]:
     """Normalize non-WAV reference audio uploads (MP3/OGG/FLAC/M4A) to 24kHz mono PCM WAV via ffmpeg."""
     if ext == ".wav":
+        _validate_pcm_wav_bytes(raw)
         return raw, ext, mime
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
@@ -509,29 +541,38 @@ def _maybe_transcode_voice_ref_to_wav(raw: bytes, ext: str, mime: str) -> tuple[
         src_p = Path(tmpd) / f"input{ext}"
         dst_p = Path(tmpd) / "output.wav"
         src_p.write_bytes(raw)
-        proc = subprocess.run(
-            [
-                ffmpeg_bin,
-                "-y",
-                "-loglevel",
-                "error",
-                "-i",
-                str(src_p),
-                "-ac",
-                "1",
-                "-ar",
-                "24000",
-                "-c:a",
-                "pcm_s16le",
-                str(dst_p),
-            ],
-            capture_output=True,
-            timeout=25,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-nostdin",
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-t",
+                    "30",
+                    "-i",
+                    str(src_p),
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "24000",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(dst_p),
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=25,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError("Reference audio transcode timed out after 25s.") from exc
         if proc.returncode != 0 or not dst_p.is_file() or dst_p.stat().st_size < 44:
             detail = proc.stderr.decode("utf-8", errors="replace").strip()[:220]
             raise ValueError(f"Failed to decode uploaded {ext} audio clip to WAV: {detail or 'invalid audio stream'}")
+        if dst_p.stat().st_size > _VOICE_REF_MAX_BYTES:
+            raise ValueError("Transcoded WAV reference audio exceeds maximum allowed size (15 MB).")
         return dst_p.read_bytes(), ".wav", "audio/wav"
 
 
@@ -565,7 +606,7 @@ async def upload_cast_voice_ref_audio(
         )
     try:
         ext, mime = _detect_voice_ref_audio_format(raw, file.filename)
-        raw, ext, mime = _maybe_transcode_voice_ref_to_wav(raw, ext, mime)
+        raw, ext, mime = await anyio.to_thread.run_sync(_maybe_transcode_voice_ref_to_wav, raw, ext, mime)
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -586,7 +627,10 @@ async def upload_cast_voice_ref_audio(
         refs_dir = pdir / "audio" / "voice_refs"
         refs_dir.mkdir(parents=True, exist_ok=True)
         refs_dir_resolved = refs_dir.resolve()
-        safe_stem = _SAFE_CAST_FILE_RE.sub("_", profile_id.strip()) or "cast"
+        raw_pid = profile_id.strip()
+        safe_stem = _SAFE_CAST_FILE_RE.sub("_", raw_pid) or "cast"
+        if safe_stem != raw_pid:
+            safe_stem = f"{safe_stem}_{hashlib.sha1(raw_pid.encode('utf-8')).hexdigest()[:6]}"
         rel_path = f"audio/voice_refs/{safe_stem}_ref{ext}"
         dest = refs_dir / f"{safe_stem}_ref{ext}"
 

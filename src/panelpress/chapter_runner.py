@@ -1063,7 +1063,12 @@ class ChapterProductionManager:
                         try:
                             fresh_for_tts = self.project_store.get_project(clean_slug)
                             pre_script = build_playback_script(
-                                fresh_for_tts, pdir, voice_mode="cast"
+                                fresh_for_tts,
+                                pdir,
+                                voice_mode="cast",
+                                config_manager=self.config_manager,
+                                engine_registry=self.engine_registry,
+                                requested_engine_id=fresh_for_tts.default_tts_engine_id,
                             )
                             for b in pre_script.get("beats", []):
                                 if b.get("kind") != "silent_panel" and not b.get("cached"):
@@ -1106,6 +1111,26 @@ class ChapterProductionManager:
                                 str(beat_t.get("sfx_text") or beat_t.get("text") or "THUD"),
                                 cache_key=beat_t.get("cache_key") or None,
                             )
+                        from panelpress.audio_service import resolve_beat_tts_engine_id
+                        from panelpress.project_store import resolve_safe_repo_path
+
+                        proj_t = self.project_store.get_project(clean_slug)
+                        cid_t = str(beat_t.get("cast_id") or "").strip()
+                        cm_t = proj_t.cast.get(cid_t) if cid_t else None
+                        ref_p = (
+                            resolve_safe_repo_path(cm_t.voice_ref_audio_path, pdir)
+                            if (cm_t is not None and cm_t.voice_ref_audio_path)
+                            else None
+                        )
+                        eff_spd = float(cm_t.voice_speed if cm_t is not None else 1.0) * float(
+                            beat_t.get("prosody_speed_mult") or 1.0
+                        )
+                        b_eid = resolve_beat_tts_engine_id(
+                            proj_t,
+                            cm_t,
+                            voice_mode="cast",
+                            requested_engine_id=proj_t.default_tts_engine_id,
+                        )
                         return synthesize_text_cached(
                             project_slug=clean_slug,
                             project_dir=pdir,
@@ -1113,8 +1138,15 @@ class ChapterProductionManager:
                             instruct=str(beat_t.get("voice_instruct") or ""),
                             config_manager=self.config_manager,
                             engine_registry=self.engine_registry,
+                            requested_engine_id=b_eid,
                             style=str(beat_t.get("style") or "speech"),
                             speaker=str(beat_t.get("speaker") or ""),
+                            voice=cm_t.voice_id if (cm_t is not None and cm_t.voice_id) else None,
+                            speed=eff_spd,
+                            exaggeration=float(cm_t.voice_exaggeration) if cm_t is not None else 0.5,
+                            cfg_weight=float(cm_t.voice_cfg_weight) if cm_t is not None else 0.5,
+                            ref_audio=ref_p,
+                            ref_text=(cm_t.voice_ref_text or "") if cm_t is not None else "",
                         )
 
                     tts_futures: list[Future[dict[str, Any]]] = []
@@ -1449,7 +1481,12 @@ class ChapterProductionManager:
                     )
                     fresh_audio_proj = self.project_store.get_project(clean_slug)
                     script = build_playback_script(
-                        fresh_audio_proj, pdir, voice_mode="cast"
+                        fresh_audio_proj,
+                        pdir,
+                        voice_mode="cast",
+                        config_manager=self.config_manager,
+                        engine_registry=self.engine_registry,
+                        requested_engine_id=fresh_audio_proj.default_tts_engine_id,
                     )
                     uncached_beats = [
                         b
@@ -1473,6 +1510,25 @@ class ChapterProductionManager:
                                 cache_key=beat.get("cache_key") or None,
                             )
                         else:
+                            from panelpress.audio_service import resolve_beat_tts_engine_id
+                            from panelpress.project_store import resolve_safe_repo_path
+
+                            cid_b = str(beat.get("cast_id") or "").strip()
+                            cm_b = fresh_audio_proj.cast.get(cid_b) if cid_b else None
+                            ref_b = (
+                                resolve_safe_repo_path(cm_b.voice_ref_audio_path, pdir)
+                                if (cm_b is not None and cm_b.voice_ref_audio_path)
+                                else None
+                            )
+                            eff_spd_b = float(cm_b.voice_speed if cm_b is not None else 1.0) * float(
+                                beat.get("prosody_speed_mult") or 1.0
+                            )
+                            b_eid_b = resolve_beat_tts_engine_id(
+                                fresh_audio_proj,
+                                cm_b,
+                                voice_mode="cast",
+                                requested_engine_id=fresh_audio_proj.default_tts_engine_id,
+                            )
                             synthesize_text_cached(
                                 project_slug=clean_slug,
                                 project_dir=pdir,
@@ -1480,8 +1536,15 @@ class ChapterProductionManager:
                                 instruct=str(beat.get("voice_instruct") or ""),
                                 config_manager=self.config_manager,
                                 engine_registry=self.engine_registry,
+                                requested_engine_id=b_eid_b,
                                 style=str(beat.get("style") or "speech"),
                                 speaker=str(beat.get("speaker") or ""),
+                                voice=cm_b.voice_id if (cm_b is not None and cm_b.voice_id) else None,
+                                speed=eff_spd_b,
+                                exaggeration=float(cm_b.voice_exaggeration) if cm_b is not None else 0.5,
+                                cfg_weight=float(cm_b.voice_cfg_weight) if cm_b is not None else 0.5,
+                                ref_audio=ref_b,
+                                ref_text=(cm_b.voice_ref_text or "") if cm_b is not None else "",
                             )
                 except Exception as audio_exc:
                     job.qa_warnings.append(
@@ -1518,6 +1581,7 @@ class ChapterProductionManager:
                                 reading_direction=fresh.reading_direction,
                                 page_chrome=fresh.page_chrome,
                                 harmonize_tones=fresh.tone_harmonization,
+                                cast_names={cid: m.name for cid, m in (fresh.cast or {}).items()},
                             )
                             pg.composite_path = f"pages/{page_out.name}"
                         rendered_paths.append(page_out)

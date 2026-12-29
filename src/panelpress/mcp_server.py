@@ -1931,6 +1931,7 @@ class PanelPressMCPServer:
         if name == "probe_engine":
             target_eid = str(args.get("engine_id") or "").strip()
             if target_eid:
+                target_eid = _validate_identifier(target_eid, name="engine_id")
                 _, data, is_err = await self._request_json(client, "POST", f"/api/engines/{target_eid}/probe")
                 return _text_result(data, is_error=is_err)
             _, list_data, list_err = await self._request_json(client, "GET", "/api/engines")
@@ -2107,9 +2108,7 @@ class PanelPressMCPServer:
             if action == "list":
                 _, data, is_err = await self._request_json(client, "GET", f"/api/projects/{slug}/plans")
                 return _text_result(data, is_error=is_err)
-            plan_id = str(args.get("plan_id") or "").strip()
-            if not plan_id:
-                raise ValueError("plan_id is required for approve, reject, or cancel")
+            plan_id = _validate_identifier(args.get("plan_id"), name="plan_id")
             body: dict[str, Any] = {}
             if action == "approve" and "override_locked" in args:
                 body["override_locked"] = bool(args["override_locked"])
@@ -2126,10 +2125,10 @@ class PanelPressMCPServer:
             return _text_result(data, is_error=is_err)
 
         if name == "upsert_cast":
-            profile_id = str(args.get("profile_id") or "").strip()
+            profile_id = _validate_identifier(args.get("profile_id"), name="profile_id")
             char_name = str(args.get("name") or "").strip()
-            if not profile_id or not char_name:
-                raise ValueError("profile_id and name are required")
+            if not char_name:
+                raise ValueError("name is required")
             payload: dict[str, Any] = {"name": char_name}
             for field in (
                 "canonical_hair_lock",
@@ -2240,9 +2239,7 @@ class PanelPressMCPServer:
             return _text_result(udata, is_error=u_err)
 
         if name == "render_cast_sheet":
-            profile_id = str(args.get("profile_id") or "").strip()
-            if not profile_id:
-                raise ValueError("profile_id is required")
+            profile_id = _validate_identifier(args.get("profile_id"), name="profile_id")
             payload = {
                 "generate": True,
                 **{k: v for k, v in args.items() if k not in {"slug", "profile_id"} and v is not None},
@@ -2284,9 +2281,7 @@ class PanelPressMCPServer:
             return _text_result(data, is_error=is_err)
 
         if name == "render_slot":
-            slot_id = str(args.get("slot_id") or "").strip()
-            if not slot_id:
-                raise ValueError("slot_id is required")
+            slot_id = _validate_identifier(args.get("slot_id"), name="slot_id")
             payload = {k: v for k, v in args.items() if k not in {"slug", "slot_id"} and v is not None}
             _, data, is_err = await self._request_json(
                 client, "POST", f"/api/projects/{slug}/slots/{slot_id}/render", json_body=payload
@@ -2294,19 +2289,37 @@ class PanelPressMCPServer:
             return _text_result(data, is_error=is_err)
 
         if name == "inpaint_slot":
-            slot_id = str(args.get("slot_id") or "").strip()
-            if not slot_id:
-                raise ValueError("slot_id is required")
+            slot_id = _validate_identifier(args.get("slot_id"), name="slot_id")
             payload: dict[str, Any] = {}
             aliases = {
                 "mask_base64": "mask_b64",
                 "prompt_override": "prompt",
                 "denoise_strength": "strength",
             }
+            allowed_inpaint_keys = {
+                "page_number",
+                "mask_path",
+                "mask_data_url",
+                "mask_b64",
+                "auto_align",
+                "prompt",
+                "negative_prompt",
+                "strength",
+                "steps",
+                "cfg_scale",
+                "seed",
+                "engine_id",
+                "model",
+                "override_locked",
+                "async_mode",
+                "job_id",
+            }
             for k, v in args.items():
                 if k in {"slug", "slot_id"} or v is None:
                     continue
                 target_k = aliases.get(k, k)
+                if target_k not in allowed_inpaint_keys:
+                    continue
                 payload.setdefault(target_k, v)
             _, data, is_err = await self._request_json(
                 client, "POST", f"/api/projects/{slug}/slots/{slot_id}/inpaint", json_body=payload
@@ -2314,10 +2327,10 @@ class PanelPressMCPServer:
             return _text_result(data, is_error=is_err)
 
         if name == "switch_take":
-            slot_id = str(args.get("slot_id") or "").strip()
+            slot_id = _validate_identifier(args.get("slot_id"), name="slot_id")
             render_id = str(args.get("render_id") or "").strip()
-            if not slot_id or not render_id:
-                raise ValueError("slot_id and render_id are required")
+            if not render_id:
+                raise ValueError("render_id is required")
             payload = {k: v for k, v in args.items() if k not in {"slug", "slot_id"} and v is not None}
             _, data, is_err = await self._request_json(
                 client,
@@ -2737,9 +2750,7 @@ class PanelPressMCPServer:
             return _text_result(data, is_error=is_err)
 
         if name == "run_slot_shootout":
-            slot_id = str(args.get("slot_id") or "").strip()
-            if not slot_id:
-                raise ValueError("slot_id is required")
+            slot_id = _validate_identifier(args.get("slot_id"), name="slot_id")
             payload = {k: v for k, v in args.items() if k not in {"slug", "slot_id"} and v is not None}
             payload["async_mode"] = False
             _, data, is_err = await self._request_json(
@@ -2750,9 +2761,7 @@ class PanelPressMCPServer:
             return _text_result(data, is_error=is_err)
 
         if name == "promote_shootout_winner":
-            slot_id = str(args.get("slot_id") or "").strip()
-            if not slot_id:
-                raise ValueError("slot_id is required")
+            slot_id = _validate_identifier(args.get("slot_id"), name="slot_id")
             payload = {k: v for k, v in args.items() if k not in {"slug", "slot_id"} and v is not None}
             _, data, is_err = await self._request_json(
                 client, "POST", f"/api/projects/{slug}/slots/{slot_id}/shootout/promote", json_body=payload
@@ -2773,9 +2782,7 @@ class PanelPressMCPServer:
             return _text_result(data, is_error=is_err)
 
         if name == "apply_slot_expression_preset":
-            slot_id = str(args.get("slot_id") or "").strip()
-            if not slot_id:
-                raise ValueError("slot_id is required")
+            slot_id = _validate_identifier(args.get("slot_id"), name="slot_id")
             page_num = max(1, int(args.get("page_number") or 1))
             _, proj_data, p_err = await self._request_json(client, "GET", f"/api/projects/{slug}")
             if p_err or not isinstance(proj_data, dict):
@@ -2869,14 +2876,17 @@ class PanelPressMCPServer:
                 "override_locked": bool(args.get("override_locked", False)),
             }
             if args.get("page_numbers") is not None:
-                payload["page_numbers"] = [int(p) for p in args["page_numbers"]]
+                raw_pages = args["page_numbers"]
+                if not isinstance(raw_pages, list):
+                    raise ValueError("page_numbers must be an array of integers")
+                payload["page_numbers"] = [int(p) for p in raw_pages]
             if args.get("ocr_heal_engine_id"):
                 payload["ocr_heal_engine_id"] = str(args["ocr_heal_engine_id"])
             _, p_data, p_err = await self._request_json(
                 client, "POST", f"/api/projects/{slug}/auto-polish", json_body=payload
             )
             if not p_err and isinstance(p_data, dict):
-                return _text_result(p_data)
+                return _text_result(_strip_project_blob(p_data))
             return _text_result(p_data, is_error=True)
 
         if name == "export_all_issue_formats":
@@ -2889,7 +2899,10 @@ class PanelPressMCPServer:
                 "include_music": bool(args.get("include_music", True)),
             }
             if args.get("page_numbers") is not None:
-                payload["page_numbers"] = [int(p) for p in args["page_numbers"]]
+                raw_pages = args["page_numbers"]
+                if not isinstance(raw_pages, list):
+                    raise ValueError("page_numbers must be an array of integers")
+                payload["page_numbers"] = [int(p) for p in raw_pages]
             if args.get("music_theme"):
                 payload["music_theme"] = str(args["music_theme"])
             if args.get("tts_engine_id"):

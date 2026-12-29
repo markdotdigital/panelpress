@@ -207,7 +207,7 @@ def test_routing_prefers_configured_cloud_tts_and_skips_unconfigured(
         "server:\n  host: 127.0.0.1\n  port: 8090\n  projects_dir: ./projects\n"
         "engines:\n"
         "  - id: openai-tts\n    name: OpenAI TTS\n    role: tts\n    adapter: openai_tts\n    enabled: true\n"
-        "  - id: piper-tiiny\n    name: Tiiny\n    role: both\n    adapter: tiiny_ai\n    enabled: true\n    endpoint: http://npu-box.local:8080\n",
+        "  - id: local-tiiny\n    name: Tiiny\n    role: both\n    adapter: tiiny_ai\n    enabled: true\n    endpoint: http://npu-box.local:8080\n",
         encoding="utf-8",
     )
     cm = ConfigManager(config_path=cfg_path, local_config_path=local_cfg)
@@ -216,7 +216,7 @@ def test_routing_prefers_configured_cloud_tts_and_skips_unconfigured(
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     tier, eng, _, _, _ = _resolve_tts_routing(cm, reg)
     assert tier == "tiiny_ai"
-    assert eng is not None and eng.id == "piper-tiiny"
+    assert eng is not None and eng.id == "local-tiiny"
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-routing-test-1234")
     tier2, eng2, _, _, _ = _resolve_tts_routing(cm, reg)
@@ -224,9 +224,9 @@ def test_routing_prefers_configured_cloud_tts_and_skips_unconfigured(
     assert eng2 is not None and eng2.id == "openai-tts"
 
     # Explicit request overrides auto-priority
-    tier3, eng3, _, _, _ = _resolve_tts_routing(cm, reg, requested_engine_id="piper-tiiny")
+    tier3, eng3, _, _, _ = _resolve_tts_routing(cm, reg, requested_engine_id="local-tiiny")
     assert tier3 == "tiiny_ai"
-    assert eng3 is not None and eng3.id == "piper-tiiny"
+    assert eng3 is not None and eng3.id == "local-tiiny"
 
 
 def test_synthesize_request_accepts_up_to_30_beats() -> None:

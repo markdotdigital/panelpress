@@ -303,7 +303,8 @@ export function B5Canvas({
         target &&
         (target.tagName === "INPUT" ||
           target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT")
+          target.tagName === "SELECT" ||
+          Boolean(target.isContentEditable))
       ) {
         return;
       }
@@ -803,6 +804,7 @@ export function B5Canvas({
 
     const dxNorm = (e.clientX - drag.startClient[0]) / slotPxW;
     const dyNorm = (e.clientY - drag.startClient[1]) / slotPxH;
+    if (!Number.isFinite(dxNorm) || !Number.isFinite(dyNorm)) return;
     if (Math.hypot(e.clientX - drag.startClient[0], e.clientY - drag.startClient[1]) > 5) {
       if (letterLongPressRef.current !== null) {
         window.clearTimeout(letterLongPressRef.current);
@@ -851,8 +853,10 @@ export function B5Canvas({
     } else if (drag.kind === "tail") {
       commitPendingDragUndoSnapshot();
       const box = e.currentTarget.getBoundingClientRect();
-      const nx = (e.clientX - box.left) / Math.max(1, box.width);
-      const ny = (e.clientY - box.top) / Math.max(1, box.height);
+      if (box.width <= 0 || box.height <= 0) return;
+      const nx = (e.clientX - box.left) / box.width;
+      const ny = (e.clientY - box.top) / box.height;
+      if (!Number.isFinite(nx) || !Number.isFinite(ny)) return;
       const nextPt = clampNormPoint([nx, ny]);
       setLetterDirty(true);
       setLetterBalloons((prev) =>
@@ -986,6 +990,7 @@ export function B5Canvas({
       return;
     }
     e.preventDefault();
+    e.stopPropagation();
     pushLetterUndoSnapshot();
     setLetterDirty(true);
     if (kind === "balloon") {
@@ -1126,11 +1131,45 @@ export function B5Canvas({
   }, [activeSlotId, page.page_number]);
 
   useEffect(() => {
+    return () => {
+      if (longPressTimerRef.current !== null) {
+        window.clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+      if (letterLongPressRef.current !== null) {
+        window.clearTimeout(letterLongPressRef.current);
+        letterLongPressRef.current = null;
+      }
+      if (maskGraceTimerRef.current !== null) {
+        window.clearTimeout(maskGraceTimerRef.current);
+        maskGraceTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (mode !== "letter" && letterLongPressRef.current !== null) {
+      window.clearTimeout(letterLongPressRef.current);
+      letterLongPressRef.current = null;
+    }
+    if (mode !== "mask" && maskGraceTimerRef.current !== null) {
+      window.clearTimeout(maskGraceTimerRef.current);
+      maskGraceTimerRef.current = null;
+    }
+  }, [mode]);
+
+  useEffect(() => {
     if (mode !== "view") return;
     const onViewKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT")) {
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          Boolean(target.isContentEditable))
+      ) {
         return;
       }
       setToolbarDismissed(true);
@@ -1143,7 +1182,15 @@ export function B5Canvas({
     if (mode !== "mask") return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          Boolean(target.isContentEditable))
+      ) {
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
         if (e.shiftKey) {
@@ -1164,8 +1211,9 @@ export function B5Canvas({
     const canvas = maskCanvasRef.current;
     if (!canvas) return { x: 0, y: 0 };
     const rect = canvas.getBoundingClientRect();
-    const x = ((clientX - rect.left) / Math.max(1, rect.width)) * canvas.width;
-    const y = ((clientY - rect.top) / Math.max(1, rect.height)) * canvas.height;
+    if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 };
+    const x = ((clientX - rect.left) / rect.width) * canvas.width;
+    const y = ((clientY - rect.top) / rect.height) * canvas.height;
     return { x, y };
   };
 

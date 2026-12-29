@@ -231,6 +231,37 @@ export function SlotSheet({
     }
   }, [slot, pageNumber, dirty]);
 
+  useEffect(() => {
+    const targetEngId = draft?.engine_id ?? null;
+    if (
+      !targetEngId ||
+      targetEngId === defaultImageEngineId ||
+      targetEngId === "blueprint-local"
+    ) {
+      setOverrideInventory(null);
+      return;
+    }
+    let cancelled = false;
+    fetchEngineModels(targetEngId, { includeCatalog: false, includeVideo: false })
+      .then((res) => {
+        if (!cancelled) {
+          setOverrideInventory({
+            engineId: targetEngId,
+            models: res.models ?? [],
+            loras: res.loras ?? [],
+          });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setOverrideInventory(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [draft?.engine_id, defaultImageEngineId]);
+
   if (!slot || !draft) return null;
 
   const activeSlotKey = `${pageNumber}:${slot.slot_id}`;
@@ -262,37 +293,6 @@ export function SlotSheet({
     setDirty(true);
     setDraft((prev) => (prev ? updater(prev) : prev));
   };
-
-  useEffect(() => {
-    const targetEngId = draft?.engine_id ?? null;
-    if (
-      !targetEngId ||
-      targetEngId === defaultImageEngineId ||
-      targetEngId === "blueprint-local"
-    ) {
-      setOverrideInventory(null);
-      return;
-    }
-    let cancelled = false;
-    fetchEngineModels(targetEngId, { includeCatalog: false, includeVideo: false })
-      .then((res) => {
-        if (!cancelled) {
-          setOverrideInventory({
-            engineId: targetEngId,
-            models: res.models ?? [],
-            loras: res.loras ?? [],
-          });
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setOverrideInventory(null);
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [draft?.engine_id, defaultImageEngineId]);
 
   const effectiveEngineId = draft?.engine_id || defaultImageEngineId || "blueprint-local";
   const effectiveEngine = engines.find((e) => e.id === effectiveEngineId) ?? null;

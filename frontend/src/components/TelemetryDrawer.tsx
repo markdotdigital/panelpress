@@ -218,6 +218,7 @@ export function TelemetryDrawer({
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (typeof document !== "undefined" && document.querySelector("dialog[open]")) return;
         onClose();
       }
     };
@@ -225,7 +226,10 @@ export function TelemetryDrawer({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, onClose]);
 
+  const eventsReqSeqRef = useRef(0);
+
   const loadEvents = useCallback(async () => {
+    const reqSeq = ++eventsReqSeqRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -233,11 +237,15 @@ export function TelemetryDrawer({
         slug: effectiveSlug,
         limit: 100,
       });
+      if (eventsReqSeqRef.current !== reqSeq) return;
       setEvents(res.events ?? []);
     } catch (err) {
+      if (eventsReqSeqRef.current !== reqSeq) return;
       setError(err instanceof Error ? err.message : "Failed to load activity log");
     } finally {
-      setLoading(false);
+      if (eventsReqSeqRef.current === reqSeq) {
+        setLoading(false);
+      }
     }
   }, [effectiveSlug]);
 

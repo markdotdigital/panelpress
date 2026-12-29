@@ -143,18 +143,18 @@ class ActiveRenderBody(BaseModel):
 
 
 class ExportPdfBody(BaseModel):
-    page_numbers: list[int] | None = None
+    page_numbers: list[int] | None = Field(default=None, max_length=64)
 
 
 class ExportCbzBody(BaseModel):
-    page_numbers: list[int] | None = None
+    page_numbers: list[int] | None = Field(default=None, max_length=64)
     series: str | None = None
     writer: str | None = None
     publisher: str | None = None
 
 
 class ExportWebtoonBody(BaseModel):
-    page_numbers: list[int] | None = None
+    page_numbers: list[int] | None = Field(default=None, max_length=64)
     width: int = 800
     slice_height: int = 1280
     gap_px: int = 28
@@ -181,6 +181,8 @@ class ExportMotionComicBody(BaseModel):
     sfx_gain: float = Field(default=0.78, ge=0.0, le=2.0)
     ambient_gain: float = Field(default=0.24, ge=0.0, le=1.0)
     music_gain: float = Field(default=0.22, ge=0.0, le=1.0)
+    music_theme: str | None = None
+    chapter_music_themes: dict[str, str] | None = None
     music_theme: str | None = None
     beat_gap_sec: float = Field(default=0.34, ge=0.05, le=2.0)
     synthesize_missing: bool = True
@@ -209,6 +211,8 @@ class ExportEpisodeReelBody(BaseModel):
     sfx_gain: float = Field(default=0.78, ge=0.0, le=2.0)
     ambient_gain: float = Field(default=0.24, ge=0.0, le=1.0)
     music_gain: float = Field(default=0.22, ge=0.0, le=1.0)
+    music_theme: str | None = None
+    chapter_music_themes: dict[str, str] | None = None
     music_theme: str | None = None
     beat_gap_sec: float = Field(default=0.34, ge=0.05, le=2.0)
     synthesize_missing: bool = True
@@ -773,7 +777,7 @@ def _execute_auto_polish_page(
                                 "subtitles, anime subtitles, english text, japanese text, bottom caption, "
                                 "garbled text, speech bubble, watermark, signature, letters"
                             ),
-                            denoise_strength=0.82,
+                            strength=0.82,
                             engine_id=target_heal_engine_id,
                             model=preferred_inpaint_model,
                             job_id=job_id,
@@ -847,15 +851,15 @@ def _execute_auto_polish_page(
                         engine_registry=eng_reg,
                         render_service=r_svc,
                     )
-                    if af_res.get("kept"):
+                    if af_res.get("kept_candidate"):
                         ocr_fixes_applied.append(
                             {
                                 "slot_id": sid_k,
                                 "action": "heal_baked_text_reroll",
                                 "before": {"render_id": act_r.render_id, "ocr_texts": ocr_texts[:4]},
                                 "after": {
-                                    "render_id": (af_res.get("after_render") or {}).get("render_id"),
-                                    "applied": list(af_res.get("applied") or []),
+                                    "render_id": af_res.get("final_render_id"),
+                                    "applied": list(af_res.get("applied_fixes") or []),
                                 },
                                 "reason": "Re-rolled panel with anti-subtitle prompt guards after OCR detected baked text.",
                             }
@@ -1580,13 +1584,16 @@ def export_pdf(
         if body is not None and body.page_numbers is not None:
             by_num = {p.page_number: p for p in project.pages}
             selected_pages: list[Page] = []
+            seen_pdf_pns: set[int] = set()
             for pnum in body.page_numbers:
                 if pnum not in by_num:
                     raise HTTPException(
                         status_code=status.HTTP_404_NOT_FOUND,
                         detail=f"Page {pnum} not found in project {clean_slug!r}",
                     )
-                selected_pages.append(by_num[pnum])
+                if pnum not in seen_pdf_pns:
+                    seen_pdf_pns.add(pnum)
+                    selected_pages.append(by_num[pnum])
         else:
             selected_pages = list(project.pages)
 
@@ -2367,6 +2374,11 @@ def export_all_issue_formats_endpoint(
                     seen_pns.add(pn)
                     deduped_pns.append(pn)
             queued_count = len(deduped_pns)
+        if req.include_motion_comic and not resolve_ffmpeg_binary():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="ffmpeg binary is unavailable on this host; cannot export Motion Comic MP4.",
+            )
         job_id = f"exall_{uuid4().hex[:10]}"
         mgr = get_job_manager(request)
         sync_req = req.model_copy(update={"async_mode": False})
@@ -2411,11 +2423,20 @@ def export_all_issue_formats_endpoint(
             },
         )
 
-    return _execute_export_all_formats(
-        app_state=request.app.state,
-        clean_slug=clean_slug,
-        req=req,
-    )
+    try:
+        return _execute_export_all_formats(
+            app_state=request.app.state,
+            clean_slug=clean_slug,
+            req=req,
+        )
+    except MotionComicExportError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+        ) from exc
+    except (ValueError, UnidentifiedImageError, OSError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+        ) from exc
 
 
 @router.post(
@@ -2444,9 +2465,22 @@ def export_motion_comic(
 
     if req.async_mode:
         try:
-            store.get_project(clean_slug)
+            proj_check = store.get_project(clean_slug)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        if req.page_numbers is not None:
+            if not req.page_numbers:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="page_numbers cannot be empty",
+                )
+            existing_pns = {p.page_number for p in proj_check.pages}
+            for pn in req.page_numbers:
+                if pn not in existing_pns:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail=f"Page {pn} not found in project {clean_slug!r}",
+                    )
         if not resolve_ffmpeg_binary():
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -2495,6 +2529,7 @@ def export_motion_comic(
                 ambient_gain=req.ambient_gain,
                 music_gain=req.music_gain,
                 music_theme=req.music_theme,
+                chapter_music_themes=req.chapter_music_themes,
                 beat_gap_sec=req.beat_gap_sec,
                 synthesize_missing=req.synthesize_missing,
                 requested_engine_id=req.engine_id,
@@ -2563,6 +2598,7 @@ def export_motion_comic(
             ambient_gain=req.ambient_gain,
             music_gain=req.music_gain,
             music_theme=req.music_theme,
+            chapter_music_themes=req.chapter_music_themes,
             beat_gap_sec=req.beat_gap_sec,
             synthesize_missing=req.synthesize_missing,
             requested_engine_id=req.engine_id,
@@ -2661,6 +2697,7 @@ def export_episode_reel(
                 ambient_gain=req.ambient_gain,
                 music_gain=req.music_gain,
                 music_theme=req.music_theme,
+                chapter_music_themes=req.chapter_music_themes,
                 beat_gap_sec=req.beat_gap_sec,
                 synthesize_missing=req.synthesize_missing,
                 requested_engine_id=req.engine_id,
@@ -2728,6 +2765,7 @@ def export_episode_reel(
             ambient_gain=req.ambient_gain,
             music_gain=req.music_gain,
             music_theme=req.music_theme,
+            chapter_music_themes=req.chapter_music_themes,
             beat_gap_sec=req.beat_gap_sec,
             synthesize_missing=req.synthesize_missing,
             requested_engine_id=req.engine_id,

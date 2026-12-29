@@ -1277,6 +1277,7 @@ class ProjectState(BaseModel):
     default_image_engine_id: str | None = "blueprint-local"
     default_writer_engine_id: str | None = None
     default_tts_engine_id: str | None = None
+    default_music_theme: str | None = None
     cast_sheet_engine_id: str | None = None
     cast_sheet_model: str | None = None
     cast: dict[str, CastMember] = Field(default_factory=dict)
@@ -1299,6 +1300,7 @@ class ProjectState(BaseModel):
     style_preset: str | None = None
     page_chrome: PageChromeConfig = Field(default_factory=PageChromeConfig)
     tone_harmonization: bool = True
+    default_music_theme: str | None = None
     parent_project_slug: str | None = None
     series_chapter_number: int = Field(default=1, ge=1)
     chat_history: list[ChatTurn] = Field(default_factory=list)
@@ -1527,8 +1529,12 @@ class EngineConfig(BaseModel):
             self.endpoint = "https://api.openai.com/v1"
         elif self.adapter != "blueprint" and (not self.endpoint or not self.endpoint.strip()):
             raise ValueError(f"Adapter {self.adapter!r} requires a non-empty endpoint")
-        if self.adapter == "openai_tts" and "api.openai.com" in (self.endpoint or "").lower() and not (self.api_key_env or "").strip():
-            self.api_key_env = "OPENAI_API_KEY"
+        if self.adapter == "openai_tts" and not (self.api_key_env or "").strip():
+            from urllib.parse import urlparse as _urlparse
+
+            _ep_parsed = _urlparse((self.endpoint or "").strip())
+            if _ep_parsed.scheme.lower() == "https" and (_ep_parsed.hostname or "").lower() == "api.openai.com":
+                self.api_key_env = "OPENAI_API_KEY"
         if self.adapter == "elevenlabs_tts" and not (self.api_key_env or "").strip():
             self.api_key_env = "ELEVENLABS_API_KEY"
         if self.adapter in {"fal_ai", "gemini_image"}:
@@ -1674,6 +1680,7 @@ class ProjectCreateRequest(BaseModel):
     default_image_engine_id: str | None = None
     default_writer_engine_id: str | None = None
     default_tts_engine_id: str | None = None
+    default_music_theme: str | None = None
     cast_sheet_engine_id: str | None = None
     cast_sheet_model: str | None = None
     initial_template: str = "escalation_hero_insets"
@@ -1734,6 +1741,7 @@ class ProjectPatchRequest(BaseModel):
     default_image_engine_id: str | None = None
     default_writer_engine_id: str | None = None
     default_tts_engine_id: str | None = None
+    default_music_theme: str | None = None
     cast_sheet_engine_id: str | None = None
     cast_sheet_model: str | None = None
     cast: dict[str, CastMember] | None = None
@@ -1959,6 +1967,7 @@ class ActionPlanRejectRequest(BaseModel):
 
 class SlotQaRequest(BaseModel):
     page_number: int | None = Field(default=None, ge=1)
+    render_id: str | None = None
     use_vlm: bool = True
     vlm_model: str | None = None
     engine_id: str | None = None

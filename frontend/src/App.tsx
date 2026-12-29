@@ -200,7 +200,7 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName ?? "";
       if (
@@ -211,11 +211,8 @@ export function App() {
       ) {
         return;
       }
-      if (e.key === "?") {
-        e.preventDefault();
-        setShortcutsModalOpen((v) => !v);
-        return;
-      }
+      const hasNativeDialogOpen =
+        typeof document !== "undefined" && Boolean(document.querySelector("dialog[open]"));
       const anyBlockingModalOpen =
         projectsModalOpen ||
         enginesDrawerOpen ||
@@ -227,7 +224,17 @@ export function App() {
         playerModalOpen ||
         onboardingOpen ||
         mcpModalOpen ||
-        shortcutsModalOpen;
+        shortcutsModalOpen ||
+        storyboardModalOpen ||
+        quickDrawerOpen ||
+        hasNativeDialogOpen;
+      if (e.key === "?") {
+        if (!anyBlockingModalOpen || shortcutsModalOpen) {
+          e.preventDefault();
+          setShortcutsModalOpen((v) => !v);
+        }
+        return;
+      }
       if (e.key === "c" || e.key === "C") {
         if (!anyBlockingModalOpen && projectRef.current) {
           e.preventDefault();
@@ -243,15 +250,26 @@ export function App() {
       } else if (e.key === "3") {
         setCanvasMode("mask");
       } else if (e.key === " " && projectRef.current) {
+        if (target?.closest("button, a, [role='button'], summary")) return;
         e.preventDefault();
         setPlayerModalOpen(true);
-      } else if (e.key === "ArrowLeft" && projectRef.current) {
+      } else if (
+        e.key === "ArrowLeft" &&
+        projectRef.current &&
+        canvasMode === "view" &&
+        !slotSheetOpen
+      ) {
         const curPages = projectRef.current.pages;
         setActivePageNumber((prev) => {
           const idx = curPages.findIndex((p) => p.page_number === prev);
           return idx > 0 ? curPages[idx - 1].page_number : prev;
         });
-      } else if (e.key === "ArrowRight" && projectRef.current) {
+      } else if (
+        e.key === "ArrowRight" &&
+        projectRef.current &&
+        canvasMode === "view" &&
+        !slotSheetOpen
+      ) {
         const curPages = projectRef.current.pages;
         setActivePageNumber((prev) => {
           const idx = curPages.findIndex((p) => p.page_number === prev);
@@ -273,6 +291,10 @@ export function App() {
     onboardingOpen,
     mcpModalOpen,
     shortcutsModalOpen,
+    storyboardModalOpen,
+    quickDrawerOpen,
+    canvasMode,
+    slotSheetOpen,
   ]);
 
   const refreshEnginesAndHealth = useCallback(async () => {
@@ -299,6 +321,8 @@ export function App() {
     return () => window.clearInterval(id);
   }, [refreshEnginesAndHealth]);
 
+  const projectLoadSeqRef = useRef(0);
+
   const loadProjectBySlug = useCallback(
     async (
       slug: string,
@@ -309,7 +333,9 @@ export function App() {
         preferredSlotTab?: SlotSheetTab;
       }
     ) => {
+      const seq = ++projectLoadSeqRef.current;
       const loaded = await api.getProject(slug);
+      if (seq !== projectLoadSeqRef.current) return loaded;
       setProject(loaded);
       if (typeof window !== "undefined" && window.localStorage) {
         window.localStorage.setItem(ACTIVE_SLUG_KEY, loaded.slug);

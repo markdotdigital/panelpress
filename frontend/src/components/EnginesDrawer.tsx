@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Activity,
   ChevronDown,
@@ -616,6 +616,17 @@ export function EnginesDrawer({
   const [rejectLargeLlmGb, setRejectLargeLlmGb] = useState(4.0);
   const [maxLeaseMinutes, setMaxLeaseMinutes] = useState(1440);
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (typeof document !== "undefined" && document.querySelector("dialog[open]")) return;
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
 
   if (!open) return null;
 

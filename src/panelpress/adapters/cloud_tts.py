@@ -207,6 +207,14 @@ def _repair_streaming_wav_bytes(wav_bytes: bytes) -> bytes:
     return bytes(buf)
 
 
+def _read_bounded_response(resp: Any, max_bytes: int) -> bytes:
+    """Read up to `max_bytes + 1` bytes from an HTTP response (fallback for zero-arg test stubs)."""
+    try:
+        return resp.read(max_bytes + 1)
+    except TypeError:
+        return resp.read()
+
+
 def _pick_by_speaker(candidates: tuple[str, ...], speaker: str) -> str:
     if not candidates:
         return ""
@@ -218,14 +226,15 @@ def _pick_by_speaker(candidates: tuple[str, ...], speaker: str) -> str:
 
 
 def _is_native_openai_tts(endpoint: str) -> bool:
-    raw = str(endpoint or "").strip().lower()
+    raw = str(endpoint or "").strip()
     if not raw:
         return True
     try:
-        host = (urllib.parse.urlparse(raw).hostname or "").lower()
+        parsed = urllib.parse.urlparse(raw)
+        host = (parsed.hostname or "").lower()
+        return parsed.scheme.lower() == "https" and host == "api.openai.com"
     except Exception:
-        host = ""
-    return host == "api.openai.com" or "api.openai.com" in raw
+        return False
 
 
 def _resolve_secret(engine: EngineConfig, default_env: str) -> tuple[str, str | None, bool]:
@@ -741,14 +750,17 @@ class OpenAITTSAdapter:
             headers=headers,
             method="POST",
         )
+        max_tts_bytes = 25 * 1024 * 1024
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw_bytes = resp.read()
+                raw_bytes = _read_bounded_response(resp, max_tts_bytes)
         except urllib.error.HTTPError as exc:
             body = _redact_secret(exc.read().decode("utf-8", errors="replace")[:400], secret_val)
             raise RuntimeError(f"OpenAI TTS HTTP {exc.code}: {body}") from exc
         except Exception as exc:
             raise RuntimeError(f"OpenAI TTS request failed: {_redact_secret(str(exc), secret_val)}") from exc
+        if len(raw_bytes) > max_tts_bytes:
+            raise RuntimeError("OpenAI TTS response exceeded 25 MiB limit.")
 
         if not raw_bytes or len(raw_bytes) < 44:
             raise RuntimeError("OpenAI TTS returned empty or truncated audio.")
@@ -881,9 +893,10 @@ class ElevenLabsTTSAdapter:
             },
             method="POST",
         )
+        max_tts_bytes = 25 * 1024 * 1024
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw_bytes = resp.read()
+                raw_bytes = _read_bounded_response(resp, max_tts_bytes)
         except urllib.error.HTTPError as exc:
             body = _redact_secret(exc.read().decode("utf-8", errors="replace")[:400], secret_val)
             raise RuntimeError(f"ElevenLabs TTS HTTP {exc.code}: {body}") from exc
@@ -891,6 +904,8 @@ class ElevenLabsTTSAdapter:
             raise RuntimeError(
                 f"ElevenLabs TTS request failed: {_redact_secret(str(exc), secret_val)}"
             ) from exc
+        if len(raw_bytes) > max_tts_bytes:
+            raise RuntimeError("ElevenLabs TTS response exceeded 25 MiB limit.")
 
         if not raw_bytes or len(raw_bytes) < 64:
             raise RuntimeError("ElevenLabs TTS returned empty or truncated audio.")

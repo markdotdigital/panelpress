@@ -520,7 +520,7 @@ export function ComicPlayerModal({
   const [exportReelJobId, setExportReelJobId] = useState<string | null>(null);
   const [exportReelProgressPct, setExportReelProgressPct] = useState<number | null>(null);
   const [exportReelStageText, setExportReelStageText] = useState<string>("");
-  const reelPollActiveRef = useRef(false);
+  const reelPollSeqRef = useRef(0);
   const [exportReelUrl, setExportReelUrl] = useState<string | null>(null);
   const [exportReelSrtUrl, setExportReelSrtUrl] = useState<string | null>(null);
   const [exportReelVttUrl, setExportReelVttUrl] = useState<string | null>(null);
@@ -538,7 +538,7 @@ export function ComicPlayerModal({
   const [exportVideoJobId, setExportVideoJobId] = useState<string | null>(null);
   const [exportVideoProgressPct, setExportVideoProgressPct] = useState<number | null>(null);
   const [exportVideoStageText, setExportVideoStageText] = useState<string>("");
-  const videoPollActiveRef = useRef(false);
+  const videoPollSeqRef = useRef(0);
   const [exportVideoUrl, setExportVideoUrl] = useState<string | null>(null);
   const [exportVideoPoster, setExportVideoPoster] = useState<string | null>(null);
   const [exportVideoSrtUrl, setExportVideoSrtUrl] = useState<string | null>(null);
@@ -560,17 +560,22 @@ export function ComicPlayerModal({
       setSpreadOverridePage(null);
       setSpreadZoomed(false);
     } else {
-      videoPollActiveRef.current = false;
-      reelPollActiveRef.current = false;
+      videoPollSeqRef.current += 1;
+      reelPollSeqRef.current += 1;
+      setExportingVideo(false);
+      setExportingReel(false);
     }
     return () => {
-      videoPollActiveRef.current = false;
-      reelPollActiveRef.current = false;
+      videoPollSeqRef.current += 1;
+      reelPollSeqRef.current += 1;
     };
   }, [open, initialViewMode]);
 
   useEffect(() => {
-    reelPollActiveRef.current = false;
+    videoPollSeqRef.current += 1;
+    reelPollSeqRef.current += 1;
+    setExportingVideo(false);
+    setExportingReel(false);
     setExportMixUrl(null);
     setExportMixMeta(null);
     setExportMixError(null);
@@ -791,9 +796,12 @@ export function ComicPlayerModal({
     return map;
   }, [project.locations]);
 
+  const scriptReqSeqRef = useRef(0);
+
   const loadScript = useCallback(
     async (keepCurrentBeat = false) => {
       if (!open) return;
+      const reqSeq = ++scriptReqSeqRef.current;
       setLoadingScript(true);
       try {
         const res = await getPlaybackScript(project.slug, {
@@ -803,6 +811,7 @@ export function ComicPlayerModal({
           engineId: selectedTtsEngineId || null,
           musicTheme: musicTheme || null,
         });
+        if (scriptReqSeqRef.current !== reqSeq) return;
         setBeats(res.beats ?? []);
         setActiveTtsModel(res.tts_model ?? null);
         if (res.default_music_theme) {
@@ -827,11 +836,14 @@ export function ComicPlayerModal({
             : "No panels or dialogue found yet on this issue."
         );
       } catch (err) {
+        if (scriptReqSeqRef.current !== reqSeq) return;
         setStatusMessage(
           err instanceof Error ? err.message : "Failed to load playback script."
         );
       } finally {
-        setLoadingScript(false);
+        if (scriptReqSeqRef.current === reqSeq) {
+          setLoadingScript(false);
+        }
       }
     },
     [open, project.slug, voiceMode, singleInstruct, includeSfx, initialPageNumber, selectedTtsEngineId, musicTheme]
@@ -841,7 +853,14 @@ export function ComicPlayerModal({
 
   useEffect(() => {
     if (!open) {
+      scriptReqSeqRef.current += 1;
       stopAllAudio();
+      if (audioCtxRef.current) {
+        void audioCtxRef.current.close?.().catch(() => {});
+        audioCtxRef.current = null;
+        pannerRef.current = null;
+        sourceAttachedRef.current = false;
+      }
       clearHudTimer();
       setIsPlaying(false);
       setSettingsOpen(false);
@@ -911,7 +930,7 @@ export function ComicPlayerModal({
         for (const bid of lookahead) prefetchedRef.current.delete(bid);
       }
     },
-    [project.slug, voiceMode, singleInstruct, includeSfx, selectedTtsEngineId]
+    [project.slug, voiceMode, singleInstruct, includeSfx, selectedTtsEngineId, musicTheme]
   );
 
   const advanceBeat = useCallback(
@@ -1283,17 +1302,20 @@ export function ComicPlayerModal({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
         (target.tagName === "INPUT" ||
           target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT")
+          target.tagName === "SELECT" ||
+          Boolean(target.isContentEditable))
       ) {
         return;
       }
       const lower = e.key.toLowerCase();
       if (e.key === " ") {
+        if (target?.closest("button, a, [role='button'], summary")) return;
         e.preventDefault();
         setIsPlaying((p) => (p ? false : beats.length > 0));
         wakeHud();
@@ -1460,6 +1482,7 @@ export function ComicPlayerModal({
     singleInstruct,
     includeSfx,
     selectedTtsEngineId,
+    musicTheme,
     spokenBeats.length,
   ]);
 
@@ -1505,7 +1528,7 @@ export function ComicPlayerModal({
     } finally {
       setRegenBusyBeatId(null);
     }
-  }, [activeBeat, regenBusyBeatId, stopBeatAudio, project.slug, voiceMode, singleInstruct, includeSfx, selectedTtsEngineId]);
+  }, [activeBeat, regenBusyBeatId, stopBeatAudio, project.slug, voiceMode, singleInstruct, includeSfx, selectedTtsEngineId, musicTheme]);
 
   const copyWatchLink = useCallback(async () => {
     if (typeof window === "undefined") return;
@@ -2672,7 +2695,7 @@ export function ComicPlayerModal({
                       `${res.width}x${res.height} · ${res.duration_sec.toFixed(1)}s · ${mb}MB`
                     );
                   };
-                  videoPollActiveRef.current = true;
+                  const myVideoSeq = ++videoPollSeqRef.current;
                   try {
                     const initial = await exportMotionComicVideo(project.slug, {
                       aspect_ratio: videoAspect,
@@ -2696,15 +2719,15 @@ export function ComicPlayerModal({
                       engine_id: selectedTtsEngineId || null,
                       async_mode: true,
                     });
-                    if (!videoPollActiveRef.current) return;
+                    if (videoPollSeqRef.current !== myVideoSeq) return;
                     if (initial.video_path || initial.video_url) {
                       applyResult(initial as ExportMotionComicResponse);
                     } else if (initial.job_id) {
                       const jid = initial.job_id;
                       setExportVideoJobId(jid);
-                      while (videoPollActiveRef.current) {
+                      while (videoPollSeqRef.current === myVideoSeq) {
                         const st = await fetchJobStatus<ExportMotionComicResponse>(jid);
-                        if (!videoPollActiveRef.current) break;
+                        if (videoPollSeqRef.current !== myVideoSeq) break;
                         if (typeof st.progress_pct === "number") {
                           setExportVideoProgressPct(st.progress_pct);
                         }
@@ -2733,17 +2756,16 @@ export function ComicPlayerModal({
                       }
                     }
                   } catch (err) {
-                    if (videoPollActiveRef.current) {
+                    if (videoPollSeqRef.current === myVideoSeq) {
                       setExportVideoError(
                         err instanceof Error ? err.message : "Motion Comic MP4 export failed"
                       );
                     }
                   } finally {
-                    if (videoPollActiveRef.current) {
+                    if (videoPollSeqRef.current === myVideoSeq) {
                       setExportingVideo(false);
                       setExportVideoJobId(null);
                     }
-                    videoPollActiveRef.current = false;
                   }
                 }}
                 className="flex-1 min-h-[36px] px-2.5 rounded-lg bg-[#00CEC9]/20 hover:bg-[#00CEC9]/30 border border-[#00CEC9]/50 text-[11px] font-medium text-[#E6E8EC] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
@@ -2977,7 +2999,7 @@ export function ComicPlayerModal({
                     setExportReelError(null);
                     setExportReelProgressPct(0);
                     setExportReelStageText("Starting Episode Reel stitch...");
-                    reelPollActiveRef.current = true;
+                    const myReelSeq = ++reelPollSeqRef.current;
                     try {
                       const initial = await exportEpisodeReel(project.slug, {
                         chapter_slugs: reelChapters,
@@ -2999,16 +3021,16 @@ export function ComicPlayerModal({
                         engine_id: selectedTtsEngineId || null,
                         async_mode: true,
                       });
-                      if (!reelPollActiveRef.current) return;
+                      if (reelPollSeqRef.current !== myReelSeq) return;
                       let finalRes: ExportEpisodeReelResponse | null = initial.video_url
                         ? (initial as ExportEpisodeReelResponse)
                         : null;
                       if (!finalRes && initial.job_id) {
                         const jid = initial.job_id;
                         setExportReelJobId(jid);
-                        while (reelPollActiveRef.current) {
+                        while (reelPollSeqRef.current === myReelSeq) {
                           const st = await fetchJobStatus<ExportEpisodeReelResponse>(jid);
-                          if (!reelPollActiveRef.current) break;
+                          if (reelPollSeqRef.current !== myReelSeq) break;
                           if (typeof st.progress_pct === "number") {
                             setExportReelProgressPct(st.progress_pct);
                           }
@@ -3035,7 +3057,7 @@ export function ComicPlayerModal({
                           await new Promise((r) => window.setTimeout(r, 500));
                         }
                       }
-                      if (finalRes && reelPollActiveRef.current) {
+                      if (finalRes && reelPollSeqRef.current === myReelSeq) {
                         const bust = Date.now();
                         setExportReelUrl(appendCacheBust(finalRes.video_url, bust));
                         setExportReelSrtUrl(
@@ -3049,15 +3071,14 @@ export function ComicPlayerModal({
                         );
                       }
                     } catch (err) {
-                      if (reelPollActiveRef.current) {
+                      if (reelPollSeqRef.current === myReelSeq) {
                         setExportReelError(err instanceof Error ? err.message : "Episode Reel stitch failed");
                       }
                     } finally {
-                      if (reelPollActiveRef.current) {
+                      if (reelPollSeqRef.current === myReelSeq) {
                         setExportingReel(false);
                         setExportReelJobId(null);
                       }
-                      reelPollActiveRef.current = false;
                     }
                   }}
                   className="flex-1 min-h-[34px] px-2.5 rounded-lg bg-fuchsia-500/20 hover:bg-fuchsia-500/30 border border-fuchsia-400/45 text-[11px] font-medium text-[#E6E8EC] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
@@ -3221,7 +3242,7 @@ export function ComicPlayerModal({
           </div>
         )}
 
-        {!loadingScript && missingClips.length > 0 && !isPlaying && (
+        {!loadingScript && missingClips.length > 0 && !isPlaying && viewMode !== "spread" && (
           <div
             data-testid="player-missing-clips-banner"
             className="pointer-events-auto max-w-xl rounded-full bg-[#0E1015]/90 backdrop-blur-md border border-[#00CEC9]/35 px-3 py-1.5 text-[11px] text-[#E6E8EC] flex items-center gap-2.5 shadow-xl"

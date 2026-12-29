@@ -2205,6 +2205,14 @@ def unload_engine_model(
         if req.model
         else None
     )
+    if engine.guard_policy is not None and engine.guard_policy.require_human_approval:
+        _enforce_protected_node_for_model_op(
+            engine,
+            registry=registry,
+            sse_bus=sse_bus,
+            model_name=target_model or engine.default_model or "active_model",
+            panel_id=f"model_unload:{target_model or 'active'}",
+        )
     unload_mode = "cleared_selection_only"
     note = ""
     unloaded_items: list[str] = []

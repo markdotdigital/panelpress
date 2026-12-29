@@ -1334,6 +1334,17 @@ export function ProjectModal({
     }
   }, [engines, newImageEngineTouched]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (typeof document !== "undefined" && document.querySelector("dialog[open]")) return;
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   const imageEngines = engines.filter((e) => e.enabled && (e.role === "image" || e.role === "both"));

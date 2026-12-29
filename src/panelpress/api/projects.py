@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from panelpress.adapters.writer import strip_llm_thinking
 from panelpress.api.errors import (
@@ -495,6 +495,7 @@ def get_project_diagnostics_endpoint(request: Request, slug: str) -> dict[str, A
             pdir,
             config_manager=getattr(request.app.state, "config_manager", None),
             engine_registry=getattr(request.app.state, "engine_registry", None),
+            readonly=True,
         )
         spoken_count = int(pb.get("spoken_count") or 0)
         cached_count = int(pb.get("cached_count") or 0)
@@ -538,7 +539,10 @@ def get_project_diagnostics_endpoint(request: Request, slug: str) -> dict[str, A
             )
             if wav_files:
                 audio_drama_path = f"exports/{wav_files[0].name}"
-            mp4_files = sorted(exports_dir.glob("*.mp4"), key=lambda p: p.name)
+            mp4_files = sorted(
+                (p for p in exports_dir.glob("*.mp4") if not p.name.startswith(".")),
+                key=lambda p: p.name,
+            )
             video_exports = [p.name for p in mp4_files]
             for mp4_p in mp4_files:
                 try:
@@ -948,7 +952,17 @@ async def stream_project_events(
     )
 
 
+_ALLOWED_PROJECT_FILE_SUBDIRS = frozenset(
+    {"panels", "crops", "masks", "cast", "locations", "pages", "exports", "audio"}
+)
+
+
 @router.get("/api/projects/{slug}/files/{rel_path:path}", response_model=None)
+@router.head(
+    "/api/projects/{slug}/files/{rel_path:path}",
+    response_model=None,
+    include_in_schema=False,
+)
 def serve_project_file(request: Request, slug: str, rel_path: str) -> FileResponse:
     store = request.app.state.project_store
     try:
@@ -964,6 +978,22 @@ def serve_project_file(request: Request, slug: str, rel_path: str) -> FileRespon
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Path escapes project root",
         )
+    try:
+        rel_parts = resolved.relative_to(pdir.resolve()).parts
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Path escapes project root",
+        ) from exc
+    if (
+        len(rel_parts) < 2
+        or rel_parts[0] not in _ALLOWED_PROJECT_FILE_SUBDIRS
+        or any(part.startswith(".") for part in rel_parts)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: only public media subdirectories may be served",
+        )
     if not resolved.is_file():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
 
@@ -971,7 +1001,10 @@ def serve_project_file(request: Request, slug: str, rel_path: str) -> FileRespon
     return FileResponse(
         path=resolved,
         media_type=media_type or "application/octet-stream",
-        headers={"Cache-Control": "no-store"},
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 
@@ -2199,7 +2232,7 @@ def clone_next_chapter_endpoint(
 
 class StoryboardBuildBody(BaseModel):
     scenes: list[dict[str, Any]] | None = None
-    script_text: str | None = None
+    script_text: str | None = Field(default=None, max_length=100_000)
     style_preset: str | None = None
     replace_existing_empty: bool = True
     dry_run: bool = False

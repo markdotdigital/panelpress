@@ -185,8 +185,9 @@ def _voice_pool_for_engine(
     if engine.adapter == "elevenlabs_tts":
         return list(ELEVENLABS_PREMADE_VOICES.keys())
     if engine.adapter == "openai_tts":
-        ep = (engine.endpoint or "").lower()
-        if not ep or "api.openai.com" in ep:
+        from panelpress.adapters.cloud_tts import _is_native_openai_tts
+
+        if _is_native_openai_tts(engine.endpoint or ""):
             return list(OPENAI_VOICES)
         return list(KOKORO_COMPAT_VOICES)
     return []
@@ -827,7 +828,10 @@ def apply_voice_style_dsp(
     if sampwidth != 2 or nchannels < 1 or nframes <= 0 or not raw_frames:
         return wav_bytes
 
-    pcm = np.frombuffer(raw_frames, dtype="<i2").astype(np.float64) / 32768.0
+    usable_bytes = len(raw_frames) - (len(raw_frames) % 2)
+    if usable_bytes <= 0:
+        return wav_bytes
+    pcm = np.frombuffer(raw_frames[:usable_bytes], dtype="<i2").astype(np.float64) / 32768.0
     if nchannels == 1:
         start, end = _trim_edge_silence_bounds(np.abs(pcm), framerate)
         trimmed = pcm[start:end]
@@ -870,11 +874,19 @@ def _try_synthesize_external_sfx(
         return None
     import urllib.request
 
+    from panelpress.score_synth import _is_safe_external_audio_url
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+            raise ValueError(f"Redirects are not allowed for external SFX endpoint (HTTP {code})")
+
     extra = sfx_engine.extra or {}
     custom_ep = str(extra.get("sfx_endpoint") or "").strip().rstrip("/")
     prompt = f"crisp graphic novel comic book sound effect: {normalize_sfx_text(sfx_text).lower()}, dry studio foley"
+    max_sfx_bytes = 5 * 1024 * 1024
+    opener = urllib.request.build_opener(_NoRedirect())
     try:
-        if custom_ep.startswith(("http://", "https://")):
+        if custom_ep and _is_safe_external_audio_url(custom_ep):
             payload = json.dumps({"prompt": prompt, "text": sfx_text, "duration_sec": 0.9}).encode("utf-8")
             req = urllib.request.Request(
                 custom_ep,
@@ -882,16 +894,28 @@ def _try_synthesize_external_sfx(
                 headers={"Content-Type": "application/json", "Accept": "audio/wav"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=12.0) as resp:
-                raw = resp.read()
-            if len(raw) >= 44 and raw[:4] == b"RIFF":
-                return raw, str(extra.get("sfx_model") or "external_neural_sfx")
+            with opener.open(req, timeout=12.0) as resp:
+                raw = resp.read(max_sfx_bytes + 1)
+            if len(raw) <= max_sfx_bytes and len(raw) >= 44 and raw[:4] == b"RIFF":
+                with wave.open(io.BytesIO(raw), "rb") as wf:
+                    sr = wf.getframerate()
+                    nch = wf.getnchannels()
+                    nf = wf.getnframes()
+                    if (
+                        wf.getsampwidth() == 2
+                        and nch in (1, 2)
+                        and 8000 <= sr <= 96000
+                        and 0 < nf <= sr * 30
+                    ):
+                        return raw, str(extra.get("sfx_model") or "external_neural_sfx")
         if sfx_engine.adapter == "elevenlabs_tts" and bool(extra.get("enable_sfx")):
             key_env = (sfx_engine.api_key_env or "ELEVENLABS_API_KEY").strip()
             api_key = (os.environ.get(key_env) or "").strip()
             if not api_key:
                 return None
             url = f"{(sfx_engine.endpoint or 'https://api.elevenlabs.io/v1').rstrip('/')}/sound-generation?output_format=pcm_24000"
+            if not _is_safe_external_audio_url(url):
+                return None
             payload = json.dumps({"text": prompt, "duration_seconds": 0.9}).encode("utf-8")
             req = urllib.request.Request(
                 url,
@@ -899,9 +923,9 @@ def _try_synthesize_external_sfx(
                 headers={"xi-api-key": api_key, "Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=15.0) as resp:
-                pcm_raw = resp.read()
-            if len(pcm_raw) >= 480:
+            with opener.open(req, timeout=15.0) as resp:
+                pcm_raw = resp.read(max_sfx_bytes + 1)
+            if len(pcm_raw) <= max_sfx_bytes and len(pcm_raw) >= 480:
                 usable = pcm_raw[: len(pcm_raw) - (len(pcm_raw) % 2)]
                 arr = np.frombuffer(usable, dtype="<i2").astype(np.float64) / 32768.0
                 return _encode_pcm16_wav(arr, sample_rate=24000, nchannels=1), "elevenlabs_sfx"
@@ -946,8 +970,11 @@ def synthesize_ambient_bed_wav(
     sample_rate: int = 24000,
 ) -> bytes:
     """Synthesize a deterministic, seamlessly loopable low-level atmospheric WAV bed."""
-    sr = max(8000, int(sample_rate))
-    dur = max(0.5, float(duration_sec))
+    import math
+
+    sr = max(8000, min(96000, int(sample_rate)))
+    raw_dur = float(duration_sec) if math.isfinite(float(duration_sec)) else 4.0
+    dur = max(0.5, min(30.0, raw_dur))
     n = int(round(sr * dur))
     category = _categorize_ambient_mood(mood)
     seed_bytes = hashlib.sha256(category.encode("utf-8")).digest()
@@ -1448,11 +1475,13 @@ def build_playback_script(
     engine_registry: EngineRegistry | None = None,
     requested_engine_id: str | None = None,
     music_theme: str | None = None,
+    readonly: bool = False,
 ) -> dict[str, Any]:
     """Compile ordered audio/camera beats across the issue (covers + panels + captions/balloons/SFX)."""
     beats: list[dict[str, Any]] = []
     audio_dir = project_dir / "audio"
-    audio_dir.mkdir(parents=True, exist_ok=True)
+    if not readonly:
+        audio_dir.mkdir(parents=True, exist_ok=True)
     rdir: Literal["ltr", "rtl"] = project.reading_direction
     eff_requested_engine_id = requested_engine_id or getattr(project, "default_tts_engine_id", None)
     tier, active_tts_eng, active_tts_adapter, _, _ = _resolve_tts_routing(
@@ -1510,15 +1539,30 @@ def build_playback_script(
     def _get_ambient_meta(loc_id: str | None, raw_mood: str) -> dict[str, Any]:
         map_key = loc_id or f"mood:{_categorize_ambient_mood(raw_mood)}"
         if map_key not in ambient_beds:
-            bed = ensure_ambient_bed_wav(project.slug, project_dir, raw_mood)
-            ambient_beds[map_key] = {
-                "location_id": loc_id,
-                "ambient_mood": raw_mood,
-                **bed,
-            }
+            if readonly:
+                cat = _categorize_ambient_mood(raw_mood)
+                key = ambient_cache_key(cat)
+                wav_p = audio_dir / f"{key}.wav"
+                exists = wav_p.is_file() and wav_p.stat().st_size >= 44
+                ambient_beds[map_key] = {
+                    "location_id": loc_id,
+                    "ambient_mood": raw_mood,
+                    "category": cat,
+                    "cache_key": key,
+                    "audio_url": f"/api/projects/{project.slug}/files/audio/{key}.wav" if exists else None,
+                    "duration_sec": wav_duration_sec(wav_p) if exists else 0.0,
+                    "cached": exists,
+                }
+            else:
+                bed = ensure_ambient_bed_wav(project.slug, project_dir, raw_mood)
+                ambient_beds[map_key] = {
+                    "location_id": loc_id,
+                    "ambient_mood": raw_mood,
+                    **bed,
+                }
         return ambient_beds[map_key]
 
-    music_score_engine = resolve_music_score_engine(config_manager)
+    music_score_engine = None if readonly else resolve_music_score_engine(config_manager)
 
     def _get_music_meta(raw_mood: str, scene_hint: str = "") -> dict[str, Any]:
         eff_theme = infer_music_theme(
@@ -1529,14 +1573,28 @@ def build_playback_script(
             explicit_theme=music_theme,
         )
         if eff_theme not in music_beds:
-            score = ensure_music_score_wav(
-                project.slug,
-                project_dir,
-                eff_theme,
-                stereo=True,
-                music_engine=music_score_engine,
-            )
-            music_beds[eff_theme] = score
+            if readonly:
+                from panelpress.score_synth import music_cache_key as _music_cache_key
+
+                key = _music_cache_key(eff_theme, stereo=True)
+                wav_p = audio_dir / f"{key}.wav"
+                exists = wav_p.is_file() and wav_p.stat().st_size >= 44
+                music_beds[eff_theme] = {
+                    "theme": eff_theme,
+                    "cache_key": key,
+                    "audio_url": f"/api/projects/{project.slug}/files/audio/{key}.wav" if exists else None,
+                    "duration_sec": wav_duration_sec(wav_p) if exists else 0.0,
+                    "cached": exists,
+                }
+            else:
+                score = ensure_music_score_wav(
+                    project.slug,
+                    project_dir,
+                    eff_theme,
+                    stereo=True,
+                    music_engine=music_score_engine,
+                )
+                music_beds[eff_theme] = score
         return music_beds[eff_theme]
 
     pages = sorted(project.pages, key=lambda p: p.page_number)
@@ -1741,7 +1799,7 @@ def build_playback_script(
             key = audio_cache_key(
                 cache_model,
                 instruct,
-                spoken_txt,
+                normalize_tts_all_caps(spoken_txt),
                 style=norm_style,
                 speed=raw_speed,
                 exaggeration=char_exg,
@@ -2179,7 +2237,9 @@ def _resolve_tts_routing(
             key_env = (eng_cfg.api_key_env or "ELEVENLABS_API_KEY").strip()
             return bool((os.environ.get(key_env) or "").strip())
         if eng_cfg.adapter == "openai_tts":
-            if not ep or "api.openai.com" in ep:
+            from panelpress.adapters.cloud_tts import _is_native_openai_tts
+
+            if _is_native_openai_tts(ep):
                 key_env = (eng_cfg.api_key_env or "OPENAI_API_KEY").strip()
                 return bool((os.environ.get(key_env) or "").strip())
             return True
@@ -2278,6 +2338,44 @@ def _select_tiiny_tts_engine(
     return None, None
 
 
+_TTS_ACRONYM_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "AI", "API", "CBZ", "CEO", "CIA", "CPU", "DNA", "EMP", "FBI", "GPU",
+        "HQ", "HUD", "ID", "LCD", "LED", "MP4", "NASA", "NATO", "NPU", "OCR",
+        "OK", "PDF", "PR", "RAM", "RPM", "SFX", "SOS", "SWAT", "TTS", "TV",
+        "UK", "UN", "US", "USA", "USB", "VIP", "VLM", "VR", "XP",
+    }
+)
+
+
+def normalize_tts_all_caps(text: str) -> str:
+    """Convert shouty ALL-CAPS comic text to natural sentence case for TTS while keeping acronyms."""
+    raw = str(text or "")
+    alpha_chars = [c for c in raw if c.isalpha()]
+    if len(alpha_chars) < 6:
+        return raw
+    upper_ratio = sum(1 for c in alpha_chars if c.isupper()) / float(len(alpha_chars))
+    if upper_ratio < 0.72:
+        return raw
+
+    def _convert_word(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        if tok in _TTS_ACRONYM_ALLOWLIST or len(tok) <= 2:
+            return tok
+        if tok.isupper():
+            return tok.lower()
+        return tok
+
+    lowered = re.sub(r"[A-Z]{3,}", _convert_word, raw)
+    # Re-capitalize first alpha character after sentence boundaries (. ! ? or start)
+    lowered = re.sub(
+        r"(^|[.!?]\s+)([a-z])",
+        lambda m: m.group(1) + m.group(2).upper(),
+        lowered,
+    )
+    return lowered
+
+
 def synthesize_text_cached(
     *,
     project_slug: str,
@@ -2299,7 +2397,7 @@ def synthesize_text_cached(
     force: bool = False,
 ) -> dict[str, Any]:
     """Synthesize text via Tiiny VoiceDesign, standalone Qwen3-TTS, or Kokoro-82M with WAV caching."""
-    clean_text = sanitize_comic_text(text).strip()
+    clean_text = normalize_tts_all_caps(sanitize_comic_text(text).strip())
     if not clean_text:
         raise ValueError("Cannot synthesize empty text.")
     norm_style = str(style or "speech").strip().lower()
@@ -2510,8 +2608,9 @@ def synthesize_text_cached(
                         fb_kokoro_eng,
                         clean_text,
                         model=fb_model,
-                        instruct=clean_instruct,
+                        instruct=_sanitize_voicedesign_instruct(clean_instruct),
                         voice=voice,
+                        speed=speed,
                         ref_audio=ref_audio,
                         ref_text=ref_text,
                         response_format="wav",
@@ -2562,6 +2661,7 @@ def synthesize_text_cached(
                     model=KOKORO_DEFAULT_MODEL,
                     instruct=clean_instruct,
                     voice=fb_voice,
+                    speed=speed,
                     response_format="wav",
                 )
                 fb_raw = bytes(fb_res["audio_bytes"])
@@ -2742,14 +2842,18 @@ def _read_wav_mono_f64(path: Path, target_sr: int = 24000) -> np.ndarray:
         sw = wf.getsampwidth()
         sr = wf.getframerate()
         raw = wf.readframes(wf.getnframes())
-    if sw != 2 or not raw:
+    if sw != 2 or not raw or not (1 <= nch <= 8) or not (8000 <= sr <= 192000):
         return np.zeros(0, dtype=np.float64)
-    arr = np.frombuffer(raw, dtype="<i2").astype(np.float64) / 32768.0
+    usable_bytes = len(raw) - (len(raw) % 2)
+    if usable_bytes <= 0:
+        return np.zeros(0, dtype=np.float64)
+    arr = np.frombuffer(raw[:usable_bytes], dtype="<i2").astype(np.float64) / 32768.0
     if nch > 1:
         usable = (arr.size // nch) * nch
         arr = arr[:usable].reshape(-1, nch).mean(axis=1)
     if sr != target_sr and arr.size > 1:
-        new_len = max(1, int(round(arr.size * (float(target_sr) / float(sr)))))
+        max_len = target_sr * 600
+        new_len = max(1, min(max_len, int(round(arr.size * (float(target_sr) / float(sr))))))
         x_old = np.linspace(0.0, 1.0, arr.size)
         x_new = np.linspace(0.0, 1.0, new_len)
         arr = np.interp(x_new, x_old, arr)
@@ -2763,10 +2867,14 @@ def _read_wav_stereo_f64(path: Path, target_sr: int = 24000) -> tuple[np.ndarray
         sw = wf.getsampwidth()
         sr = wf.getframerate()
         raw = wf.readframes(wf.getnframes())
-    if sw != 2 or not raw:
+    if sw != 2 or not raw or not (1 <= nch <= 8) or not (8000 <= sr <= 192000):
         empty = np.zeros(0, dtype=np.float64)
         return empty, empty
-    arr = np.frombuffer(raw, dtype="<i2").astype(np.float64) / 32768.0
+    usable_bytes = len(raw) - (len(raw) % 2)
+    if usable_bytes <= 0:
+        empty = np.zeros(0, dtype=np.float64)
+        return empty, empty
+    arr = np.frombuffer(raw[:usable_bytes], dtype="<i2").astype(np.float64) / 32768.0
     if nch >= 2:
         usable = (arr.size // nch) * nch
         mat = arr[:usable].reshape(-1, nch)
@@ -2774,7 +2882,8 @@ def _read_wav_stereo_f64(path: Path, target_sr: int = 24000) -> tuple[np.ndarray
     else:
         left, right = arr, arr.copy()
     if sr != target_sr and left.size > 1:
-        new_len = max(1, int(round(left.size * (float(target_sr) / float(sr)))))
+        max_len = target_sr * 600
+        new_len = max(1, min(max_len, int(round(left.size * (float(target_sr) / float(sr))))))
         x_old = np.linspace(0.0, 1.0, left.size)
         x_new = np.linspace(0.0, 1.0, new_len)
         left = np.interp(x_new, x_old, left)
@@ -3242,12 +3351,14 @@ def export_audio_drama_mix(
         out_rel = f"exports/{project.slug}_audio_drama{page_suffix}.wav"
         out_path = exports_dir / f"{project.slug}_audio_drama{page_suffix}.wav"
     _atomic_write_bytes(out_path, _encode_pcm16_wav(master, sample_rate=sr, nchannels=nch))
+    out_size = int(out_path.stat().st_size) if out_path.is_file() else 0
     dur = round(float(n_frames) / float(sr), 3)
     return {
         "ok": True,
         "slug": project.slug,
         "audio_path": out_rel,
         "audio_url": f"/api/projects/{project.slug}/files/{out_rel}",
+        "size_bytes": out_size,
         "duration_sec": dur,
         "beat_count": len(script["beats"]),
         "spoken_count": spoken_count,

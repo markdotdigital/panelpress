@@ -819,12 +819,18 @@ def _draw_panel_border_chrome(
         draw.polygon([(x + 1, y + 1) for x, y in expand_polygon(poly, -3)], outline=bcolor, width=1)
         draw.polygon([(x - 1, y - 1) for x, y in expand_polygon(poly, -5)], outline=accent, width=1)
     elif bstyle == "vaporwave_chrome":
-        # Electric magenta/cyan double-prism synthwave chrome bezel
+        # Electric magenta/cyan double-prism synthwave chrome bezel (clamped monochrome in bw_manga)
+        _acc = accent.lstrip("#")
+        _is_gray_acc = (
+            len(_acc) == 6
+            and _acc[0:2].lower() == _acc[2:4].lower() == _acc[4:6].lower()
+        )
+        chrome_sec = accent if _is_gray_acc else "#22D3EE"
         draw.polygon(poly, outline=bcolor, width=max(4, bwidth))
         draw.polygon(expand_polygon(poly, -3), outline=accent, width=2)
-        draw.polygon(expand_polygon(poly, -6), outline="#22D3EE", width=1)
+        draw.polygon(expand_polygon(poly, -6), outline=chrome_sec, width=1)
         for px, py in expand_polygon(poly, -3):
-            draw.rectangle([px - 4, py - 4, px + 4, py + 4], fill="#22D3EE", outline=accent, width=1)
+            draw.rectangle([px - 4, py - 4, px + 4, py + 4], fill=chrome_sec, outline=accent, width=1)
     elif bstyle == "codex_filigree":
         # Illuminated manuscript deep forest ink rule with gilt inner frame & diamond clasps
         draw.polygon(poly, outline=bcolor, width=max(4, bwidth))
