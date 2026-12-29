@@ -106,7 +106,7 @@ Turn any scripted comic issue into an interactive voice-acted audio drama:
   - `render_page(slug, page_number, ...)` — render all unrendered/unlocked slots on a page and composite.
   - `get_project_diagnostics(slug)` — summarize slot render coverage, lock state, QA warnings, cast voice assignments, and export readiness.
 - **MCP Resources (`resources/list`, `resources/read`):**
-  - `panelpress://styles`, `panelpress://templates`, `panelpress://craft-recipes`, `panelpress://projects`, and template `panelpress://projects/{slug}`.
+  - `panelpress://catalog/styles`, `panelpress://catalog/templates`, `panelpress://catalog/craft`, `panelpress://projects`, and template `panelpress://projects/{slug}`.
 - **MCP Prompts (`prompts/list`, `prompts/get`):**
   - `create_comic_issue`, `visual_style_shootout`, `audit_and_polish_issue`, `produce_audio_drama`.
 
