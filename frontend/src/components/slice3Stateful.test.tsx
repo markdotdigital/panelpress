@@ -5,6 +5,7 @@ import * as api from "../api/client";
 import { App } from "../App";
 import { B5Canvas } from "./B5Canvas";
 import { CastBibleModal } from "./CastBibleModal";
+import { ComicPlayerModal } from "./ComicPlayerModal";
 import { DirectorChatPane } from "./DirectorChatPane";
 import { PanelQuickDrawer } from "./PanelQuickDrawer";
 import { ProjectModal } from "./ProjectModal";
@@ -362,6 +363,20 @@ class MiniElement extends MiniNode {
     };
     visit(this);
     return results;
+  }
+
+  currentTime = 0;
+  volume = 1;
+  muted = false;
+  paused = true;
+  playbackRate = 1;
+  src = "";
+  pause() {
+    this.paused = true;
+  }
+  play() {
+    this.paused = false;
+    return Promise.resolve();
   }
 
   querySelector(selector: string): MiniElement | null {
@@ -4441,5 +4456,234 @@ describe("Slice 3 stateful regression tests", () => {
     await act(async () => {
       resolveChat();
     });
+  });
+
+  it("Wave 8 stateful UI: ProjectModal StylePresetGallery syncs Print Finish & ComicPlayerModal toggles Spatial Stereo + Reverb into Export WAV", async () => {
+    vi.spyOn(api, "listStylePresets").mockResolvedValue({
+      presets: [],
+    });
+    const exportSpy = vi.spyOn(api, "exportAudioDrama").mockResolvedValue({
+      ok: true,
+      slug: "wave8-ui",
+      audio_path: "exports/wave8-ui_audio_drama.wav",
+      audio_url: "/api/projects/wave8-ui/files/exports/wave8-ui_audio_drama.wav",
+      sample_rate: 24000,
+      duration_sec: 4.2,
+      beat_count: 2,
+      spoken_count: 1,
+      sfx_count: 1,
+      channels: 1,
+      stereo: false,
+      reverb_amount: 0.42,
+      spatial_panned_beats: 0,
+      warnings: [],
+    });
+    vi.spyOn(api, "getPlaybackScript").mockResolvedValue({
+      ok: true,
+      slug: "wave8-ui",
+      title: "Wave 8 UI",
+      voice_mode: "cast",
+      reading_direction: "ltr",
+      tts_model: "kokoro",
+      beat_count: 1,
+      spoken_count: 1,
+      cached_count: 0,
+      estimated_duration_sec: 1.5,
+      beats: [
+        {
+          beat_id: "b1",
+          kind: "balloon",
+          page_number: 1,
+          template_id: "full_bleed_splash_1panel",
+          is_cover: false,
+          cover_role: null,
+          slot_id: "s1",
+          panel_id: "p1_s1",
+          speaker: "Celeste",
+          cast_id: "celeste",
+          style: "speech",
+          text: "The seventh gear is waking.",
+          voice_instruct: "clear",
+          cache_key: "k1",
+          cached: false,
+          audio_url: null,
+          duration_sec: 1.5,
+          panel_bbox: [0, 0, 1, 1],
+          item_coords: [0.1, 0.1, 0.3, 0.3],
+          pan: -0.45,
+          page_image_url: null,
+          panel_image_url: null,
+        },
+      ],
+    });
+
+    const h = await setupDom();
+    harness = h;
+    const createdPayloads: Array<Record<string, unknown>> = [];
+    await act(async () => {
+      h.root.render(
+        <ProjectModal
+          open
+          onClose={() => {}}
+          projects={[]}
+          activeProject={null}
+          templates={{ turning_point_4panel: TEMPLATE_META } as Record<any, any>}
+          engines={[]}
+          fonts={[]}
+          onSelectProject={() => {}}
+          onCreateProject={async (payload) => {
+            createdPayloads.push(payload as unknown as Record<string, unknown>);
+          }}
+          onPatchProject={async () => {}}
+        />
+      );
+    });
+
+    // Click New Project style preset card for Art Nouveau Mucha -> submit form to prove Print Finish synced to ukiyoe_washi
+    const muchaCard = h.container.querySelector('[data-testid="style-card-art_nouveau_mucha"]')!;
+    expect(muchaCard).not.toBeNull();
+    await act(async () => {
+      muchaCard.click();
+    });
+    const titleInput = h.container.querySelector('input[placeholder*="Midnight"]') as MiniHTMLInputElement | null;
+    const allInputs = h.container.querySelectorAll("input");
+    const targetTitleInput = titleInput ?? (allInputs.find((el) => el.getAttribute("type") === "text") as MiniHTMLInputElement);
+    await act(async () => {
+      setInputValue(targetTitleInput, "Gilded Test");
+    });
+    const newForm = h.container.querySelector("form")!;
+    await act(async () => {
+      newForm.dispatchEvent(new MiniEvent("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(createdPayloads).toHaveLength(1);
+    expect(createdPayloads[0].style_preset).toBe("art_nouveau_mucha");
+    expect((createdPayloads[0].page_chrome as Record<string, unknown>).print_finish).toBe("ukiyoe_washi");
+
+    // Re-open New Project tab, override Print Finish to 'auto', and verify updated payload
+    await act(async () => {
+      h.container.querySelector('[data-testid="tab-new-project"]')!.click();
+    });
+    const finishSelect = h.container.querySelector(
+      '[data-testid="new-project-chrome-print-finish"]'
+    )!;
+    const titleInput2 = h.container.querySelector('input[placeholder*="Midnight"]') as MiniHTMLInputElement | null;
+    const targetTitleInput2 =
+      titleInput2 ??
+      (h.container.querySelectorAll("input").find((el) => el.getAttribute("type") === "text") as MiniHTMLInputElement);
+    await act(async () => {
+      setSelectValue(finishSelect, "auto");
+    });
+    await act(async () => {
+      setInputValue(targetTitleInput2, "Auto Finish Test");
+    });
+    const newForm2 = h.container.querySelector("form")!;
+    await act(async () => {
+      newForm2.dispatchEvent(new MiniEvent("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(createdPayloads).toHaveLength(2);
+    expect((createdPayloads[1].page_chrome as Record<string, unknown>).print_finish).toBe("auto");
+
+    // Now mount ComicPlayerModal and toggle Spatial Stereo OFF + set Reverb to 0.42 + click Export WAV
+    const proj: ProjectState = {
+      schema_version: 1,
+      slug: "wave8-ui",
+      title: "Wave 8 UI",
+      subtitle: "",
+      issue_badge: "ISSUE #01",
+      synopsis: "",
+      autonomy_level: 2,
+      default_image_engine_id: "blueprint-local",
+      default_writer_engine_id: null,
+      cast: {},
+      pages: [
+        {
+          page_number: 1,
+          template_id: "full_bleed_splash_1panel",
+          scene_header: "S1",
+          cover_meta: null,
+          composite_path: null,
+          slots: {},
+          snapshots: [],
+        },
+      ],
+      chat_history: [],
+      pdf_path: null,
+      continuity_sheet_path: null,
+      created_at: "2026-12-29T00:00:00Z",
+      updated_at: "2026-12-29T00:00:00Z",
+    };
+
+    await act(async () => {
+      h.root.render(
+        <ComicPlayerModal
+          open
+          onClose={() => {}}
+          project={proj}
+          cacheBust={1}
+          pdfUrl="/test.pdf"
+          initialBeats={[
+            {
+              beat_id: "b1",
+              kind: "balloon",
+              page_number: 1,
+              template_id: "full_bleed_splash_1panel",
+              is_cover: false,
+              cover_role: null,
+              slot_id: "s1",
+              panel_id: "p1_s1",
+              speaker: "Celeste",
+              cast_id: "celeste",
+              style: "speech",
+              text: "The seventh gear is waking.",
+              voice_instruct: "clear",
+              cache_key: "k1",
+              cached: false,
+              audio_url: null,
+              duration_sec: 1.5,
+              panel_bbox: [0, 0, 1, 1],
+              item_coords: [0.1, 0.1, 0.3, 0.3],
+              pan: -0.45,
+              page_image_url: null,
+              panel_image_url: null,
+            },
+          ]}
+        />
+      );
+    });
+
+    // Spatial Stereo starts ON -> pan indicator is visible
+    expect(h.container.querySelector('[data-testid="mixer-pan-indicator"]')).not.toBeNull();
+
+    // Toggle Spatial Stereo OFF -> pan indicator hides
+    const stereoToggle = h.container.querySelector(
+      '[data-testid="mixer-spatial-stereo"]'
+    ) as MiniHTMLInputElement;
+    await act(async () => {
+      setCheckboxChecked(stereoToggle, false);
+    });
+    expect(h.container.querySelector('[data-testid="mixer-pan-indicator"]')).toBeNull();
+
+    // Adjust Reverb slider to 0.42
+    const reverbSlider = h.container.querySelector(
+      '[data-testid="mixer-reverb-amount"]'
+    ) as MiniHTMLInputElement;
+    await act(async () => {
+      setInputValue(reverbSlider, "0.42");
+    });
+
+    // Click Export Audio Drama (.wav) and verify stereo=false and reverb_amount=0.42 reach backend API
+    const exportBtn = h.container.querySelector('[data-testid="export-audio-drama-btn"]')!;
+    await act(async () => {
+      exportBtn.click();
+    });
+    expect(exportSpy).toHaveBeenCalledWith(
+      "wave8-ui",
+      expect.objectContaining({
+        stereo: false,
+        reverb_amount: 0.42,
+      })
+    );
+    const link = h.container.querySelector('[data-testid="export-audio-drama-link"]');
+    expect(link?.textContent).toContain("MONO");
   });
 });

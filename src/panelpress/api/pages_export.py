@@ -41,7 +41,11 @@ from panelpress.models import (
     ProjectState,
     Slot,
 )
-from panelpress.page_critic import audit_composited_page, auto_polish_page_state
+from panelpress.page_critic import (
+    audit_composited_page,
+    auto_polish_page_state,
+    classify_polish_issue,
+)
 from panelpress.project_store import (
     SlotNotFoundError,
     resolve_safe_repo_path,
@@ -507,19 +511,24 @@ def auto_polish_page_endpoint(
             project_dir=pdir,
             use_vlm=False,
         )
+        prev_report = (
+            target_page.critic_report.model_copy(deep=True)
+            if target_page.critic_report is not None
+            else None
+        )
         # Preserve any existing VLM issues already persisted on the page so auto-polish heals them too
         combined_issues = list(before_report.issues)
-        if target_page.critic_report and target_page.critic_report.issues:
+        if prev_report and prev_report.issues:
             seen_keys = {(i.code, i.slot_id, i.message) for i in combined_issues}
-            for prev_iss in target_page.critic_report.issues:
+            for prev_iss in prev_report.issues:
                 key = (prev_iss.code, prev_iss.slot_id, prev_iss.message)
                 if key not in seen_keys:
                     combined_issues.append(prev_iss)
                     seen_keys.add(key)
         seed_report = before_report.model_copy(update={"issues": combined_issues})
         before_score = int(
-            target_page.critic_report.score
-            if (target_page.critic_report is not None and target_page.critic_report.score < before_report.score)
+            prev_report.score
+            if (prev_report is not None and prev_report.score < before_report.score)
             else before_report.score
         )
 
@@ -571,6 +580,79 @@ def auto_polish_page_endpoint(
             project_dir=pdir,
             use_vlm=False,
         )
+        # Never erase unresolved VLM visual issues when running fast deterministic polish (use_vlm=False)
+        if not req.use_vlm and prev_report is not None and prev_report.mode == "vlm_hybrid":
+            if not fixes_applied:
+                after_report = prev_report
+            else:
+                fixed_balloon_slots = {
+                    str(f.get("slot_id") or "")
+                    for f in fixes_applied
+                    if f.get("action") in ("reset_balloon_auto_layout", "relocate_balloon_away_from_face")
+                    and f.get("slot_id")
+                }
+                fixed_sfx_slots = {
+                    str(f.get("slot_id") or "")
+                    for f in fixes_applied
+                    if f.get("action") in ("canonicalize_sfx", "clamp_sfx_safe_bounds")
+                    and f.get("slot_id")
+                }
+                fixed_caption_slots = {
+                    str(f.get("slot_id") or "")
+                    for f in fixes_applied
+                    if f.get("action") == "reset_caption_auto_layout"
+                    and f.get("slot_id")
+                }
+                carried_issues = list(after_report.issues)
+                seen_after = {(i.code, i.slot_id, i.message) for i in carried_issues}
+                carried_vlm_count = 0
+                carried_consistency_drift = False
+                for prev_iss in prev_report.issues or []:
+                    if (prev_iss.details or {}).get("source") != "vlm_hybrid":
+                        continue
+                    cat = classify_polish_issue(prev_iss)
+                    sid = str(prev_iss.slot_id or "").strip()
+                    addressed = (
+                        (cat == "balloon" and ((sid in fixed_balloon_slots) if sid else bool(fixed_balloon_slots)))
+                        or (cat in ("sfx_spell", "sfx_bounds") and ((sid in fixed_sfx_slots) if sid else bool(fixed_sfx_slots)))
+                        or (cat == "caption" and ((sid in fixed_caption_slots) if sid else bool(fixed_caption_slots)))
+                    )
+                    if addressed:
+                        continue
+                    key = (prev_iss.code, prev_iss.slot_id, prev_iss.message)
+                    if key not in seen_after:
+                        carried_issues.append(prev_iss)
+                        seen_after.add(key)
+                        carried_vlm_count += 1
+                        if prev_iss.code == "cross_panel_consistency_drift":
+                            carried_consistency_drift = True
+                if carried_vlm_count > 0:
+                    err_cnt = sum(1 for i in carried_issues if i.severity == "error")
+                    warn_cnt = sum(1 for i in carried_issues if i.severity != "error")
+                    re_score = max(0, min(100, 100 - err_cnt * 18 - warn_cnt * 8))
+                    re_cons_ok = after_report.cross_panel_consistency_ok and (not carried_consistency_drift)
+                    re_passed = (
+                        after_report.balloon_face_ok
+                        and after_report.tail_starburst_bounds_ok
+                        and after_report.reading_order_ok
+                        and after_report.sfx_spelling_ok
+                        and re_cons_ok
+                        and err_cnt == 0
+                    )
+                    after_report = after_report.model_copy(
+                        update={
+                            "mode": "vlm_hybrid",
+                            "vlm_model": prev_report.vlm_model,
+                            "issues": carried_issues,
+                            "score": re_score,
+                            "cross_panel_consistency_ok": re_cons_ok,
+                            "passed": re_passed,
+                            "notes": (
+                                f"{after_report.notes} Preserved {carried_vlm_count} unresolved VLM issue(s); "
+                                "re-run Page Critic with VLM to confirm full visual resolution."
+                            ).strip(),
+                        }
+                    )
         target_page.critic_report = after_report
         saved = store.save_project(working)
         updated_page = saved.pages[n - 1]

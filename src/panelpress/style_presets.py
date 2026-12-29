@@ -740,7 +740,7 @@ GENRE_STYLE_PRESETS: dict[str, dict[str, Any]] = {
                 "trigger": "ccxl-mucha ",
             }
         ],
-        "negative_style_guard": "photorealistic, 3d render, photograph, DSLR, modern neon plastic",
+        "negative_style_guard": "photorealistic, 3d render, photograph, DSLR, modern neon plastic, poster text, title banner, typography, letters, caption banner, decorative border text, logo, watermark, signature",
         "visual_dna": "Alphonse Mucha Art Nouveau decorative graphic novel illustration, intricate gold-leaf filigree motifs, sinuous botanical ink outlines, muted sage rose ochre and ivory lithograph palette, NOT photorealistic",
     },
     "pixel_art_16bit": {

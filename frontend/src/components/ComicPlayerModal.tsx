@@ -323,6 +323,9 @@ export function ComicPlayerModal({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const ambientAudioRef = useRef<HTMLAudioElement | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const pannerRef = useRef<StereoPannerNode | null>(null);
+  const sourceAttachedRef = useRef(false);
   const ambientSrcRef = useRef<string>("");
   const silentTimerRef = useRef<number | null>(null);
   const hudTimerRef = useRef<number | null>(null);
@@ -852,6 +855,67 @@ export function ComicPlayerModal({
     const isSfx = activeBeat?.kind === "sfx";
     audioRef.current.volume = Math.max(0, Math.min(1, isSfx ? sfxGain : voiceGain));
   }, [activeBeat?.kind, sfxGain, voiceGain]);
+
+  // Live Web Audio StereoPannerNode for real-time Watch Mode spatial panning (graceful fallback if unavailable)
+  useEffect(() => {
+    const panVal = spatialStereo
+      ? Math.max(-1, Math.min(1, typeof activeBeat?.pan === "number" ? activeBeat.pan : 0))
+      : 0;
+    if (
+      open &&
+      isPlaying &&
+      audioRef.current &&
+      !sourceAttachedRef.current &&
+      typeof window !== "undefined"
+    ) {
+      const AudioCtxCtor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (typeof AudioCtxCtor === "function") {
+        try {
+          const ctx = new AudioCtxCtor();
+          if (
+            typeof ctx.createMediaElementSource === "function" &&
+            typeof ctx.createStereoPanner === "function"
+          ) {
+            const src = ctx.createMediaElementSource(audioRef.current);
+            const panner = ctx.createStereoPanner();
+            panner.pan.value = panVal;
+            src.connect(panner);
+            panner.connect(ctx.destination);
+            audioCtxRef.current = ctx;
+            pannerRef.current = panner;
+            sourceAttachedRef.current = true;
+          } else {
+            void ctx.close?.().catch(() => {});
+          }
+        } catch {
+          // Graceful fallback to unpanned native HTMLAudioElement
+        }
+      }
+    }
+    if (pannerRef.current) {
+      try {
+        pannerRef.current.pan.value = panVal;
+      } catch {
+        // Ignore panner range errors
+      }
+    }
+    if (open && isPlaying && audioCtxRef.current?.state === "suspended") {
+      void audioCtxRef.current.resume().catch(() => {});
+    }
+  }, [open, isPlaying, activeBeat?.pan, spatialStereo]);
+
+  useEffect(() => {
+    return () => {
+      if (audioCtxRef.current) {
+        void audioCtxRef.current.close?.().catch(() => {});
+        audioCtxRef.current = null;
+        pannerRef.current = null;
+        sourceAttachedRef.current = false;
+      }
+    };
+  }, []);
 
   // Keyboard navigation
   useEffect(() => {
@@ -1778,12 +1842,15 @@ export function ComicPlayerModal({
                 {Math.round(ambientGain * 100)}%
               </span>
             </label>
-            <label className="flex items-center justify-between gap-2 text-[11px] text-[#A6ADBC]">
-              <span className="w-14 shrink-0">Reverb</span>
+            <label
+              className="flex items-center justify-between gap-2 text-[11px] text-[#A6ADBC]"
+              title="Scene-aware room acoustics early-reflection amount applied during mastered WAV export"
+            >
+              <span className="w-16 shrink-0">Reverb <span className="text-[9px] text-[#8C93A3]">WAV</span></span>
               <input
                 type="range"
                 data-testid="mixer-reverb-amount"
-                aria-label="Room acoustics reverb amount"
+                aria-label="Room acoustics reverb amount for WAV export"
                 aria-valuetext={`${Math.round(reverbAmount * 100)}%`}
                 min={0}
                 max={0.6}
@@ -1796,15 +1863,18 @@ export function ComicPlayerModal({
                 {Math.round(reverbAmount * 100)}%
               </span>
             </label>
-            <label className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-[#A6ADBC] cursor-pointer">
-              <span>Spatial Stereo Mix</span>
+            <label
+              className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-[#A6ADBC] cursor-pointer"
+              title="Pan character dialogue and SFX horizontally across L/R channels to match panel & balloon placement (live + WAV export)"
+            >
+              <span>Spatial Stereo</span>
               <input
                 type="checkbox"
                 data-testid="mixer-spatial-stereo"
                 checked={spatialStereo}
                 onChange={(e) => setSpatialStereo(e.target.checked)}
                 {...({ switch: "" } as Record<string, unknown>)}
-                className="accent-[#00CEC9] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00CEC9]"
+                className="h-4 w-7 rounded-full accent-[#00CEC9] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00CEC9]"
               />
             </label>
             {typeof activeBeat?.pan === "number" && spatialStereo && (

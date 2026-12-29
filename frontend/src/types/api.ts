@@ -1508,14 +1508,13 @@ export interface PageAutoPolishResponse {
 
 export interface ExportAudioDramaRequest {
   voice_mode?: PlaybackVoiceMode;
-  single_voice_instruct?: string;
   include_sfx?: boolean;
   include_ambient?: boolean;
   voice_gain?: number;
   sfx_gain?: number;
   ambient_gain?: number;
-  gap_ms?: number;
-  start_page?: number;
+  beat_gap_sec?: number;
+  synthesize_missing?: boolean;
   stereo?: boolean;
   reverb_amount?: number;
   engine_id?: string | null;

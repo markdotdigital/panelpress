@@ -1402,6 +1402,19 @@ def _strip_layout_meta_phrases(text: str) -> str:
     return cleaned.strip(" ,;:")
 
 
+_NEGATED_STYLE_PHRASE_RE = re.compile(
+    r"\b(?:not|no|non|never|anti|avoid|without)[\s\-]+(?:a\s+)?"
+    r"(?:photoreal(?:istic|ism)?|hyperreal(?:istic|ism)?|photograph(?:y|ic)?|"
+    r"live[\s\-]+action|real[\s\-]+photo)\b",
+    re.IGNORECASE,
+)
+
+
+def strip_negated_photoreal_phrases(text: str) -> str:
+    """Remove negated photorealism phrases ('NOT photorealistic', 'non-photorealistic') before style detection."""
+    return _NEGATED_STYLE_PHRASE_RE.sub(" ", str(text or ""))
+
+
 def compile_drawthings_prompt(
     *,
     positive: str,
@@ -1532,6 +1545,14 @@ def compile_drawthings_prompt(
         or ref_style == "moodboard"
     )
     is_modern_dit = is_qwen21 or _is_modern_dit_model(model_low)
+    is_anima = "anima" in model_low or (reg_spec is not None and reg_spec.family == "anima")
+    model_supports_refs = (
+        reg_spec is None
+        or reg_spec.supports_kontext
+        or reg_spec.supports_multi_ref
+        or int(reg_spec.max_refs or 0) > 0
+    )
+    effective_has_refs = bool(has_references) and (model_supports_refs or not is_modern_dit)
     is_illustrious = (not is_modern_dit) and (
         (reg_spec is not None and reg_spec.prompt_syntax == "booru_tags")
         or any(tok in model_low for tok in ("illustrious", "hassaku", "nova", "pony", "anime", "wai", "noob"))
@@ -1541,8 +1562,9 @@ def compile_drawthings_prompt(
     pos_low = pos_text.lower()
     style_low = clean_style.lower()
     style_haystack = f"{pos_low} {style_low}"
+    style_haystack_affirmed = strip_negated_photoreal_phrases(style_haystack).lower()
     photoreal_requested = any(
-        t in style_haystack
+        t in style_haystack_affirmed
         for t in (
             "photoreal",
             "hyperreal",
@@ -1582,9 +1604,22 @@ def compile_drawthings_prompt(
             "moebius",
             "euro-bd",
             "art deco",
+            "art nouveau",
+            "mucha",
+            "lithograph",
             "arcane",
             "woodblock",
             "ukiyo-e",
+            "ukiyoe",
+            "risograph",
+            "ben-day",
+            "halftone",
+            "pixel art",
+            "16-bit",
+            "papercut",
+            "diorama",
+            "sumi-e",
+            "sumie",
             "editorial",
             "noir illustration",
             "concept art",
@@ -1594,10 +1629,15 @@ def compile_drawthings_prompt(
     )
     non_anime_style = photoreal_requested or stylized_non_anime_requested
     style_allows_realistic = non_anime_style or any(
-        t in style_low for t in ("realistic", "3d", "cel")
+        t in strip_negated_photoreal_phrases(style_low).lower() for t in ("realistic", "3d", "cel")
     )
     extra_dna: list[str] = []
     extra_negs: list[str] = []
+    if is_anima and not is_cast_sheet:
+        extra_negs.append(
+            "comic page, multi-panel, split panels, panel grid, gutter, speech bubble, "
+            "comic strip, borders, diptych, triptych, collage"
+        )
 
     if is_illustrious or (is_modern_dit and not non_anime_style):
         if not (is_cast_sheet and style_allows_realistic):
@@ -1697,7 +1737,7 @@ def compile_drawthings_prompt(
     for pr in matched_presets[:4]:
         char_name = str(pr.get("name") or pr.get("id") or "").strip()
         c1 = str(pr.get("chunk1_identity") or "").strip()
-        if c1 and (not is_modern_dit or not has_references) and c1.lower()[:28] not in pos_low:
+        if c1 and (not is_modern_dit or not effective_has_refs) and c1.lower()[:28] not in pos_low:
             extra_identity_dna.append(
                 f"{char_name}: {c1}" if len(matched_presets) > 1 and char_name else c1
             )
@@ -1727,10 +1767,35 @@ def compile_drawthings_prompt(
     parts: list[str] = []
     if is_modern_dit:
         if stylized_non_anime_requested and not any(
-            t in style_haystack for t in ("hyperreal", "35mm", "anamorphic", "live action", "real photo")
+            t in style_haystack_affirmed for t in ("hyperreal", "35mm", "anamorphic", "live action", "real photo")
         ):
+            is_matte_print_style = any(
+                t in style_haystack
+                for t in (
+                    "ligne claire",
+                    "woodblock",
+                    "ukiyo-e",
+                    "ukiyoe",
+                    "risograph",
+                    "ben-day",
+                    "halftone",
+                    "art nouveau",
+                    "mucha",
+                    "lithograph",
+                    "pixel art",
+                    "16-bit",
+                    "papercut",
+                    "diorama",
+                    "sumi-e",
+                    "sumie",
+                    "gouache",
+                    "watercolor",
+                )
+            ) and not any(t in style_haystack for t in ("gta", "rockstar", "vice city", "key art", "glossy"))
             panel_frame_lead = (
-                "Single full-bleed glossy cinematic key-art comic panel illustration in a rich atmospheric environment. "
+                "Single full-bleed stylized graphic novel comic panel illustration in a rich atmospheric environment. "
+                if is_matte_print_style
+                else "Single full-bleed glossy cinematic key-art comic panel illustration in a rich atmospheric environment. "
             )
         elif photoreal_requested:
             panel_frame_lead = (
@@ -1742,7 +1807,7 @@ def compile_drawthings_prompt(
             )
         if is_cast_sheet:
             style_clause = f" ({clean_style})" if clean_style else ""
-            if has_references:
+            if effective_has_refs:
                 if str(sheet_layout or "").strip().lower() == "turnaround":
                     parts.append(
                         f"Clean character turnaround reference sheet{style_clause} on a solid neutral white studio background. "
@@ -1759,7 +1824,7 @@ def compile_drawthings_prompt(
                 parts.append(
                     f"Clean character reference sheet{style_clause} on a solid neutral white studio background:"
                 )
-        elif has_references:
+        elif effective_has_refs:
             clean_ref_labels = [
                 str(lbl).strip() for lbl in (reference_labels or []) if str(lbl).strip()
             ][:4]
@@ -1934,7 +1999,7 @@ def compile_drawthings_prompt(
             parts.append(pos_text)
         if not is_cast_sheet and clean_style and clean_style.lower()[:24] not in pos_low:
             parts.append(f"Visual aesthetic: {clean_style}.")
-        if extra_identity_dna and not has_references:
+        if extra_identity_dna and not effective_has_refs:
             parts.append(", ".join(extra_identity_dna))
         if extra_wardrobe_dna:
             parts.append("Character wardrobes: " + "; ".join(extra_wardrobe_dna) + ".")

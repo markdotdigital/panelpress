@@ -33,6 +33,7 @@ from panelpress.adapters.drawthings_client import (
     acquire_drawthings_render_lock,
     compile_drawthings_prompt,
     is_drawthings_wedge_error,
+    strip_negated_photoreal_phrases,
 )
 from panelpress.adapters.drawthings_grpc import (
     _KONTEXT_EXPLICIT_ATTIRE_OVERRIDE_TOKENS,
@@ -1078,6 +1079,14 @@ def _resolve_style_preset_loras(
     installed_files: set[str] = set()
     try:
         probe = engine_registry.cached_probe(engine)
+        if (
+            probe is not None
+            and getattr(probe, "status", None) == "unknown"
+            and engine.enabled
+            and engine.adapter != "blueprint"
+            and callable(getattr(engine_registry, "probe", None))
+        ):
+            probe = engine_registry.probe(engine)
         if probe is not None and isinstance(probe.inventory, dict):
             for entry in probe.inventory.get("loras") or []:
                 if isinstance(entry, dict) and entry.get("file"):
@@ -1523,8 +1532,9 @@ class RenderService:
         ):
             eff_low = (effective_art_style or "").lower()
             raw_low = (raw_pos or "").lower()
+            eff_affirmed = strip_negated_photoreal_phrases(eff_low).lower()
             has_photoreal_override = any(
-                tok in eff_low for tok in ("photoreal", "hyperreal", "photograph")
+                tok in eff_affirmed for tok in ("photoreal", "hyperreal", "photograph")
             )
             preset_kws = [
                 str(kw).strip().lower()
@@ -2118,7 +2128,7 @@ class RenderService:
                 )
 
         auto_style_loras: list[dict[str, Any]] = []
-        if slot.panel_type != "environment" and not loras:
+        if not loras:
             auto_style_loras = _resolve_style_preset_loras(
                 project,
                 engine,
@@ -2247,8 +2257,8 @@ class RenderService:
             seen_lora_files.add(key)
             eff_loras.append({"file": clean, "weight": float(weight), "mode": mode or "all"})
 
-        if slot.panel_type != "environment":
-            if loras:
+        if loras:
+            if slot.panel_type != "environment":
                 for item in loras:
                     if isinstance(item, dict):
                         _add_lora(
@@ -2256,7 +2266,8 @@ class RenderService:
                             float(item.get("weight", 0.75)),
                             str(item.get("mode") or "all"),
                         )
-            else:
+        else:
+            if slot.panel_type != "environment":
                 for lspec in slot.loras or []:
                     _add_lora(lspec.file, lspec.weight, lspec.mode)
                 if slot.lora_name:
@@ -2265,12 +2276,12 @@ class RenderService:
                     member = project.cast.get(cid)
                     if member and member.lora_name:
                         _add_lora(member.lora_name, member.lora_strength, "all")
-                for st_lora in auto_style_loras:
-                    _add_lora(
-                        st_lora.get("file"),
-                        float(st_lora.get("weight", 0.85)),
-                        str(st_lora.get("mode") or "all"),
-                    )
+            for st_lora in auto_style_loras:
+                _add_lora(
+                    st_lora.get("file"),
+                    float(st_lora.get("weight", 0.85)),
+                    str(st_lora.get("mode") or "all"),
+                )
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
 

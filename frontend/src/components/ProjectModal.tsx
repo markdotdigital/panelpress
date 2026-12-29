@@ -58,6 +58,7 @@ const BORDER_STYLE_OPTIONS: Array<{ value: PageChromeBorderStyle; label: string 
 
 const PRINT_FINISH_OPTIONS: Array<{ value: PrintFinishMode; label: string }> = [
   { value: "none", label: "None (Clean Digital)" },
+  { value: "auto", label: "Auto (Match Style)" },
   { value: "risograph_overprint", label: "Risograph Overprint" },
   { value: "vintage_ben_day", label: "Vintage Ben-Day Dots" },
   { value: "retro_ova_halation", label: "Retro OVA Halation" },
@@ -800,6 +801,7 @@ export const DEFAULT_STYLE_PRESETS: StylePresetInfo[] = [
         "trigger": "ccxl-mucha "
       }
     ],
+    "negative_style_guard": "photorealistic, 3d render, photograph, DSLR, modern neon plastic, poster text, title banner, typography, letters, caption banner, decorative border text, logo, watermark, signature",
     "visual_dna": "Alphonse Mucha Art Nouveau decorative graphic novel illustration, intricate gold-leaf filigree motifs, sinuous botanical ink outlines, muted sage rose ochre and ivory lithograph palette, NOT photorealistic"
   },
   {
@@ -845,6 +847,7 @@ export const DEFAULT_STYLE_PRESETS: StylePresetInfo[] = [
         "trigger": ""
       }
     ],
+    "negative_style_guard": "photorealistic, blurry, smooth airbrush, 3d render, photograph, anti-aliased smudge",
     "visual_dna": "crisp 16-bit SNES and arcade pixel art illustration, sharp visible square pixel clusters, limited rich dithered retro RPG palette, clear readable sprite silhouettes, NOT photorealistic"
   },
   {
@@ -888,6 +891,7 @@ export const DEFAULT_STYLE_PRESETS: StylePresetInfo[] = [
         "trigger": "papercut "
       }
     ],
+    "negative_style_guard": "photorealistic photograph, flat 2d lineart, blurry, messy grunge",
     "visual_dna": "layered multi-plane papercut shadowbox diorama illustration, crisp die-cut colored cardstock layers, soft directional drop shadows between depth planes, storybook theatrical lighting, tactile matte craft paper"
   }
 ];

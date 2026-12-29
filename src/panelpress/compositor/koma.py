@@ -232,9 +232,9 @@ def apply_style_print_finish(
     arr = np.asarray(src, dtype=np.float32)
 
     if mode == "risograph_overprint":
-        # Subtle 2px coral/teal misregistration + stochastic soy-ink grain + warm uncoated stock
-        r_shift = np.roll(np.roll(arr[:, :, 0], 2, axis=1), 1, axis=0)
-        b_shift = np.roll(np.roll(arr[:, :, 2], -1, axis=1), -1, axis=0)
+        # Subtle 2px coral/teal misregistration (edge-clamped to avoid wraparound seams) + soy-ink grain
+        r_shift = np.pad(arr[:, :, 0], ((1, 0), (2, 0)), mode="edge")[:-1, :-2]
+        b_shift = np.pad(arr[:, :, 2], ((0, 1), (0, 1)), mode="edge")[1:, 1:]
         out = arr.copy()
         out[:, :, 0] = arr[:, :, 0] * 0.62 + r_shift * 0.38
         out[:, :, 2] = arr[:, :, 2] * 0.65 + b_shift * 0.35
@@ -368,6 +368,37 @@ def _clamp_hex_grayscale(hex_color: str, fallback: str = "#141414") -> str:
     return f"#{lum:02X}{lum:02X}{lum:02X}"
 
 
+_BORDER_STYLE_AUTO_FINISH: dict[str, str] = {
+    "riso_offset": "risograph_overprint",
+    "vintage_ink": "vintage_ben_day",
+    "woodblock_double": "ukiyoe_washi",
+    "european_clean": "ukiyoe_washi",
+    "nouveau_gilded": "ukiyoe_washi",
+    "pixel_bevel": "pixel_crisp",
+    "gallery_matte": "gouache_canvas",
+    "shadowbox_cut": "gouache_canvas",
+    "brush_raw": "sumie_ink_wash",
+}
+
+
+def _resolve_effective_print_finish(
+    chrome: dict[str, Any],
+    *,
+    render_mode: str = "color",
+) -> str:
+    raw = str(chrome.get("print_finish") or "none").strip().lower()
+    is_bw = str(render_mode or "color").strip().lower() == "bw_manga"
+    if raw == "auto":
+        if is_bw:
+            bstyle = str(chrome.get("border_style") or "").strip().lower()
+            return "sumie_ink_wash" if bstyle == "brush_raw" else "bw_screentone"
+        bstyle = str(chrome.get("border_style") or "").strip().lower()
+        return _BORDER_STYLE_AUTO_FINISH.get(bstyle, "none")
+    if is_bw:
+        return "sumie_ink_wash" if raw == "sumie_ink_wash" else "bw_screentone"
+    return raw
+
+
 def _normalize_page_chrome(
     page_chrome: PageChromeConfig | dict[str, Any] | None,
     *,
@@ -398,6 +429,7 @@ def _normalize_page_chrome(
     else:
         raw_gutter = str(cfg.get("gutter_color") or GUTTER_COLOR)
         cfg["gutter_color"] = GUTTER_COLOR if raw_gutter.upper() == GUTTER_COLOR.upper() else raw_gutter
+    cfg["print_finish"] = _resolve_effective_print_finish(cfg, render_mode=render_mode)
     return cfg
 
 
@@ -1498,24 +1530,32 @@ def render_koma_page(
                 fill="#D4D4D4" if is_bw_manga else "#00cec9",
             )
 
-        # Fit all active panels first so page-level tone harmonization can run across the batch
+        # Fit raw panels first so page-level tone harmonization runs BEFORE physical print finishing
         eff_print_finish = str(chrome.get("print_finish") or "none")
+        has_image_by_idx: dict[int, bool] = {}
         for idx, (slot, p_data) in enumerate(zip(slots, panels, strict=False)):
             if slot.get("is_inset", False) and hide_inset:
                 continue
             fitted_im, cw, has_image = _fit_panel_for_slot(
                 slot,
                 p_data,
-                render_mode=render_mode,
-                print_finish=eff_print_finish,
+                render_mode="color" if not is_bw_manga else render_mode,
+                print_finish=eff_print_finish if is_bw_manga else "none",
             )
             fitted_by_idx[idx] = fitted_im
             crop_windows_by_idx[idx] = cw
+            has_image_by_idx[idx] = has_image
             if has_image:
                 harmonize_indices.append(idx)
 
         tone_harmonized = False
-        if harmonize_tones and not is_bw_manga and len(harmonize_indices) >= 2:
+        is_monochrome_finish = eff_print_finish in ("bw_screentone", "sumie_ink_wash")
+        if (
+            harmonize_tones
+            and not is_bw_manga
+            and not is_monochrome_finish
+            and len(harmonize_indices) >= 2
+        ):
             harm_inputs = [fitted_by_idx[i] for i in harmonize_indices]
             harm_slot_ids = [str(slots[i].get("slot_id") or "") for i in harmonize_indices]
             harmonized_list = harmonize_page_panel_tones(harm_inputs, slot_ids=harm_slot_ids)
@@ -1525,6 +1565,21 @@ def render_koma_page(
                 if old_im is not new_im:
                     old_im.close()
             tone_harmonized = True
+
+        # Apply physical print/paper/press finishing AFTER tone harmonization so finishes stay crisp & exact
+        if not is_bw_manga and eff_print_finish not in ("", "none", "auto"):
+            for idx, (slot, p_data) in enumerate(zip(slots, panels, strict=False)):
+                if idx not in fitted_by_idx or not has_image_by_idx.get(idx):
+                    continue
+                pdata_norm = normalize_panel_data(p_data)
+                seed_key = str(pdata_norm.get("panel_id") or slot.get("slot_id") or "")
+                old_im = fitted_by_idx[idx]
+                finished_im = apply_style_print_finish(
+                    old_im, eff_print_finish, seed_key=seed_key
+                )
+                fitted_by_idx[idx] = finished_im
+                if old_im is not finished_im:
+                    old_im.close()
 
         # Pass 1A: Base non-inset panels
         for idx, slot in enumerate(slots):

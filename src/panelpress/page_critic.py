@@ -964,6 +964,62 @@ def audit_composited_page(
     )
 
 
+def classify_polish_issue(iss: PageCriticIssue) -> str:
+    """Classify a PageCriticIssue into 'sfx_spell', 'sfx_bounds', 'balloon', 'caption', or 'visual'."""
+    code_low = str(iss.code or "").strip().lower()
+    msg_low = str(iss.message or "").strip().lower()
+    if "sfx" in code_low and ("spell" in code_low or "awkward" in code_low or "mood" in msg_low):
+        return "sfx_spell"
+    if (
+        "sfx" in code_low
+        or "clipped_sfx" in code_low
+        or "sfx_clip" in code_low
+        or "sfx_overlap" in code_low
+        or "sfx_placement" in code_low
+    ):
+        return "sfx_bounds"
+    if any(
+        tok in code_low
+        for tok in (
+            "balloon",
+            "bubble",
+            "speech",
+            "tail",
+            "starburst",
+            "reading_order",
+            "gutter",
+            "face_collision",
+            "face_overlap",
+            "overlaps_face",
+        )
+    ) or (
+        ("balloon" in msg_low or "bubble" in msg_low)
+        and any(tok in msg_low for tok in ("face", "eye", "overlap", "clip", "gutter", "reading order", "chin"))
+    ):
+        return "balloon"
+    if "caption" in code_low:
+        return "caption"
+    return "visual"
+
+
+def _pick_face_avoiding_balloon_position(slot: Slot) -> str:
+    """Pick the corner farthest from the slot's detected face center for face-overlap repair."""
+    fx, fy = 0.5, 0.36
+    active_ren = _get_active_render(slot)
+    if active_ren is not None and active_ren.qa_report is not None:
+        fb = active_ren.qa_report.face_bbox or (
+            active_ren.qa_report.all_face_bboxes[0]
+            if active_ren.qa_report.all_face_bboxes
+            else None
+        )
+        if fb is not None and len(fb) == 4:
+            fx = (float(fb[0]) + float(fb[2])) * 0.5
+            fy = (float(fb[1]) + float(fb[3])) * 0.5
+    horiz = "right" if fx < 0.5 else "left"
+    vert = "bottom" if fy < 0.48 else "top"
+    return f"{vert}_{horiz}"
+
+
 def auto_polish_page_state(
     page: Page,
     critic_report: PageCriticReport,
@@ -974,6 +1030,7 @@ def auto_polish_page_state(
     """
     fixes: list[dict[str, Any]] = []
     balloon_fix_slots: set[str] = set()
+    balloon_face_slots: set[str] = set()
     sfx_bounds_fix_slots: set[str] = set()
     caption_fix_slots: set[str] = set()
     sfx_spell_slots: set[str] = set()
@@ -983,26 +1040,17 @@ def auto_polish_page_state(
         msg_low = str(iss.message or "").strip().lower()
         sid = str(iss.slot_id or "").strip()
         target_sids = [sid] if (sid and sid in page.slots) else list(page.slots.keys())
+        cat = classify_polish_issue(iss)
 
-        if "sfx" in code_low and ("spell" in code_low or "awkward" in code_low or "mood" in msg_low):
+        if cat == "sfx_spell":
             sfx_spell_slots.update(target_sids)
-        elif "sfx" in code_low or "clipped_sfx" in code_low or "sfx_clip" in code_low:
+        elif cat == "sfx_bounds":
             sfx_bounds_fix_slots.update(target_sids)
-
-        if any(
-            tok in code_low
-            for tok in (
-                "balloon",
-                "tail",
-                "starburst",
-                "reading_order",
-                "gutter",
-                "face_collision",
-            )
-        ):
+        elif cat == "balloon":
             balloon_fix_slots.update(target_sids)
-
-        if "caption" in code_low:
+            if any(tok in code_low or tok in msg_low for tok in ("face", "eye", "overlap", "chin")):
+                balloon_face_slots.update(target_sids)
+        elif cat == "caption":
             caption_fix_slots.update(target_sids)
 
     # 1. Fix non-canonical / mood-blacklisted SFX spelling across flagged slots (or all slots if any exist)
@@ -1041,7 +1089,6 @@ def auto_polish_page_state(
         if slot is None:
             continue
         for idx_b, bal in enumerate(slot.balloons or []):
-            changed = False
             before_state = {
                 "position": bal.position,
                 "coords": list(bal.coords) if bal.coords is not None else None,
@@ -1053,8 +1100,6 @@ def auto_polish_page_state(
                 bal.lock_coords = False
                 bal.position = "auto"
                 bal.tail_target = None
-                changed = True
-            if changed:
                 fixes.append(
                     {
                         "slot_id": sid,
@@ -1065,8 +1110,22 @@ def auto_polish_page_state(
                         "reason": "Unlocked balloon coordinates so collision-free compositor auto-layout avoids faces, gutters, and reading-order inversions.",
                     }
                 )
+            elif sid in balloon_face_slots:
+                safe_pos = _pick_face_avoiding_balloon_position(slot)
+                if safe_pos != bal.position:
+                    bal.position = safe_pos
+                    fixes.append(
+                        {
+                            "slot_id": sid,
+                            "action": "relocate_balloon_away_from_face",
+                            "balloon_index": idx_b,
+                            "before": before_state,
+                            "after": {"position": safe_pos, "coords": None, "lock_coords": False, "tail_target": None},
+                            "reason": f"Moved auto-placed balloon to '{safe_pos}' away from detected face zone to resolve VLM face-overlap warning.",
+                        }
+                    )
 
-    # 3. Clamp edge-hugging / oversized SFX back inside safe panel bounds
+    # 3. Clamp edge-hugging / oversized / overlapping SFX back inside safe panel bounds
     for sid in sorted(page.slots.keys()):
         slot = page.slots[sid]
         for idx_s, sfx_item in enumerate(slot.sfx or []):
@@ -1075,12 +1134,13 @@ def auto_polish_page_state(
                 coords is not None
                 and (coords[0] < 0.16 or coords[0] > 0.84 or coords[1] < 0.16 or coords[1] > 0.84)
             )
-            oversized = float(sfx_item.scale or 1.0) > 1.25
+            cur_scale = float(sfx_item.scale or 1.0)
+            oversized = cur_scale > 1.25
             if sid in sfx_bounds_fix_slots or edge_risk:
                 before_s = {
                     "position": sfx_item.position,
                     "coords": list(coords) if coords is not None else None,
-                    "scale": float(sfx_item.scale or 1.0),
+                    "scale": cur_scale,
                 }
                 changed_s = False
                 if coords is not None:
@@ -1095,6 +1155,9 @@ def auto_polish_page_state(
                 if oversized and sid in sfx_bounds_fix_slots:
                     sfx_item.scale = 1.1
                     changed_s = True
+                elif sid in sfx_bounds_fix_slots and not changed_s and cur_scale > 0.95:
+                    sfx_item.scale = 0.9
+                    changed_s = True
                 if changed_s:
                     fixes.append(
                         {
@@ -1107,7 +1170,7 @@ def auto_polish_page_state(
                                 "coords": list(sfx_item.coords) if sfx_item.coords is not None else None,
                                 "scale": float(sfx_item.scale or 1.0),
                             },
-                            "reason": "Clamped SFX placement/scale inside safe interior margin to prevent panel-edge clipping.",
+                            "reason": "Clamped SFX placement/scale inside safe interior margin to prevent panel-edge clipping or subject overlap.",
                         }
                     )
 

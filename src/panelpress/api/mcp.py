@@ -17,6 +17,8 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from panelpress import __version__
 from panelpress.api.responses import McpDiscoveryResponse
 from panelpress.mcp_server import MCP_PROMPTS, MCP_RESOURCES, MCP_TOOLS, build_mcp_server_for_app
+from panelpress.style_presets import GENRE_STYLE_PRESETS
+from panelpress.templates_meta import KOMA_TEMPLATES
 
 router = APIRouter(tags=["mcp"])
 
@@ -191,9 +193,9 @@ def build_llms_txt() -> str:
         "4. Audio Drama Playback: Auto-assign distinct cast voices with auto_cast_voices, preview with preview_voice, "
         "compile beat scripts via get_playback_script, synthesize stems via synthesize_playback, and export a mastered "
         "full-issue WAV mix with export_audio_drama.\n"
-        "5. Styles, Craft & Diagnostics: Discover all 20 styles (list_styles / apply_style_preset), 24 Koma-Wari layouts "
+        f"5. Styles, Craft & Diagnostics: Discover all {len(GENRE_STYLE_PRESETS)} styles (list_styles / apply_style_preset), {len(KOMA_TEMPLATES)} Koma-Wari layouts "
         "(list_templates), empirical cinematography recipes (get_craft_recipes), engine models (list_engine_models), "
-        "batch page renders (render_page), and unified issue readiness (get_project_diagnostics).\n"
+        "batch page renders (render_page), self-healing polish (auto_polish_page), and unified issue readiness (get_project_diagnostics).\n"
         "\n"
         "## MCP Resources & Prompts\n"
         + "\n".join(f"- Resource {r['uri']}: {r['description']}" for r in MCP_RESOURCES)

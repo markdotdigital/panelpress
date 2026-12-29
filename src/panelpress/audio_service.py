@@ -400,8 +400,9 @@ def compute_beat_stereo_pan(
     kind: str,
     panel_bbox: list[float] | tuple[float, ...] | None,
     item_coords: list[float] | tuple[float, ...] | None = None,
+    position: str | None = None,
 ) -> float:
-    """Compute horizontal stereo pan in [-0.65, +0.65] from B5 panel + balloon/SFX coordinates."""
+    """Compute horizontal stereo pan in [-0.65, +0.65] from B5 panel + balloon/SFX coordinates or position."""
     if kind in ("caption", "cover_title", "cover_synopsis", "silent_panel"):
         return 0.0
     bx0, bx1 = 0.0, 1.0
@@ -413,18 +414,27 @@ def compute_beat_stereo_pan(
             bx0, bx1 = 0.0, 1.0
     bw = max(0.01, bx1 - bx0)
     cx = (bx0 + bx1) * 0.5
+    used_coords = False
     if isinstance(item_coords, (list, tuple)):
         try:
             if len(item_coords) == 4:
                 local_cx = (float(item_coords[0]) + float(item_coords[2])) * 0.5
                 cx = bx0 + max(0.0, min(1.0, local_cx)) * bw
+                used_coords = True
             elif len(item_coords) == 2:
                 local_cx = float(item_coords[0])
                 cx = bx0 + max(0.0, min(1.0, local_cx)) * bw
+                used_coords = True
         except (TypeError, ValueError):
             pass
+    if not used_coords and position:
+        pos_low = str(position).strip().lower()
+        if "left" in pos_low:
+            cx = bx0 + 0.22 * bw
+        elif "right" in pos_low:
+            cx = bx0 + 0.78 * bw
     raw_pan = (cx - 0.5) * 1.35
-    return round(max(-0.65, min(0.65, raw_pan)), 3)
+    return round(max(-0.65, min(0.65, raw_pan)), 3) + 0.0
 
 
 def _apply_scene_room_reverb(
@@ -1313,6 +1323,7 @@ def build_playback_script(
             style: str = "speech",
             panel_bbox: list[float] | None = None,
             item_coords: list[float] | None = None,
+            item_position: str | None = None,
             panel_image_url: str | None = None,
             cast_id: str | None = None,
             sfx_text: str | None = None,
@@ -1359,7 +1370,9 @@ def build_playback_script(
                         "ambient_bed_url": ambient_bed_url,
                         "panel_bbox": panel_bbox or [0.0, 0.0, 1.0, 1.0],
                         "item_coords": item_coords,
-                        "pan": compute_beat_stereo_pan("sfx", panel_bbox, item_coords),
+                        "pan": compute_beat_stereo_pan(
+                            "sfx", panel_bbox, item_coords, position=item_position
+                        ),
                         "page_image_url": page_img_val,
                         "panel_image_url": panel_image_url,
                     }
@@ -1464,7 +1477,9 @@ def build_playback_script(
                     "ambient_bed_url": ambient_bed_url,
                     "panel_bbox": panel_bbox or [0.0, 0.0, 1.0, 1.0],
                     "item_coords": item_coords,
-                    "pan": compute_beat_stereo_pan(kind, panel_bbox, item_coords),
+                    "pan": compute_beat_stereo_pan(
+                        kind, panel_bbox, item_coords, position=item_position
+                    ),
                     "page_image_url": page_img_val,
                     "panel_image_url": panel_image_url,
                 }
@@ -1557,6 +1572,7 @@ def build_playback_script(
                     ambient_bed_url=slot_amb["audio_url"],
                     panel_bbox=bbox,
                     item_coords=list(bal.coords) if bal.coords else None,
+                    item_position=getattr(bal, "position", None),
                     panel_image_url=p_img_url,
                 )
 
@@ -1578,6 +1594,7 @@ def build_playback_script(
                         ambient_bed_url=slot_amb["audio_url"],
                         panel_bbox=bbox,
                         item_coords=list(sfx.coords) if sfx.coords else None,
+                        item_position=getattr(sfx, "position", None),
                         panel_image_url=p_img_url,
                     )
 
@@ -2466,7 +2483,6 @@ def export_audio_drama_mix(
             fg_r = np.zeros(total_len, dtype=np.float64)
             amb_l = np.zeros(total_len, dtype=np.float64)
             amb_r = np.zeros(total_len, dtype=np.float64)
-            haas_shift = max(1, int(round(0.014 * sr)))
             cursor = 0
             for idx, (clip, amb_url, is_speech, pan, amb_mood, b_style) in enumerate(timeline_chunks):
                 end = cursor + clip.size
@@ -2498,8 +2514,14 @@ def export_audio_drama_mix(
                     amb_src = amb_wave_cache[amb_url]
                     if amb_src.size > 0:
                         span = min(total_len - cursor, clip.size + gap_samples + (tail_margin if idx == len(timeline_chunks) - 1 else 0))
+                        # Uncorrelated non-harmonic loop-phase offset prevents 14ms Haas pull & comb filtering
+                        decorr_shift = (
+                            max(int(0.45 * sr), int(amb_src.size * 0.3713)) % amb_src.size
+                            if amb_src.size > int(0.6 * sr)
+                            else max(1, int(amb_src.size * 0.43)) % max(1, amb_src.size)
+                        )
                         pos_l = (np.arange(span) + cursor) % amb_src.size
-                        pos_r = (np.arange(span) + cursor + haas_shift) % amb_src.size
+                        pos_r = (np.arange(span) + cursor + decorr_shift) % amb_src.size
                         bed_l = amb_src[pos_l] * float(ambient_gain)
                         bed_r = amb_src[pos_r] * float(ambient_gain)
                         prev_url = timeline_chunks[idx - 1][1] if idx > 0 else amb_url

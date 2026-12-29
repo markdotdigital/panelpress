@@ -513,3 +513,536 @@ def test_all_23_presets_have_valid_print_finish_and_gutter_invariant() -> None:
     for pid, preset in GENRE_STYLE_PRESETS.items():
         chrome = PageChromeConfig.model_validate(preset["page_chrome"])
         assert chrome.gutter_color.upper() == "#F4F5F8", f"{pid} violated #F4F5F8 gutter invariant"
+
+
+def test_negated_photoreal_never_triggers_photoreal_mode_or_bans_2d_lineart(tmp_path: Path) -> None:
+    from panelpress.adapters.drawthings_client import compile_drawthings_prompt
+
+    for preset_id in ("art_nouveau_mucha", "risograph_zine", "ligne_claire_euro", "pixel_art_16bit"):
+        preset = resolve_style_preset(preset_id)
+        assert preset is not None
+        pos, neg = compile_drawthings_prompt(
+            positive="Celeste standing inside brass conservatory",
+            negative="",
+            panel_type="character",
+            model_name="anima_aesthetic_1.1_q8p.ckpt",
+            art_style=preset["visual_dna"],
+        )
+        assert "anime, cel shaded, cartoon, manga lineart, 2d flat drawing" not in neg.lower(), (
+            f"{preset_id} falsely triggered photoreal negative prompt!"
+        )
+        assert "hyperrealistic 35mm" not in pos.lower(), (
+            f"{preset_id} falsely triggered photoreal positive lead!"
+        )
+
+    # Genuine photorealism request still works as expected
+    pos_photo, neg_photo = compile_drawthings_prompt(
+        positive="Kael sprinting in rain",
+        negative="",
+        panel_type="character",
+        model_name="qwen_image_2.1_turbo_q8p.ckpt",
+        art_style="hyperrealistic cyberpunk 35mm anamorphic film still",
+    )
+    assert "hyperrealistic 35mm" in pos_photo.lower()
+    assert "anime, cel shaded" in neg_photo.lower()
+
+    # RenderService._compile_prompts must NOT treat "NOT photorealistic" as a photoreal override
+    app = create_app(
+        projects_dir=tmp_path / "projects",
+        config_path=tmp_path / "studio.yaml",
+        local_config_path=tmp_path / "studio.local.yaml",
+    )
+    rsvc = RenderService(
+        config_manager=app.state.config_manager,
+        project_store=app.state.project_store,
+        sse_bus=app.state.sse_bus,
+        engine_registry=app.state.engine_registry,
+    )
+    dt_eng = EngineConfig(
+        id="dt-local",
+        name="DT Local",
+        role="image",
+        adapter="draw_things_grpc",
+        enabled=True,
+        endpoint="127.0.0.1:7859",
+        default_model="qwen_image_2.1_turbo_q8p.ckpt",
+    )
+    proj = ProjectState(
+        slug="riso-guard",
+        title="Riso Guard",
+        style_preset="risograph_zine",
+        cast={
+            "hero": CastMember(
+                id="hero",
+                name="Hero",
+                canonical_hair_lock="black bob",
+                art_style="2D flat print, NOT photorealistic",
+            )
+        },
+        pages=[Page(page_number=1, template_id="full_bleed_splash_1panel")],
+    )
+    slot = Slot(
+        slot_id="s1",
+        panel_id="p1_s1",
+        character_profile_ids=["hero"],
+        chunks=["Hero riding night train", "crimson coat", "looking out window", "neon station"],
+    )
+    pos_r, neg_r = rsvc._compile_prompts(
+        engine=dt_eng,
+        slot=slot,
+        project=proj,
+        model_name="qwen_image_2.1_turbo_q8p.ckpt",
+        ref_labels=["Hero"],
+    )
+    assert "risograph" in pos_r.lower()
+    assert "anime, cel shaded, cartoon, manga lineart" not in neg_r.lower()
+    assert "photorealistic" in neg_r.lower()
+
+
+def test_max_refs_zero_dit_models_inject_cast_dna_and_anima_anti_multipanel_guard() -> None:
+    from panelpress.adapters.drawthings_client import compile_drawthings_prompt
+
+    celeste = CastMember(
+        id="celeste",
+        name="Celeste",
+        canonical_hair_lock="auburn braided crown hair with brass hairpins",
+        default_wardrobe="emerald velvet clockmaker coat with gold embroidery",
+    )
+    pos, neg = compile_drawthings_prompt(
+        positive="Celeste raising brass astrolabe aloft inside glass observatory dome",
+        negative="",
+        panel_type="character",
+        model_name="anima_aesthetic_1.1_q8p.ckpt",
+        cast={"celeste": celeste},
+        character_profile_ids=["celeste"],
+        has_references=True,
+        reference_labels=["Celeste"],
+        art_style=resolve_style_preset("art_nouveau_mucha")["visual_dna"],
+    )
+    # Anima has max_refs=0 -> must NOT pretend it has a reference portrait and MUST keep hair DNA
+    assert "from the reference portrait" not in pos.lower()
+    assert "auburn braided crown hair with brass hairpins" in pos.lower()
+    # Anima single-panel splash must suppress multi-panel comic grids
+    assert "multi-panel" in neg.lower()
+    assert "comic page" in neg.lower()
+    assert "panel grid" in neg.lower()
+    assert "anime, cel shaded, cartoon, manga lineart" not in neg.lower()
+
+    # Art Nouveau Mucha preset must guard against baked poster title banners
+    mucha = resolve_style_preset("art_nouveau_mucha")
+    assert mucha is not None
+    neg_guard_low = mucha["negative_style_guard"].lower()
+    assert "poster text" in neg_guard_low
+    assert "title banner" in neg_guard_low
+    assert "typography" in neg_guard_low
+
+
+def test_auto_style_lora_binds_on_environment_slots_and_cold_probe_cache(
+    tmp_path: Path, monkeypatch
+) -> None:
+    app = create_app(
+        projects_dir=tmp_path / "projects",
+        config_path=tmp_path / "studio.yaml",
+        local_config_path=tmp_path / "studio.local.yaml",
+    )
+    dt_eng = EngineConfig(
+        id="dt-env-test",
+        name="DT Env Test",
+        role="image",
+        adapter="draw_things_grpc",
+        enabled=True,
+        endpoint="127.0.0.1:7859",
+        default_model="nova_anime_xl_f16.ckpt",
+    )
+    app.state.config_manager.upsert_engine(dt_eng)
+    registry = app.state.engine_registry
+
+    probe_calls = 0
+
+    def _cold_cached(_e):
+        return EngineProbeResult(
+            engine_id="dt-env-test",
+            adapter="draw_things_grpc",
+            status="unknown",
+            online=False,
+        )
+
+    def _warm_probe(_e):
+        nonlocal probe_calls
+        probe_calls += 1
+        return EngineProbeResult(
+            engine_id="dt-env-test",
+            adapter="draw_things_grpc",
+            status="online",
+            online=True,
+            inventory={
+                "loras": [{"file": "ccxl_mucha_art_style_lora_f16.ckpt", "name": "CCXL Mucha"}],
+                "files": ["ccxl_mucha_art_style_lora_f16.ckpt"],
+            },
+        )
+
+    monkeypatch.setattr(registry, "cached_probe", _cold_cached)
+    monkeypatch.setattr(registry, "probe", _warm_probe)
+
+    proj = ProjectState(
+        slug="mucha-env-test",
+        title="Mucha Env Test",
+        style_preset="art_nouveau_mucha",
+        default_image_engine_id="dt-env-test",
+        cast={
+            "celeste": CastMember(
+                id="celeste",
+                name="Celeste",
+                lora_name="celeste_char_lora.ckpt",
+                lora_strength=0.8,
+            )
+        },
+        pages=[
+            Page(
+                page_number=1,
+                template_id="full_bleed_splash_1panel",
+                slots={
+                    "s1": Slot(
+                        slot_id="s1",
+                        panel_id="p1_s1",
+                        panel_type="environment",
+                        character_profile_ids=["celeste"],
+                        chunks=[
+                            "Grand Belle Epoque glass conservatory exterior",
+                            "ornate brass arches and moonlit spires",
+                            "serene establishing panorama",
+                            "starlit conservatory gardens",
+                        ],
+                    )
+                },
+            )
+        ],
+    )
+    app.state.project_store.save_project(proj)
+
+    # Cold probe cache warms cleanly
+    matched = _resolve_style_preset_loras(proj, dt_eng, registry, "nova_anime_xl_f16.ckpt")
+    assert probe_calls == 1
+    assert len(matched) == 1
+    assert matched[0]["file"] == "ccxl_mucha_art_style_lora_f16.ckpt"
+
+    # End-to-end RenderService._render_slot_core attaches style LoRA + trigger on environment slot,
+    # while keeping character LoRA excluded on environment slot
+    captured_reqs: list[Any] = []
+
+    class _FakeDtAdapter:
+        def render_panel(self, _eng, req, emit_event=None):
+            from panelpress.adapters.base import AdapterRenderResult
+
+            captured_reqs.append(req)
+            _make_rich_panel(req.out_path, size=(req.width, req.height))
+            return AdapterRenderResult(
+                render_id=req.render_id,
+                image_path=req.out_path,
+                width=req.width,
+                height=req.height,
+                seed=req.seed,
+                engine_id=_eng.id,
+                model=req.model or "nova_anime_xl_f16.ckpt",
+                sampler="DPM++ 2M Karras",
+                steps=24,
+                cfg_scale=5.5,
+                is_inpaint=False,
+                elapsed_sec=0.1,
+            )
+
+    monkeypatch.setattr(registry, "get_image_adapter", lambda _a: _FakeDtAdapter())
+    rsvc = RenderService(
+        config_manager=app.state.config_manager,
+        project_store=app.state.project_store,
+        sse_bus=app.state.sse_bus,
+        engine_registry=registry,
+    )
+    from panelpress.models import RenderRequest
+
+    rsvc.render_slot(
+        "mucha-env-test",
+        "s1",
+        RenderRequest(engine_id="dt-env-test", model="nova_anime_xl_f16.ckpt", run_qa=False, ensure_cast_sheets=False),
+    )
+    assert len(captured_reqs) == 1
+    req_sent = captured_reqs[0]
+    lora_files = [lr["file"] for lr in (req_sent.loras or [])]
+    assert "ccxl_mucha_art_style_lora_f16.ckpt" in lora_files
+    assert "celeste_char_lora.ckpt" not in lora_files
+    assert str(req_sent.prompt).startswith("ccxl-mucha ")
+
+
+def test_print_finish_risograph_no_wraparound_harmonize_order_and_auto_mode(tmp_path: Path) -> None:
+    # Left half pure black, right half bright red -> risograph_overprint must NOT wrap red onto x=0
+    split_im = Image.new("RGB", (128, 64), (0, 0, 0))
+    draw = ImageDraw.Draw(split_im)
+    draw.rectangle([64, 0, 127, 63], fill=(255, 0, 0))
+    riso = apply_style_print_finish(split_im, "risograph_overprint", seed_key="edge_test")
+    riso_arr = np.asarray(riso)
+    assert float(riso_arr[:, 0, 0].mean()) < 45.0, "Risograph shift wrapped right edge onto left border!"
+    split_im.close()
+    riso.close()
+
+    # print_finish='auto' resolves from border_style instead of silently acting as no-op
+    p1 = _make_rich_panel(tmp_path / "p1.png")
+    p2 = _make_rich_panel(tmp_path / "p2.png")
+    page = Page(
+        page_number=1,
+        template_id="turning_point_4panel",
+        scene_header="AUTO FINISH",
+        slots={
+            "s1": Slot(
+                slot_id="s1",
+                panel_id="p1_s1",
+                renders=[PanelRender(render_id="r1", image_path=str(p1), width=768, height=768, seed=1, engine_id="blueprint-local")],
+            ),
+            "s2": Slot(
+                slot_id="s2",
+                panel_id="p1_s2",
+                renders=[PanelRender(render_id="r2", image_path=str(p2), width=768, height=768, seed=2, engine_id="blueprint-local")],
+            ),
+            "s3": Slot(slot_id="s3", panel_id="p1_s3"),
+            "s4": Slot(slot_id="s4", panel_id="p1_s4"),
+        },
+    )
+    meta_auto: dict[str, Any] = {}
+    out_auto = tmp_path / "auto_riso.png"
+    render_koma_page(
+        page,
+        out_auto,
+        comic_title="Auto Finish",
+        metadata_out=meta_auto,
+        page_chrome=PageChromeConfig(border_style="riso_offset", print_finish="auto"),
+        harmonize_tones=True,
+    )
+    assert meta_auto["print_finish"] == "risograph_overprint"
+    assert meta_auto["tone_harmonized"] is True
+
+    # sumie_ink_wash with color render_mode + harmonize_tones=True must stay strict R==G==B inside panels
+    meta_sumi: dict[str, Any] = {}
+    out_sumi = tmp_path / "sumie_color_mode.png"
+    render_koma_page(
+        page,
+        out_sumi,
+        comic_title="Sumi Finish",
+        metadata_out=meta_sumi,
+        page_chrome=PageChromeConfig(border_style="brush_raw", print_finish="sumie_ink_wash"),
+        render_mode="color",
+        harmonize_tones=True,
+    )
+    assert meta_sumi["print_finish"] == "sumie_ink_wash"
+    assert meta_sumi["tone_harmonized"] is False
+    with Image.open(out_sumi) as sumi_im:
+        # Sample interior of s1 (bbox [32, 68, 628, 660])
+        crop = np.asarray(sumi_im.crop((120, 160, 480, 520)))
+        assert np.array_equal(crop[:, :, 0], crop[:, :, 1])
+        assert np.array_equal(crop[:, :, 1], crop[:, :, 2])
+
+
+def test_spatial_audio_position_pan_no_neg_zero_and_decorrelated_ambient(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import math
+
+    # Centered splash SFX must return +0.0 (never -0.0)
+    center_pan = compute_beat_stereo_pan("sfx", [0.0187, 0.0352, 0.9812, 0.9868], None)
+    assert center_pan == 0.0
+    assert math.copysign(1.0, center_pan) > 0.0
+
+    # Position fallback pans left/right across splash panel even when item_coords is None
+    assert compute_beat_stereo_pan("sfx", [0.02, 0.03, 0.98, 0.98], None, position="bottom_right") > 0.25
+    assert compute_beat_stereo_pan("balloon", [0.02, 0.03, 0.98, 0.98], None, position="top_left") < -0.25
+
+    # Stereo ambient bed uses uncorrelated loop-phase shift (not 14ms Haas precedence delay)
+    app = create_app(
+        projects_dir=tmp_path / "projects",
+        config_path=tmp_path / "studio.yaml",
+        local_config_path=tmp_path / "studio.local.yaml",
+    )
+    proj = ProjectState(
+        slug="ambient-decorr-test",
+        title="Ambient Decorr",
+        locations={"forest": LocationProfile(id="forest", name="Whispering Woods", ambient_mood="forest_wind")},
+        pages=[
+            Page(
+                page_number=1,
+                template_id="full_bleed_splash_1panel",
+                slots={
+                    "s1": Slot(
+                        slot_id="s1",
+                        panel_id="p1_s1",
+                        location_id="forest",
+                        renders=[
+                            PanelRender(
+                                render_id="r1",
+                                image_path="panels/p1_s1.png",
+                                width=768,
+                                height=768,
+                                seed=1,
+                                engine_id="blueprint-local",
+                            )
+                        ],
+                    )
+                },
+            )
+        ],
+    )
+    pdir = app.state.project_store.project_dir("ambient-decorr-test")
+    _make_rich_panel(pdir / "panels" / "p1_s1.png")
+    app.state.project_store.save_project(proj)
+
+    res = export_audio_drama_mix(
+        slug="ambient-decorr-test",
+        project_store=app.state.project_store,
+        config_manager=app.state.config_manager,
+        engine_registry=app.state.engine_registry,
+        include_ambient=True,
+        include_sfx=False,
+        stereo=True,
+        reverb_amount=0.0,
+    )
+    wav_path = pdir / res["audio_path"]
+    with wave.open(str(wav_path), "rb") as wf:
+        assert wf.getnchannels() == 2
+        sr = wf.getframerate()
+        frames = np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2").astype(np.float64).reshape(-1, 2)
+    lag_14ms = int(round(0.014 * sr))
+    left_mid = frames[int(0.2 * sr) : int(1.6 * sr), 0]
+    right_shifted = frames[int(0.2 * sr) - lag_14ms : int(1.6 * sr) - lag_14ms, 1]
+    corr_14ms = abs(float(np.corrcoef(left_mid, right_shifted)[0, 1]))
+    assert corr_14ms < 0.25, f"Ambient L/R still correlated at 14ms Haas lag ({corr_14ms:.3f})!"
+
+
+def test_auto_polish_preserves_unresolved_vlm_issues_and_relocates_auto_face_overlap(
+    tmp_path: Path,
+) -> None:
+    from panelpress.models import PageCriticIssue, PageCriticReport, VlmQaReport
+
+    app = create_app(
+        projects_dir=tmp_path / "projects",
+        config_path=tmp_path / "studio.yaml",
+        local_config_path=tmp_path / "studio.local.yaml",
+    )
+    pdir = app.state.project_store.project_dir("polish-vlm-preserve")
+    _make_rich_panel(pdir / "panels" / "p1_s1.png")
+    proj = ProjectState(
+        slug="polish-vlm-preserve",
+        title="Polish VLM Preserve",
+        pages=[
+            Page(
+                page_number=1,
+                template_id="full_bleed_splash_1panel",
+                critic_report=PageCriticReport(
+                    passed=False,
+                    score=76,
+                    mode="vlm_hybrid",
+                    vlm_model="fake-vlm",
+                    issues=[
+                        PageCriticIssue(
+                            code="TEMPLATE_MISMATCH",
+                            severity="warning",
+                            slot_id="s1",
+                            message="Splash split into 3 sub-panels.",
+                            details={"source": "vlm_hybrid"},
+                        ),
+                        PageCriticIssue(
+                            code="BALLOON_FACE_OVERLAP",
+                            severity="warning",
+                            slot_id="s1",
+                            message="Balloon sits directly over the character face.",
+                            details={"source": "vlm_hybrid"},
+                        ),
+                        PageCriticIssue(
+                            code="SFX_PLACEMENT",
+                            severity="warning",
+                            slot_id="s1",
+                            message="SFX pressed against top-right panel edge.",
+                            details={"source": "vlm_hybrid"},
+                        ),
+                    ],
+                ),
+                slots={
+                    "s1": Slot(
+                        slot_id="s1",
+                        panel_id="p1_s1",
+                        renders=[
+                            PanelRender(
+                                render_id="r1",
+                                image_path="panels/p1_s1.png",
+                                width=768,
+                                height=768,
+                                seed=1,
+                                engine_id="blueprint-local",
+                                qa_report=VlmQaReport(
+                                    passed=True,
+                                    score=90,
+                                    face_bbox=(0.35, 0.15, 0.65, 0.42),
+                                ),
+                            )
+                        ],
+                        balloons=[
+                            Balloon(
+                                speaker="Celeste",
+                                text="The sky remembers us.",
+                                position="auto",
+                                coords=None,
+                                lock_coords=False,
+                            )
+                        ],
+                        sfx=[
+                            SfxItem(text="CHIME!", position="top_right", coords=None, scale=1.0),
+                        ],
+                    )
+                },
+            )
+        ],
+    )
+    app.state.project_store.save_project(proj)
+
+    with TestClient(app) as client:
+        # 1st polish (use_vlm=False): fixes auto balloon face overlap + SFX placement,
+        # but MUST preserve unresolved TEMPLATE_MISMATCH (no false jump to 100!)
+        res1 = client.post(
+            "/api/projects/polish-vlm-preserve/pages/1/auto-polish",
+            json={"use_vlm": False, "save_snapshot": True},
+        )
+        assert res1.status_code == 200, res1.text
+        d1 = res1.json()
+        actions1 = {f["action"] for f in d1["fixes_applied"]}
+        assert "relocate_balloon_away_from_face" in actions1
+        assert "clamp_sfx_safe_bounds" in actions1
+        assert d1["page"]["slots"]["s1"]["balloons"][0]["position"] != "auto"
+        assert d1["page"]["slots"]["s1"]["sfx"][0]["position"] == "auto"
+
+        issue_codes_after = [i["code"] for i in d1["critic_report"]["issues"]]
+        assert "TEMPLATE_MISMATCH" in issue_codes_after
+        assert "BALLOON_FACE_OVERLAP" not in issue_codes_after
+        assert "SFX_PLACEMENT" not in issue_codes_after
+        assert d1["critic_report"]["mode"] == "vlm_hybrid"
+        assert d1["after_score"] < 100
+
+        # 2nd polish with 0 fixes remaining must preserve the vlm_hybrid report intact
+        res2 = client.post(
+            "/api/projects/polish-vlm-preserve/pages/1/auto-polish",
+            json={"use_vlm": False, "save_snapshot": True},
+        )
+        assert res2.status_code == 200
+        d2 = res2.json()
+        assert d2["fixes_applied"] == []
+        assert d2["critic_report"]["mode"] == "vlm_hybrid"
+        assert any(i["code"] == "TEMPLATE_MISMATCH" for i in d2["critic_report"]["issues"])
+
+
+def test_llms_txt_reports_live_23_styles_count(tmp_path: Path) -> None:
+    app = create_app(
+        projects_dir=tmp_path / "projects",
+        config_path=tmp_path / "studio.yaml",
+        local_config_path=tmp_path / "studio.local.yaml",
+    )
+    with TestClient(app) as client:
+        r = client.get("/llms.txt")
+        assert r.status_code == 200
+        assert "23 styles" in r.text
+        assert "24 Koma-Wari" in r.text
+        assert "auto_polish_page" in r.text
