@@ -1547,6 +1547,7 @@ export interface ProjectDiagnosticsResponse {
     cbz_path: string | null;
     webtoon_zip_path: string | null;
     continuity_sheet_path: string | null;
+    audio_drama_path?: string | null;
     video_exports: string[];
     video_export_items?: Array<{
       filename: string;
@@ -2003,6 +2004,46 @@ export interface CastVoiceRefResponse {
   voice_ref_text: string;
   size_bytes: number;
   content_type?: string | null;
+  project: ProjectState;
+}
+
+export interface IssueAutoPolishPageSummary {
+  page_number: number;
+  before_score: number;
+  after_score: number;
+  passed: boolean;
+  fixes_count: number;
+  ocr_fixes_count: number;
+  snapshot_id?: string | null;
+  composite_url?: string | null;
+}
+
+export interface IssueAutoPolishResponse {
+  ok: boolean;
+  slug: string;
+  pages_polished: number;
+  page_numbers: number[];
+  total_fixes: number;
+  total_ocr_fixes: number;
+  all_passed: boolean;
+  min_score: number;
+  avg_score: number;
+  pages: IssueAutoPolishPageSummary[];
+  project: ProjectState;
+}
+
+export interface ExportAllIssueResponse {
+  ok: boolean;
+  slug: string;
+  page_count: number;
+  formats_exported: string[];
+  pdf?: { path: string; url: string; page_count: number; size_bytes: number } | null;
+  cbz?: { path: string; url: string; page_count: number; comic_info_xml_valid: boolean; size_bytes: number } | null;
+  webtoon?: { path: string; url: string; slice_count: number; width: number; total_height: number; size_bytes: number } | null;
+  continuity?: { path: string; url: string; panel_count: number; rendered_panel_count: number; size_bytes: number } | null;
+  audio_drama?: { path: string; url: string; duration_sec: number; beat_count: number; spoken_count: number; sfx_count: number; stereo: boolean; size_bytes?: number } | null;
+  motion_comic?: { path: string; url: string; poster_url?: string | null; srt_url: string; vtt_url: string; subtitle_cue_count: number; duration_sec: number; width: number; height: number; size_bytes: number } | null;
+  warnings: string[];
   project: ProjectState;
 }
 

@@ -1505,6 +1505,53 @@ MCP_TOOLS: list[dict[str, Any]] = [
         idempotent=True,
         open_world=False,
     ),
+    _tool_spec(
+        "auto_polish_issue",
+        "Audit and auto-polish every page (or selected pages) of a multi-page comic issue in one pass: lettering/SFX repair, optional OCR baked-text healing, recompositing, and Page Critic scoring.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "page_numbers": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "Optional list of specific 1-indexed page numbers to polish (defaults to all pages).",
+            },
+            "use_vlm": {"type": "boolean", "description": "Run VLM Hybrid Page Critic verification on each page (default false)."},
+            "heal_ocr_baked_text": {"type": "boolean", "description": "Scan & heal OCR-detected baked text via targeted inpaint/reroll (default false)."},
+            "ocr_heal_engine_id": {"type": "string", "description": "Optional image engine ID override for OCR healing."},
+            "override_locked": {"type": "boolean", "description": "Allow healing locked/approved slots (default false)."},
+            "save_snapshot": {"type": "boolean", "description": "Save pre-polish page snapshots before modifying (default true)."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=True,
+    ),
+    _tool_spec(
+        "export_all_issue_formats",
+        "Export a complete multi-page comic issue bundle in one call: 300 DPI Tankobon PDF, ComicInfo.xml CBZ, 800px Webtoon vertical-scroll ZIP, 5-column Continuity Sheet, and optionally Spatial Stereo Audio Drama WAV & Motion Comic MP4.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "page_numbers": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "Optional subset of page numbers (defaults to entire issue).",
+            },
+            "include_covers": {"type": "boolean", "description": "Include front & back covers in Webtoon vertical scroll (default true)."},
+            "include_audio_drama": {"type": "boolean", "description": "Also mix & export full-issue Spatial Stereo Audio Drama WAV (default false)."},
+            "include_motion_comic": {"type": "boolean", "description": "Also encode H.264/AAC Motion Comic MP4 + .srt/.vtt subtitles (default false)."},
+            "motion_aspect_ratio": {"type": "string", "enum": ["landscape", "portrait", "square"], "description": "Motion Comic aspect preset (default landscape)."},
+            "include_title_card": {"type": "boolean", "description": "Include animated title card intro on Motion Comic MP4 (default true)."},
+            "include_music": {"type": "boolean", "description": "Include adaptive procedural musical score on audio/video exports (default true)."},
+            "music_theme": {"type": "string", "description": "Optional musical score theme override."},
+            "tts_engine_id": {"type": "string", "description": "Optional TTS engine override."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=True,
+    ),
 ]
 
 MCP_RESOURCES: list[dict[str, Any]] = [
@@ -2813,6 +2860,46 @@ class PanelPressMCPServer:
             if not d_err and isinstance(diag_data, dict):
                 return _text_result(diag_data)
             return _text_result(diag_data, is_error=True)
+
+        if name == "auto_polish_issue":
+            payload: dict[str, Any] = {
+                "use_vlm": bool(args.get("use_vlm", False)),
+                "save_snapshot": bool(args.get("save_snapshot", True)),
+                "heal_ocr_baked_text": bool(args.get("heal_ocr_baked_text", False)),
+                "override_locked": bool(args.get("override_locked", False)),
+            }
+            if args.get("page_numbers") is not None:
+                payload["page_numbers"] = [int(p) for p in args["page_numbers"]]
+            if args.get("ocr_heal_engine_id"):
+                payload["ocr_heal_engine_id"] = str(args["ocr_heal_engine_id"])
+            _, p_data, p_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/auto-polish", json_body=payload
+            )
+            if not p_err and isinstance(p_data, dict):
+                return _text_result(p_data)
+            return _text_result(p_data, is_error=True)
+
+        if name == "export_all_issue_formats":
+            payload = {
+                "include_covers": bool(args.get("include_covers", True)),
+                "include_audio_drama": bool(args.get("include_audio_drama", False)),
+                "include_motion_comic": bool(args.get("include_motion_comic", False)),
+                "motion_aspect_ratio": str(args.get("motion_aspect_ratio") or "landscape"),
+                "include_title_card": bool(args.get("include_title_card", True)),
+                "include_music": bool(args.get("include_music", True)),
+            }
+            if args.get("page_numbers") is not None:
+                payload["page_numbers"] = [int(p) for p in args["page_numbers"]]
+            if args.get("music_theme"):
+                payload["music_theme"] = str(args["music_theme"])
+            if args.get("tts_engine_id"):
+                payload["tts_engine_id"] = str(args["tts_engine_id"])
+            _, e_data, e_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/export/all", json_body=payload
+            )
+            if not e_err and isinstance(e_data, dict):
+                return _text_result(e_data)
+            return _text_result(e_data, is_error=True)
 
         raise ValueError(f"Unhandled tool {name!r}")
 

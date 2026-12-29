@@ -25,12 +25,14 @@ import type {
   EngineModelsResponse,
   EngineProbeResult,
   EngineRole,
+  ExportAllIssueResponse,
   ExportAudioDramaRequest,
   ExportAudioDramaResponse,
   ExportEpisodeReelRequest,
   ExportEpisodeReelResponse,
   ExportMotionComicRequest,
   ExportMotionComicResponse,
+  IssueAutoPolishResponse,
   AsyncJobQueuedResponse,
   StudioJobStatusResponse,
   SlotShootoutRequest,
@@ -43,6 +45,7 @@ import type {
   KomaTemplateId,
   McpDiscoveryResponse,
   ModelRecommendResponse,
+  MotionAspectRatio,
   NormPoint,
   Page,
   PageChromeConfig,
@@ -509,6 +512,62 @@ export async function autoPolishPage(
 ): Promise<PageAutoPolishResponse & Partial<AsyncJobQueuedResponse>> {
   const { data } = await requestJson<PageAutoPolishResponse & Partial<AsyncJobQueuedResponse>>(
     `/api/projects/${encodeURIComponent(slug)}/pages/${pageNumber}/auto-polish`,
+    {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }
+  );
+  return data;
+}
+
+export async function autoPolishIssue(
+  slug: string,
+  body?: {
+    page_numbers?: number[] | null;
+    use_vlm?: boolean;
+    save_snapshot?: boolean;
+    heal_ocr_baked_text?: boolean;
+    ocr_heal_engine_id?: string | null;
+    override_locked?: boolean;
+    async_mode?: boolean;
+  }
+): Promise<IssueAutoPolishResponse & Partial<AsyncJobQueuedResponse>> {
+  const { data } = await requestJson<IssueAutoPolishResponse & Partial<AsyncJobQueuedResponse>>(
+    `/api/projects/${encodeURIComponent(slug)}/auto-polish`,
+    {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }
+  );
+  return data;
+}
+
+export async function exportAllIssueFormats(
+  slug: string,
+  body?: {
+    page_numbers?: number[] | null;
+    series?: string | null;
+    writer?: string | null;
+    publisher?: string | null;
+    webtoon_width?: number;
+    webtoon_slice_height?: number;
+    webtoon_mode?: "panels" | "pages";
+    include_covers?: boolean;
+    include_audio_drama?: boolean;
+    include_motion_comic?: boolean;
+    motion_aspect_ratio?: MotionAspectRatio;
+    motion_fps?: number;
+    burn_subtitles?: boolean;
+    include_title_card?: boolean;
+    include_music?: boolean;
+    music_theme?: string | null;
+    tts_engine_id?: string | null;
+    stereo?: boolean;
+    async_mode?: boolean;
+  }
+): Promise<ExportAllIssueResponse & Partial<AsyncJobQueuedResponse>> {
+  const { data } = await requestJson<ExportAllIssueResponse & Partial<AsyncJobQueuedResponse>>(
+    `/api/projects/${encodeURIComponent(slug)}/export/all`,
     {
       method: "POST",
       body: JSON.stringify(body ?? {}),

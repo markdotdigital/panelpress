@@ -469,7 +469,7 @@ def test_motion_comic_video_export_e2e_and_error_paths(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert len(MCP_TOOLS) == 68
+    assert len(MCP_TOOLS) == 70
     assert any(t["name"] == "export_motion_comic_video" for t in MCP_TOOLS)
     assert ease_in_out_cubic(0.0) == 0.0
     assert ease_in_out_cubic(1.0) == 1.0

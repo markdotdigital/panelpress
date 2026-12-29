@@ -40,6 +40,7 @@ import type {
   PlaybackVoiceMode,
   ProjectState,
   ProjectSummary,
+  ReadingDirection,
   SynthesizeBeatResult,
 } from "../types/api";
 import {
@@ -138,6 +139,27 @@ export function buildSpreadPairs(pages: Page[]): Page[][] {
   return pairs;
 }
 
+export function orderSpreadForDisplay(
+  pair: Page[],
+  readingDirection: ReadingDirection
+): Page[] {
+  if (pair.length <= 1) return pair;
+  return readingDirection === "rtl" ? [...pair].reverse() : pair;
+}
+
+export function formatSpreadLabel(pair: Page[], compact = false): string {
+  if (pair.length === 0) return "";
+  if (pair.length === 1) {
+    const pg = pair[0];
+    if (pg.template_id === "front_cover_hero") return compact ? "FC" : "Front Cover";
+    if (pg.template_id === "back_cover_dossier") return compact ? "BC" : "Back Cover";
+    return compact ? `P${pg.page_number}` : `Page ${pg.page_number}`;
+  }
+  const first = pair[0].page_number;
+  const last = pair[pair.length - 1].page_number;
+  return compact ? `${first}–${last}` : `Pages ${first}–${last}`;
+}
+
 interface ComicPlayerModalProps {
   open: boolean;
   onClose: () => void;
@@ -146,6 +168,7 @@ interface ComicPlayerModalProps {
   engines?: EngineEntry[];
   cacheBust: number;
   initialPageNumber?: number;
+  initialViewMode?: CinemaViewMode;
   pdfUrl: string;
   onProjectUpdated?: (proj: ProjectState) => void;
   initialBeats?: PlaybackBeat[];
@@ -412,6 +435,7 @@ export function ComicPlayerModal({
   engines = [],
   cacheBust,
   initialPageNumber = 1,
+  initialViewMode = "cinema",
   pdfUrl,
   onProjectUpdated,
   initialBeats,
@@ -433,7 +457,9 @@ export function ComicPlayerModal({
   openRef.current = open;
   const settingsPanelId = useId();
 
-  const [viewMode, setViewMode] = useState<CinemaViewMode>("cinema");
+  const [viewMode, setViewMode] = useState<CinemaViewMode>(initialViewMode);
+  const [spreadOverridePage, setSpreadOverridePage] = useState<number | null>(null);
+  const [spreadZoomed, setSpreadZoomed] = useState(false);
   const [zoomFocus, setZoomFocus] = useState(true);
   const [showGuides, setShowGuides] = useState(false);
   const [showCaptions, setShowCaptions] = useState(true);
@@ -500,7 +526,11 @@ export function ComicPlayerModal({
   const [exportVideoError, setExportVideoError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open) {
+    if (open) {
+      setViewMode(initialViewMode);
+      setSpreadOverridePage(null);
+      setSpreadZoomed(false);
+    } else {
       videoPollActiveRef.current = false;
       reelPollActiveRef.current = false;
     }
@@ -508,7 +538,7 @@ export function ComicPlayerModal({
       videoPollActiveRef.current = false;
       reelPollActiveRef.current = false;
     };
-  }, [open]);
+  }, [open, initialViewMode]);
 
   useEffect(() => {
     reelPollActiveRef.current = false;
@@ -1161,6 +1191,59 @@ export function ComicPlayerModal({
     };
   }, []);
 
+  const effectiveReadingDir: ReadingDirection =
+    scriptReadingDir ?? project.reading_direction ?? "ltr";
+  const spreadPairs = useMemo(() => buildSpreadPairs(project.pages), [project.pages]);
+  const activePageNum = spreadOverridePage ?? activeBeat?.page_number ?? initialPageNumber;
+  const activeSpreadIndex = useMemo(() => {
+    const found = spreadPairs.findIndex((pair) =>
+      pair.some((pg) => pg.page_number === activePageNum)
+    );
+    return found >= 0 ? found : 0;
+  }, [spreadPairs, activePageNum]);
+  const activeSpread = useMemo(() => {
+    return spreadPairs[activeSpreadIndex] ?? [];
+  }, [spreadPairs, activeSpreadIndex]);
+  const orderedActiveSpread = useMemo(
+    () => orderSpreadForDisplay(activeSpread, effectiveReadingDir),
+    [activeSpread, effectiveReadingDir]
+  );
+
+  const jumpToSpreadIndex = useCallback(
+    (targetIdx: number) => {
+      if (spreadPairs.length === 0) return;
+      const clamped = Math.max(0, Math.min(spreadPairs.length - 1, targetIdx));
+      const targetPair = spreadPairs[clamped];
+      if (!targetPair || targetPair.length === 0) return;
+      const targetPageNum = targetPair[0].page_number;
+      stopBeatAudio();
+      setProgressPct(0);
+      const beatIdx = beats.findIndex((b) => b.page_number === targetPageNum);
+      if (beatIdx >= 0) {
+        setSpreadOverridePage(null);
+        setActiveIndex(beatIdx);
+      } else {
+        setSpreadOverridePage(targetPageNum);
+      }
+      wakeHud();
+    },
+    [spreadPairs, beats, stopBeatAudio, wakeHud]
+  );
+
+  const jumpSpread = useCallback(
+    (delta: number) => {
+      jumpToSpreadIndex(activeSpreadIndex + delta);
+    },
+    [activeSpreadIndex, jumpToSpreadIndex]
+  );
+
+  // Clear spreadOverridePage whenever activeIndex moves naturally during playback
+  useEffect(() => {
+    if (isPlaying) {
+      setSpreadOverridePage(null);
+    }
+  }, [isPlaying, activeIndex]);
+
   // Keyboard navigation
   useEffect(() => {
     if (!open) return;
@@ -1179,27 +1262,52 @@ export function ComicPlayerModal({
         e.preventDefault();
         setIsPlaying((p) => (p ? false : beats.length > 0));
         wakeHud();
+      } else if (viewMode === "spread" && !isPlaying && e.key === "Home") {
+        e.preventDefault();
+        jumpToSpreadIndex(0);
+      } else if (viewMode === "spread" && !isPlaying && e.key === "End") {
+        e.preventDefault();
+        jumpToSpreadIndex(spreadPairs.length - 1);
       } else if (e.key === "ArrowRight" && e.shiftKey) {
         e.preventDefault();
-        jumpPage(1);
-        wakeHud();
+        if (viewMode === "spread") {
+          jumpSpread(effectiveReadingDir === "rtl" ? -1 : 1);
+        } else {
+          jumpPage(1);
+          wakeHud();
+        }
       } else if (e.key === "ArrowLeft" && e.shiftKey) {
         e.preventDefault();
-        jumpPage(-1);
-        wakeHud();
+        if (viewMode === "spread") {
+          jumpSpread(effectiveReadingDir === "rtl" ? 1 : -1);
+        } else {
+          jumpPage(-1);
+          wakeHud();
+        }
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
-        advanceBeat(1);
-        wakeHud();
+        if (viewMode === "spread" && !isPlaying) {
+          jumpSpread(effectiveReadingDir === "rtl" ? -1 : 1);
+        } else {
+          advanceBeat(1);
+          wakeHud();
+        }
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
-        advanceBeat(-1);
-        wakeHud();
+        if (viewMode === "spread" && !isPlaying) {
+          jumpSpread(effectiveReadingDir === "rtl" ? 1 : -1);
+        } else {
+          advanceBeat(-1);
+          wakeHud();
+        }
       } else if (lower === "m") {
         setMuted((m) => !m);
         wakeHud();
       } else if (lower === "v") {
         setViewMode((vm) => (vm === "cinema" ? "spread" : "cinema"));
+        wakeHud();
+      } else if (lower === "z" && viewMode === "spread") {
+        setSpreadZoomed((z) => !z);
         wakeHud();
       } else if (lower === "f") {
         e.preventDefault();
@@ -1215,17 +1323,20 @@ export function ComicPlayerModal({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, beats.length, advanceBeat, jumpPage, toggleFullscreen, wakeHud]);
-
-  const spreadPairs = useMemo(() => buildSpreadPairs(project.pages), [project.pages]);
-  const activePageNum = activeBeat?.page_number ?? initialPageNumber;
-  const activeSpread = useMemo(() => {
-    return (
-      spreadPairs.find((pair) => pair.some((pg) => pg.page_number === activePageNum)) ??
-      spreadPairs[0] ??
-      []
-    );
-  }, [spreadPairs, activePageNum]);
+  }, [
+    open,
+    beats.length,
+    viewMode,
+    isPlaying,
+    effectiveReadingDir,
+    spreadPairs.length,
+    advanceBeat,
+    jumpPage,
+    jumpSpread,
+    jumpToSpreadIndex,
+    toggleFullscreen,
+    wakeHud,
+  ]);
 
   const beatDisplay = useMemo(
     () => (activeBeat ? formatBeatDisplay(activeBeat, locationNames) : null),
@@ -1481,8 +1592,13 @@ export function ComicPlayerModal({
               const dx = e.clientX - start.x;
               const dy = e.clientY - start.y;
               if (Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.4) {
-                advanceBeat(dx < 0 ? 1 : -1);
-                wakeHud();
+                if (viewMode === "spread" && !isPlaying) {
+                  const dirMult = effectiveReadingDir === "rtl" ? -1 : 1;
+                  jumpSpread((dx < 0 ? 1 : -1) * dirMult);
+                } else {
+                  advanceBeat(dx < 0 ? 1 : -1);
+                  wakeHud();
+                }
                 return;
               }
             }
@@ -1501,6 +1617,10 @@ export function ComicPlayerModal({
           }
           if (settingsOpen) {
             setSettingsOpen(false);
+            wakeHud();
+            return;
+          }
+          if (viewMode === "spread") {
             wakeHud();
             return;
           }
@@ -1580,44 +1700,196 @@ export function ComicPlayerModal({
         ) : (
           <div
             data-testid="player-spread-stage"
-            className="w-full h-full flex items-center justify-center gap-3 sm:gap-4 px-2"
+            data-reading-direction={effectiveReadingDir}
+            className="w-full h-full flex flex-col items-center justify-center relative px-2 sm:px-14 pt-12 pb-28"
           >
-            {activeSpread.map((pg) => {
-              const pUrl = pg.composite_path
-                ? projectFileUrl(project.slug, pg.composite_path, cacheBust)
-                : null;
-              const isCurrentPg = pg.page_number === activePageNum;
+            {/* Left / Right Edge Page-Turn Controls (LTR/RTL aware) */}
+            {spreadPairs.length > 1 && (() => {
+              const leftDelta = effectiveReadingDir === "rtl" ? 1 : -1;
+              const rightDelta = effectiveReadingDir === "rtl" ? -1 : 1;
+              const leftDisabled =
+                leftDelta < 0
+                  ? activeSpreadIndex <= 0
+                  : activeSpreadIndex >= spreadPairs.length - 1;
+              const rightDisabled =
+                rightDelta < 0
+                  ? activeSpreadIndex <= 0
+                  : activeSpreadIndex >= spreadPairs.length - 1;
+              const leftIsNext = leftDelta > 0;
               return (
-                <button
-                  key={pg.page_number}
-                  type="button"
-                  onClick={() => {
-                    const idx = beats.findIndex((b) => b.page_number === pg.page_number);
-                    if (idx >= 0) {
-                      stopBeatAudio();
-                      setActiveIndex(idx);
+                <>
+                  <button
+                    type="button"
+                    data-watch-chrome="true"
+                    data-testid={leftIsNext ? "spread-next-btn" : "spread-prev-btn"}
+                    disabled={leftDisabled}
+                    aria-label={
+                      leftIsNext
+                        ? `Next spread (${effectiveReadingDir.toUpperCase()})`
+                        : `Previous spread (${effectiveReadingDir.toUpperCase()})`
                     }
-                  }}
-                  className={`h-full max-h-[92vh] aspect-[1280/1816] rounded-lg overflow-hidden border transition-all cursor-pointer bg-[#12141A] ${
-                    isCurrentPg
-                      ? "border-[#E5484D]/80 shadow-[0_0_28px_rgba(229,72,77,0.28)]"
-                      : "border-white/[0.08] opacity-80 hover:opacity-100"
-                  }`}
-                >
-                  {pUrl ? (
-                    <img
-                      src={pUrl}
-                      alt={`Page ${pg.page_number}`}
-                      className="w-full h-full object-contain block"
-                    />
-                  ) : (
-                    <div className="w-full h-full flex items-center justify-center text-xs text-[#8C93A3]">
-                      Page {pg.page_number} (Uncomposited)
-                    </div>
-                  )}
-                </button>
+                    title={leftIsNext ? "Next spread (Left arrow)" : "Previous spread (Left arrow)"}
+                    onClick={() => jumpSpread(leftDelta)}
+                    className="absolute left-2 sm:left-4 top-1/2 -translate-y-1/2 z-20 min-h-[44px] min-w-[44px] rounded-full bg-black/70 hover:bg-black/90 border border-white/[0.16] text-white/90 hover:text-white disabled:opacity-25 disabled:cursor-not-allowed flex items-center justify-center shadow-xl cursor-pointer transition-colors"
+                  >
+                    <ChevronLeft className="w-5 h-5" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    data-watch-chrome="true"
+                    data-testid={leftIsNext ? "spread-prev-btn" : "spread-next-btn"}
+                    disabled={rightDisabled}
+                    aria-label={
+                      leftIsNext
+                        ? `Previous spread (${effectiveReadingDir.toUpperCase()})`
+                        : `Next spread (${effectiveReadingDir.toUpperCase()})`
+                    }
+                    title={leftIsNext ? "Previous spread (Right arrow)" : "Next spread (Right arrow)"}
+                    onClick={() => jumpSpread(rightDelta)}
+                    className="absolute right-2 sm:right-4 top-1/2 -translate-y-1/2 z-20 min-h-[44px] min-w-[44px] rounded-full bg-black/70 hover:bg-black/90 border border-white/[0.16] text-white/90 hover:text-white disabled:opacity-25 disabled:cursor-not-allowed flex items-center justify-center shadow-xl cursor-pointer transition-colors"
+                  >
+                    <ChevronRight className="w-5 h-5" aria-hidden="true" />
+                  </button>
+                </>
               );
-            })}
+            })()}
+
+            {/* Open Book Spread Container */}
+            <div
+              className={`w-full flex-1 min-h-0 flex items-center justify-center ${
+                spreadZoomed ? "overflow-auto" : "overflow-hidden"
+              }`}
+            >
+              <div
+                data-testid="player-spread-book"
+                className={`relative flex items-center justify-center transition-transform duration-300 ${
+                  orderedActiveSpread.length === 2 ? "gap-0.5 sm:gap-1" : "gap-0"
+                } ${spreadZoomed ? "scale-[1.45] origin-top my-auto" : "h-full"}`}
+              >
+                {orderedActiveSpread.map((pg, idxInSpread) => {
+                  const pUrl = pg.composite_path
+                    ? projectFileUrl(project.slug, pg.composite_path, cacheBust)
+                    : null;
+                  const isCurrentPg = pg.page_number === activePageNum;
+                  const isPaired = orderedActiveSpread.length === 2;
+                  const isLeftLeaf = isPaired && idxInSpread === 0;
+                  const isRightLeaf = isPaired && idxInSpread === 1;
+                  const pgLabel =
+                    pg.template_id === "front_cover_hero"
+                      ? "Front Cover"
+                      : pg.template_id === "back_cover_dossier"
+                      ? "Back Cover"
+                      : `Page ${pg.page_number}`;
+                  return (
+                    <button
+                      key={pg.page_number}
+                      type="button"
+                      data-watch-chrome="true"
+                      data-testid={`spread-page-${pg.page_number}`}
+                      aria-label={`Select ${pgLabel}`}
+                      aria-current={isCurrentPg ? "page" : undefined}
+                      onClick={() => {
+                        stopBeatAudio();
+                        const idx = beats.findIndex((b) => b.page_number === pg.page_number);
+                        if (idx >= 0) {
+                          setSpreadOverridePage(null);
+                          setActiveIndex(idx);
+                        } else {
+                          setSpreadOverridePage(pg.page_number);
+                        }
+                      }}
+                      className={`relative h-full max-h-[78dvh] max-w-[46vw] aspect-[1280/1816] overflow-hidden border transition-all cursor-pointer bg-[#12141A] ${
+                        isLeftLeaf
+                          ? "rounded-l-lg rounded-r-[2px]"
+                          : isRightLeaf
+                          ? "rounded-r-lg rounded-l-[2px]"
+                          : "rounded-lg max-w-[90vw]"
+                      } ${
+                        isCurrentPg
+                          ? "border-[#E5484D]/80 shadow-[0_0_28px_rgba(229,72,77,0.28)]"
+                          : "border-white/[0.1] opacity-90 hover:opacity-100"
+                      }`}
+                    >
+                      {pUrl ? (
+                        <img
+                          src={pUrl}
+                          alt={pgLabel}
+                          className="w-full h-full object-contain block select-none"
+                        />
+                      ) : (
+                        <div className="w-full h-full flex items-center justify-center text-xs text-[#8C93A3]">
+                          {pgLabel} (Uncomposited)
+                        </div>
+                      )}
+                      {isLeftLeaf && (
+                        <span
+                          aria-hidden="true"
+                          className="pointer-events-none absolute inset-y-0 right-0 w-5 bg-gradient-to-l from-black/45 to-transparent"
+                        />
+                      )}
+                      {isRightLeaf && (
+                        <span
+                          aria-hidden="true"
+                          className="pointer-events-none absolute inset-y-0 left-0 w-5 bg-gradient-to-r from-black/45 to-transparent"
+                        />
+                      )}
+                      <span className="pointer-events-none absolute bottom-1.5 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded-full bg-black/70 border border-white/15 text-[10px] font-mono text-white/85">
+                        {pgLabel}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Bottom Spread Scrubber & Zoom Bar */}
+            {spreadPairs.length > 0 && (
+              <nav
+                data-watch-chrome="true"
+                data-testid="spread-scrubber"
+                aria-label="Issue spreads"
+                className="mt-2 flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-[#0E1015]/85 backdrop-blur-md border border-white/[0.12] max-w-full overflow-x-auto no-scrollbar"
+              >
+                <span className="text-[10px] font-mono text-white/60 px-1 shrink-0">
+                  {formatSpreadLabel(activeSpread)} ({activeSpreadIndex + 1}/{spreadPairs.length})
+                </span>
+                <div className="flex items-center gap-1 shrink-0">
+                  {spreadPairs.map((pair, sIdx) => {
+                    const active = sIdx === activeSpreadIndex;
+                    const compact = formatSpreadLabel(pair, true);
+                    const full = formatSpreadLabel(pair, false);
+                    return (
+                      <button
+                        key={pair.map((p) => p.page_number).join("-")}
+                        type="button"
+                        data-testid={`spread-pill-${sIdx}`}
+                        aria-label={`Jump to ${full}`}
+                        aria-current={active ? "page" : undefined}
+                        onClick={() => jumpToSpreadIndex(sIdx)}
+                        className={`min-h-[28px] px-2 rounded-full text-[10px] font-mono font-semibold cursor-pointer transition-colors ${
+                          active
+                            ? "bg-[#E5484D] text-white"
+                            : "bg-white/[0.06] hover:bg-white/[0.14] text-white/75"
+                        }`}
+                      >
+                        {compact}
+                      </button>
+                    );
+                  })}
+                </div>
+                <button
+                  type="button"
+                  data-testid="spread-zoom-toggle"
+                  aria-pressed={spreadZoomed}
+                  aria-label={spreadZoomed ? "Reset spread zoom" : "Zoom into spread"}
+                  title="Toggle Spread Zoom (Z)"
+                  onClick={() => setSpreadZoomed((z) => !z)}
+                  className="min-h-[28px] px-2 rounded-full bg-white/[0.08] hover:bg-white/[0.16] text-[10px] font-mono text-white/85 aria-pressed:bg-[#00CEC9]/20 aria-pressed:text-[#00CEC9] cursor-pointer shrink-0"
+                >
+                  {spreadZoomed ? "1.5x" : "Fit"}
+                </button>
+              </nav>
+            )}
           </div>
         )}
       </div>
@@ -1672,6 +1944,31 @@ export function ComicPlayerModal({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            data-testid="player-topbar-view-toggle"
+            aria-pressed={viewMode === "spread"}
+            aria-label={viewMode === "spread" ? "Switch to Cinema Watch Mode" : "Switch to 2-Page Spread Reader"}
+            title="Toggle Cinema / 2-Page Spread (V)"
+            onClick={() => {
+              setViewMode((vm) => (vm === "cinema" ? "spread" : "cinema"));
+              wakeHud();
+            }}
+            className="min-h-[40px] px-2.5 flex items-center justify-center gap-1.5 rounded-full bg-black/60 hover:bg-black/80 backdrop-blur-md border border-white/[0.14] text-xs font-medium text-white/90 hover:text-white aria-pressed:border-[#00CEC9]/70 aria-pressed:text-[#00CEC9] cursor-pointer transition-colors"
+          >
+            {viewMode === "spread" ? (
+              <>
+                <Maximize2 className="w-3.5 h-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Cinema</span>
+              </>
+            ) : (
+              <>
+                <BookOpen className="w-3.5 h-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Spread</span>
+              </>
+            )}
+          </button>
+
           <button
             type="button"
             data-testid="player-settings-toggle"

@@ -1794,15 +1794,15 @@ def build_playback_script(
 
         if is_cover and cover_role == "front":
             cmeta = page.cover_meta
-            title_txt = (cmeta.cover_title or project.title or "").strip()
-            sub_txt = (cmeta.cover_subtitle or project.subtitle or "").strip()
-            tag_txt = (cmeta.tagline or "").strip()
+            title_txt = ((cmeta.cover_title if cmeta else "") or project.title or "").strip()
+            sub_txt = ((cmeta.cover_subtitle if cmeta else "") or project.subtitle or "").strip()
+            tag_txt = (cmeta.tagline if cmeta else "").strip()
             parts = [p for p in (title_txt, sub_txt, tag_txt) if p]
+            cov_slot = page.slots.get("s1")
+            cov_loc, cov_mood = _resolve_beat_location_and_mood(project, page, cov_slot)
+            cov_amb = _get_ambient_meta(cov_loc, cov_mood)
+            cov_mus = _get_music_meta(cov_mood, page.scene_header or "")
             if parts:
-                cov_slot = page.slots.get("s1")
-                cov_loc, cov_mood = _resolve_beat_location_and_mood(project, page, cov_slot)
-                cov_amb = _get_ambient_meta(cov_loc, cov_mood)
-                cov_mus = _get_music_meta(cov_mood, page.scene_header or "")
                 _append_beat(
                     kind="cover_title",
                     slot_id="s1",
@@ -1817,15 +1817,53 @@ def build_playback_script(
                     panel_bbox=[0.0, 0.0, 1.0, 1.0],
                     panel_image_url=_slot_panel_image_url(project.slug, cov_slot),
                 )
+            elif page_img_url or _slot_panel_image_url(project.slug, cov_slot):
+                beats.append(
+                    {
+                        "beat_id": f"b_{len(beats) + 1:04d}",
+                        "kind": "silent_panel",
+                        "page_number": page.page_number,
+                        "template_id": tpl_id,
+                        "is_cover": True,
+                        "cover_role": "front",
+                        "slot_id": "s1",
+                        "panel_id": f"p{page.page_number}_s1",
+                        "speaker": "",
+                        "cast_id": None,
+                        "style": "speech",
+                        "text": "",
+                        "voice_instruct": "",
+                        "cache_key": "",
+                        "cached": True,
+                        "audio_url": None,
+                        "duration_sec": 2.4,
+                        "location_id": cov_loc,
+                        "ambient_mood": cov_mood,
+                        "ambient_bed_url": cov_amb["audio_url"],
+                        "music_theme": cov_mus["theme"],
+                        "music_bed_url": cov_mus["audio_url"],
+                        "panel_bbox": [0.0, 0.0, 1.0, 1.0],
+                        "item_coords": None,
+                        "pan": 0.0,
+                        "page_image_url": page_img_url,
+                        "panel_image_url": _slot_panel_image_url(project.slug, cov_slot),
+                    }
+                )
             continue
 
         if is_cover and cover_role == "back":
-            syn_txt = (page.cover_meta.synopsis or project.synopsis or "").strip()
+            cmeta = page.cover_meta
+            syn_txt = (
+                (cmeta.synopsis if cmeta else "")
+                or project.synopsis
+                or (cmeta.tagline if cmeta else "")
+                or ""
+            ).strip()
+            cov_slot = page.slots.get("s1")
+            cov_loc, cov_mood = _resolve_beat_location_and_mood(project, page, cov_slot)
+            cov_amb = _get_ambient_meta(cov_loc, cov_mood)
+            cov_mus = _get_music_meta(cov_mood, page.scene_header or "")
             if syn_txt:
-                cov_slot = page.slots.get("s1")
-                cov_loc, cov_mood = _resolve_beat_location_and_mood(project, page, cov_slot)
-                cov_amb = _get_ambient_meta(cov_loc, cov_mood)
-                cov_mus = _get_music_meta(cov_mood, page.scene_header or "")
                 _append_beat(
                     kind="cover_synopsis",
                     slot_id="s1",
@@ -1839,6 +1877,38 @@ def build_playback_script(
                     music_bed_url=cov_mus["audio_url"],
                     panel_bbox=[0.0, 0.0, 1.0, 1.0],
                     panel_image_url=_slot_panel_image_url(project.slug, cov_slot),
+                )
+            elif page_img_url or _slot_panel_image_url(project.slug, cov_slot):
+                beats.append(
+                    {
+                        "beat_id": f"b_{len(beats) + 1:04d}",
+                        "kind": "silent_panel",
+                        "page_number": page.page_number,
+                        "template_id": tpl_id,
+                        "is_cover": True,
+                        "cover_role": "back",
+                        "slot_id": "s1",
+                        "panel_id": f"p{page.page_number}_s1",
+                        "speaker": "",
+                        "cast_id": None,
+                        "style": "speech",
+                        "text": "",
+                        "voice_instruct": "",
+                        "cache_key": "",
+                        "cached": True,
+                        "audio_url": None,
+                        "duration_sec": 2.4,
+                        "location_id": cov_loc,
+                        "ambient_mood": cov_mood,
+                        "ambient_bed_url": cov_amb["audio_url"],
+                        "music_theme": cov_mus["theme"],
+                        "music_bed_url": cov_mus["audio_url"],
+                        "panel_bbox": [0.0, 0.0, 1.0, 1.0],
+                        "item_coords": None,
+                        "pan": 0.0,
+                        "page_image_url": page_img_url,
+                        "panel_image_url": _slot_panel_image_url(project.slug, cov_slot),
+                    }
                 )
             continue
 

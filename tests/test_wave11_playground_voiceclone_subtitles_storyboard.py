@@ -484,7 +484,7 @@ def test_tall_narrow_slot_balloon_placement_and_bipolar_slider_lora_flatbuffer(t
 
 
 def test_mcp_66_tools_script_to_storyboard_and_expression_preset(tmp_path: Path) -> None:
-    assert len(MCP_TOOLS) == 68
+    assert len(MCP_TOOLS) == 70
     tool_names = {t["name"] for t in MCP_TOOLS}
     assert "script_to_storyboard" in tool_names
     assert "apply_slot_expression_preset" in tool_names

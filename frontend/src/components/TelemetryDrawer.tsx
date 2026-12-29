@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ClipboardCheck,
   ExternalLink,
+  FileDown,
   Info,
   Radio,
   RefreshCw,
@@ -14,10 +15,13 @@ import {
   X,
 } from "lucide-react";
 import {
+  autoPolishIssue,
   cancelBackgroundJob,
   clearRecentTelemetry,
+  exportAllIssueFormats,
   fetchProjectDiagnostics,
   fetchRecentTelemetry,
+  projectFileUrl,
 } from "../api/client";
 import type {
   LiveStreamEvent,
@@ -40,6 +44,8 @@ interface TelemetryDrawerProps {
   onJumpToPage?: (pageNumber: number, slotId?: string) => void;
   onAutoPolishPage?: (pageNumber: number) => void;
   onIssueAction?: (hint: string) => void;
+  onProjectUpdated?: (proj: ProjectState) => void;
+  onToast?: (kind: "success" | "info" | "warning" | "error", message: string) => void;
 }
 
 const COCKPIT_TABS: ReadonlyArray<{ id: CockpitTab; label: string }> = [
@@ -111,6 +117,8 @@ export function TelemetryDrawer({
   onJumpToPage,
   onAutoPolishPage,
   onIssueAction,
+  onProjectUpdated,
+  onToast,
 }: TelemetryDrawerProps) {
   const tabIdPrefix = useId();
   const [activeTab, setActiveTab] = useState<CockpitTab>(initialTab);
@@ -124,6 +132,9 @@ export function TelemetryDrawer({
   const [diagnostics, setDiagnostics] = useState<ProjectDiagnosticsResponse | null>(null);
   const [diagLoading, setDiagLoading] = useState(false);
   const [diagError, setDiagError] = useState<string | null>(null);
+  const [issuePolishBusy, setIssuePolishBusy] = useState(false);
+  const [exportAllBusy, setExportAllBusy] = useState(false);
+  const [issueActionStatus, setIssueActionStatus] = useState<string | null>(null);
   const [cancellingJobId, setCancellingJobId] = useState<string | null>(null);
   const diagReqSeqRef = useRef(0);
   const tabRefs = useRef<Record<CockpitTab, HTMLButtonElement | null>>({
@@ -140,6 +151,7 @@ export function TelemetryDrawer({
     diagReqSeqRef.current += 1;
     setDiagnostics(null);
     setDiagError(null);
+    setIssueActionStatus(null);
   }, [activeSlug]);
 
   useEffect(() => {
@@ -616,6 +628,85 @@ export function TelemetryDrawer({
                 </div>
               )}
 
+              {issueActionStatus && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  data-testid="cockpit-issue-action-status"
+                  className="p-2 rounded-lg bg-emerald-500/10 border border-emerald-400/35 text-[11px] text-emerald-200"
+                >
+                  {issueActionStatus}
+                </div>
+              )}
+
+              {/* Issue-Wide Quick Actions */}
+              {activeSlug && (
+                <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    data-testid="cockpit-polish-issue-btn"
+                    disabled={issuePolishBusy || exportAllBusy}
+                    onClick={async () => {
+                      setIssuePolishBusy(true);
+                      setDiagError(null);
+                      setIssueActionStatus(null);
+                      try {
+                        const res = await autoPolishIssue(activeSlug, {
+                          use_vlm: false,
+                          save_snapshot: true,
+                        });
+                        if (res.project) onProjectUpdated?.(res.project);
+                        const msg = `Polished ${res.pages_polished} page(s) · avg ${res.avg_score}/100 · ${res.total_fixes} fix(es)`;
+                        setIssueActionStatus(msg);
+                        onToast?.("success", msg);
+                        await loadDiagnostics();
+                      } catch (err) {
+                        const msg = err instanceof Error ? err.message : "Issue auto-polish failed";
+                        setDiagError(msg);
+                        onToast?.("error", msg);
+                      } finally {
+                        setIssuePolishBusy(false);
+                      }
+                    }}
+                    className="flex-1 min-h-[36px] px-2.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 text-xs font-medium text-emerald-200 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>{issuePolishBusy ? "Polishing Issue..." : "Polish Issue"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="cockpit-export-all-btn"
+                    disabled={exportAllBusy || issuePolishBusy}
+                    onClick={async () => {
+                      setExportAllBusy(true);
+                      setDiagError(null);
+                      setIssueActionStatus(null);
+                      try {
+                        const res = await exportAllIssueFormats(activeSlug, {
+                          include_covers: true,
+                        });
+                        if (res.project) onProjectUpdated?.(res.project);
+                        const fmts = (res.formats_exported ?? []).join(", ").toUpperCase();
+                        const msg = `Exported ${res.page_count}-page bundle (${fmts})`;
+                        setIssueActionStatus(msg);
+                        onToast?.("success", msg);
+                        await loadDiagnostics();
+                      } catch (err) {
+                        const msg = err instanceof Error ? err.message : "Export bundle failed";
+                        setDiagError(msg);
+                        onToast?.("error", msg);
+                      } finally {
+                        setExportAllBusy(false);
+                      }
+                    }}
+                    className="flex-1 min-h-[36px] px-2.5 rounded-lg bg-[#00CEC9]/15 hover:bg-[#00CEC9]/25 border border-[#00CEC9]/40 text-xs font-medium text-[#00CEC9] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <FileDown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>{exportAllBusy ? "Exporting Bundle..." : "Export All Formats"}</span>
+                  </button>
+                </div>
+              )}
+
               {activeDiagnostics && (
                 <>
                   {/* 4 KPI Summary Cards */}
@@ -868,29 +959,54 @@ export function TelemetryDrawer({
                     )}
                     <div className="flex flex-wrap gap-1.5 pt-1 border-t border-white/[0.06] text-[10px] font-mono">
                       {[
-                        { label: "PDF", ok: Boolean(activeDiagnostics.exports.pdf_path) },
-                        { label: "CBZ", ok: Boolean(activeDiagnostics.exports.cbz_path) },
-                        { label: "Webtoon", ok: Boolean(activeDiagnostics.exports.webtoon_zip_path) },
+                        {
+                          label: "PDF",
+                          path: activeDiagnostics.exports.pdf_path,
+                        },
+                        {
+                          label: "CBZ",
+                          path: activeDiagnostics.exports.cbz_path,
+                        },
+                        {
+                          label: "Webtoon",
+                          path: activeDiagnostics.exports.webtoon_zip_path,
+                        },
                         {
                           label: "Continuity Sheet",
-                          ok: Boolean(activeDiagnostics.exports.continuity_sheet_path),
+                          path: activeDiagnostics.exports.continuity_sheet_path,
+                        },
+                        {
+                          label: "Audio WAV",
+                          path: activeDiagnostics.exports.audio_drama_path ?? null,
                         },
                         {
                           label: `MP4 (${activeDiagnostics.exports.video_exports_count})`,
-                          ok: activeDiagnostics.exports.video_exports_count > 0,
+                          path:
+                            activeDiagnostics.exports.video_exports.length > 0
+                              ? `exports/${activeDiagnostics.exports.video_exports[0]}`
+                              : null,
                         },
-                      ].map((exp) => (
-                        <span
-                          key={exp.label}
-                          className={`px-2 py-0.5 rounded border ${
-                            exp.ok
-                              ? "bg-emerald-500/15 border-emerald-400/40 text-emerald-300"
-                              : "bg-[#0B0C0F] border-white/[0.08] text-[#6B7280]"
-                          }`}
-                        >
-                          {exp.label}
-                        </span>
-                      ))}
+                      ].map((exp) =>
+                        exp.path && activeSlug ? (
+                          <a
+                            key={exp.label}
+                            href={projectFileUrl(activeSlug, exp.path)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="px-2 py-0.5 rounded border bg-emerald-500/15 border-emerald-400/40 text-emerald-300 hover:bg-emerald-500/25 inline-flex items-center gap-1"
+                          >
+                            <span>{exp.label}</span>
+                            <ExternalLink className="w-2.5 h-2.5" aria-hidden="true" />
+                          </a>
+                        ) : (
+                          <span
+                            key={exp.label}
+                            className="px-2 py-0.5 rounded border bg-[#0B0C0F] border-white/[0.08] text-[#6B7280]"
+                          >
+                            {exp.label}
+                          </span>
+                        )
+                      )}
                     </div>
                   </div>
                 </>

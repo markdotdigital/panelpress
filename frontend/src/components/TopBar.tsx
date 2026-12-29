@@ -1,4 +1,4 @@
-import { Activity, ChevronDown, Clapperboard, LayoutGrid, MessageSquare, Play, Plug } from "lucide-react";
+import { Activity, BookOpen, ChevronDown, Clapperboard, LayoutGrid, MessageSquare, Play, Plug } from "lucide-react";
 import type { DotStatus, ProjectState, StudioView } from "../types/api";
 
 interface TopBarProps {
@@ -12,6 +12,7 @@ interface TopBarProps {
   onOpenEngines: () => void;
   onOpenActivity?: () => void;
   onOpenMcp?: () => void;
+  onOpenReader?: () => void;
   onOpenPlayer?: () => void;
   onOpenStoryboard?: () => void;
 }
@@ -34,6 +35,7 @@ export function TopBar({
   onOpenEngines,
   onOpenActivity,
   onOpenMcp,
+  onOpenReader,
   onOpenPlayer,
   onOpenStoryboard,
 }: TopBarProps) {
@@ -110,6 +112,19 @@ export function TopBar({
           >
             <Clapperboard className="w-3.5 h-3.5 text-[#00CEC9] shrink-0" />
             <span className="hidden lg:inline text-xs font-medium text-[#E6E8EC]">Storyboard</span>
+          </button>
+        )}
+        {project && onOpenReader && (
+          <button
+            type="button"
+            onClick={onOpenReader}
+            data-testid="topbar-read-issue-btn"
+            aria-label="Read comic issue in 2-page spread flipbook"
+            title="Read Issue (2-Page Spread Flipbook)"
+            className="min-h-[40px] min-w-[40px] px-2 sm:px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-[#00CEC9]/35 text-[#E6E8EC] flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0"
+          >
+            <BookOpen className="w-3.5 h-3.5 text-[#00CEC9] shrink-0" aria-hidden="true" />
+            <span className="hidden sm:inline text-xs font-medium">Read</span>
           </button>
         )}
         {project && onOpenPlayer && (

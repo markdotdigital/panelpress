@@ -63,7 +63,7 @@ import { ChapterStudioModal } from "./components/ChapterStudioModal";
 import { OnboardingWizardModal } from "./components/OnboardingWizardModal";
 import { PanelQuickDrawer } from "./components/PanelQuickDrawer";
 import { TelemetryDrawer } from "./components/TelemetryDrawer";
-import { ComicPlayerModal } from "./components/ComicPlayerModal";
+import { ComicPlayerModal, type CinemaViewMode } from "./components/ComicPlayerModal";
 import { StoryboardWizardModal } from "./components/StoryboardWizardModal";
 import { McpConnectModal } from "./components/McpConnectModal";
 import { KeyboardShortcutsModal } from "./components/KeyboardShortcutsModal";
@@ -117,6 +117,7 @@ export function App() {
   const [worldbookModalOpen, setWorldbookModalOpen] = useState(false);
   const [chapterModalOpen, setChapterModalOpen] = useState(false);
   const [playerModalOpen, setPlayerModalOpen] = useState(false);
+  const [playerInitialViewMode, setPlayerInitialViewMode] = useState<CinemaViewMode>("cinema");
   const [storyboardModalOpen, setStoryboardModalOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
@@ -2550,7 +2551,14 @@ export function App() {
         onOpenEngines={() => setEnginesDrawerOpen(true)}
         onOpenActivity={() => setActivityDrawerOpen(true)}
         onOpenMcp={() => setMcpModalOpen(true)}
-        onOpenPlayer={() => setPlayerModalOpen(true)}
+        onOpenReader={() => {
+          setPlayerInitialViewMode("spread");
+          setPlayerModalOpen(true);
+        }}
+        onOpenPlayer={() => {
+          setPlayerInitialViewMode("cinema");
+          setPlayerModalOpen(true);
+        }}
         onOpenStoryboard={() => setStoryboardModalOpen(true)}
       />
 
@@ -3175,6 +3183,7 @@ export function App() {
           engines={engines}
           cacheBust={cacheBust}
           initialPageNumber={activePageNumber}
+          initialViewMode={playerInitialViewMode}
           pdfUrl={pdfUrl}
           onProjectUpdated={setProject}
         />
@@ -3259,6 +3268,11 @@ export function App() {
           setActivityDrawerOpen(false);
           void handleAutoPolishPage(pageNumber);
         }}
+        onProjectUpdated={(updated) => {
+          setProject(updated);
+          bumpCacheBust();
+        }}
+        onToast={pushToast}
         onToggleProjectTelemetry={async (slug, enabled) => {
           await handlePatchProject(slug, { telemetry_enabled: enabled });
           pushToast("info", `Activity logs ${enabled ? "enabled" : "disabled"} for ${slug}`);

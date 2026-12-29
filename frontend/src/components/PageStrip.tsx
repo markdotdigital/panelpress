@@ -70,7 +70,11 @@ export function PageStrip({
             const isActive = p.page_number === activePageNumber;
             const isRenderingPage = renderingPages.includes(p.page_number);
             const tpl = templates[p.template_id];
-            const slotList = Object.values(p.slots);
+            const hideCoverInset = Boolean(tpl?.is_cover && p.cover_meta?.hide_inset);
+            const insetSlots = new Set(tpl?.inset_slots ?? []);
+            const slotList = Object.values(p.slots).filter(
+              (s) => !(hideCoverInset && insetSlots.has(s.slot_id))
+            );
             const renderedCount = slotList.filter((s) => Boolean(s.active_render_id)).length;
             const thumbUrl = p.composite_path
               ? projectFileUrl(slug, p.composite_path, cacheBust)

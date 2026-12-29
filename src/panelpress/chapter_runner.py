@@ -47,6 +47,7 @@ from panelpress.render_service import (
 )
 from panelpress.script_lint import ScriptLintError, lint_project_script
 from panelpress.sse import SSEBus
+from panelpress.templates_meta import is_hidden_cover_inset_slot
 
 
 class ChapterJobConflictError(RuntimeError):
@@ -872,6 +873,8 @@ class ChapterProductionManager:
 
                 completed_set = set(job.completed_slots)
                 for sid, sl in preview_page.slots.items():
+                    if is_hidden_cover_inset_slot(preview_page, sid):
+                        continue
                     if sl.locked or sl.approval_state == "approved":
                         continue
                     already_done = (
@@ -969,6 +972,8 @@ class ChapterProductionManager:
             completed_set = set(job.completed_slots)
             for pg in pages:
                 for sid, sl in pg.slots.items():
+                    if is_hidden_cover_inset_slot(pg, sid):
+                        continue
                     if sl.locked or sl.approval_state == "approved":
                         continue
                     already_done = (

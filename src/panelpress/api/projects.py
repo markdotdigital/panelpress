@@ -105,6 +105,7 @@ from panelpress.showrunner import (
 )
 from panelpress.storyboard_service import scaffold_storyboard_for_project
 from panelpress.style_presets import list_style_presets
+from panelpress.templates_meta import is_hidden_cover_inset_slot
 
 router = APIRouter(tags=["projects"])
 
@@ -355,16 +356,21 @@ def get_project_diagnostics_endpoint(request: Request, slug: str) -> dict[str, A
     pages_diag: list[dict[str, Any]] = []
 
     for page in project.pages:
-        p_slots = len(page.slots)
+        visible_slots = [
+            (sid, slot)
+            for sid, slot in page.slots.items()
+            if not is_hidden_cover_inset_slot(page, sid)
+        ]
+        p_slots = len(visible_slots)
         p_rendered = 0
         p_qa_pass = 0
         p_locked = 0
         p_ocr_slots: list[dict[str, Any]] = []
         p_balloons = 0
         p_sfx = 0
-        page_has_any_render = any(bool(sl.active_render_id) for sl in page.slots.values())
+        page_has_any_render = any(bool(sl.active_render_id) for _, sl in visible_slots)
 
-        for sid, slot in page.slots.items():
+        for sid, slot in visible_slots:
             total_slots += 1
             if slot.locked:
                 p_locked += 1
@@ -521,9 +527,17 @@ def get_project_diagnostics_endpoint(request: Request, slug: str) -> dict[str, A
 
     video_exports: list[str] = []
     video_export_items: list[dict[str, Any]] = []
+    audio_drama_path: str | None = None
     try:
         exports_dir = store.project_dir(clean_slug) / "exports"
         if exports_dir.is_dir():
+            wav_files = sorted(
+                exports_dir.glob("*_audio_drama*.wav"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if wav_files:
+                audio_drama_path = f"exports/{wav_files[0].name}"
             mp4_files = sorted(exports_dir.glob("*.mp4"), key=lambda p: p.name)
             video_exports = [p.name for p in mp4_files]
             for mp4_p in mp4_files:
@@ -653,6 +667,7 @@ def get_project_diagnostics_endpoint(request: Request, slug: str) -> dict[str, A
             "cbz_path": project.cbz_path,
             "webtoon_zip_path": project.webtoon_zip_path,
             "continuity_sheet_path": project.continuity_sheet_path,
+            "audio_drama_path": audio_drama_path,
             "video_exports": video_exports,
             "video_export_items": video_export_items,
             "video_exports_count": len(video_exports),

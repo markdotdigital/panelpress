@@ -101,6 +101,9 @@ def get_health(
             "issue_diagnostics_cockpit": True,
             "connected_balloons": True,
             "curved_sfx": True,
+            "issue_auto_polish": True,
+            "export_all_issue_formats": True,
+            "spread_reader_rtl": True,
         },
     }
 

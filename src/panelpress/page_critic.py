@@ -25,7 +25,14 @@ from panelpress.sfx_lexicon import (
     normalize_sfx_text,
     suggest_canonical_sfx,
 )
-from panelpress.templates_meta import KOMA_TEMPLATES, PAGE_H, PAGE_W, resolve_template_id
+from panelpress.templates_meta import (
+    KOMA_TEMPLATES,
+    PAGE_H,
+    PAGE_W,
+    is_cover_page,
+    is_hidden_cover_inset_slot,
+    resolve_template_id,
+)
 
 _PAGE_TRIM_BOUNDS: tuple[float, float, float, float] = (
     6.0,
@@ -304,31 +311,64 @@ def _run_vlm_spread_critic(
     if status_mode != "ok" or not candidates:
         return None, None
 
+    tpl_id = resolve_template_id(page.template_id)
+    tpl_meta = KOMA_TEMPLATES.get(tpl_id, {})
+    target_is_cover = bool(tpl_meta.get("is_cover", False))
+    cover_role = tpl_meta.get("cover_role")
+    adj_is_cover = adjacent_page is not None and is_cover_page(adjacent_page)
+
     attached: list[Path] = [page_image_path]
-    if adjacent_page is not None and adjacent_page.composite_path and project_dir is not None:
+    if (
+        not target_is_cover
+        and not adj_is_cover
+        and adjacent_page is not None
+        and adjacent_page.composite_path
+        and project_dir is not None
+    ):
         adj_path = resolve_safe_repo_path(adjacent_page.composite_path, project_dir)
         if adj_path is not None and adj_path.is_file():
             attached.append(adj_path)
 
-    sys_prompt = (
-        "You are a fast Post-Composite Comic Page Critic. Inspect ONLY Image 1 (the TARGET PAGE) "
-        "for overlapping speech balloons on character eyes/faces, clipped balloon tails/starbursts, "
-        "clipped SFX, and reading flow. If Image 2 (an ADJACENT REFERENCE PAGE) is attached, use "
-        "Image 2 EXCLUSIVELY to verify cross-page character continuity (hair/costume/species); "
-        "NEVER report layout, balloon, caption, or SFX issues from Image 2 as defects of Image 1. "
-        "Respond ONLY with JSON: "
-        '{"cross_panel_consistency_ok": bool, "notes": str, "issues": [{"code": str, "slot_id": str | null, "message": str}]}'
-    )
-    slot_list_str = ", ".join(sorted(page.slots.keys()))
-    user_text = (
-        f"Image 1 is TARGET PAGE {page.page_number} (template={page.template_id}, slots=[{slot_list_str}])."
-        + (
-            f" Image 2 is ADJACENT REFERENCE PAGE {adjacent_page.page_number} (continuity reference ONLY — do NOT flag Image 2's layout/lettering)."
-            if len(attached) > 1 and adjacent_page is not None
-            else ""
+    if target_is_cover:
+        cover_label = "BACK COVER DOSSIER" if cover_role == "back" else "FRONT COVER"
+        sys_prompt = (
+            f"You are a fast Post-Composite Comic Cover Critic inspecting a Tankobon {cover_label}. "
+            "Covers intentionally include publication masthead typography, issue badges, credits, or "
+            "back-cover synopsis/dossier cards and ISBN barcode — do NOT flag those compositor-rendered "
+            "cover elements as speech balloons, missing dialogue, or baked text defects. "
+            "Inspect ONLY for genuine visual flaws: unintended garbled text inside the artwork itself, "
+            "clipped or obscured main character faces behind the masthead, or severe framing/art errors. "
+            "Respond ONLY with JSON: "
+            '{"cross_panel_consistency_ok": bool, "notes": str, "issues": [{"code": str, "slot_id": str | null, "message": str}]}'
         )
-        + f" Report ONLY issues present on TARGET PAGE {page.page_number}."
-    )
+        slot_list_str = ", ".join(
+            sorted(sid for sid in page.slots.keys() if not is_hidden_cover_inset_slot(page, sid))
+        )
+        user_text = (
+            f"Image 1 is TARGET {cover_label} (Page {page.page_number}, template={page.template_id}, "
+            f"active_slots=[{slot_list_str}]). Verify cover art framing, masthead/dossier readability, "
+            "and absence of garbled in-art text."
+        )
+    else:
+        sys_prompt = (
+            "You are a fast Post-Composite Comic Page Critic. Inspect ONLY Image 1 (the TARGET PAGE) "
+            "for overlapping speech balloons on character eyes/faces, clipped balloon tails/starbursts, "
+            "clipped SFX, and reading flow. If Image 2 (an ADJACENT REFERENCE PAGE) is attached, use "
+            "Image 2 EXCLUSIVELY to verify cross-page character continuity (hair/costume/species); "
+            "NEVER report layout, balloon, caption, or SFX issues from Image 2 as defects of Image 1. "
+            "Respond ONLY with JSON: "
+            '{"cross_panel_consistency_ok": bool, "notes": str, "issues": [{"code": str, "slot_id": str | null, "message": str}]}'
+        )
+        slot_list_str = ", ".join(sorted(page.slots.keys()))
+        user_text = (
+            f"Image 1 is TARGET PAGE {page.page_number} (template={page.template_id}, slots=[{slot_list_str}])."
+            + (
+                f" Image 2 is ADJACENT REFERENCE PAGE {adjacent_page.page_number} (continuity reference ONLY — do NOT flag Image 2's layout/lettering)."
+                if len(attached) > 1 and adjacent_page is not None
+                else ""
+            )
+            + f" Report ONLY issues present on TARGET PAGE {page.page_number}."
+        )
     user_content: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
     for idx_img, img_p in enumerate(attached):
         if idx_img == 0:
@@ -737,6 +777,8 @@ def audit_composited_page(
     total_rendered_slots = 0
     vlm_audited_slots = 0
     for sid in sorted(page.slots.keys()):
+        if is_hidden_cover_inset_slot(page, sid):
+            continue
         slot_obj = page.slots[sid]
         active_render = _get_active_render(slot_obj)
         if active_render is None:
@@ -803,10 +845,17 @@ def audit_composited_page(
                 )
             )
 
-    spread_pages = [page] + ([adjacent_page] if adjacent_page is not None else [])
+    adj_for_consistency = (
+        adjacent_page
+        if (not is_cover and adjacent_page is not None and not is_cover_page(adjacent_page))
+        else None
+    )
+    spread_pages = [page] + ([adj_for_consistency] if adj_for_consistency is not None else [])
     char_entries: dict[str, list[tuple[int, Slot, Path]]] = {}
     for spg in spread_pages:
-        for slot_obj in spg.slots.values():
+        for sid_sp, slot_obj in spg.slots.items():
+            if is_hidden_cover_inset_slot(spg, sid_sp):
+                continue
             if slot_obj.panel_type == "environment" or not slot_obj.character_profile_ids:
                 continue
             active_ren = _get_active_render(slot_obj)
@@ -833,6 +882,8 @@ def audit_composited_page(
 
         for bucket, scene_items in by_scene.items():
             if len(scene_items) < 2:
+                continue
+            if not any(pnum == page.page_number for pnum, _, _ in scene_items):
                 continue
             lumas = [item[2]["mean_luma"] for item in scene_items]
             rgbs = [item[2]["mean_rgb"] for item in scene_items]
@@ -871,11 +922,15 @@ def audit_composited_page(
                     if bucket and bucket != "__default_scene__"
                     else ""
                 )
+                target_slot_id = next(
+                    (sl.slot_id for pnum, sl, _ in scene_items if pnum == page.page_number),
+                    scene_items[0][1].slot_id,
+                )
                 issues.append(
                     PageCriticIssue(
                         code="cross_panel_consistency_drift",
                         severity="warning",
-                        slot_id=scene_items[0][1].slot_id,
+                        slot_id=target_slot_id,
                         message=(
                             f"{display_name} looks noticeably brighter, darker, or differently colored across "
                             f"panels {display_refs}{scene_suffix}."
@@ -927,6 +982,23 @@ def audit_composited_page(
                             ),
                             details={"source": "vlm_hybrid", "vlm_model": used_vlm_model},
                         )
+                    )
+            elif vlm_cons is True and not cross_panel_consistency_ok:
+                # Reconcile crude pre-VLM RGB-patch lighting variance heuristics when the VLM
+                # visually inspected the composited spread and confirmed character identity holds.
+                filtered_issues = [
+                    iss
+                    for iss in issues
+                    if not (
+                        iss.code == "cross_panel_consistency_drift"
+                        and (iss.details or {}).get("source") != "vlm_hybrid"
+                    )
+                ]
+                if len(filtered_issues) != len(issues):
+                    issues = filtered_issues
+                    cross_panel_consistency_ok = True
+                    notes_parts.append(
+                        "VLM spread inspection confirmed character continuity across dramatic lighting contrast."
                     )
             raw_vlm_issues = vlm_parsed.get("issues")
             if isinstance(raw_vlm_issues, list):

@@ -19,12 +19,14 @@ from panelpress.adapters.registry import EngineRegistry
 from panelpress.api.responses import (
     ActiveRenderResponse,
     AsyncJobOrApprovalResponse,
+    ExportAllIssueResponse,
     ExportCbzResponse,
     ExportContinuityResponse,
     ExportEpisodeReelResponse,
     ExportMotionComicResponse,
     ExportPdfResponse,
     ExportWebtoonResponse,
+    IssueAutoPolishResponse,
     PageAutoPolishResponse,
     PageCompositeResponse,
     PageCriticResponse,
@@ -69,7 +71,13 @@ from panelpress.project_store import (
 )
 from panelpress.sse import SSE_EVENT_TYPES
 from panelpress.telemetry import log_studio_event
-from panelpress.templates_meta import KOMA_TEMPLATES, PAGE_H, PAGE_W, resolve_template_id
+from panelpress.templates_meta import (
+    KOMA_TEMPLATES,
+    PAGE_H,
+    PAGE_W,
+    is_hidden_cover_inset_slot,
+    resolve_template_id,
+)
 
 
 class PageCompositeBody(BaseModel):
@@ -90,6 +98,41 @@ class PageAutoPolishBody(BaseModel):
     heal_ocr_baked_text: bool = False
     ocr_heal_engine_id: str | None = None
     override_locked: bool = False
+    async_mode: bool = False
+
+
+class IssueAutoPolishBody(BaseModel):
+    page_numbers: list[int] | None = Field(default=None, max_length=64)
+    use_vlm: bool = False
+    save_snapshot: bool = True
+    heal_ocr_baked_text: bool = False
+    ocr_heal_engine_id: str | None = None
+    override_locked: bool = False
+    async_mode: bool = False
+
+
+class ExportAllIssueBody(BaseModel):
+    page_numbers: list[int] | None = Field(default=None, max_length=64)
+    # CBZ metadata
+    series: str | None = None
+    writer: str | None = None
+    publisher: str | None = None
+    # Webtoon options
+    webtoon_width: int = Field(default=800, ge=640, le=1280)
+    webtoon_slice_height: int = Field(default=1280, ge=640, le=2560)
+    webtoon_mode: Literal["panels", "pages"] = "panels"
+    include_covers: bool = True
+    # Optional multimedia formats
+    include_audio_drama: bool = False
+    include_motion_comic: bool = False
+    motion_aspect_ratio: Literal["landscape", "portrait", "square"] = "landscape"
+    motion_fps: int = Field(default=24, ge=12, le=30)
+    burn_subtitles: bool = False
+    include_title_card: bool = True
+    include_music: bool = True
+    music_theme: str | None = None
+    tts_engine_id: str | None = None
+    stereo: bool = True
     async_mode: bool = False
 
 
@@ -236,6 +279,8 @@ def _count_rendered_slots(project: ProjectState, pdir: Path) -> tuple[int, int]:
     for page in project.pages:
         slot_ids = KOMA_TEMPLATES[page.template_id]["slot_ids"]
         for sid in slot_ids:
+            if is_hidden_cover_inset_slot(page, sid):
+                continue
             slot = page.slots.get(sid)
             if slot is None:
                 continue
@@ -334,6 +379,7 @@ def composite_page(
                 reading_direction=validated.reading_direction,
                 page_chrome=validated.page_chrome,
                 harmonize_tones=validated.tone_harmonization,
+                cast_names={cid: m.name for cid, m in validated.cast.items()},
             )
         except (UnidentifiedImageError, OSError) as exc:
             raise HTTPException(
@@ -592,6 +638,7 @@ def _execute_auto_polish_page(
                     reading_direction=init_proj.reading_direction,
                     page_chrome=init_proj.page_chrome,
                     harmonize_tones=init_proj.tone_harmonization,
+                    cast_names={cid: m.name for cid, m in init_proj.cast.items()},
                 )
                 adj_init = (
                     init_proj.pages[n - 2]
@@ -613,6 +660,8 @@ def _execute_auto_polish_page(
 
             slot_targets: list[tuple[str, Slot, Path, Any]] = []
             for sid_k, sl_obj in sorted(init_page.slots.items()):
+                if is_hidden_cover_inset_slot(init_page, sid_k):
+                    continue
                 act_r = next(
                     (r for r in sl_obj.renders if r.render_id == sl_obj.active_render_id),
                     sl_obj.renders[-1] if sl_obj.renders else None,
@@ -845,6 +894,7 @@ def _execute_auto_polish_page(
                 reading_direction=working.reading_direction,
                 page_chrome=working.page_chrome,
                 harmonize_tones=working.tone_harmonization,
+                cast_names={cid: m.name for cid, m in working.cast.items()},
             )
         except (UnidentifiedImageError, OSError) as exc:
             raise HTTPException(
@@ -918,6 +968,7 @@ def _execute_auto_polish_page(
                 reading_direction=working.reading_direction,
                 page_chrome=working.page_chrome,
                 harmonize_tones=working.tone_harmonization,
+                cast_names={cid: m.name for cid, m in working.cast.items()},
             )
 
         rel_composite = f"pages/{page_out.name}"
@@ -1152,6 +1203,233 @@ def auto_polish_page_endpoint(
     )
 
 
+def _execute_auto_polish_issue(
+    *,
+    app_state: Any,
+    clean_slug: str,
+    req: IssueAutoPolishBody,
+    cancel_event: Any | None = None,
+    progress_cb: Any | None = None,
+    on_engine_start: Any | None = None,
+    job_id: str | None = None,
+) -> dict[str, Any]:
+    store = app_state.project_store
+    project = store.get_project(clean_slug)
+    if req.page_numbers is not None:
+        if not req.page_numbers:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="page_numbers cannot be empty",
+            )
+        existing = {p.page_number for p in project.pages}
+        target_nums: list[int] = []
+        seen: set[int] = set()
+        for pn in req.page_numbers:
+            if pn not in existing:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Page {pn} not found in project {clean_slug!r}",
+                )
+            if pn not in seen:
+                seen.add(pn)
+                target_nums.append(pn)
+    else:
+        target_nums = [p.page_number for p in sorted(project.pages, key=lambda pg: pg.page_number)]
+
+    if not target_nums:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot auto-polish a project with 0 pages",
+        )
+
+    page_req = PageAutoPolishBody(
+        use_vlm=req.use_vlm,
+        save_snapshot=req.save_snapshot,
+        heal_ocr_baked_text=req.heal_ocr_baked_text,
+        ocr_heal_engine_id=req.ocr_heal_engine_id,
+        override_locked=req.override_locked,
+        async_mode=False,
+    )
+    total = len(target_nums)
+    page_results: list[dict[str, Any]] = []
+    total_fixes = 0
+    total_ocr_fixes = 0
+    scores: list[int] = []
+    all_passed = True
+
+    for idx, pnum in enumerate(target_nums):
+        if cancel_event is not None and cancel_event.is_set():
+            raise RenderCancelledError(f"Issue auto-polish cancelled before page {pnum}")
+
+        def _page_prog(prog: dict[str, Any], _idx: int = idx, _pn: int = pnum) -> None:
+            if progress_cb is not None:
+                sub_pct = float(prog.get("progress_pct") or 0.0) / 100.0
+                overall = ((_idx + sub_pct) / float(total)) * 100.0
+                progress_cb(
+                    {
+                        "progress_pct": round(min(99.0, overall), 1),
+                        "stage": f"page_{_pn}_{prog.get('stage') or 'polish'}",
+                        "detail": f"Page {_pn}/{total}: {prog.get('detail') or 'polishing'}",
+                    }
+                )
+
+        res = _execute_auto_polish_page(
+            app_state=app_state,
+            clean_slug=clean_slug,
+            n=pnum,
+            req=page_req,
+            cancel_event=cancel_event,
+            progress_cb=_page_prog,
+            on_engine_start=on_engine_start,
+            job_id=job_id,
+        )
+        fixes = list(res.get("fixes_applied") or [])
+        ocr_fixes = sum(
+            1
+            for f in fixes
+            if str(f.get("action") or "").startswith("heal_baked_text")
+        )
+        rep = res.get("critic_report") or {}
+        p_passed = bool(rep.get("passed", False))
+        p_score = int(res.get("after_score") or rep.get("score") or 0)
+        total_fixes += len(fixes)
+        total_ocr_fixes += ocr_fixes
+        scores.append(p_score)
+        if not p_passed:
+            all_passed = False
+        page_results.append(
+            {
+                "page_number": pnum,
+                "before_score": int(res.get("before_score") or 0),
+                "after_score": p_score,
+                "passed": p_passed,
+                "fixes_count": len(fixes),
+                "ocr_fixes_count": ocr_fixes,
+                "snapshot_id": res.get("snapshot_id"),
+                "composite_url": res.get("composite_url"),
+            }
+        )
+
+    fresh_proj = store.get_project(clean_slug)
+    min_score = min(scores) if scores else 0
+    avg_score = round(sum(scores) / float(len(scores)), 1) if scores else 0.0
+    if progress_cb is not None:
+        progress_cb(
+            {
+                "progress_pct": 100.0,
+                "stage": "completed",
+                "detail": (
+                    f"Polished {len(page_results)} page(s) · avg {avg_score}/100 · "
+                    f"{total_fixes} fix(es)"
+                ),
+            }
+        )
+    return {
+        "ok": True,
+        "slug": clean_slug,
+        "pages_polished": len(page_results),
+        "page_numbers": target_nums,
+        "total_fixes": total_fixes,
+        "total_ocr_fixes": total_ocr_fixes,
+        "all_passed": all_passed,
+        "min_score": min_score,
+        "avg_score": avg_score,
+        "pages": page_results,
+        "project": fresh_proj.model_dump(mode="json"),
+    }
+
+
+@router.post(
+    "/api/projects/{slug}/auto-polish",
+    response_model=IssueAutoPolishResponse,
+    response_model_by_alias=False,
+    responses={202: {"model": AsyncJobOrApprovalResponse}},
+)
+def auto_polish_issue_endpoint(
+    request: Request,
+    slug: str,
+    body: IssueAutoPolishBody | None = Body(default=None),
+) -> Any:
+    req = body or IssueAutoPolishBody()
+    try:
+        clean_slug = validate_slug(slug)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+
+    if req.async_mode:
+        store = request.app.state.project_store
+        project = store.get_project(clean_slug)
+        if req.page_numbers is not None:
+            if not req.page_numbers:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="page_numbers cannot be empty",
+                )
+            existing = {p.page_number for p in project.pages}
+            for pn in req.page_numbers:
+                if pn not in existing:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail=f"Page {pn} not found in project {clean_slug!r}",
+                    )
+        job_id = f"ipol_{uuid4().hex[:10]}"
+        mgr = get_job_manager(request)
+        sync_req = req.model_copy(update={"async_mode": False})
+        app_state = request.app.state
+
+        def _run_issue_polish(cancel_event: Any) -> dict[str, Any]:
+            def _on_prog(prog: dict[str, Any]) -> None:
+                mgr.update_progress(
+                    job_id,
+                    progress_pct=prog.get("progress_pct"),
+                    stage=prog.get("stage"),
+                    detail=prog.get("detail"),
+                )
+
+            def _on_eng_start(eng_id: str, adp_type: str) -> None:
+                mgr.set_active_engine(job_id, engine_id=eng_id, adapter_type=adp_type)
+
+            return _execute_auto_polish_issue(
+                app_state=app_state,
+                clean_slug=clean_slug,
+                req=sync_req,
+                cancel_event=cancel_event,
+                progress_cb=_on_prog,
+                on_engine_start=_on_eng_start,
+                job_id=job_id,
+            )
+
+        mgr.submit(
+            job_id,
+            meta={
+                "kind": "auto_polish_issue",
+                "slug": clean_slug,
+                "stage": "queued",
+                "detail": f"Queued issue-wide auto-polish ({len(project.pages)} page(s))",
+            },
+            fn=_run_issue_polish,
+            thread_name=f"panelpress-issue-polish-{job_id}",
+        )
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content={
+                "ok": True,
+                "status": "running",
+                "job_id": job_id,
+                "slug": clean_slug,
+                "poll_url": f"/api/jobs/{job_id}",
+            },
+        )
+
+    return _execute_auto_polish_issue(
+        app_state=request.app.state,
+        clean_slug=clean_slug,
+        req=req,
+    )
+
+
 @router.post(
     "/api/projects/{slug}/slots/{slot_id}/crop",
     response_model=SlotCropResponse,
@@ -1323,6 +1601,7 @@ def export_pdf(
                     reading_direction=project.reading_direction,
                     page_chrome=project.page_chrome,
                     harmonize_tones=project.tone_harmonization,
+                    cast_names={cid: m.name for cid, m in project.cast.items()},
                 )
             except (UnidentifiedImageError, OSError) as exc:
                 raise HTTPException(
@@ -1438,6 +1717,7 @@ def export_cbz(
                     reading_direction=project.reading_direction,
                     page_chrome=project.page_chrome,
                     harmonize_tones=project.tone_harmonization,
+                    cast_names={cid: m.name for cid, m in project.cast.items()},
                 )
             except (UnidentifiedImageError, OSError) as exc:
                 raise HTTPException(
@@ -1551,8 +1831,10 @@ def export_webtoon(
         for page in selected_pages:
             page_out = pdir / "pages" / f"page_{page.page_number:03d}.png"
             tpl_meta = KOMA_TEMPLATES.get(resolve_template_id(page.template_id), {})
-            is_included_front_cover = bool(req.include_covers and tpl_meta.get("cover_role") == "front")
-            if mode_clean == "pages" or is_included_front_cover or not page_out.is_file():
+            is_included_cover = bool(
+                req.include_covers and tpl_meta.get("cover_role") in {"front", "back"}
+            )
+            if mode_clean == "pages" or is_included_cover or not page_out.is_file():
                 try:
                     render_koma_page(
                         page,
@@ -1685,6 +1967,421 @@ def export_continuity(
         "continuity_sheet_url": sheet_url,
         "project": saved.model_dump(mode="json"),
     }
+
+
+def _execute_export_all_formats(
+    *,
+    app_state: Any,
+    clean_slug: str,
+    req: ExportAllIssueBody,
+    cancel_event: Any | None = None,
+    progress_cb: Any | None = None,
+) -> dict[str, Any]:
+    store = app_state.project_store
+    sse_bus = app_state.sse_bus
+    ts_ms = int(time.time() * 1000)
+    warnings: list[str] = []
+    formats_exported: list[str] = []
+
+    def _emit(pct: float, stage: str, detail: str) -> None:
+        if progress_cb is not None:
+            try:
+                progress_cb({"progress_pct": pct, "stage": stage, "detail": detail})
+            except Exception:
+                pass
+
+    def _check_cancel(msg: str) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RenderCancelledError(msg)
+
+    _check_cancel("Issue export bundle cancelled before start")
+    _emit(5.0, "compositing", "Compositing all issue pages at 1280x1816 B5")
+
+    composited_events: list[tuple[int, str]] = []
+    pdf_info: dict[str, Any] | None = None
+    cbz_info: dict[str, Any] | None = None
+    webtoon_info: dict[str, Any] | None = None
+    continuity_info: dict[str, Any] | None = None
+    audio_info: dict[str, Any] | None = None
+    motion_info: dict[str, Any] | None = None
+    selected_page_nums: list[int] = []
+
+    with store.get_lock(clean_slug):
+        project = store.get_project(clean_slug)
+        if req.page_numbers is not None:
+            if not req.page_numbers:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="page_numbers cannot be empty",
+                )
+            by_num = {p.page_number: p for p in project.pages}
+            selected_pages: list[Page] = []
+            for pnum in req.page_numbers:
+                if pnum not in by_num:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail=f"Page {pnum} not found in project {clean_slug!r}",
+                    )
+                selected_pages.append(by_num[pnum])
+        else:
+            selected_pages = list(project.pages)
+
+        if not selected_pages:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot export formats for a project with 0 pages",
+            )
+        selected_page_nums = [p.page_number for p in selected_pages]
+        pdir = store.project_dir(clean_slug)
+        cast_names = {cid: m.name for cid, m in project.cast.items()}
+        rendered_paths: list[Path] = []
+        page_dims: list[tuple[int, int]] = []
+
+        for page in selected_pages:
+            _check_cancel("Issue export bundle cancelled during compositing")
+            page_out = pdir / "pages" / f"page_{page.page_number:03d}.png"
+            try:
+                render_koma_page(
+                    page,
+                    str(page_out),
+                    comic_title=project.title,
+                    project_root=pdir,
+                    dialogue_font=project.dialogue_font,
+                    sfx_font=project.sfx_font,
+                    title_font=project.title_font,
+                    render_mode=project.render_mode,
+                    reading_direction=project.reading_direction,
+                    page_chrome=project.page_chrome,
+                    harmonize_tones=project.tone_harmonization,
+                    cast_names=cast_names,
+                )
+            except (UnidentifiedImageError, OSError) as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=f"Corrupt or unreadable panel image on page {page.page_number}: {exc}",
+                ) from exc
+            rel_comp = f"pages/{page_out.name}"
+            page.composite_path = rel_comp
+            rendered_paths.append(page_out)
+            page_dims.append((PAGE_W, PAGE_H))
+            composited_events.append((page.page_number, _file_url(clean_slug, rel_comp, ts_ms)))
+
+        # 1. 300 DPI Tankobon PDF
+        _emit(20.0, "export_pdf", "Compiling 300 DPI Tankobon PDF")
+        pdf_out = pdir / "exports" / f"{clean_slug}_tankobon.pdf"
+        export_project_pdf(rendered_paths, pdf_out)
+        rel_pdf = f"exports/{pdf_out.name}"
+        project.pdf_path = rel_pdf
+        pdf_info = {
+            "path": rel_pdf,
+            "url": _file_url(clean_slug, rel_pdf, ts_ms),
+            "page_count": len(rendered_paths),
+            "size_bytes": pdf_out.stat().st_size,
+        }
+        formats_exported.append("pdf")
+
+        # 2. ComicInfo.xml CBZ
+        _emit(32.0, "export_cbz", "Packaging ComicInfo.xml CBZ archive")
+        comic_info_xml = build_comic_info_xml(
+            project,
+            selected_pages,
+            page_dims,
+            series=req.series,
+            writer=req.writer,
+            publisher=req.publisher,
+        )
+        cbz_out = pdir / "exports" / f"{clean_slug}.cbz"
+        export_project_cbz(rendered_paths, cbz_out, comic_info_xml=comic_info_xml)
+        rel_cbz = f"exports/{cbz_out.name}"
+        project.cbz_path = rel_cbz
+        cbz_info = {
+            "path": rel_cbz,
+            "url": _file_url(clean_slug, rel_cbz, ts_ms),
+            "page_count": len(rendered_paths),
+            "comic_info_xml_valid": True,
+            "size_bytes": cbz_out.stat().st_size,
+        }
+        formats_exported.append("cbz")
+
+        # 3. Webtoon Vertical-Scroll ZIP
+        _emit(45.0, "export_webtoon", "Slicing Webtoon vertical-scroll ZIP")
+        slices_dir = pdir / "exports" / "webtoon"
+        zip_out = pdir / "exports" / f"{clean_slug}_webtoon.zip"
+        wt_res = export_project_webtoon(
+            project,
+            selected_pages,
+            rendered_paths,
+            slices_dir,
+            zip_out,
+            project_dir=pdir,
+            width=req.webtoon_width,
+            slice_height=req.webtoon_slice_height,
+            mode=req.webtoon_mode,
+            include_covers=req.include_covers,
+        )
+        rel_zip = f"exports/{zip_out.name}"
+        rel_slices = [f"exports/webtoon/{p.name}" for p in wt_res["slice_paths"]]
+        project.webtoon_zip_path = rel_zip
+        project.webtoon_slice_paths = rel_slices
+        webtoon_info = {
+            "path": rel_zip,
+            "url": _file_url(clean_slug, rel_zip, ts_ms),
+            "slice_count": wt_res["slice_count"],
+            "width": wt_res["width"],
+            "total_height": wt_res["total_height"],
+            "size_bytes": zip_out.stat().st_size,
+        }
+        formats_exported.append("webtoon")
+
+        # 4. Continuity Progression Sheet (if rendered panels exist)
+        _emit(56.0, "export_continuity", "Building 5-column Continuity Progression Sheet")
+        total_slots, rendered_count = _count_rendered_slots(project, pdir)
+        if total_slots > 0 and rendered_count > 0:
+            cont_out = pdir / "exports" / "continuity_progression_sheet.png"
+            build_continuity_progression_sheet(
+                project.pages,
+                project.title,
+                pdir / "panels",
+                cont_out,
+                project_dir=pdir,
+                dialogue_font=project.dialogue_font,
+                title_font=project.title_font,
+            )
+            rel_cont = f"exports/{cont_out.name}"
+            project.continuity_sheet_path = rel_cont
+            continuity_info = {
+                "path": rel_cont,
+                "url": _file_url(clean_slug, rel_cont, ts_ms),
+                "panel_count": total_slots,
+                "rendered_panel_count": rendered_count,
+                "size_bytes": cont_out.stat().st_size,
+            }
+            formats_exported.append("continuity")
+        else:
+            warnings.append("Skipped continuity progression sheet: no rendered panels found.")
+
+        saved = store.save_project(project)
+
+    for pnum, comp_url in composited_events:
+        sse_bus.publish(
+            clean_slug,
+            "page.composited",
+            {
+                "page_number": pnum,
+                "composite_url": comp_url,
+                "updated_at": saved.updated_at,
+            },
+        )
+
+    # 5 & 6. Optional Multimedia Formats (run outside project lock)
+    cfg_mgr = app_state.config_manager
+    eng_reg = app_state.engine_registry
+    if req.include_motion_comic:
+        _check_cancel("Issue export bundle cancelled before Motion Comic MP4")
+        _emit(65.0, "export_motion_comic", "Mastering Audio Drama WAV & Motion Comic MP4")
+        if not resolve_ffmpeg_binary():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="ffmpeg binary is unavailable on this host; cannot export Motion Comic MP4.",
+            )
+        mc_res = export_motion_comic_video(
+            slug=clean_slug,
+            project_store=store,
+            config_manager=cfg_mgr,
+            engine_registry=eng_reg,
+            aspect_ratio=req.motion_aspect_ratio,
+            fps=req.motion_fps,
+            burn_subtitles=req.burn_subtitles,
+            include_title_card=req.include_title_card,
+            include_music=req.include_music,
+            music_theme=req.music_theme,
+            requested_engine_id=req.tts_engine_id,
+            stereo=req.stereo,
+            page_numbers=req.page_numbers,
+            cancel_event=cancel_event,
+            progress_cb=(
+                (
+                    lambda prog: _emit(
+                        65.0 + 0.34 * float(prog.get("progress_pct") or 0.0),
+                        f"motion_{prog.get('stage') or 'encode'}",
+                        str(prog.get("detail") or "Encoding Motion Comic MP4"),
+                    )
+                )
+                if progress_cb is not None
+                else None
+            ),
+        )
+        motion_info = {
+            "path": mc_res["video_path"],
+            "url": _file_url(clean_slug, mc_res["video_path"], ts_ms),
+            "poster_url": (
+                _file_url(clean_slug, mc_res["poster_path"], ts_ms)
+                if mc_res.get("poster_path")
+                else None
+            ),
+            "srt_url": _file_url(clean_slug, mc_res["srt_path"], ts_ms),
+            "vtt_url": _file_url(clean_slug, mc_res["vtt_path"], ts_ms),
+            "subtitle_cue_count": mc_res["subtitle_cue_count"],
+            "duration_sec": mc_res["duration_sec"],
+            "width": mc_res["width"],
+            "height": mc_res["height"],
+            "size_bytes": mc_res["size_bytes"],
+        }
+        formats_exported.append("motion_comic")
+        if mc_res.get("audio_path"):
+            wav_p = store.project_dir(clean_slug) / str(mc_res["audio_path"])
+            audio_dur = max(
+                0.0,
+                round(
+                    float(mc_res.get("duration_sec") or 0.0)
+                    - float(mc_res.get("title_card_sec") or 0.0),
+                    3,
+                ),
+            )
+            audio_info = {
+                "path": mc_res["audio_path"],
+                "url": _file_url(clean_slug, mc_res["audio_path"], ts_ms),
+                "duration_sec": audio_dur,
+                "beat_count": mc_res.get("beat_count", 0),
+                "spoken_count": mc_res.get("spoken_count", 0),
+                "sfx_count": mc_res.get("sfx_count", 0),
+                "stereo": mc_res.get("stereo", req.stereo),
+                "size_bytes": wav_p.stat().st_size if wav_p.is_file() else 0,
+            }
+            if req.include_audio_drama or "audio_drama" not in formats_exported:
+                formats_exported.append("audio_drama")
+        warnings.extend(list(mc_res.get("warnings") or []))
+    elif req.include_audio_drama:
+        _check_cancel("Issue export bundle cancelled before Audio Drama WAV")
+        _emit(72.0, "export_audio_drama", "Mastering Spatial Stereo Audio Drama WAV")
+        from panelpress.audio_service import export_audio_drama_mix
+
+        ad_res = export_audio_drama_mix(
+            slug=clean_slug,
+            project_store=store,
+            config_manager=cfg_mgr,
+            engine_registry=eng_reg,
+            include_music=req.include_music,
+            music_theme=req.music_theme,
+            requested_engine_id=req.tts_engine_id,
+            stereo=req.stereo,
+            page_numbers=req.page_numbers,
+        )
+        audio_info = {
+            "path": ad_res["audio_path"],
+            "url": _file_url(clean_slug, ad_res["audio_path"], ts_ms),
+            "duration_sec": ad_res["duration_sec"],
+            "beat_count": ad_res.get("beat_count", 0),
+            "spoken_count": ad_res.get("spoken_count", 0),
+            "sfx_count": ad_res.get("sfx_count", 0),
+            "stereo": ad_res.get("stereo", req.stereo),
+            "size_bytes": ad_res.get("size_bytes", 0),
+        }
+        formats_exported.append("audio_drama")
+        warnings.extend(list(ad_res.get("warnings") or []))
+
+    fresh_proj = store.get_project(clean_slug)
+    _emit(100.0, "completed", f"Exported {len(formats_exported)} format(s): {', '.join(formats_exported)}")
+    return {
+        "ok": True,
+        "slug": clean_slug,
+        "page_count": len(selected_page_nums),
+        "formats_exported": formats_exported,
+        "pdf": pdf_info,
+        "cbz": cbz_info,
+        "webtoon": webtoon_info,
+        "continuity": continuity_info,
+        "audio_drama": audio_info,
+        "motion_comic": motion_info,
+        "warnings": warnings,
+        "project": fresh_proj.model_dump(mode="json"),
+    }
+
+
+@router.post(
+    "/api/projects/{slug}/export/all",
+    response_model=ExportAllIssueResponse,
+    response_model_by_alias=False,
+    responses={202: {"model": AsyncJobOrApprovalResponse}},
+)
+def export_all_issue_formats_endpoint(
+    request: Request,
+    slug: str,
+    body: ExportAllIssueBody | None = Body(default=None),
+) -> Any:
+    req = body or ExportAllIssueBody()
+    try:
+        clean_slug = validate_slug(slug)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+
+    if req.async_mode:
+        store = request.app.state.project_store
+        project = store.get_project(clean_slug)
+        if req.page_numbers is not None:
+            if not req.page_numbers:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="page_numbers cannot be empty",
+                )
+            existing = {p.page_number for p in project.pages}
+            for pn in req.page_numbers:
+                if pn not in existing:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail=f"Page {pn} not found in project {clean_slug!r}",
+                    )
+        job_id = f"exall_{uuid4().hex[:10]}"
+        mgr = get_job_manager(request)
+        sync_req = req.model_copy(update={"async_mode": False})
+        app_state = request.app.state
+
+        def _run_export_all(cancel_event: Any) -> dict[str, Any]:
+            def _on_prog(prog: dict[str, Any]) -> None:
+                mgr.update_progress(
+                    job_id,
+                    progress_pct=prog.get("progress_pct"),
+                    stage=prog.get("stage"),
+                    detail=prog.get("detail"),
+                )
+
+            return _execute_export_all_formats(
+                app_state=app_state,
+                clean_slug=clean_slug,
+                req=sync_req,
+                cancel_event=cancel_event,
+                progress_cb=_on_prog,
+            )
+
+        mgr.submit(
+            job_id,
+            meta={
+                "kind": "export_all",
+                "slug": clean_slug,
+                "stage": "queued",
+                "detail": f"Queued all-format export bundle ({len(project.pages)} page(s))",
+            },
+            fn=_run_export_all,
+            thread_name=f"panelpress-export-all-{job_id}",
+        )
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content={
+                "ok": True,
+                "status": "running",
+                "job_id": job_id,
+                "slug": clean_slug,
+                "poll_url": f"/api/jobs/{job_id}",
+            },
+        )
+
+    return _execute_export_all_formats(
+        app_state=request.app.state,
+        clean_slug=clean_slug,
+        req=req,
+    )
 
 
 @router.post(
@@ -2085,6 +2782,7 @@ def set_slot_active_render(
                     reading_direction=project.reading_direction,
                     page_chrome=project.page_chrome,
                     harmonize_tones=project.tone_harmonization,
+                    cast_names={cid: m.name for cid, m in project.cast.items()},
                 )
                 rel_comp = f"pages/{page_out.name}"
                 page.composite_path = rel_comp

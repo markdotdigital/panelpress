@@ -1059,6 +1059,39 @@ class StoryboardBuildResponse(BaseModel):
     project: ProjectState | None = None
 
 
+class IssueAutoPolishResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    slug: str
+    pages_polished: int
+    page_numbers: list[int] = Field(default_factory=list)
+    total_fixes: int = 0
+    total_ocr_fixes: int = 0
+    all_passed: bool = False
+    min_score: int = 0
+    avg_score: float = 0.0
+    pages: list[FlexibleModel] = Field(default_factory=list)
+    project: ProjectState
+
+
+class ExportAllIssueResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    slug: str
+    page_count: int
+    formats_exported: list[str] = Field(default_factory=list)
+    pdf: dict[str, Any] | None = None
+    cbz: dict[str, Any] | None = None
+    webtoon: dict[str, Any] | None = None
+    continuity: dict[str, Any] | None = None
+    audio_drama: dict[str, Any] | None = None
+    motion_comic: dict[str, Any] | None = None
+    warnings: list[str] = Field(default_factory=list)
+    project: ProjectState
+
+
 class ProjectDiagnosticsResponse(BaseModel):
     model_config = ConfigDict(extra="allow")
 

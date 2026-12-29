@@ -1760,6 +1760,47 @@ def recommend_template_for_beat(
     return deduped[0]
 
 
+def is_cover_page(page: Any) -> bool:
+    """Return True if a Page model or dict spec uses a cover template."""
+    raw_tpl = (
+        page.get("template_id") or page.get("koma_template")
+        if isinstance(page, dict)
+        else getattr(page, "template_id", "")
+    )
+    if not raw_tpl:
+        return False
+    tpl_id = resolve_template_id(str(raw_tpl))
+    return bool(KOMA_TEMPLATES.get(tpl_id, {}).get("is_cover", False))
+
+
+def is_hidden_cover_inset_slot(page: Any, slot_id: str) -> bool:
+    """Return True if `slot_id` is an inset slot explicitly hidden via `cover_meta.hide_inset`."""
+    raw_tpl = (
+        page.get("template_id") or page.get("koma_template")
+        if isinstance(page, dict)
+        else getattr(page, "template_id", "")
+    )
+    if not raw_tpl:
+        return False
+    tpl_id = resolve_template_id(str(raw_tpl))
+    tpl_meta = KOMA_TEMPLATES.get(tpl_id, {})
+    if not tpl_meta.get("is_cover", False):
+        return False
+    inset_slots = tpl_meta.get("inset_slots") or []
+    if str(slot_id or "").strip() not in inset_slots:
+        return False
+    cmeta = page.get("cover_meta") if isinstance(page, dict) else getattr(page, "cover_meta", None)
+    if cmeta is None:
+        raw_hide = page.get("hide_inset", False) if isinstance(page, dict) else False
+    elif isinstance(cmeta, dict):
+        raw_hide = cmeta.get("hide_inset", False)
+    else:
+        raw_hide = getattr(cmeta, "hide_inset", False)
+    if isinstance(raw_hide, str):
+        return raw_hide.strip().lower() in ("1", "true", "yes")
+    return bool(raw_hide)
+
+
 def serialize_koma_templates_metadata() -> dict[str, Any]:
     """Return JSON-serializable template metadata for `/api/health` and UI clients."""
     out: dict[str, Any] = {}
