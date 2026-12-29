@@ -1429,6 +1429,130 @@ export interface TelemetryRecentResponse {
   count: number;
 }
 
+export interface LiveStreamEvent {
+  id: string;
+  event: string;
+  ts: string;
+  data: Record<string, unknown>;
+}
+
+export interface ProjectDiagnosticIssue {
+  severity: "error" | "warning" | "info";
+  code: string;
+  message: string;
+  page_number?: number;
+  slot_id?: string;
+  action_hint?: string;
+}
+
+export interface ProjectDiagnosticPage {
+  page_number: number;
+  template_id: string;
+  scene_header?: string;
+  rendered: string;
+  qa_passed: string;
+  slots_total: number;
+  slots_rendered: number;
+  slots_qa_passed: number;
+  slots_locked: number;
+  balloon_count: number;
+  sfx_count: number;
+  ocr_warnings: number;
+  ocr_warning_slots: Array<{ slot_id: string; texts: string[] }>;
+  composited: boolean;
+  critic_score: number | null;
+  critic_passed: boolean | null;
+}
+
+export interface ProjectDiagnosticJob {
+  job_id: string;
+  kind: string;
+  status: string;
+  slug: string;
+  slot_id?: string | null;
+  page_number?: number | null;
+  engine_id?: string | null;
+  elapsed_s?: number;
+  progress_pct?: number;
+  stage?: string;
+  detail?: string;
+  error?: string | null;
+}
+
+export interface ProjectDiagnosticsResponse {
+  ok: boolean;
+  slug: string;
+  title: string;
+  subtitle: string;
+  render_mode: string;
+  reading_direction: string;
+  style_preset: string | null;
+  autonomy_level: number;
+  telemetry_enabled: boolean;
+  readiness_score: number;
+  status: "ready" | "needs_attention" | "draft" | string;
+  cast_sheets: string;
+  location_sheets: string;
+  slots_rendered: string;
+  slots_qa_passed: string;
+  ocr_warning_count: number;
+  cast: {
+    total: number;
+    with_sheets: number;
+    missing_sheet_ids: string[];
+    items: Array<{
+      id: string;
+      name: string;
+      has_sheet: boolean;
+      sheet_count: number;
+      wardrobe_count: number;
+      voice_engine_id?: string | null;
+      voice_id?: string | null;
+      has_voice_ref: boolean;
+    }>;
+  };
+  locations: {
+    total: number;
+    with_sheets: number;
+    missing_sheet_ids: string[];
+    items: Array<{
+      id: string;
+      name: string;
+      has_sheet: boolean;
+      sheet_count: number;
+      ambient_mood?: string;
+    }>;
+  };
+  pages: ProjectDiagnosticPage[];
+  continuity: {
+    current_time_of_day: string;
+    weather: string;
+    active_location_id: string | null;
+    character_states: Record<string, string>;
+    plot_facts: string[];
+    plot_facts_count: number;
+    last_updated_page: number;
+    chapter_outline_count: number;
+  };
+  audio: {
+    spoken_count: number;
+    cached_count: number;
+    sfx_cue_count: number;
+    estimated_duration_sec: number | null;
+    ready_pct: number;
+  } | null;
+  active_jobs: ProjectDiagnosticJob[];
+  exports: {
+    pdf_path: string | null;
+    cbz_path: string | null;
+    webtoon_zip_path: string | null;
+    continuity_sheet_path: string | null;
+    video_exports: string[];
+    video_exports_count: number;
+  };
+  issues: ProjectDiagnosticIssue[];
+}
+
 export type PlaybackVoiceMode = "cast" | "single";
 
 export interface AmbientBedEntry {

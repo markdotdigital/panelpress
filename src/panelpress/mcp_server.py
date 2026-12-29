@@ -2807,72 +2807,12 @@ class PanelPressMCPServer:
             )
 
         if name == "get_project_diagnostics":
-            _, proj_data, p_err = await self._request_json(client, "GET", f"/api/projects/{slug}")
-            if p_err or not isinstance(proj_data, dict):
-                return _text_result(proj_data, is_error=True)
-            proj_obj = proj_data.get("project") if isinstance(proj_data.get("project"), dict) else proj_data
-            cast_items = list((proj_obj.get("cast") or {}).values())
-            cast_with_sheets = sum(1 for c in cast_items if c.get("sheet_paths"))
-            total_slots = 0
-            rendered_slots = 0
-            qa_passed_slots = 0
-            pages_diag: list[dict[str, Any]] = []
-            for p in proj_obj.get("pages") or []:
-                sdict = p.get("slots") or {}
-                p_rendered = 0
-                p_qa_pass = 0
-                for s in sdict.values():
-                    total_slots += 1
-                    active_id = s.get("active_render_id")
-                    if active_id:
-                        rendered_slots += 1
-                        p_rendered += 1
-                        act_r = next((r for r in (s.get("renders") or []) if r.get("render_id") == active_id), None)
-                        qa = (act_r or {}).get("qa_report") or {}
-                        if qa.get("pass") or qa.get("passed"):
-                            qa_passed_slots += 1
-                            p_qa_pass += 1
-                critic = p.get("critic_report") or {}
-                pages_diag.append(
-                    {
-                        "page_number": p.get("page_number"),
-                        "template_id": p.get("template_id"),
-                        "rendered": f"{p_rendered}/{len(sdict)}",
-                        "qa_passed": f"{p_qa_pass}/{len(sdict)}",
-                        "composited": bool(p.get("composite_path")),
-                        "critic_score": critic.get("score"),
-                        "critic_passed": critic.get("passed"),
-                    }
-                )
-            _, pb_data, pb_err = await self._request_json(client, "GET", f"/api/projects/{slug}/playback/script")
-            audio_diag = (
-                {
-                    "spoken_count": pb_data.get("spoken_count"),
-                    "cached_count": pb_data.get("cached_count"),
-                    "estimated_duration_sec": pb_data.get("estimated_duration_sec"),
-                }
-                if (not pb_err and isinstance(pb_data, dict))
-                else None
+            _, diag_data, d_err = await self._request_json(
+                client, "GET", f"/api/projects/{slug}/diagnostics"
             )
-            return _text_result(
-                {
-                    "ok": True,
-                    "slug": slug,
-                    "title": proj_obj.get("title"),
-                    "render_mode": proj_obj.get("render_mode"),
-                    "reading_direction": proj_obj.get("reading_direction"),
-                    "cast_sheets": f"{cast_with_sheets}/{len(cast_items)}",
-                    "slots_rendered": f"{rendered_slots}/{total_slots}",
-                    "slots_qa_passed": f"{qa_passed_slots}/{total_slots}",
-                    "pages": pages_diag,
-                    "audio": audio_diag,
-                    "exports": {
-                        "pdf_path": proj_obj.get("pdf_path"),
-                        "cbz_path": proj_obj.get("cbz_path"),
-                        "webtoon_zip_path": proj_obj.get("webtoon_zip_path"),
-                    },
-                }
-            )
+            if not d_err and isinstance(diag_data, dict):
+                return _text_result(diag_data)
+            return _text_result(diag_data, is_error=True)
 
         raise ValueError(f"Unhandled tool {name!r}")
 

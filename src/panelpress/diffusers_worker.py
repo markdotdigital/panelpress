@@ -37,10 +37,22 @@ from fastapi import FastAPI, Header, HTTPException, status
 from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 
-from panelpress.adapters.base import extract_mask_luma
+try:
+    from panelpress.adapters.base import extract_mask_luma
+except ImportError:  # pragma: no cover - standalone pod fallback when panelpress isn't installed
+    def extract_mask_luma(img: Image.Image) -> Image.Image:
+        """Standalone Directive-5 luma/alpha mask extractor matching panelpress.adapters.base."""
+        if img.mode in ("RGBA", "LA"):
+            alpha = img.getchannel("A")
+            arr_a = np.asarray(alpha, dtype=np.uint8)
+            if int(arr_a.min()) < 250:
+                return Image.fromarray(arr_a, mode="L")
+        return img.convert("L")
+
 
 DEFAULT_OPEN_DIFFUSERS_MODELS: tuple[str, ...] = (
     "Alpha-VLLM/Lumina-Image-2.0",
+    "Efficient-Large-Model/SANA1.5_1.6B_1024px_diffusers",
     "lodestones/Chroma1-HD",
     "playgroundai/playground-v2.5-1024px-aesthetic",
     "cagliostrolab/animagine-xl-4.0",
@@ -48,9 +60,14 @@ DEFAULT_OPEN_DIFFUSERS_MODELS: tuple[str, ...] = (
     "stabilityai/stable-diffusion-3.5-medium",
 )
 
+SUPPORTED_QUANTIZATIONS: frozenset[str] = frozenset({"none", "nf4", "int8"})
+
 # Per-checkpoint calibrated inference defaults when caller omits steps/CFG.
 _MODEL_INFERENCE_DEFAULTS: dict[str, dict[str, Any]] = {
     "lumina-image-2": {"steps": 30, "cfg": 4.0, "cfg_trunc": 0.25, "cfg_norm": True, "supports_neg": True},
+    "sana1.5": {"steps": 20, "cfg": 4.5, "supports_neg": True},
+    "sana_1600m": {"steps": 20, "cfg": 4.5, "supports_neg": True},
+    "sana-sprint": {"steps": 2, "cfg": 4.5, "supports_neg": False},
     "chroma": {"steps": 26, "cfg": 4.5, "supports_neg": True},
     "playground-v2.5": {"steps": 28, "cfg": 3.0, "supports_neg": True},
     "animagine-xl-4": {"steps": 28, "cfg": 5.5, "supports_neg": True},
@@ -213,6 +230,8 @@ class TorchDiffusersBackend:
         cache_dir: str | Path | None = None,
         device: str = "auto",
         dtype: str = "bf16",
+        quantization: str = "none",
+        cpu_offload: bool = False,
         evict_cache_on_swap: bool = False,
         min_cache_free_gb: float = 2.0,
     ) -> None:
@@ -229,6 +248,13 @@ class TorchDiffusersBackend:
         self._cache_dir = Path(cache_dir).expanduser() if cache_dir else None
         self._device_pref = str(device or "auto").strip().lower()
         self._dtype_pref = str(dtype or "bf16").strip().lower()
+        quant_norm = str(quantization or "none").strip().lower()
+        if quant_norm not in SUPPORTED_QUANTIZATIONS:
+            raise ValueError(
+                f"Unsupported quantization mode {quantization!r}; expected one of {sorted(SUPPORTED_QUANTIZATIONS)}"
+            )
+        self._quantization = quant_norm
+        self._cpu_offload = bool(cpu_offload)
         self._evict_cache_on_swap = bool(evict_cache_on_swap)
         self._min_cache_free_gb = max(0.0, float(min_cache_free_gb))
         self._loaded_model_id: str | None = None
@@ -264,6 +290,39 @@ class TorchDiffusersBackend:
         cache_path = self._hub_model_cache_dir(model_id)
         if cache_path is not None and cache_path.is_dir():
             shutil.rmtree(cache_path, ignore_errors=True)
+        if self._cache_dir is None:
+            return
+        # Prune unreferenced shared blobs (modern huggingface_hub / hf_xet stores
+        # deduplicated weight files in hub/blobs/ and xet/ outside models--<org>--<repo>)
+        hub_root = (self._cache_dir / "hub").resolve()
+        shared_blobs = hub_root / "blobs"
+        if shared_blobs.is_dir():
+            referenced: set[Path] = set()
+            for model_dir in hub_root.glob("models--*"):
+                if not model_dir.is_dir():
+                    continue
+                for entry in model_dir.rglob("*"):
+                    try:
+                        if entry.is_symlink():
+                            referenced.add(entry.resolve())
+                    except OSError:
+                        continue
+            for blob in shared_blobs.iterdir():
+                try:
+                    resolved = blob.resolve()
+                    if not resolved.is_relative_to(shared_blobs.resolve()):
+                        continue
+                    if resolved in referenced:
+                        continue
+                    if blob.is_dir():
+                        shutil.rmtree(blob, ignore_errors=True)
+                    else:
+                        blob.unlink(missing_ok=True)
+                except OSError:
+                    continue
+        xet_dir = (self._cache_dir / "xet").resolve()
+        if xet_dir.is_dir() and xet_dir.is_relative_to(self._cache_dir.resolve()):
+            shutil.rmtree(xet_dir, ignore_errors=True)
 
     def _check_cache_headroom_locked(self, model_id: str) -> None:
         if self._cache_dir is None or self._min_cache_free_gb <= 0.0:
@@ -286,6 +345,8 @@ class TorchDiffusersBackend:
             "loaded_mode": self._loaded_mode if self._pipeline is not None else None,
             "pipeline": self._pipeline_name or None,
             "cache_dir": str(self._cache_dir) if self._cache_dir else None,
+            "quantization": self._quantization,
+            "cpu_offload": self._cpu_offload,
             "evict_cache_on_swap": self._evict_cache_on_swap,
         }
         if self._cache_dir is not None and self._cache_dir.exists():
@@ -336,6 +397,30 @@ class TorchDiffusersBackend:
             dt = torch_mod.bfloat16
         return dev, dt
 
+    def _build_quantization_config(self, diffusers_mod: Any, torch_mod: Any, dev: str) -> Any:
+        if self._quantization == "none" or dev != "cuda":
+            return None
+        pqc = getattr(diffusers_mod, "PipelineQuantizationConfig", None)
+        if pqc is None:
+            raise RuntimeError(
+                f"Quantization mode {self._quantization!r} requires diffusers.PipelineQuantizationConfig"
+            )
+        if self._quantization == "nf4":
+            return pqc(
+                quant_backend="bitsandbytes_4bit",
+                quant_kwargs={
+                    "load_in_4bit": True,
+                    "bnb_4bit_quant_type": "nf4",
+                    "bnb_4bit_compute_dtype": torch_mod.bfloat16,
+                },
+                components_to_quantize=["transformer", "unet", "text_encoder", "text_encoder_2"],
+            )
+        return pqc(
+            quant_backend="bitsandbytes_8bit",
+            quant_kwargs={"load_in_8bit": True},
+            components_to_quantize=["transformer", "unet", "text_encoder", "text_encoder_2"],
+        )
+
     def _load_pipeline_locked(self, model_id: str, mode: str) -> tuple[Any, str, Any]:
         import diffusers
         import torch
@@ -343,6 +428,26 @@ class TorchDiffusersBackend:
         dev, dt = self._resolve_device_and_dtype(torch)
         if self._pipeline is not None and self._loaded_model_id == model_id and self._loaded_mode == mode:
             return self._pipeline, dev, torch
+
+        # Fast in-memory pipeline mode conversion (t2i <-> inpaint/img2img) on the SAME checkpoint
+        if self._pipeline is not None and self._loaded_model_id == model_id:
+            target_auto = None
+            if mode == "inpaint":
+                target_auto = getattr(diffusers, "AutoPipelineForInpainting", None)
+            elif mode == "img2img":
+                target_auto = getattr(diffusers, "AutoPipelineForImage2Image", None)
+            elif mode == "t2i":
+                target_auto = getattr(diffusers, "AutoPipelineForText2Image", None)
+            if target_auto is not None and hasattr(target_auto, "from_pipe"):
+                try:
+                    converted_pipe = target_auto.from_pipe(self._pipeline)
+                    self._pipeline = converted_pipe
+                    self._loaded_mode = mode
+                    self._pipeline_name = type(converted_pipe).__name__
+                    return converted_pipe, dev, torch
+                except Exception:
+                    # Fall through to clean eviction + full from_pretrained
+                    pass
 
         prev_model_id = self._loaded_model_id
         self._evict_locked()
@@ -353,6 +458,9 @@ class TorchDiffusersBackend:
         load_kwargs: dict[str, Any] = {"torch_dtype": dt}
         if self._cache_dir is not None:
             load_kwargs["cache_dir"] = str(self._cache_dir / "hub")
+        q_cfg = self._build_quantization_config(diffusers, torch, dev)
+        if q_cfg is not None:
+            load_kwargs["quantization_config"] = q_cfg
 
         low = model_id.lower()
         pipe: Any = None
@@ -380,6 +488,10 @@ class TorchDiffusersBackend:
         if pipe is None:
             if "lumina-image-2" in low and hasattr(diffusers, "Lumina2Pipeline"):
                 pipe = diffusers.Lumina2Pipeline.from_pretrained(model_id, **load_kwargs)
+            elif "sana" in low and "sprint" in low and hasattr(diffusers, "SanaSprintPipeline"):
+                pipe = diffusers.SanaSprintPipeline.from_pretrained(model_id, **load_kwargs)
+            elif "sana" in low and hasattr(diffusers, "SanaPipeline"):
+                pipe = diffusers.SanaPipeline.from_pretrained(model_id, **load_kwargs)
             elif "chroma" in low and hasattr(diffusers, "ChromaPipeline"):
                 pipe = diffusers.ChromaPipeline.from_pretrained(model_id, **load_kwargs)
             elif "pixart-sigma" in low and hasattr(diffusers, "PixArtSigmaPipeline"):
@@ -389,7 +501,10 @@ class TorchDiffusersBackend:
             else:
                 pipe = diffusers.DiffusionPipeline.from_pretrained(model_id, **load_kwargs)
 
-        pipe = pipe.to(dev)
+        if self._cpu_offload and dev == "cuda" and hasattr(pipe, "enable_model_cpu_offload"):
+            pipe.enable_model_cpu_offload()
+        elif q_cfg is None:
+            pipe = pipe.to(dev)
         if hasattr(pipe, "enable_attention_slicing") and dev == "cuda":
             try:
                 pipe.enable_attention_slicing("auto")
@@ -491,6 +606,8 @@ class TorchDiffusersBackend:
                     "vram_peak_mib": vram_peak_mib,
                     "device": dev,
                     "pipeline": self._pipeline_name,
+                    "mode": mode,
+                    "quantization": self._quantization,
                     "steps": kwargs["num_inference_steps"],
                     "guidance_scale": cfg,
                 },
@@ -522,6 +639,8 @@ def create_diffusers_worker_app(
     api_key_env: str | None = None,
     device: str = "auto",
     dtype: str = "bf16",
+    quantization: str = "none",
+    cpu_offload: bool = False,
     evict_cache_on_swap: bool = False,
     min_cache_free_gb: float = 2.0,
     strict_models: bool = False,
@@ -534,6 +653,8 @@ def create_diffusers_worker_app(
         cache_dir=cache_dir,
         device=device,
         dtype=dtype,
+        quantization=quantization,
+        cpu_offload=cpu_offload,
         evict_cache_on_swap=evict_cache_on_swap,
         min_cache_free_gb=min_cache_free_gb,
     )
@@ -728,6 +849,17 @@ def build_worker_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", default="auto", help="Device preference: auto|cuda|mps|cpu")
     parser.add_argument("--dtype", default="bf16", help="Torch dtype: bf16|fp16|fp32")
     parser.add_argument(
+        "--quantize",
+        default="none",
+        choices=["none", "nf4", "int8"],
+        help="Optional bitsandbytes quantization mode for CUDA pipelines: none|nf4|int8 (default: none)",
+    )
+    parser.add_argument(
+        "--cpu-offload",
+        action="store_true",
+        help="Enable Diffusers model CPU offload on CUDA to run larger models in tighter VRAM",
+    )
+    parser.add_argument(
         "--evict-cache-on-swap",
         action="store_true",
         help="Evict the previous model's hub cache directory inside --cache-dir when swapping checkpoints",
@@ -760,6 +892,8 @@ def run_diffusers_worker(argv: Sequence[str] | None = None) -> int:
         api_key_env=args.api_key_env,
         device=args.device,
         dtype=args.dtype,
+        quantization=args.quantize,
+        cpu_offload=args.cpu_offload,
         evict_cache_on_swap=args.evict_cache_on_swap,
         min_cache_free_gb=args.min_cache_free_gb,
         strict_models=args.strict_models,

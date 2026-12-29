@@ -97,6 +97,8 @@ def get_health(
             "storyboard_wizard": True,
             "series_clone": True,
             "open_model_diffusers_worker": True,
+            "open_diffusers_quantization": True,
+            "issue_diagnostics_cockpit": True,
             "connected_balloons": True,
             "curved_sfx": True,
         },

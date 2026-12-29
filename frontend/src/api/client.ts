@@ -50,6 +50,7 @@ import type {
   PageCriticReport,
   PlaybackScriptResponse,
   PlaybackVoiceMode,
+  ProjectDiagnosticsResponse,
   ProjectState,
   ProjectSummary,
   ReadingDirection,
@@ -1321,6 +1322,15 @@ export async function clearRecentTelemetry(
   const { data } = await requestJson<{ ok: boolean; slug: string; removed: number }>(
     `/api/telemetry/recent?slug=${encodeURIComponent(slug)}`,
     { method: "DELETE" }
+  );
+  return data;
+}
+
+export async function fetchProjectDiagnostics(
+  slug: string
+): Promise<ProjectDiagnosticsResponse> {
+  const { data } = await requestJson<ProjectDiagnosticsResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/diagnostics`
   );
   return data;
 }

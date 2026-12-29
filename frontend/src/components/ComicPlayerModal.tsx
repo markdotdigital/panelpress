@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
+  ArrowDown,
+  ArrowUp,
   BookOpen,
   Check,
   ChevronLeft,
@@ -460,6 +462,8 @@ export function ComicPlayerModal({
   const [spatialStereo, setSpatialStereo] = useState(true);
   const [reverbAmount, setReverbAmount] = useState(0.18);
   const [reelChapters, setReelChapters] = useState<string[]>(() => [project.slug]);
+  const [reelIncludeBumpers, setReelIncludeBumpers] = useState(true);
+  const [reelBumperSec, setReelBumperSec] = useState(2.0);
   const [exportingReel, setExportingReel] = useState(false);
   const [exportReelJobId, setExportReelJobId] = useState<string | null>(null);
   const [exportReelProgressPct, setExportReelProgressPct] = useState<number | null>(null);
@@ -2512,37 +2516,119 @@ export function ComicPlayerModal({
                   {reelChapters.length}/12 selected
                 </span>
               </div>
-              <div className="max-h-28 overflow-y-auto space-y-1 pr-1">
-                {[
-                  ...projects.filter((p) => p.slug === project.slug),
-                  ...projects.filter((p) => p.slug !== project.slug),
-                ].map((item) => {
-                  const checked = reelChapters.includes(item.slug);
-                  const atCap = !checked && reelChapters.length >= 12;
-                  return (
-                    <label
-                      key={item.slug}
-                      className={`flex items-center gap-1.5 text-[10px] ${
-                        atCap ? "text-[#6B7280] cursor-not-allowed" : "text-[#C5CBD8] cursor-pointer"
-                      }`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        disabled={atCap}
-                        onChange={(e) => {
-                          setReelChapters((prev) =>
-                            e.target.checked
-                              ? Array.from(new Set([...prev, item.slug])).slice(0, 12)
-                              : prev.filter((s) => s !== item.slug)
-                          );
-                        }}
-                        className="h-3.5 w-3.5 accent-[#00CEC9] cursor-pointer disabled:opacity-40"
-                      />
-                      <span className="truncate">{item.title}</span>
-                    </label>
-                  );
-                })}
+              <div className="max-h-36 overflow-y-auto space-y-1 pr-1" role="list" aria-label="Episode Reel chapter order">
+                {(() => {
+                  const bySlug = new Map(projects.map((p) => [p.slug, p]));
+                  const orderedSelected = reelChapters
+                    .map((s) => bySlug.get(s))
+                    .filter((p): p is ProjectSummary => Boolean(p));
+                  const unselected = projects.filter((p) => !reelChapters.includes(p.slug));
+                  const orderedList = [...orderedSelected, ...unselected];
+                  const moveChapter = (slugToMove: string, delta: -1 | 1) => {
+                    setReelChapters((prev) => {
+                      const idx = prev.indexOf(slugToMove);
+                      if (idx < 0) return prev;
+                      const nextIdx = idx + delta;
+                      if (nextIdx < 0 || nextIdx >= prev.length) return prev;
+                      const copy = [...prev];
+                      const [moved] = copy.splice(idx, 1);
+                      copy.splice(nextIdx, 0, moved);
+                      return copy;
+                    });
+                  };
+                  return orderedList.map((item) => {
+                    const orderIdx = reelChapters.indexOf(item.slug);
+                    const checked = orderIdx >= 0;
+                    const atCap = !checked && reelChapters.length >= 12;
+                    return (
+                      <div
+                        key={item.slug}
+                        role="listitem"
+                        data-testid={`reel-chapter-row-${item.slug}`}
+                        className="flex items-center justify-between gap-1 rounded px-1 py-0.5 hover:bg-white/[0.03]"
+                      >
+                        <label
+                          className={`flex items-center gap-1.5 min-w-0 flex-1 text-[10px] ${
+                            atCap ? "text-[#6B7280] cursor-not-allowed" : "text-[#C5CBD8] cursor-pointer"
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={atCap}
+                            onChange={(e) => {
+                              setReelChapters((prev) =>
+                                e.target.checked
+                                  ? Array.from(new Set([...prev, item.slug])).slice(0, 12)
+                                  : prev.filter((s) => s !== item.slug)
+                              );
+                            }}
+                            className="h-3.5 w-3.5 accent-[#00CEC9] cursor-pointer disabled:opacity-40 shrink-0"
+                          />
+                          {checked && (
+                            <span className="px-1 py-0.2 rounded bg-fuchsia-500/20 border border-fuchsia-400/40 font-mono text-[9px] text-fuchsia-200 shrink-0">
+                              #{orderIdx + 1}
+                            </span>
+                          )}
+                          <span className="truncate">{item.title}</span>
+                        </label>
+                        {checked && reelChapters.length > 1 && (
+                          <div className="flex items-center gap-0.5 shrink-0">
+                            <button
+                              type="button"
+                              data-testid={`reel-move-up-${item.slug}`}
+                              aria-label={`Move ${item.title} earlier in reel`}
+                              disabled={orderIdx <= 0}
+                              onClick={() => moveChapter(item.slug, -1)}
+                              className="min-h-[24px] min-w-[24px] rounded bg-[#181B22] hover:bg-[#232834] border border-white/[0.08] text-[#C5CBD8] flex items-center justify-center cursor-pointer disabled:opacity-30"
+                            >
+                              <ArrowUp className="w-3 h-3" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`reel-move-down-${item.slug}`}
+                              aria-label={`Move ${item.title} later in reel`}
+                              disabled={orderIdx >= reelChapters.length - 1}
+                              onClick={() => moveChapter(item.slug, 1)}
+                              className="min-h-[24px] min-w-[24px] rounded bg-[#181B22] hover:bg-[#232834] border border-white/[0.08] text-[#C5CBD8] flex items-center justify-center cursor-pointer disabled:opacity-30"
+                            >
+                              <ArrowDown className="w-3 h-3" aria-hidden="true" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  });
+                })()}
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[10px] text-[#A6ADBC] pt-0.5">
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    data-testid="reel-bumpers-toggle"
+                    checked={reelIncludeBumpers}
+                    onChange={(e) => setReelIncludeBumpers(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-fuchsia-400 cursor-pointer"
+                  />
+                  <span>Chapter Bumpers</span>
+                </label>
+                <label className="flex items-center gap-1.5">
+                  <span className="font-mono text-[9.5px]">
+                    {reelIncludeBumpers ? `${reelBumperSec.toFixed(1)}s` : "Off"}
+                  </span>
+                  <input
+                    type="range"
+                    data-testid="reel-bumper-sec"
+                    aria-label="Chapter bumper duration in seconds"
+                    min={0.8}
+                    max={5.0}
+                    step={0.2}
+                    disabled={!reelIncludeBumpers}
+                    value={reelBumperSec}
+                    onChange={(e) => setReelBumperSec(Number(e.target.value))}
+                    className="w-20 accent-fuchsia-400 cursor-pointer disabled:opacity-35"
+                  />
+                </label>
               </div>
               <div className="flex items-center gap-1.5">
                 <button
@@ -2560,7 +2646,8 @@ export function ComicPlayerModal({
                         chapter_slugs: reelChapters,
                         aspect_ratio: videoAspect,
                         burn_subtitles: videoSubtitles,
-                        include_chapter_bumpers: true,
+                        include_chapter_bumpers: reelIncludeBumpers,
+                        bumper_sec: reelBumperSec,
                         voice_mode: voiceMode,
                         include_sfx: includeSfx,
                         include_ambient: ambientEnabled,
@@ -2672,35 +2759,55 @@ export function ComicPlayerModal({
                 </div>
               )}
               {exportReelUrl && (
-                <div className="flex items-center gap-1.5">
-                  <a
-                    data-testid="export-episode-reel-link"
-                    href={exportReelUrl}
-                    download={`${project.slug}_episode_reel_${videoAspect}.mp4`}
-                    className="flex-1 min-h-[30px] px-2 rounded-lg bg-emerald-500/15 border border-emerald-400/40 text-[10px] text-emerald-200 flex items-center justify-between gap-1"
+                <div className="space-y-1.5">
+                  <video
+                    data-testid="episode-reel-video-preview"
+                    controls
+                    playsInline
+                    preload="metadata"
+                    src={exportReelUrl}
+                    className="w-full max-h-44 rounded-lg bg-black border border-white/[0.1]"
                   >
-                    <span className="truncate font-medium">Download Reel MP4</span>
-                    <span className="font-mono shrink-0">{exportReelMeta}</span>
-                  </a>
-                  {exportReelSrtUrl && (
+                    {exportReelVttUrl && (
+                      <track
+                        kind="captions"
+                        src={exportReelVttUrl}
+                        srcLang="en"
+                        label="English"
+                        default
+                      />
+                    )}
+                  </video>
+                  <div className="flex items-center gap-1.5">
                     <a
-                      href={exportReelSrtUrl}
-                      download={`${project.slug}_episode_reel_${videoAspect}.srt`}
-                      className="min-h-[30px] px-2 rounded-lg bg-white/[0.05] border border-white/[0.1] text-[10px] font-mono text-[#C5CBD8] flex items-center"
+                      data-testid="export-episode-reel-link"
+                      href={exportReelUrl}
+                      download={`${project.slug}_episode_reel_${videoAspect}.mp4`}
+                      className="flex-1 min-h-[30px] px-2 rounded-lg bg-emerald-500/15 border border-emerald-400/40 text-[10px] text-emerald-200 flex items-center justify-between gap-1"
                     >
-                      .srt
+                      <span className="truncate font-medium">Download Reel MP4</span>
+                      <span className="font-mono shrink-0">{exportReelMeta}</span>
                     </a>
-                  )}
-                  {exportReelVttUrl && (
-                    <a
-                      data-testid="export-episode-reel-vtt-link"
-                      href={exportReelVttUrl}
-                      download={`${project.slug}_episode_reel_${videoAspect}.vtt`}
-                      className="min-h-[30px] px-2 rounded-lg bg-white/[0.05] border border-white/[0.1] text-[10px] font-mono text-[#C5CBD8] flex items-center"
-                    >
-                      .vtt
-                    </a>
-                  )}
+                    {exportReelSrtUrl && (
+                      <a
+                        href={exportReelSrtUrl}
+                        download={`${project.slug}_episode_reel_${videoAspect}.srt`}
+                        className="min-h-[30px] px-2 rounded-lg bg-white/[0.05] border border-white/[0.1] text-[10px] font-mono text-[#C5CBD8] flex items-center"
+                      >
+                        .srt
+                      </a>
+                    )}
+                    {exportReelVttUrl && (
+                      <a
+                        data-testid="export-episode-reel-vtt-link"
+                        href={exportReelVttUrl}
+                        download={`${project.slug}_episode_reel_${videoAspect}.vtt`}
+                        className="min-h-[30px] px-2 rounded-lg bg-white/[0.05] border border-white/[0.1] text-[10px] font-mono text-[#C5CBD8] flex items-center"
+                      >
+                        .vtt
+                      </a>
+                    )}
+                  </div>
                 </div>
               )}
               {exportReelError && (

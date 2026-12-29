@@ -1,14 +1,51 @@
-import { useCallback, useEffect, useState } from "react";
-import { Activity, RefreshCw, Trash2, X } from "lucide-react";
-import { clearRecentTelemetry, fetchRecentTelemetry } from "../api/client";
-import type { ProjectState, TelemetryEvent } from "../types/api";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  ClipboardCheck,
+  ExternalLink,
+  Info,
+  Radio,
+  RefreshCw,
+  Sparkles,
+  Square,
+  Trash2,
+  X,
+} from "lucide-react";
+import {
+  cancelBackgroundJob,
+  clearRecentTelemetry,
+  fetchProjectDiagnostics,
+  fetchRecentTelemetry,
+} from "../api/client";
+import type {
+  LiveStreamEvent,
+  ProjectDiagnosticsResponse,
+  ProjectState,
+  TelemetryEvent,
+} from "../types/api";
+
+export type CockpitTab = "activity" | "diagnostics" | "live";
 
 interface TelemetryDrawerProps {
   open: boolean;
   onClose: () => void;
   activeProject: ProjectState | null;
   onToggleProjectTelemetry?: (slug: string, enabled: boolean) => Promise<void>;
+  initialTab?: CockpitTab;
+  sseConnected?: boolean;
+  liveEvents?: LiveStreamEvent[];
+  onClearLiveEvents?: () => void;
+  onJumpToPage?: (pageNumber: number, slotId?: string) => void;
+  onAutoPolishPage?: (pageNumber: number) => void;
 }
+
+const COCKPIT_TABS: ReadonlyArray<{ id: CockpitTab; label: string }> = [
+  { id: "activity", label: "Activity Log" },
+  { id: "diagnostics", label: "Diagnostics" },
+  { id: "live", label: "Live Stream" },
+];
 
 function formatEventTime(ts: string | undefined): string {
   if (!ts) return "—";
@@ -21,7 +58,7 @@ function formatEventTime(ts: string | undefined): string {
   }
 }
 
-function summarizeChips(ev: TelemetryEvent): Array<{ label: string; warn?: boolean }> {
+function summarizeChips(ev: Record<string, unknown>): Array<{ label: string; warn?: boolean }> {
   const chips: Array<{ label: string; warn?: boolean }> = [];
   if (typeof ev.page_number === "number") chips.push({ label: `p${ev.page_number}` });
   if (typeof ev.slot_id === "string" && ev.slot_id) chips.push({ label: ev.slot_id.toUpperCase() });
@@ -29,6 +66,8 @@ function summarizeChips(ev: TelemetryEvent): Array<{ label: string; warn?: boole
     chips.push({ label: ev.model.split("/").pop() || ev.model });
   }
   if (typeof ev.seed === "number") chips.push({ label: `seed ${ev.seed}` });
+  if (typeof ev.stage === "string" && ev.stage) chips.push({ label: ev.stage });
+  if (typeof ev.progress_pct === "number") chips.push({ label: `${Math.round(ev.progress_pct)}%` });
   if (typeof ev.qa_score === "number") {
     chips.push({
       label: `QA ${ev.qa_score}${ev.qa_passed === false ? " FAIL" : ""}`,
@@ -37,6 +76,7 @@ function summarizeChips(ev: TelemetryEvent): Array<{ label: string; warn?: boole
   }
   if (typeof ev.steps === "number") chips.push({ label: `${ev.steps} steps` });
   if (typeof ev.tool_calls === "number") chips.push({ label: `${ev.tool_calls} tools` });
+  if (typeof ev.tool_name === "string" && ev.tool_name) chips.push({ label: ev.tool_name });
   if (ev.unverified_claim_warning) {
     chips.push({ label: "Unverified claim warning", warn: true });
   }
@@ -51,7 +91,15 @@ export function TelemetryDrawer({
   onClose,
   activeProject,
   onToggleProjectTelemetry,
+  initialTab = "activity",
+  sseConnected = false,
+  liveEvents = [],
+  onClearLiveEvents,
+  onJumpToPage,
+  onAutoPolishPage,
 }: TelemetryDrawerProps) {
+  const tabIdPrefix = useId();
+  const [activeTab, setActiveTab] = useState<CockpitTab>(initialTab);
   const [scope, setScope] = useState<"project" | "all">(activeProject ? "project" : "all");
   const [events, setEvents] = useState<TelemetryEvent[]>([]);
   const [loading, setLoading] = useState(false);
@@ -59,7 +107,34 @@ export function TelemetryDrawer({
   const [toggling, setToggling] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [diagnostics, setDiagnostics] = useState<ProjectDiagnosticsResponse | null>(null);
+  const [diagLoading, setDiagLoading] = useState(false);
+  const [diagError, setDiagError] = useState<string | null>(null);
+  const [cancellingJobId, setCancellingJobId] = useState<string | null>(null);
+  const tabRefs = useRef<Record<CockpitTab, HTMLButtonElement | null>>({
+    activity: null,
+    diagnostics: null,
+    live: null,
+  });
+
   const effectiveSlug = scope === "project" && activeProject ? activeProject.slug : null;
+
+  useEffect(() => {
+    if (open) {
+      setActiveTab(initialTab);
+    }
+  }, [open, initialTab]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
 
   const loadEvents = useCallback(async () => {
     setLoading(true);
@@ -77,18 +152,44 @@ export function TelemetryDrawer({
     }
   }, [effectiveSlug]);
 
+  const loadDiagnostics = useCallback(async () => {
+    if (!activeProject) {
+      setDiagnostics(null);
+      return;
+    }
+    setDiagLoading(true);
+    setDiagError(null);
+    try {
+      const res = await fetchProjectDiagnostics(activeProject.slug);
+      if (res && typeof res.readiness_score === "number") {
+        setDiagnostics(res);
+      } else {
+        setDiagnostics(null);
+      }
+    } catch (err) {
+      setDiagError(err instanceof Error ? err.message : "Failed to load issue diagnostics");
+    } finally {
+      setDiagLoading(false);
+    }
+  }, [activeProject]);
+
   useEffect(() => {
     if (!open) return;
     if (!activeProject && scope === "project") {
       setScope("all");
       return;
     }
-    void loadEvents();
-  }, [open, activeProject, scope, loadEvents]);
+    if (activeTab === "activity") {
+      void loadEvents();
+    } else if (activeProject) {
+      void loadDiagnostics();
+    }
+  }, [open, activeProject, scope, activeTab, loadEvents, loadDiagnostics]);
 
   if (!open) return null;
 
   const telemetryOn = activeProject ? activeProject.telemetry_enabled !== false : false;
+  const activeRunningJobs = (diagnostics?.active_jobs ?? []).filter((j) => j.status === "running");
 
   const handleClear = async () => {
     if (!activeProject) return;
@@ -104,182 +205,779 @@ export function TelemetryDrawer({
     }
   };
 
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const idx = COCKPIT_TABS.findIndex((t) => t.id === activeTab);
+    let nextIdx = idx;
+    if (e.key === "ArrowRight") nextIdx = (idx + 1) % COCKPIT_TABS.length;
+    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + COCKPIT_TABS.length) % COCKPIT_TABS.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = COCKPIT_TABS.length - 1;
+    else return;
+    e.preventDefault();
+    const nextTab = COCKPIT_TABS[nextIdx].id;
+    setActiveTab(nextTab);
+    tabRefs.current[nextTab]?.focus();
+  };
+
   return (
     <div
       data-testid="telemetry-drawer"
       role="dialog"
       aria-modal="true"
-      aria-label="Activity Log"
+      aria-label="Studio Cockpit & Activity Log"
       className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex justify-end"
     >
-      <div className="w-full max-w-lg h-full bg-[#12141A] border-l border-white/[0.08] shadow-2xl flex flex-col overflow-hidden">
+      <div className="w-full max-w-xl h-full bg-[#12141A] border-l border-white/[0.08] shadow-2xl flex flex-col overflow-hidden">
+        {/* Header */}
         <div className="px-4 py-3 border-b border-white/[0.08] flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
-            <Activity className="w-4 h-4 text-[#00CEC9] shrink-0" />
+            <Activity className="w-4 h-4 text-[#00CEC9] shrink-0" aria-hidden="true" />
             <h2 className="text-sm font-semibold text-[#E6E8EC] truncate">
-              Activity &amp; Telemetry
+              Studio Cockpit &amp; Telemetry
             </h2>
-            <span className="px-1.5 py-0.5 rounded bg-[#181B22] border border-white/[0.08] text-[10px] font-mono text-[#8C93A3]">
-              {events.length}
-            </span>
+            {diagnostics && activeProject && (
+              <span
+                data-testid="cockpit-header-score"
+                className={`px-1.5 py-0.5 rounded border text-[10px] font-mono font-semibold ${
+                  diagnostics.status === "ready"
+                    ? "bg-emerald-500/15 border-emerald-400/40 text-emerald-300"
+                    : "bg-amber-500/15 border-amber-400/40 text-amber-200"
+                }`}
+              >
+                {diagnostics.readiness_score}/100
+              </span>
+            )}
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close activity drawer"
+            aria-label="Close studio cockpit drawer"
             className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-[#8C93A3] hover:text-[#E6E8EC] hover:bg-[#181B22] cursor-pointer"
           >
-            <X className="w-4 h-4" />
+            <X className="w-4 h-4" aria-hidden="true" />
           </button>
         </div>
 
-        <div className="px-4 py-2.5 border-b border-white/[0.08] flex items-center justify-between gap-2 flex-wrap bg-[#0B0C0F]/60 shrink-0">
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              data-testid="telemetry-scope-project"
-              disabled={!activeProject}
-              onClick={() => setScope("project")}
-              className={`min-h-[36px] px-2.5 rounded-lg text-xs font-medium cursor-pointer disabled:opacity-40 ${
-                scope === "project"
-                  ? "bg-[#181B22] text-[#E6E8EC] border border-[#E5484D]"
-                  : "text-[#8C93A3] border border-white/[0.08]"
-              }`}
-            >
-              {activeProject ? activeProject.title : "Project"}
-            </button>
-            <button
-              type="button"
-              data-testid="telemetry-scope-all"
-              onClick={() => setScope("all")}
-              className={`min-h-[36px] px-2.5 rounded-lg text-xs font-medium cursor-pointer ${
-                scope === "all"
-                  ? "bg-[#181B22] text-[#E6E8EC] border border-[#E5484D]"
-                  : "text-[#8C93A3] border border-white/[0.08]"
-              }`}
-            >
-              All Projects
-            </button>
-          </div>
+        {/* Accessible Tablist (non-color underline indicator + keyboard navigation) */}
+        <div
+          role="tablist"
+          aria-label="Studio Cockpit sections"
+          onKeyDown={handleTabKeyDown}
+          className="px-3 pt-1 border-b border-white/[0.08] bg-[#0B0C0F]/80 flex items-center gap-1 overflow-x-auto no-scrollbar shrink-0"
+        >
+          {COCKPIT_TABS.map((tab) => {
+            const selected = activeTab === tab.id;
+            const tabElId = `${tabIdPrefix}-tab-${tab.id}`;
+            return (
+              <button
+                key={tab.id}
+                ref={(el) => {
+                  tabRefs.current[tab.id] = el;
+                }}
+                id={tabElId}
+                type="button"
+                role="tab"
+                tabIndex={selected ? 0 : -1}
+                aria-selected={selected}
+                data-testid={`cockpit-tab-${tab.id}`}
+                onClick={() => setActiveTab(tab.id)}
+                className={`relative min-h-[38px] px-3 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer border-b-2 transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#00CEC9] ${
+                  selected
+                    ? "border-[#00CEC9] text-[#E6E8EC]"
+                    : "border-transparent text-[#8C93A3] hover:text-[#E6E8EC]"
+                }`}
+              >
+                {tab.id === "activity" && <Activity className="w-3.5 h-3.5" aria-hidden="true" />}
+                {tab.id === "diagnostics" && (
+                  <ClipboardCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                {tab.id === "live" && <Radio className="w-3.5 h-3.5" aria-hidden="true" />}
+                <span>{tab.label}</span>
+                {tab.id === "activity" && (
+                  <span className="px-1.5 py-0.2 rounded bg-[#181B22] border border-white/[0.08] text-[10px] font-mono text-[#8C93A3]">
+                    {events.length}
+                  </span>
+                )}
+                {tab.id === "diagnostics" && diagnostics && (
+                  <span
+                    className={`px-1.5 py-0.2 rounded text-[10px] font-mono border ${
+                      diagnostics.issues.some((i) => i.severity === "error")
+                        ? "bg-[#E5484D]/20 border-[#E5484D]/45 text-[#E5484D]"
+                        : diagnostics.issues.some((i) => i.severity === "warning")
+                        ? "bg-amber-500/15 border-amber-400/40 text-amber-200"
+                        : "bg-emerald-500/15 border-emerald-400/35 text-emerald-300"
+                    }`}
+                  >
+                    {diagnostics.issues.length}
+                  </span>
+                )}
+                {tab.id === "live" && (
+                  <span
+                    className={`px-1.5 py-0.2 rounded text-[10px] font-mono border ${
+                      sseConnected
+                        ? "bg-emerald-500/15 border-emerald-400/35 text-emerald-300"
+                        : "bg-[#181B22] border-white/[0.08] text-[#8C93A3]"
+                    }`}
+                  >
+                    {liveEvents.length + activeRunningJobs.length}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
 
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              data-testid="telemetry-refresh-btn"
-              disabled={loading}
-              onClick={() => void loadEvents()}
-              className="min-h-[36px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-xs text-[#E6E8EC] flex items-center gap-1 cursor-pointer disabled:opacity-50"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
-              <span>Refresh</span>
-            </button>
-            {activeProject && (
+        {/* Tab 1: Persisted Activity & Telemetry History */}
+        <div
+          role="tabpanel"
+          aria-labelledby={`${tabIdPrefix}-tab-activity`}
+          hidden={activeTab !== "activity"}
+          className={activeTab === "activity" ? "flex-1 min-h-0 flex flex-col" : ""}
+        >
+          <div className="px-4 py-2.5 border-b border-white/[0.08] flex items-center justify-between gap-2 flex-wrap bg-[#0B0C0F]/60 shrink-0">
+            <div className="flex items-center gap-1">
               <button
                 type="button"
-                data-testid="telemetry-clear-btn"
-                disabled={clearing}
-                onClick={() => void handleClear()}
-                className="min-h-[36px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#E5484D]/20 border border-white/[0.08] text-xs text-[#E5484D] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                data-testid="telemetry-scope-project"
+                disabled={!activeProject}
+                onClick={() => setScope("project")}
+                className={`min-h-[36px] px-2.5 rounded-lg text-xs font-medium cursor-pointer disabled:opacity-40 ${
+                  scope === "project"
+                    ? "bg-[#181B22] text-[#E6E8EC] border border-[#E5484D]"
+                    : "text-[#8C93A3] border border-white/[0.08]"
+                }`}
               >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>{clearing ? "Clearing..." : "Clear"}</span>
+                {activeProject ? activeProject.title : "Project"}
               </button>
+              <button
+                type="button"
+                data-testid="telemetry-scope-all"
+                onClick={() => setScope("all")}
+                className={`min-h-[36px] px-2.5 rounded-lg text-xs font-medium cursor-pointer ${
+                  scope === "all"
+                    ? "bg-[#181B22] text-[#E6E8EC] border border-[#E5484D]"
+                    : "text-[#8C93A3] border border-white/[0.08]"
+                }`}
+              >
+                All Projects
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="telemetry-refresh-btn"
+                disabled={loading}
+                onClick={() => void loadEvents()}
+                className="min-h-[36px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-xs text-[#E6E8EC] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`}
+                  aria-hidden="true"
+                />
+                <span>Refresh</span>
+              </button>
+              {activeProject && (
+                <button
+                  type="button"
+                  data-testid="telemetry-clear-btn"
+                  disabled={clearing}
+                  onClick={() => void handleClear()}
+                  className="min-h-[36px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#E5484D]/20 border border-white/[0.08] text-xs text-[#E5484D] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                >
+                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>{clearing ? "Clearing..." : "Clear"}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {activeProject && onToggleProjectTelemetry && (
+            <div className="px-4 py-2 border-b border-white/[0.08] flex items-center justify-between gap-2 bg-[#12141A] shrink-0">
+              <span className="text-[11px] text-[#8C93A3] truncate">
+                Logging for <strong className="text-[#E6E8EC]">{activeProject.slug}</strong>
+              </span>
+              <label className="flex items-center gap-2 text-xs font-medium text-[#E6E8EC] cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="telemetry-drawer-toggle"
+                  disabled={toggling}
+                  checked={telemetryOn}
+                  onChange={async (e) => {
+                    const next = e.target.checked;
+                    setToggling(true);
+                    try {
+                      await onToggleProjectTelemetry(activeProject.slug, next);
+                    } finally {
+                      setToggling(false);
+                    }
+                  }}
+                  className="accent-[#E5484D] w-4 h-4"
+                />
+                <span>{telemetryOn ? "ON" : "OFF"}</span>
+              </label>
+            </div>
+          )}
+
+          <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2">
+            {error && (
+              <div className="p-2.5 rounded-lg bg-[#E5484D]/15 border border-[#E5484D]/50 text-xs text-[#E6E8EC]">
+                {error}
+              </div>
+            )}
+
+            {!loading && events.length === 0 ? (
+              <div className="py-10 text-center text-xs text-[#8C93A3]">
+                {activeProject && !telemetryOn && scope === "project"
+                  ? "Activity logging is OFF for this project."
+                  : "No recorded events yet."}
+              </div>
+            ) : (
+              events.map((ev, idx) => {
+                const chips = summarizeChips(ev);
+                const isWarn = chips.some((c) => c.warn);
+                return (
+                  <details
+                    key={`${ev.ts ?? "t"}-${ev.event}-${idx}`}
+                    data-testid="telemetry-event-row"
+                    className={`rounded-xl border p-2.5 ${
+                      isWarn
+                        ? "bg-[#E5484D]/10 border-[#E5484D]/40"
+                        : "bg-[#181B22] border-white/[0.08]"
+                    }`}
+                  >
+                    <summary className="cursor-pointer list-none flex items-start justify-between gap-2">
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="px-1.5 py-0.5 rounded bg-[#0B0C0F] border border-white/[0.08] font-mono text-[10px] font-semibold text-[#00CEC9]">
+                            {ev.event}
+                          </span>
+                          {ev.slug && (
+                            <span className="text-[10px] font-mono text-[#8C93A3]">{ev.slug}</span>
+                          )}
+                        </div>
+                        {chips.length > 0 && (
+                          <div className="flex items-center gap-1 flex-wrap">
+                            {chips.map((c, cIdx) => (
+                              <span
+                                key={cIdx}
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${
+                                  c.warn
+                                    ? "bg-[#E5484D]/20 text-[#E5484D] border border-[#E5484D]/40"
+                                    : "bg-[#0B0C0F]/80 text-[#E6E8EC] border border-white/[0.06]"
+                                }`}
+                              >
+                                {c.label}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                      <span className="text-[10px] font-mono text-[#8C93A3] shrink-0">
+                        {formatEventTime(ev.ts)}
+                      </span>
+                    </summary>
+                    <pre className="mt-2 p-2 rounded-lg bg-[#0B0C0F] border border-white/[0.06] text-[10px] font-mono text-[#8C93A3] overflow-x-auto">
+                      {JSON.stringify(ev, null, 2)}
+                    </pre>
+                  </details>
+                );
+              })
             )}
           </div>
         </div>
 
-        {activeProject && onToggleProjectTelemetry && (
-          <div className="px-4 py-2 border-b border-white/[0.08] flex items-center justify-between gap-2 bg-[#12141A] shrink-0">
-            <span className="text-[11px] text-[#8C93A3] truncate">
-              Logging for <strong className="text-[#E6E8EC]">{activeProject.slug}</strong>
-            </span>
-            <label className="flex items-center gap-2 text-xs font-medium text-[#E6E8EC] cursor-pointer">
-              <input
-                type="checkbox"
-                data-testid="telemetry-drawer-toggle"
-                disabled={toggling}
-                checked={telemetryOn}
-                onChange={async (e) => {
-                  const next = e.target.checked;
-                  setToggling(true);
-                  try {
-                    await onToggleProjectTelemetry(activeProject.slug, next);
-                  } finally {
-                    setToggling(false);
-                  }
-                }}
-                className="accent-[#E5484D] w-4 h-4"
-              />
-              <span>{telemetryOn ? "ON" : "OFF"}</span>
-            </label>
-          </div>
-        )}
-
-        <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2">
-          {error && (
-            <div className="p-2.5 rounded-lg bg-[#E5484D]/15 border border-[#E5484D]/50 text-xs text-[#E6E8EC]">
-              {error}
-            </div>
-          )}
-
-          {!loading && events.length === 0 ? (
+        {/* Tab 2: Issue Diagnostics & Continuity */}
+        <div
+          role="tabpanel"
+          aria-labelledby={`${tabIdPrefix}-tab-diagnostics`}
+          hidden={activeTab !== "diagnostics"}
+          data-testid="cockpit-diagnostics-panel"
+          className={activeTab === "diagnostics" ? "flex-1 min-h-0 overflow-y-auto p-3 space-y-3" : ""}
+        >
+          {!activeProject ? (
             <div className="py-10 text-center text-xs text-[#8C93A3]">
-              {activeProject && !telemetryOn && scope === "project"
-                ? "Activity logging is OFF for this project."
-                : "No recorded events yet."}
+              Open or create a project to inspect issue diagnostics and continuity.
             </div>
           ) : (
-            events.map((ev, idx) => {
-              const chips = summarizeChips(ev);
-              const isWarn = chips.some((c) => c.warn);
-              return (
-                <details
-                  key={`${ev.ts ?? "t"}-${ev.event}-${idx}`}
-                  data-testid="telemetry-event-row"
-                  className={`rounded-xl border p-2.5 ${
-                    isWarn
-                      ? "bg-[#E5484D]/10 border-[#E5484D]/40"
-                      : "bg-[#181B22] border-white/[0.08]"
-                  }`}
+            <>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span
+                    data-testid="cockpit-readiness-score"
+                    className={`px-2.5 py-1 rounded-lg border text-sm font-mono font-bold ${
+                      diagnostics?.status === "ready"
+                        ? "bg-emerald-500/15 border-emerald-400/45 text-emerald-300"
+                        : diagnostics?.status === "needs_attention"
+                        ? "bg-amber-500/15 border-amber-400/45 text-amber-200"
+                        : "bg-[#181B22] border-white/[0.1] text-[#C5CBD8]"
+                    }`}
+                  >
+                    {diagnostics ? `${diagnostics.readiness_score}/100` : "—"}
+                  </span>
+                  <div className="min-w-0">
+                    <h3 className="text-xs font-semibold text-[#E6E8EC] truncate">
+                      {diagnostics?.title || activeProject.title}
+                    </h3>
+                    <div className="text-[10px] text-[#8C93A3] font-mono">
+                      Status:{" "}
+                      <span className="uppercase text-[#E6E8EC]">
+                        {diagnostics?.status?.replace(/_/g, " ") || "loading"}
+                      </span>
+                      {diagnostics?.style_preset ? ` · ${diagnostics.style_preset}` : ""}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-testid="cockpit-diagnostics-refresh"
+                  disabled={diagLoading}
+                  onClick={() => void loadDiagnostics()}
+                  className="min-h-[36px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-xs text-[#E6E8EC] flex items-center gap-1 cursor-pointer disabled:opacity-50"
                 >
-                  <summary className="cursor-pointer list-none flex items-start justify-between gap-2">
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        <span className="px-1.5 py-0.5 rounded bg-[#0B0C0F] border border-white/[0.08] font-mono text-[10px] font-semibold text-[#00CEC9]">
-                          {ev.event}
-                        </span>
-                        {ev.slug && (
-                          <span className="text-[10px] font-mono text-[#8C93A3]">{ev.slug}</span>
-                        )}
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${diagLoading ? "animate-spin" : ""}`}
+                    aria-hidden="true"
+                  />
+                  <span>Refresh</span>
+                </button>
+              </div>
+
+              {diagError && (
+                <div className="p-2.5 rounded-lg bg-[#E5484D]/15 border border-[#E5484D]/50 text-xs text-[#E6E8EC]">
+                  {diagError}
+                </div>
+              )}
+
+              {diagnostics && (
+                <>
+                  {/* 4 KPI Summary Cards */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    <div className="p-2 rounded-xl bg-[#181B22] border border-white/[0.08]">
+                      <div className="text-[10px] text-[#8C93A3]">Cast Sheets</div>
+                      <div className="text-sm font-mono font-semibold text-[#E6E8EC]">
+                        {diagnostics.cast_sheets}
                       </div>
-                      {chips.length > 0 && (
-                        <div className="flex items-center gap-1 flex-wrap">
-                          {chips.map((c, cIdx) => (
-                            <span
-                              key={cIdx}
-                              className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${
-                                c.warn
-                                  ? "bg-[#E5484D]/20 text-[#E5484D] border border-[#E5484D]/40"
-                                  : "bg-[#0B0C0F]/80 text-[#E6E8EC] border border-white/[0.06]"
-                              }`}
-                            >
-                              {c.label}
-                            </span>
-                          ))}
+                    </div>
+                    <div className="p-2 rounded-xl bg-[#181B22] border border-white/[0.08]">
+                      <div className="text-[10px] text-[#8C93A3]">Locations</div>
+                      <div className="text-sm font-mono font-semibold text-[#E6E8EC]">
+                        {diagnostics.location_sheets}
+                      </div>
+                    </div>
+                    <div className="p-2 rounded-xl bg-[#181B22] border border-white/[0.08]">
+                      <div className="text-[10px] text-[#8C93A3]">Rendered / QA</div>
+                      <div className="text-sm font-mono font-semibold text-[#E6E8EC]">
+                        {diagnostics.slots_rendered}
+                      </div>
+                      <div className="text-[9.5px] font-mono text-[#8C93A3]">
+                        QA {diagnostics.slots_qa_passed} · OCR {diagnostics.ocr_warning_count}
+                      </div>
+                    </div>
+                    <div className="p-2 rounded-xl bg-[#181B22] border border-white/[0.08]">
+                      <div className="text-[10px] text-[#8C93A3]">Audio Ready</div>
+                      <div className="text-sm font-mono font-semibold text-[#00CEC9]">
+                        {diagnostics.audio ? `${Math.round(diagnostics.audio.ready_pct)}%` : "n/a"}
+                      </div>
+                      {diagnostics.audio && (
+                        <div className="text-[9.5px] font-mono text-[#8C93A3]">
+                          {diagnostics.audio.cached_count}/{diagnostics.audio.spoken_count} cues
                         </div>
                       )}
                     </div>
-                    <span className="text-[10px] font-mono text-[#8C93A3] shrink-0">
-                      {formatEventTime(ev.ts)}
-                    </span>
-                  </summary>
-                  <pre className="mt-2 p-2 rounded-lg bg-[#0B0C0F] border border-white/[0.06] text-[10px] font-mono text-[#8C93A3] overflow-x-auto">
-                    {JSON.stringify(ev, null, 2)}
-                  </pre>
-                </details>
-              );
-            })
+                  </div>
+
+                  {/* Actionable Issues */}
+                  <div
+                    data-testid="cockpit-issues-list"
+                    className="rounded-xl bg-[#181B22] border border-white/[0.08] p-2.5 space-y-2"
+                  >
+                    <div className="flex items-center justify-between">
+                      <h4 className="text-[11px] font-semibold uppercase tracking-wider text-[#8C93A3]">
+                        Actionable Checks ({diagnostics.issues.length})
+                      </h4>
+                      {diagnostics.issues.length === 0 && (
+                        <span className="text-[11px] text-emerald-300 flex items-center gap-1">
+                          <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>All clear</span>
+                        </span>
+                      )}
+                    </div>
+                    {diagnostics.issues.length > 0 && (
+                      <ul className="space-y-1.5">
+                        {diagnostics.issues.map((issue, idx) => (
+                          <li
+                            key={`${issue.code}-${issue.page_number ?? 0}-${issue.slot_id ?? ""}-${idx}`}
+                            className={`p-2 rounded-lg border text-[11px] flex items-center justify-between gap-2 ${
+                              issue.severity === "error"
+                                ? "bg-[#E5484D]/12 border-[#E5484D]/45 text-[#E6E8EC]"
+                                : issue.severity === "warning"
+                                ? "bg-amber-500/10 border-amber-400/35 text-amber-100"
+                                : "bg-[#0B0C0F]/70 border-white/[0.06] text-[#C5CBD8]"
+                            }`}
+                          >
+                            <div className="flex items-start gap-1.5 min-w-0">
+                              {issue.severity === "info" ? (
+                                <Info className="w-3.5 h-3.5 text-[#00CEC9] shrink-0 mt-0.5" aria-hidden="true" />
+                              ) : (
+                                <AlertTriangle
+                                  className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${
+                                    issue.severity === "error" ? "text-[#E5484D]" : "text-amber-300"
+                                  }`}
+                                  aria-hidden="true"
+                                />
+                              )}
+                              <span className="break-words">{issue.message}</span>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {issue.page_number != null && onJumpToPage && (
+                                <button
+                                  type="button"
+                                  data-testid={`cockpit-jump-p${issue.page_number}-${idx}`}
+                                  onClick={() => onJumpToPage(issue.page_number!, issue.slot_id)}
+                                  className="min-h-[28px] px-2 rounded bg-[#12141A] hover:bg-[#1F232C] border border-white/[0.1] text-[10px] font-medium text-[#E6E8EC] flex items-center gap-1 cursor-pointer"
+                                >
+                                  <ExternalLink className="w-2.5 h-2.5" aria-hidden="true" />
+                                  <span>p{issue.page_number}</span>
+                                </button>
+                              )}
+                              {issue.action_hint === "auto_polish" &&
+                                issue.page_number != null &&
+                                onAutoPolishPage && (
+                                  <button
+                                    type="button"
+                                    data-testid={`cockpit-polish-p${issue.page_number}-${idx}`}
+                                    onClick={() => onAutoPolishPage(issue.page_number!)}
+                                    className="min-h-[28px] px-2 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/45 text-[10px] font-semibold text-emerald-200 flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Sparkles className="w-2.5 h-2.5" aria-hidden="true" />
+                                    <span>Polish</span>
+                                  </button>
+                                )}
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+
+                  {/* Per-Page Health Matrix */}
+                  <div
+                    data-testid="cockpit-pages-matrix"
+                    className="rounded-xl bg-[#181B22] border border-white/[0.08] p-2.5 space-y-2 overflow-x-auto"
+                  >
+                    <h4 className="text-[11px] font-semibold uppercase tracking-wider text-[#8C93A3]">
+                      Page Health Matrix ({diagnostics.pages.length})
+                    </h4>
+                    <table className="w-full text-left border-collapse text-[11px]">
+                      <thead>
+                        <tr className="border-b border-white/[0.08] text-[10px] text-[#8C93A3]">
+                          <th scope="col" className="py-1 pr-2 font-medium">Page</th>
+                          <th scope="col" className="py-1 pr-2 font-medium">Rendered</th>
+                          <th scope="col" className="py-1 pr-2 font-medium">Critic</th>
+                          <th scope="col" className="py-1 pr-2 font-medium">OCR</th>
+                          <th scope="col" className="py-1 font-medium text-right">Go</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/[0.05]">
+                        {diagnostics.pages.map((pg) => (
+                          <tr key={pg.page_number} className="text-[#E6E8EC]">
+                            <td className="py-1.5 pr-2 font-mono">
+                              <span className="font-semibold">p{pg.page_number}</span>
+                              <span className="ml-1.5 text-[9.5px] text-[#8C93A3]">
+                                {pg.template_id}
+                              </span>
+                            </td>
+                            <td className="py-1.5 pr-2 font-mono">
+                              {pg.rendered}
+                              {pg.composited ? (
+                                <span className="ml-1 text-emerald-300" title="Composited">
+                                  ✓
+                                </span>
+                              ) : null}
+                            </td>
+                            <td className="py-1.5 pr-2 font-mono">
+                              {pg.critic_score != null ? (
+                                <span
+                                  className={
+                                    pg.critic_passed ? "text-emerald-300" : "text-[#E5484D]"
+                                  }
+                                >
+                                  {pg.critic_score}
+                                </span>
+                              ) : (
+                                <span className="text-[#6B7280]">—</span>
+                              )}
+                            </td>
+                            <td className="py-1.5 pr-2 font-mono">
+                              {pg.ocr_warnings > 0 ? (
+                                <span className="text-amber-300">{pg.ocr_warnings} warn</span>
+                              ) : (
+                                <span className="text-emerald-300">clean</span>
+                              )}
+                            </td>
+                            <td className="py-1.5 text-right">
+                              {onJumpToPage && (
+                                <button
+                                  type="button"
+                                  data-testid={`cockpit-matrix-jump-p${pg.page_number}`}
+                                  aria-label={`Jump to page ${pg.page_number}`}
+                                  onClick={() => onJumpToPage(pg.page_number)}
+                                  className="min-h-[26px] px-2 rounded bg-[#0B0C0F] hover:bg-[#1F232C] border border-white/[0.1] text-[10px] text-[#00CEC9] cursor-pointer"
+                                >
+                                  Open
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {/* Continuity & Exports */}
+                  <div
+                    data-testid="cockpit-continuity-panel"
+                    className="rounded-xl bg-[#181B22] border border-white/[0.08] p-2.5 space-y-2 text-[11px]"
+                  >
+                    <h4 className="text-[11px] font-semibold uppercase tracking-wider text-[#8C93A3]">
+                      Continuity &amp; Export Readiness
+                    </h4>
+                    <div className="flex flex-wrap gap-1.5 font-mono text-[10px]">
+                      {diagnostics.continuity.current_time_of_day && (
+                        <span className="px-2 py-0.5 rounded bg-[#0B0C0F] border border-white/[0.08] text-[#E6E8EC]">
+                          Time: {diagnostics.continuity.current_time_of_day}
+                        </span>
+                      )}
+                      {diagnostics.continuity.weather && (
+                        <span className="px-2 py-0.5 rounded bg-[#0B0C0F] border border-white/[0.08] text-[#E6E8EC]">
+                          Weather: {diagnostics.continuity.weather}
+                        </span>
+                      )}
+                      <span className="px-2 py-0.5 rounded bg-[#0B0C0F] border border-white/[0.08] text-[#A6ADBC]">
+                        Facts: {diagnostics.continuity.plot_facts_count}
+                      </span>
+                      <span className="px-2 py-0.5 rounded bg-[#0B0C0F] border border-white/[0.08] text-[#A6ADBC]">
+                        Outline Beats: {diagnostics.continuity.chapter_outline_count}
+                      </span>
+                    </div>
+                    {diagnostics.continuity.plot_facts.length > 0 && (
+                      <ul className="list-disc pl-4 space-y-0.5 text-[10.5px] text-[#C5CBD8]">
+                        {diagnostics.continuity.plot_facts.slice(-4).map((fact, idx) => (
+                          <li key={idx}>{fact}</li>
+                        ))}
+                      </ul>
+                    )}
+                    <div className="flex flex-wrap gap-1.5 pt-1 border-t border-white/[0.06] text-[10px] font-mono">
+                      {[
+                        { label: "PDF", ok: Boolean(diagnostics.exports.pdf_path) },
+                        { label: "CBZ", ok: Boolean(diagnostics.exports.cbz_path) },
+                        { label: "Webtoon", ok: Boolean(diagnostics.exports.webtoon_zip_path) },
+                        {
+                          label: "Continuity Sheet",
+                          ok: Boolean(diagnostics.exports.continuity_sheet_path),
+                        },
+                        {
+                          label: `MP4 (${diagnostics.exports.video_exports_count})`,
+                          ok: diagnostics.exports.video_exports_count > 0,
+                        },
+                      ].map((exp) => (
+                        <span
+                          key={exp.label}
+                          className={`px-2 py-0.5 rounded border ${
+                            exp.ok
+                              ? "bg-emerald-500/15 border-emerald-400/40 text-emerald-300"
+                              : "bg-[#0B0C0F] border-white/[0.08] text-[#6B7280]"
+                          }`}
+                        >
+                          {exp.label}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              )}
+            </>
           )}
+        </div>
+
+        {/* Tab 3: Live SSE Stream & Active Background Jobs */}
+        <div
+          role="tabpanel"
+          aria-labelledby={`${tabIdPrefix}-tab-live`}
+          hidden={activeTab !== "live"}
+          data-testid="cockpit-live-panel"
+          className={activeTab === "live" ? "flex-1 min-h-0 overflow-y-auto p-3 space-y-3" : ""}
+        >
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2 text-xs">
+              <span
+                className={`w-2.5 h-2.5 rounded-full ${
+                  sseConnected ? "bg-emerald-400 animate-pulse" : "bg-[#6B7280]"
+                }`}
+                aria-hidden="true"
+              />
+              <span className="font-medium text-[#E6E8EC]">
+                {sseConnected ? "Live SSE Connected" : "SSE Disconnected"}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {activeProject && (
+                <button
+                  type="button"
+                  data-testid="cockpit-live-refresh-jobs"
+                  disabled={diagLoading}
+                  onClick={() => void loadDiagnostics()}
+                  className="min-h-[34px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] text-xs text-[#E6E8EC] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`w-3 h-3 ${diagLoading ? "animate-spin" : ""}`}
+                    aria-hidden="true"
+                  />
+                  <span>Sync Jobs</span>
+                </button>
+              )}
+              {onClearLiveEvents && liveEvents.length > 0 && (
+                <button
+                  type="button"
+                  data-testid="cockpit-live-clear"
+                  onClick={onClearLiveEvents}
+                  className="min-h-[34px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#E5484D]/20 border border-white/[0.08] text-xs text-[#E5484D] cursor-pointer"
+                >
+                  Clear Feed
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Active & Recent Background Jobs */}
+          <div
+            data-testid="cockpit-active-jobs"
+            className="rounded-xl bg-[#181B22] border border-white/[0.08] p-2.5 space-y-2"
+          >
+            <h3 className="text-[11px] font-semibold uppercase tracking-wider text-[#8C93A3]">
+              Background &amp; MCP Jobs ({diagnostics?.active_jobs?.length ?? 0})
+            </h3>
+            {!diagnostics?.active_jobs?.length ? (
+              <p className="text-[11px] text-[#8C93A3]">No active or recent background jobs.</p>
+            ) : (
+              <ul className="space-y-2">
+                {diagnostics.active_jobs.map((job) => (
+                  <li
+                    key={job.job_id}
+                    className="p-2 rounded-lg bg-[#0B0C0F] border border-white/[0.08] space-y-1 text-[11px]"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="px-1.5 py-0.2 rounded bg-[#181B22] font-mono text-[10px] text-[#00CEC9]">
+                          {job.kind}
+                        </span>
+                        <span
+                          className={`font-mono text-[10px] uppercase ${
+                            job.status === "running"
+                              ? "text-amber-300"
+                              : job.status === "completed"
+                              ? "text-emerald-300"
+                              : "text-[#E5484D]"
+                          }`}
+                        >
+                          {job.status}
+                        </span>
+                        {typeof job.elapsed_s === "number" && (
+                          <span className="font-mono text-[10px] text-[#8C93A3]">
+                            {job.elapsed_s.toFixed(1)}s
+                          </span>
+                        )}
+                      </div>
+                      {job.status === "running" && (
+                        <button
+                          type="button"
+                          disabled={cancellingJobId === job.job_id}
+                          onClick={async () => {
+                            setCancellingJobId(job.job_id);
+                            try {
+                              await cancelBackgroundJob(job.job_id);
+                              await loadDiagnostics();
+                            } finally {
+                              setCancellingJobId(null);
+                            }
+                          }}
+                          className="min-h-[26px] px-2 rounded bg-[#E5484D]/20 hover:bg-[#E5484D]/35 border border-[#E5484D]/45 text-[10px] text-[#E6E8EC] flex items-center gap-1 cursor-pointer"
+                        >
+                          <Square className="w-2.5 h-2.5" aria-hidden="true" />
+                          <span>Cancel</span>
+                        </button>
+                      )}
+                    </div>
+                    {job.status === "running" && (
+                      <progress
+                        className="studio-progress w-full h-1.5"
+                        max={100}
+                        value={
+                          typeof job.progress_pct === "number" && job.progress_pct > 0
+                            ? job.progress_pct
+                            : undefined
+                        }
+                      />
+                    )}
+                    {(job.detail || job.stage || job.error) && (
+                      <div className="text-[10px] text-[#A6ADBC] truncate">
+                        {job.error || job.detail || job.stage}
+                      </div>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          {/* Live SSE Feed */}
+          <div data-testid="cockpit-live-events" className="space-y-2">
+            <h3 className="text-[11px] font-semibold uppercase tracking-wider text-[#8C93A3]">
+              Real-Time SSE Event Feed ({liveEvents.length})
+            </h3>
+            {liveEvents.length === 0 ? (
+              <div className="py-8 text-center text-xs text-[#8C93A3] rounded-xl bg-[#181B22]/50 border border-white/[0.06]">
+                Listening for live renders, critic scores, exports, and agent tool calls...
+              </div>
+            ) : (
+              liveEvents.map((ev) => {
+                const chips = summarizeChips(ev.data);
+                return (
+                  <div
+                    key={ev.id}
+                    data-testid="cockpit-live-event-row"
+                    className="rounded-xl bg-[#181B22] border border-white/[0.08] p-2 space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="px-1.5 py-0.5 rounded bg-[#0B0C0F] border border-white/[0.08] font-mono text-[10px] font-semibold text-[#00CEC9]">
+                        {ev.event}
+                      </span>
+                      <span className="text-[10px] font-mono text-[#8C93A3]">
+                        {formatEventTime(ev.ts)}
+                      </span>
+                    </div>
+                    {chips.length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {chips.map((c, idx) => (
+                          <span
+                            key={idx}
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${
+                              c.warn
+                                ? "bg-[#E5484D]/20 text-[#E5484D] border border-[#E5484D]/40"
+                                : "bg-[#0B0C0F] text-[#E6E8EC] border border-white/[0.06]"
+                            }`}
+                          >
+                            {c.label}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
         </div>
       </div>
     </div>

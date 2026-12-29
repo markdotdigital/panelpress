@@ -1059,6 +1059,35 @@ class StoryboardBuildResponse(BaseModel):
     project: ProjectState | None = None
 
 
+class ProjectDiagnosticsResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    slug: str
+    title: str
+    subtitle: str = ""
+    render_mode: str = "color"
+    reading_direction: str = "ltr"
+    style_preset: str | None = None
+    autonomy_level: int = 2
+    telemetry_enabled: bool = True
+    readiness_score: int = 0
+    status: str = "draft"
+    cast_sheets: str = "0/0"
+    location_sheets: str = "0/0"
+    slots_rendered: str = "0/0"
+    slots_qa_passed: str = "0/0"
+    ocr_warning_count: int = 0
+    cast: dict[str, Any] = Field(default_factory=dict)
+    locations: dict[str, Any] = Field(default_factory=dict)
+    pages: list[FlexibleModel] = Field(default_factory=list)
+    continuity: dict[str, Any] = Field(default_factory=dict)
+    audio: dict[str, Any] | None = None
+    active_jobs: list[FlexibleModel] = Field(default_factory=list)
+    exports: dict[str, Any] = Field(default_factory=dict)
+    issues: list[FlexibleModel] = Field(default_factory=list)
+
+
 class SlotShootoutResponse(BaseModel):
     model_config = ConfigDict(extra="allow")
 

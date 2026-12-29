@@ -7,6 +7,7 @@ interface TopBarProps {
   onChangeView: (view: StudioView) => void;
   dotStatus: DotStatus;
   busyEngineCount?: number;
+  liveEventCount?: number;
   onOpenProjects: () => void;
   onOpenEngines: () => void;
   onOpenActivity?: () => void;
@@ -28,6 +29,7 @@ export function TopBar({
   onChangeView,
   dotStatus,
   busyEngineCount = 0,
+  liveEventCount = 0,
   onOpenProjects,
   onOpenEngines,
   onOpenActivity,
@@ -128,12 +130,19 @@ export function TopBar({
             type="button"
             onClick={onOpenActivity}
             data-testid="activity-log-btn"
-            aria-label="Open activity and telemetry log"
-            title="Activity Log"
-            className="min-h-[40px] min-w-[40px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0"
+            aria-label="Open Studio Cockpit, Diagnostics, and Activity Log"
+            title="Studio Cockpit, Diagnostics & Activity Log"
+            className="relative min-h-[40px] min-w-[40px] px-2 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.08] flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0"
           >
             <Activity className="w-3.5 h-3.5 text-[#00CEC9] shrink-0" />
             <span className="hidden md:inline text-xs font-medium text-[#E6E8EC]">Logs</span>
+            {liveEventCount > 0 && (
+              <span
+                data-testid="topbar-live-dot"
+                aria-hidden="true"
+                className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0"
+              />
+            )}
           </button>
         )}
         {onOpenMcp && (

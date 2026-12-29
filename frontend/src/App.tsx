@@ -437,6 +437,7 @@ export function App() {
   }, [loadProjectBySlug, pushToast]);
 
   const {
+    connected: sseConnected,
     renderProgress,
     setOptimisticRenderProgress,
     clearSlotRenderProgress,
@@ -450,6 +451,8 @@ export function App() {
     beginShowrunnerTurn,
     completeShowrunnerTurn,
     resetShowrunnerStream,
+    liveEvents,
+    clearLiveEvents,
   } = useProjectStream(project?.slug ?? null, {
     onProjectRefresh: () => void refreshActiveProject(),
     onEnginesRefresh: () => void refreshEnginesAndHealth(),
@@ -1487,10 +1490,10 @@ export function App() {
     }
   };
 
-  const handleAutoPolishPage = async () => {
-    if (!project || !activePage) return;
+  const handleAutoPolishPage = async (overridePageNum?: number) => {
+    if (!project || (!activePage && overridePageNum == null)) return;
     const targetSlug = project.slug;
-    const targetPageNum = activePage.page_number;
+    const targetPageNum = overridePageNum ?? activePage!.page_number;
     const fallbackEngineId = project.default_image_engine_id ?? "protected-node";
     setBusyAction("auto_polish");
     autoPolishPollActiveRef.current = true;
@@ -2542,6 +2545,7 @@ export function App() {
         }}
         dotStatus={dotStatus}
         busyEngineCount={busyEngineCount}
+        liveEventCount={liveEvents.length}
         onOpenProjects={() => setProjectsModalOpen(true)}
         onOpenEngines={() => setEnginesDrawerOpen(true)}
         onOpenActivity={() => setActivityDrawerOpen(true)}
@@ -3229,6 +3233,23 @@ export function App() {
         open={activityDrawerOpen}
         onClose={() => setActivityDrawerOpen(false)}
         activeProject={project}
+        sseConnected={sseConnected}
+        liveEvents={liveEvents}
+        onClearLiveEvents={clearLiveEvents}
+        onJumpToPage={(pageNumber, slotId) => {
+          setStudioView("canvas");
+          setActivePageNumber(pageNumber);
+          if (slotId) {
+            setActiveSlotId(slotId);
+          }
+          setActivityDrawerOpen(false);
+        }}
+        onAutoPolishPage={(pageNumber) => {
+          setStudioView("canvas");
+          setActivePageNumber(pageNumber);
+          setActivityDrawerOpen(false);
+          void handleAutoPolishPage(pageNumber);
+        }}
         onToggleProjectTelemetry={async (slug, enabled) => {
           await handlePatchProject(slug, { telemetry_enabled: enabled });
           pushToast("info", `Activity logs ${enabled ? "enabled" : "disabled"} for ${slug}`);

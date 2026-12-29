@@ -281,6 +281,36 @@ class JobManager:
                 for v in self._jobs.values()
             )
 
+    def list_for_slug(
+        self,
+        slug: str,
+        *,
+        include_recent: bool = True,
+        limit: int = 12,
+    ) -> list[dict[str, Any]]:
+        """Return sanitized active (and optionally recent) background jobs for a project slug."""
+        clean_slug = str(slug or "").strip()
+        cap = max(1, min(50, int(limit)))
+        now_mono = time.monotonic()
+        with self._lock:
+            matched: list[tuple[int, float, dict[str, Any]]] = []
+            for rec in self._jobs.values():
+                if str(rec.get("slug") or "").strip() != clean_slug:
+                    continue
+                st = str(rec.get("status") or "")
+                if not include_recent and st != "running":
+                    continue
+                payload = {k: v for k, v in rec.items() if not str(k).startswith("_")}
+                started = float(rec.get("_started_mono") or now_mono)
+                if st == "running":
+                    payload["elapsed_s"] = round(max(0.0, now_mono - started), 2)
+                # Strip bulky full results from diagnostic job lists
+                payload.pop("result", None)
+                priority = 0 if st == "running" else 1
+                matched.append((priority, -started, sanitize_for_json(payload)))
+        matched.sort(key=lambda item: (item[0], item[1]))
+        return [item[2] for item in matched[:cap]]
+
 
 def get_job_manager(app_or_request: Any) -> JobManager:
     app = app_or_request.app if hasattr(app_or_request, "app") else app_or_request

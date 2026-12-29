@@ -40,6 +40,7 @@ from panelpress.api.responses import (
     PageDeleteResponse,
     PageProjectResponse,
     ProjectDeleteResponse,
+    ProjectDiagnosticsResponse,
     ProjectListResponse,
     ProjectResponse,
     RejectPlanResponse,
@@ -52,6 +53,7 @@ from panelpress.api.responses import (
     StylePresetsResponse,
     WorldbookPreviewResponse,
 )
+from panelpress.audio_service import build_playback_script
 from panelpress.jobs import get_job_manager
 from panelpress.models import (
     ActionPlan,
@@ -265,6 +267,349 @@ def get_project(request: Request, slug: str) -> dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return {"ok": True, "project": project.model_dump(mode="json")}
+
+
+@router.get(
+    "/api/projects/{slug}/diagnostics",
+    response_model=ProjectDiagnosticsResponse,
+    response_model_by_alias=False,
+)
+def get_project_diagnostics_endpoint(request: Request, slug: str) -> dict[str, Any]:
+    """Return unified issue readiness, cast/location sheets, per-page QA/OCR/Critic health,
+    continuity snapshot, audio readiness, active background jobs, and actionable issues."""
+    store = request.app.state.project_store
+    try:
+        clean_slug = validate_slug(slug)
+        project = store.get_project(clean_slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    cast_items: list[dict[str, Any]] = []
+    missing_cast_ids: list[str] = []
+    cast_with_sheets = 0
+    for cid, member in project.cast.items():
+        has_sheet = bool(member.sheet_paths)
+        if has_sheet:
+            cast_with_sheets += 1
+        else:
+            missing_cast_ids.append(cid)
+        cast_items.append(
+            {
+                "id": cid,
+                "name": member.name,
+                "has_sheet": has_sheet,
+                "sheet_count": len(member.sheet_paths),
+                "wardrobe_count": len(member.wardrobe_states),
+                "voice_engine_id": member.voice_engine_id,
+                "voice_id": member.voice_id,
+                "has_voice_ref": bool(member.voice_ref_audio_path),
+            }
+        )
+
+    loc_items: list[dict[str, Any]] = []
+    missing_loc_ids: list[str] = []
+    loc_with_sheets = 0
+    for lid, loc in project.locations.items():
+        has_sheet = bool(loc.sheet_paths)
+        if has_sheet:
+            loc_with_sheets += 1
+        else:
+            missing_loc_ids.append(lid)
+        loc_items.append(
+            {
+                "id": lid,
+                "name": loc.name,
+                "has_sheet": has_sheet,
+                "sheet_count": len(loc.sheet_paths),
+                "ambient_mood": loc.ambient_mood,
+            }
+        )
+
+    issues: list[dict[str, Any]] = []
+    if missing_cast_ids:
+        issues.append(
+            {
+                "severity": "warning",
+                "code": "missing_cast_sheets",
+                "message": f"{len(missing_cast_ids)} cast member(s) missing reference sheets: {', '.join(missing_cast_ids[:4])}",
+                "action_hint": "cast_bible",
+            }
+        )
+    if missing_loc_ids:
+        issues.append(
+            {
+                "severity": "info",
+                "code": "missing_location_sheets",
+                "message": f"{len(missing_loc_ids)} location(s) missing reference sheets: {', '.join(missing_loc_ids[:4])}",
+                "action_hint": "location_bible",
+            }
+        )
+
+    total_slots = 0
+    rendered_slots = 0
+    qa_passed_slots = 0
+    qa_failed_slots = 0
+    ocr_warning_count = 0
+    composited_pages = 0
+    critic_ok_pages = 0
+    pages_diag: list[dict[str, Any]] = []
+
+    for page in project.pages:
+        p_slots = len(page.slots)
+        p_rendered = 0
+        p_qa_pass = 0
+        p_locked = 0
+        p_ocr_slots: list[dict[str, Any]] = []
+        p_balloons = 0
+        p_sfx = 0
+
+        for sid, slot in page.slots.items():
+            total_slots += 1
+            if slot.locked:
+                p_locked += 1
+            p_balloons += len(slot.balloons)
+            p_sfx += len(slot.sfx)
+            if slot.active_render_id:
+                rendered_slots += 1
+                p_rendered += 1
+                act_r = next(
+                    (r for r in slot.renders if r.render_id == slot.active_render_id),
+                    None,
+                )
+                qa = act_r.qa_report if act_r is not None else None
+                if qa is not None:
+                    if qa.passed:
+                        qa_passed_slots += 1
+                        p_qa_pass += 1
+                    else:
+                        qa_failed_slots += 1
+                        issues.append(
+                            {
+                                "severity": "warning",
+                                "code": "slot_qa_failed",
+                                "page_number": page.page_number,
+                                "slot_id": sid,
+                                "message": f"Page {page.page_number} {sid.upper()} active render QA failed (score {qa.score}).",
+                                "action_hint": "inspect_slot",
+                            }
+                        )
+                    if qa.ocr_baked_text_detected:
+                        ocr_warning_count += 1
+                        detected_preview = ", ".join(qa.ocr_detected_texts[:3]) or "text"
+                        p_ocr_slots.append(
+                            {
+                                "slot_id": sid,
+                                "texts": list(qa.ocr_detected_texts[:6]),
+                            }
+                        )
+                        issues.append(
+                            {
+                                "severity": "warning",
+                                "code": "ocr_baked_text",
+                                "page_number": page.page_number,
+                                "slot_id": sid,
+                                "message": f"Page {page.page_number} {sid.upper()} detected baked-in text ({detected_preview}).",
+                                "action_hint": "auto_polish",
+                            }
+                        )
+            else:
+                issues.append(
+                    {
+                        "severity": "error" if p_rendered > 0 else "info",
+                        "code": "slot_unrendered",
+                        "page_number": page.page_number,
+                        "slot_id": sid,
+                        "message": f"Page {page.page_number} {sid.upper()} has no rendered artwork yet.",
+                        "action_hint": "render_slot",
+                    }
+                )
+
+        composited = bool(page.composite_path)
+        if composited:
+            composited_pages += 1
+        elif p_rendered > 0:
+            issues.append(
+                {
+                    "severity": "info",
+                    "code": "page_not_composited",
+                    "page_number": page.page_number,
+                    "message": f"Page {page.page_number} has rendered panels but no composited B5 page yet.",
+                    "action_hint": "composite_page",
+                }
+            )
+
+        critic = page.critic_report
+        critic_score = critic.score if critic is not None else None
+        critic_passed = critic.passed if critic is not None else None
+        if critic is None or (critic.passed and critic.score >= 80):
+            critic_ok_pages += 1
+        else:
+            issues.append(
+                {
+                    "severity": "error" if not critic.passed else "warning",
+                    "code": "page_critic_attention",
+                    "page_number": page.page_number,
+                    "message": f"Page {page.page_number} Critic score {critic.score}/100 ({'FAIL' if not critic.passed else 'LOW'}).",
+                    "action_hint": "auto_polish",
+                }
+            )
+
+        pages_diag.append(
+            {
+                "page_number": page.page_number,
+                "template_id": page.template_id,
+                "scene_header": page.scene_header,
+                "rendered": f"{p_rendered}/{p_slots}",
+                "qa_passed": f"{p_qa_pass}/{p_slots}",
+                "slots_total": p_slots,
+                "slots_rendered": p_rendered,
+                "slots_qa_passed": p_qa_pass,
+                "slots_locked": p_locked,
+                "balloon_count": p_balloons,
+                "sfx_count": p_sfx,
+                "ocr_warnings": len(p_ocr_slots),
+                "ocr_warning_slots": p_ocr_slots,
+                "composited": composited,
+                "critic_score": critic_score,
+                "critic_passed": critic_passed,
+            }
+        )
+
+    audio_diag: dict[str, Any] | None = None
+    try:
+        pdir = store.project_dir(clean_slug)
+        pb = build_playback_script(
+            project,
+            pdir,
+            config_manager=getattr(request.app.state, "config_manager", None),
+            engine_registry=getattr(request.app.state, "engine_registry", None),
+        )
+        spoken_count = int(pb.get("spoken_count") or 0)
+        cached_count = int(pb.get("cached_count") or 0)
+        sfx_cue_count = sum(len(b.get("sfx_cues") or []) for b in (pb.get("beats") or []))
+        ready_pct = (
+            round((cached_count / float(spoken_count)) * 100.0, 1)
+            if spoken_count > 0
+            else 100.0
+        )
+        audio_diag = {
+            "spoken_count": spoken_count,
+            "cached_count": cached_count,
+            "sfx_cue_count": sfx_cue_count,
+            "estimated_duration_sec": pb.get("estimated_duration_sec"),
+            "ready_pct": ready_pct,
+        }
+        if spoken_count > 0 and cached_count < spoken_count:
+            issues.append(
+                {
+                    "severity": "info",
+                    "code": "audio_uncached",
+                    "message": f"Audio voice cache {cached_count}/{spoken_count} spoken beats synthesized.",
+                    "action_hint": "watch_mode",
+                }
+            )
+    except Exception:
+        audio_diag = None
+
+    video_exports: list[str] = []
+    try:
+        exports_dir = store.project_dir(clean_slug) / "exports"
+        if exports_dir.is_dir():
+            video_exports = sorted(p.name for p in exports_dir.glob("*.mp4"))
+    except OSError:
+        video_exports = []
+
+    active_jobs = get_job_manager(request).list_for_slug(
+        clean_slug, include_recent=True, limit=12
+    )
+
+    # Weighted readiness score (0..100)
+    render_pts = 45.0 * (rendered_slots / float(total_slots)) if total_slots > 0 else 45.0
+    total_pages = max(1, len(project.pages))
+    comp_pts = 15.0 * (composited_pages / float(total_pages))
+    critic_pts = 10.0 * (critic_ok_pages / float(total_pages))
+    qa_pts = max(0.0, 15.0 - (5.0 * ocr_warning_count) - (4.0 * qa_failed_slots))
+    bible_total = len(cast_items) + len(loc_items)
+    bible_pts = (
+        10.0 * ((cast_with_sheets + loc_with_sheets) / float(bible_total))
+        if bible_total > 0
+        else 10.0
+    )
+    if audio_diag and int(audio_diag.get("spoken_count") or 0) > 0:
+        audio_pts = 5.0 * (
+            int(audio_diag.get("cached_count") or 0) / float(int(audio_diag["spoken_count"]))
+        )
+    else:
+        audio_pts = 5.0
+    readiness_score = int(
+        round(max(0.0, min(100.0, render_pts + comp_pts + critic_pts + qa_pts + bible_pts + audio_pts)))
+    )
+
+    has_error_issue = any(it.get("severity") == "error" for it in issues)
+    if readiness_score >= 90 and not has_error_issue and rendered_slots == total_slots and total_slots > 0:
+        diag_status = "ready"
+    elif rendered_slots > 0:
+        diag_status = "needs_attention"
+    else:
+        diag_status = "draft"
+
+    # Sort issues: errors first, then warnings, then info
+    sev_rank = {"error": 0, "warning": 1, "info": 2}
+    issues.sort(key=lambda it: (sev_rank.get(str(it.get("severity")), 9), it.get("page_number") or 0))
+
+    cont = project.continuity
+    return {
+        "ok": True,
+        "slug": project.slug,
+        "title": project.title,
+        "subtitle": project.subtitle,
+        "render_mode": project.render_mode,
+        "reading_direction": project.reading_direction,
+        "style_preset": project.style_preset,
+        "autonomy_level": project.autonomy_level,
+        "telemetry_enabled": project.telemetry_enabled,
+        "readiness_score": readiness_score,
+        "status": diag_status,
+        "cast_sheets": f"{cast_with_sheets}/{len(cast_items)}",
+        "location_sheets": f"{loc_with_sheets}/{len(loc_items)}",
+        "slots_rendered": f"{rendered_slots}/{total_slots}",
+        "slots_qa_passed": f"{qa_passed_slots}/{total_slots}",
+        "ocr_warning_count": ocr_warning_count,
+        "cast": {
+            "total": len(cast_items),
+            "with_sheets": cast_with_sheets,
+            "missing_sheet_ids": missing_cast_ids,
+            "items": cast_items,
+        },
+        "locations": {
+            "total": len(loc_items),
+            "with_sheets": loc_with_sheets,
+            "missing_sheet_ids": missing_loc_ids,
+            "items": loc_items,
+        },
+        "pages": pages_diag,
+        "continuity": {
+            "current_time_of_day": cont.current_time_of_day,
+            "weather": cont.weather,
+            "active_location_id": cont.active_location_id,
+            "character_states": dict(cont.character_states),
+            "plot_facts": list(cont.plot_facts[-8:]),
+            "plot_facts_count": len(cont.plot_facts),
+            "last_updated_page": cont.last_updated_page,
+            "chapter_outline_count": len(project.chapter_outline),
+        },
+        "audio": audio_diag,
+        "active_jobs": active_jobs,
+        "exports": {
+            "pdf_path": project.pdf_path,
+            "cbz_path": project.cbz_path,
+            "webtoon_zip_path": project.webtoon_zip_path,
+            "continuity_sheet_path": project.continuity_sheet_path,
+            "video_exports": video_exports,
+            "video_exports_count": len(video_exports),
+        },
+        "issues": issues[:25],
+    }
 
 
 @router.patch(

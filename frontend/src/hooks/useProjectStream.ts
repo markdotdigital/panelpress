@@ -4,6 +4,7 @@ import type {
   ApprovalAlert,
   ChapterProductionJob,
   EngineModelDownloadEvent,
+  LiveStreamEvent,
   PageCriticReport,
   RenderProgressState,
   ShowrunnerPlanProgress,
@@ -214,6 +215,8 @@ export function useProjectStream(
   const [showrunnerStream, setShowrunnerStream] = useState<ShowrunnerStreamState>(
     INITIAL_SHOWRUNNER_STREAM
   );
+  const [liveEvents, setLiveEvents] = useState<LiveStreamEvent[]>([]);
+  const clearLiveEvents = useCallback(() => setLiveEvents([]), []);
 
   const handlersRef = useRef(handlers);
   handlersRef.current = handlers;
@@ -321,6 +324,7 @@ export function useProjectStream(
     setApprovalAlert(null);
     setModelDownloads({});
     setShowrunnerStream(INITIAL_SHOWRUNNER_STREAM);
+    setLiveEvents([]);
 
     if (!slug) {
       setConnected(false);
@@ -385,6 +389,21 @@ export function useProjectStream(
           parsed.project_slug !== slug
         ) {
           return null;
+        }
+        const evType = ev.type || "message";
+        if (evType !== "showrunner.token" && evType !== "render.preview") {
+          const compact: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(parsed)) {
+            if (k === "preview_b64_jpeg") continue;
+            compact[k] = v;
+          }
+          const entry: LiveStreamEvent = {
+            id: ev.lastEventId || `${evType}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            event: evType,
+            ts: new Date().toISOString(),
+            data: compact,
+          };
+          setLiveEvents((prev) => [entry, ...prev].slice(0, 60));
         }
         return parsed;
       };
@@ -755,6 +774,16 @@ export function useProjectStream(
           });
         }
       });
+      for (const extraEv of [
+        "video.export.progress",
+        "video.export.completed",
+        "slot.shootout.progress",
+        "slot.shootout.completed",
+      ] as const) {
+        es.addEventListener(extraEv, (ev) => {
+          parseAndAccept(ev as MessageEvent);
+        });
+      }
     };
 
     connect();
@@ -792,6 +821,7 @@ export function useProjectStream(
       setPlanProgress({});
       setChapterJob(null);
       setShowrunnerStream(INITIAL_SHOWRUNNER_STREAM);
+      setLiveEvents([]);
     };
   }, [slug]);
 
@@ -811,5 +841,7 @@ export function useProjectStream(
     beginShowrunnerTurn,
     completeShowrunnerTurn,
     resetShowrunnerStream,
+    liveEvents,
+    clearLiveEvents,
   };
 }

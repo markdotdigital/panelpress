@@ -2964,3 +2964,55 @@ models:
     style_tags: ["graphic_novel", "photoreal", "cyberpunk"]
     rank_score: 43
     recommended_for: "2.5B MMDiT-X multi-resolution model with strong typography and architectural composition"
+
+  - id: sana_1_5_1600m
+    display_name: "NVIDIA SANA 1.5 1.6B (Linear-Attention DiT)"
+    family: sana
+    arch_group: sana_1_5
+    asset_kind: checkpoint
+    aliases:
+      - "Efficient-Large-Model/SANA1.5_1.6B_1024px_diffusers"
+      - "Efficient-Large-Model/Sana_1600M_1024px_BF16_diffusers"
+      - "sana_1.5_1600m"
+    patterns:
+      - "sana1.5"
+      - "sana_1600m"
+      - "sana_1_5"
+    min_vram_gb: 9.5
+    footprint_gb: 8.6
+    max_refs: 0
+    provider_model_id: "Efficient-Large-Model/SANA1.5_1.6B_1024px_diffusers"
+    lora_format: none
+    prompt_syntax: natural_prose
+    sampler_defaults:
+      sampler: "DPM++ 2M Karras"
+      comfy_sampler: "dpmpp_2m"
+      comfy_scheduler: "karras"
+      steps: 20
+      cfg_scale: 4.5
+      clip_skip: 1
+      shift: 1.0
+      hires_fix: false
+      resolution_dependent_shift: false
+      negative_prompt_supported: true
+    recommended_genres:
+      vaporwave_dreamscape: 95
+      cyberpunk_2d_comic: 95
+      blueprint_cyber_manual: 94
+      ligne_claire_euro: 94
+      art_deco_gilded_noir: 95
+      botanical_illuminated_codex: 94
+      gouache_impasto_epic: 93
+      risograph_zine: 93
+    supports_inpaint: false
+    supports_kontext: false
+    supports_multi_ref: false
+    default_resolution: [1024, 1024]
+    runtime_compatibility:
+      - comfyui
+      - openai_image
+      - runpod_serverless
+    purpose_tags: ["graphic_novel", "cyberpunk", "photoreal"]
+    style_tags: ["graphic_novel", "cyberpunk", "photoreal"]
+    rank_score: 40
+    recommended_for: "Apache-2.0 Linear-Attention DiT + 32x DC-AE + Gemma-2-2B (~8.6 GB footprint, ultra-fast 1024px renders on open diffusers worker)"

@@ -116,3 +116,20 @@ Ran a fourth zero-disk ephemeral cloud GPU burst (1x NVIDIA A40 48 GB, `volumeIn
 - **`Alpha-VLLM/Lumina-Image-2.0` (`Lumina2Pipeline`, 28 steps, CFG 4.0):** Rendered 10 production showcase panels across 5 Vaporwave Radial Impact slots (`768x960` / `768x832`) and 5 Botanical Illuminated Codex Golden Spiral slots (`1152x832` down to `576x768`). Cold load + first image `41.67s`; warm renders **`6.22s–12.74s` GPU** (`6.69s–13.47s` wall), peak VRAM `11,161–12,360 MiB`, zero baked text.
 - **Live VRAM Eviction & Hot-Swap to `PixArt-alpha/PixArt-Sigma-XL-2-1024-MS` (`PixArtSigmaPipeline`, 20 steps, CFG 4.5):** After evicting `Lumina2Pipeline` and clearing `/dev/shm/hf_cache`, the same worker process hot-swapped live via `model="pixart_sigma_1024"`: cold load + first `1024x1024` frame `28.81s`, warm `1024x1024` render **`4.50s` GPU (`5.19s` wall)** at `12,878 MiB` peak VRAM.
 - **`lodestones/Chroma1-HD` Sizing Discovery:** Unquantized `bf16` weights + T5-XXL encoder exceed `24 GiB` tmpfs (`os error 28: No space left on device` on a `24 GiB` `/dev/shm` container); full-precision Chroma1-HD requires `>= 32 GiB` `/dev/shm` or quantized NF4/FP8 weights. Registered `chroma_1_hd`, `lumina_image_2_0`, `playground_v2_5`, `animagine_xl_4_0`, `pixart_sigma_1024`, and `sd_3_5_medium` with `openai_image` runtime compatibility and `provider_model_id` mappings in `model_registry.yaml`.
+
+## 9. Round 7 Ephemeral Cloud GPU Lab #5 — NVIDIA SANA 1.5 1.6B, Live Masked Inpainting (`from_pipe`), & Shared-Blob Cache Eviction Discovery
+
+Ran a fifth zero-disk ephemeral cloud GPU burst (1x NVIDIA A40 48 GB, `volumeInGb=0`, `24 GiB` `/dev/shm` tmpfs, Ed25519 SSH tunnel only, `$0.05` total spend, immediate teardown verified `Active Pods: 0`):
+
+- **Standalone Worker Execution:** Copied `src/panelpress/diffusers_worker.py` standalone into `/dev/shm/diffusers_worker.py` (`torch 2.16.0+cu132`, `diffusers 0.44.0`, `--cache-dir /dev/shm/hf_cache --evict-cache-on-swap --min-cache-free-gb 2.0`).
+- **Live Directive-5 Fail-Fast Mask Gate:** Sending a 1-pixel active mask (`< 100` active pixels) returned HTTP `422` immediately (`Fail-fast Directive 5: mask contains 1 active pixels (< 100 required)`) before downloading weights or touching the GPU.
+- **New Architecture — NVIDIA SANA 1.5 1.6B (`Efficient-Large-Model/SANA1.5_1.6B_1024px_diffusers`, `SanaPipeline`, 20 steps, CFG 4.5):**
+  - Rendered all 5 Showcase #15 (`dialogue_duel_5panel`) cyberpunk comic panels (`1152x512`, `832x832` ×2, `1152x576`, `768x896`) through PanelPress's `OpenAIImageAdapter`:
+    - Cold load + first `1152x512` panel: `26.96s` GPU (`28.48s` wall)
+    - Warm renders (`s2–s5`): **`2.89s – 3.24s` GPU (`3.37s – 3.70s` wall)** — ~3.5× faster than Lumina-Image 2.0!
+    - Peak VRAM: **`10,290–10,395 MiB` (~10.1 GiB)**, zero baked text, crisp graphic-novel inkwork.
+  - Registered `sana_1_5_1600m` in `src/panelpress/data/model_registry.yaml` and `diffusers_worker.py`.
+- **Hot-Swap to `cagliostrolab/animagine-xl-4.0` + Live `from_pipe` Masked Inpainting:**
+  - Hot-swapped to `StableDiffusionXLPipeline` (`8,704 MiB` VRAM, `6.57s` warm `832x1024` cast sheets for Showcase #15 `kira` & `vex`).
+  - Executed **live Directive-5 masked inpainting** on Showcase #13 `s1` (`12,028` active mask pixels over the `'RE'` sleeve patch, `strength=0.90`): in-memory `AutoPipelineForInpainting.from_pipe()` converted to `StableDiffusionXLInpaintPipeline` with zero disk reload (`6.07s` GPU / `8.13s` wall, `8,437.8 MiB` VRAM; `inside_mask_mae=41.36` vs `outside_mask_mae=7.69`), seamlessly replacing the sleeve patch with solid magenta jacket folds.
+- **Production Cache-Eviction Catch:** Live `/dev/shm/hf_cache/hub` inspection revealed that modern `huggingface_hub` / `hf_xet` stores deduplicated weight payloads under shared `hub/blobs/` (`16 GiB`) and `xet/` while `models--<org>--<repo>` only holds symlinks (`1.6 MiB`). Hardened `TorchDiffusersBackend._evict_model_cache_locked()` to prune unreferenced shared `hub/blobs/` entries (preserving any blobs still linked by remaining `models--*` snapshots) and `xet/` chunks on swap.
