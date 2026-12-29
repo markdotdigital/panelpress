@@ -39,7 +39,6 @@ from panelpress.mcp_server import MCP_TOOLS
 from panelpress.model_registry import recommend_models
 from panelpress.models import (
     Balloon,
-    CastMember,
     EngineConfig,
     PageChromeConfig,
     PanelRender,
@@ -321,23 +320,40 @@ def test_chatterbox_expressive_params_and_per_character_engine_routing(
     )
     client, app = _make_app(tmp_path, extra_yaml)
     assert client.post("/api/projects", json={"slug": "cast-voice-mix", "title": "Voice Mix", "page_count": 1}).status_code == 201
+    # Verify PUT /api/projects/{slug}/cast/{profile_id} persists all voice fields (regression guard)
+    put_resp = client.put(
+        "/api/projects/cast-voice-mix/cast/lead",
+        json={
+            "name": "Seraphina",
+            "voice_description": "Commanding dramatic alto",
+            "voice_id": "warm",
+            "voice_speed": 0.94,
+            "voice_engine_id": "local-chatterbox",
+            "voice_exaggeration": 1.15,
+            "voice_cfg_weight": 0.4,
+        },
+    )
+    assert put_resp.status_code == 200
+    cm = put_resp.json()["cast_member"]
+    assert cm["voice_engine_id"] == "local-chatterbox"
+    assert cm["voice_id"] == "warm"
+    assert cm["voice_speed"] == pytest.approx(0.94)
+    assert cm["voice_exaggeration"] == pytest.approx(1.15)
+    assert cm["voice_cfg_weight"] == pytest.approx(0.4)
+
+    put_aide = client.put(
+        "/api/projects/cast-voice-mix/cast/aide",
+        json={
+            "name": "Gideon",
+            "voice_description": "Steady young tenor",
+            "voice_id": "am_michael",
+        },
+    )
+    assert put_aide.status_code == 200
+
     store = app.state.project_store
     proj = store.get_project("cast-voice-mix")
     proj.default_tts_engine_id = "local-kokoro"
-    proj.cast["lead"] = CastMember(
-        id="lead",
-        name="Seraphina",
-        voice_description="Commanding dramatic alto",
-        voice_engine_id="local-chatterbox",
-        voice_exaggeration=1.15,
-        voice_cfg_weight=0.4,
-    )
-    proj.cast["aide"] = CastMember(
-        id="aide",
-        name="Gideon",
-        voice_description="Steady young tenor",
-        voice_id="am_michael",
-    )
     proj.pages[0].slots["s1"].balloons = [
         Balloon(speaker="Seraphina", text="Light the beacons!", style="shout"),
         Balloon(speaker="Gideon", text="Acknowledged, captain.", style="speech"),
@@ -353,6 +369,18 @@ def test_chatterbox_expressive_params_and_per_character_engine_routing(
             {"online": True, "status": "online", "active_model": mdl, "models": [mdl], "details": {"voices": ["warm", "am_michael"]}, "inventory": {}},
         )()
         assert eng is not None
+
+    # Voice preview via cast_id routes to per-character voice_engine_id ("local-chatterbox")
+    captured_payloads.clear()
+    vp = client.post(
+        "/api/projects/cast-voice-mix/playback/voice-preview",
+        json={"cast_id": "lead", "text": "Light the beacons!"},
+    )
+    assert vp.status_code == 200
+    assert vp.json()["engine_id"] == "local-chatterbox"
+    assert captured_payloads and captured_payloads[-1]["model"] == "chatterbox"
+    assert captured_payloads[-1]["exaggeration"] == pytest.approx(1.15)
+    assert captured_payloads[-1]["cfg_weight"] == pytest.approx(0.4)
 
     script = build_playback_script(
         proj,

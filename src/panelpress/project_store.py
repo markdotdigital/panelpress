@@ -633,7 +633,13 @@ class ProjectStore:
             raise ValueError(f"Invalid cast id {profile_id!r}")
 
         nullable_fields = frozenset(
-            {"lora_name", "voice_ref_audio_path", "sheet_engine_id", "sheet_model"}
+            {
+                "lora_name",
+                "voice_ref_audio_path",
+                "voice_engine_id",
+                "sheet_engine_id",
+                "sheet_model",
+            }
         )
         non_nullable_fields = frozenset(
             {
@@ -644,6 +650,10 @@ class ProjectStore:
                 "default_wardrobe",
                 "accessories",
                 "voice_description",
+                "voice_id",
+                "voice_speed",
+                "voice_exaggeration",
+                "voice_cfg_weight",
                 "voice_ref_text",
                 "archetype",
                 "personality",
