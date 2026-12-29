@@ -478,6 +478,45 @@ def _fit_sfx_font_and_size(
     return chosen_font, chosen_size, chosen_w
 
 
+def _resolve_auto_sfx_style(clean_text: str, *, render_mode: str = "color") -> str:
+    if str(render_mode or "color").strip().lower() == "bw_manga":
+        return "noir_ink"
+    upper = clean_text.upper()
+    if any(t in upper for t in ("BOOM", "KABOOM", "CRASH", "SMASH", "POW", "BAM", "WHAM", "SHATTER", "THUNDER")):
+        return "impact_burst"
+    if any(t in upper for t in ("ZAP", "ZZZT", "KZZZT", "BZZT", "PING", "BLIP", "SHING")):
+        return "neon_glow"
+    if any(t in upper for t in ("WHISPER", "SHH", "DRIP", "RUSTLE", "TICK", "TOCK", "SIGH")):
+        return "whisper_float"
+    return "kinetic_slant"
+
+
+def _resolve_auto_sfx_angle(clean_text: str, eff_style: str) -> float:
+    import hashlib
+
+    digest = hashlib.sha256(clean_text.encode("utf-8")).digest()
+    sign = -1.0 if (digest[0] % 2 == 0) else 1.0
+    if eff_style == "kinetic_slant":
+        return -11.0
+    if eff_style == "impact_burst":
+        return sign * (5.0 + (digest[1] % 6))
+    if eff_style == "neon_glow":
+        return -6.0
+    if eff_style == "whisper_float":
+        return sign * 3.0
+    return sign * 4.0
+
+
+def _build_starburst_poly(cx: float, cy: float, rx: float, ry: float, points: int = 14) -> list[tuple[float, float]]:
+    pts: list[tuple[float, float]] = []
+    for i in range(points * 2):
+        theta = (math.pi * i) / float(points)
+        mult = 1.0 if i % 2 == 0 else 0.70
+        jitter = 1.0 + 0.08 * math.sin(i * 2.3)
+        pts.append((cx + math.cos(theta) * rx * mult * jitter, cy + math.sin(theta) * ry * mult * jitter))
+    return pts
+
+
 def draw_sfx(
     draw: ImageDraw.ImageDraw,
     text: str,
@@ -487,40 +526,111 @@ def draw_sfx(
     outline_color: str | None = None,
     max_width: float | None = None,
     sfx_font: str | None = None,
+    *,
+    sfx_style: str = "auto",
+    angle: float | None = None,
+    scale: float = 1.0,
+    render_mode: str = "color",
 ) -> tuple[float, float, float, float] | None:
-    """Draw bold dynamic comic SFX using bundled comic display/SFX typography with ink stroke."""
+    """Draw dynamic rotated/styled comic SFX onto the canvas with ink stroke and effects."""
     cx, cy = center
     clean_text = normalize_sfx_text(text)
     if not clean_text:
         return None
 
-    font, h, w = _fit_sfx_font_and_size(clean_text, max_width=max_width, sfx_font=sfx_font)
+    is_bw = str(render_mode or "color").strip().lower() == "bw_manga"
+    eff_style = str(sfx_style or "auto").strip().lower()
+    if eff_style not in {"auto", "impact_burst", "kinetic_slant", "whisper_float", "neon_glow", "noir_ink"}:
+        eff_style = "auto"
+    if eff_style == "auto":
+        eff_style = _resolve_auto_sfx_style(clean_text, render_mode=render_mode)
+    eff_scale = max(0.5, min(2.0, float(scale or 1.0)))
+    if eff_style == "whisper_float":
+        eff_scale = min(eff_scale, 0.85)
+    eff_angle = float(angle) if angle is not None else _resolve_auto_sfx_angle(clean_text, eff_style)
+    eff_angle = max(-45.0, min(45.0, eff_angle))
+
+    base_font, base_h, base_w = _fit_sfx_font_and_size(clean_text, max_width=max_width, sfx_font=sfx_font)
+    scaled_size = max(14, min(72, int(round(base_h * eff_scale))))
+    font = get_sfx_font(scaled_size, font_id=sfx_font) if scaled_size != base_h else base_font
+    w = measure_text_width(font, clean_text)
+    h = float(scaled_size)
     effective_border = outline_color or border_color or INK_BORDER_COLOR
+    fill_color = "#FFFFFF" if is_bw else (color or "#fd79a8")
 
-    tx = cx - w / 2.0
-    ty = cy - h / 2.0
+    # Render onto a padded RGBA patch so rotation and bursts composite crisply without clipping
+    pad_x = int(max(44, w * 0.42))
+    pad_y = int(max(40, h * 0.95))
+    patch_w = max(64, int(math.ceil(w + pad_x * 2)))
+    patch_h = max(64, int(math.ceil(h + pad_y * 2)))
+    patch = Image.new("RGBA", (patch_w, patch_h), (0, 0, 0, 0))
+    pdraw = ImageDraw.Draw(patch)
+    pcx, pcy = patch_w * 0.5, patch_h * 0.5
+    tx, ty = pcx - w * 0.5, pcy - h * 0.5
 
-    # Heavy comic ink drop shadow
-    shadow_offset = 4
+    if eff_style == "impact_burst":
+        burst_outer = _build_starburst_poly(pcx, pcy + 2, w * 0.62 + 18, h * 0.98 + 14, points=14)
+        burst_inner = _build_starburst_poly(pcx, pcy + 2, w * 0.52 + 10, h * 0.80 + 8, points=14)
+        pdraw.polygon(burst_outer, fill="#FFFFFF" if is_bw else "#FEF08A", outline=effective_border, width=3)
+        pdraw.polygon(burst_inner, fill="#E5E7EB" if is_bw else "#F97316")
+
+    if eff_style == "neon_glow" and not is_bw:
+        # Soft translucent outer glow rings
+        glow_col = fill_color if fill_color.startswith("#") and len(fill_color) == 7 else "#22D3EE"
+        r, g, b = int(glow_col[1:3], 16), int(glow_col[3:5], 16), int(glow_col[5:7], 16)
+        for rad, alpha in ((8, 55), (5, 95)):
+            for dx in (-rad, 0, rad):
+                for dy in (-rad, 0, rad):
+                    if dx == 0 and dy == 0:
+                        continue
+                    pdraw.text((tx + dx, ty + dy), clean_text, font=font, fill=(r, g, b, alpha))
+
+    if eff_style == "kinetic_slant":
+        # Stylized speed-echo ghost behind main word
+        echo_fill = (180, 180, 180, 130) if is_bw else (255, 255, 255, 110)
+        pdraw.text((tx + 7, ty - 2), clean_text, font=font, fill=echo_fill)
+
+    # Drop shadow
+    shadow_offset = 2 if eff_style == "whisper_float" else (5 if eff_style == "noir_ink" else 4)
+    shadow_alpha = 150 if eff_style == "whisper_float" else 235
     for dx in range(-2, 3):
         for dy in range(-2, 3):
-            draw.text(
+            pdraw.text(
                 (tx + dx + shadow_offset, ty + dy + shadow_offset),
                 clean_text,
                 font=font,
-                fill="#000000",
+                fill=(0, 0, 0, shadow_alpha),
             )
 
     # Ink stroke outline
-    stroke_w = 3
+    stroke_w = 2 if eff_style == "whisper_float" else (4 if eff_style == "noir_ink" else 3)
     for dx in range(-stroke_w, stroke_w + 1):
         for dy in range(-stroke_w, stroke_w + 1):
             if dx * dx + dy * dy <= stroke_w * stroke_w:
-                draw.text((tx + dx, ty + dy), clean_text, font=font, fill=effective_border)
+                pdraw.text((tx + dx, ty + dy), clean_text, font=font, fill=effective_border)
 
-    # Core vibrant fill
-    draw.text((tx, ty), clean_text, font=font, fill=color or "#fd79a8")
-    return (tx - 4.0, ty - 4.0, tx + w + 6.0, ty + h + 6.0)
+    # Core fill
+    pdraw.text((tx, ty), clean_text, font=font, fill=fill_color)
+
+    if abs(eff_angle) >= 0.5:
+        rotated = patch.rotate(eff_angle, resample=Image.Resampling.BICUBIC, expand=True)
+        patch.close()
+    else:
+        rotated = patch
+
+    rw, rh = rotated.size
+    paste_x = int(round(cx - rw * 0.5))
+    paste_y = int(round(cy - rh * 0.5))
+
+    target_img = getattr(draw, "_image", None)
+    if isinstance(target_img, Image.Image):
+        target_img.paste(rotated, (paste_x, paste_y), rotated)
+    else:
+        # Fallback for mock Draw objects in pure unit tests
+        draw.text((cx - w * 0.5, cy - h * 0.5), clean_text, font=font, fill=fill_color)
+
+    rotated.close()
+    return (cx - rw * 0.42, cy - rh * 0.42, cx + rw * 0.42, cy + rh * 0.42)
 
 
 def _score_corner_collision(
@@ -2451,6 +2561,10 @@ def render_panel_lettering(
                 border_color=sfx_stroke,
                 max_width=sfx_max_w,
                 sfx_font=sfx_font,
+                sfx_style=str(sfx_item.get("sfx_style") or "auto"),
+                angle=sfx_item.get("angle"),
+                scale=float(sfx_item.get("scale") or 1.0),
+                render_mode=render_mode,
             )
             resolved_sfx.append(
                 {

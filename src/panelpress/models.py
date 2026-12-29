@@ -51,6 +51,7 @@ PanelType = Literal["character", "environment"]
 RenderMode = Literal["color", "bw_manga"]
 ReadingDirection = Literal["ltr", "rtl"]
 BalloonStyle = Literal["speech", "thought", "shout", "whisper"]
+SfxStyle = Literal["auto", "impact_burst", "kinetic_slant", "whisper_float", "neon_glow", "noir_ink"]
 CastSheetLayout = Literal["auto", "portrait", "square", "turnaround"]
 CastSheetPosePreset = Literal["a_pose", "relaxed_standing", "dynamic"]
 ShotScale = Literal[
@@ -226,6 +227,9 @@ class SfxItem(BaseModel):
     coords: tuple[float, float] | None = None
     color: str = "#fd79a8"
     outline_color: str = "#10131a"
+    angle: float | None = Field(default=None, ge=-45.0, le=45.0)
+    sfx_style: SfxStyle = "auto"
+    scale: float = Field(default=1.0, ge=0.5, le=2.0)
 
     @field_validator("coords")
     @classmethod
@@ -238,6 +242,13 @@ class SfxItem(BaseModel):
     @classmethod
     def _check_colors(cls, v: str) -> str:
         return _validate_hex_color(v)
+
+    @field_validator("sfx_style", mode="before")
+    @classmethod
+    def _clean_sfx_style(cls, v: Any) -> str:
+        low = str(v or "auto").strip().lower()
+        valid = {"auto", "impact_burst", "kinetic_slant", "whisper_float", "neon_glow", "noir_ink"}
+        return low if low in valid else "auto"
 
 
 # ---------------------------------------------------------------------------

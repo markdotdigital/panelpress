@@ -48,6 +48,8 @@ from panelpress.compositor.lettering import normalize_sfx_text, sanitize_comic_t
 from panelpress.config import ConfigManager
 from panelpress.models import CastMember, EngineConfig, Page, ProjectState, Slot
 from panelpress.project_store import ProjectStore, resolve_safe_repo_path
+from panelpress.sfx_synth import SFX_SYNTH_VERSION, categorize_sfx_detailed
+from panelpress.sfx_synth import synthesize_sfx_stinger_wav as _synth_foley_sfx_wav
 from panelpress.templates_meta import KOMA_TEMPLATES, PAGE_H, PAGE_W, resolve_template_id
 
 DEFAULT_NARRATOR_VOICE_INSTRUCT = (
@@ -182,14 +184,36 @@ _SFX_CATEGORY_RULES: list[tuple[str, tuple[str, ...]]] = [
 ]
 
 _AMBIENT_MOOD_RULES: list[tuple[str, tuple[str, ...]]] = [
+    ("cyber_rain_alley", ("cyber rain", "neon rain", "rainy alley", "blade runner", "cyberpunk rain", "wet neon")),
+    ("space_station", ("space", "orbital", "starship", "airlock", "space station", "cockpit", "hull", "docking", "sci-fi ship")),
+    ("subway_train", ("subway", "metro", "train", "platform", "rail", "commuter", "transit", "track")),
+    ("tavern_crowd", ("tavern", "cantina", "pub", "market", "crowd", "plaza", "bazaar", "festival", "inn", "diner")),
+    ("ocean_waves", ("ocean", "beach", "coast", "shore", "surf", "waves", "cliff", "pier", "lighthouse")),
     ("rain", ("rain", "storm", "drizzle", "downpour", "thunder", "wet", "puddle", "dock")),
-    ("neon_city", ("neon", "cyber", "city", "street", "traffic", "arcade", "alley", "downtown", "metro", "synth")),
+    ("neon_city", ("neon", "cyber", "city", "street", "traffic", "arcade", "alley", "downtown", "synth")),
     ("forest_wind", ("forest", "wind", "breeze", "woods", "meadow", "mountain", "jungle", "park", "leaves", "sky")),
     ("action_drone", ("action", "chase", "battle", "combat", "fight", "danger", "warehouse", "boss", "urgent", "alarm", "tension")),
-    ("water_canal", ("river", "canal", "harbor", "ocean", "sea", "lake", "boat", "skiff", "water", "mist", "fog", "brook", "stream")),
+    ("water_canal", ("river", "canal", "harbor", "sea", "lake", "boat", "skiff", "water", "mist", "fog", "brook", "stream")),
     ("ember_fire", ("ember", "fire", "flame", "shrine", "hearth", "crackling", "forge", "torch", "brazier", "campfire", "ash")),
     ("noir_interior", ("noir", "cafe", "coffee", "office", "room", "bar", "hall", "interior", "night", "shadow", "quiet", "library", "studio")),
 ]
+
+_CANONICAL_AMBIENT_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "rain",
+        "neon_city",
+        "forest_wind",
+        "water_canal",
+        "ember_fire",
+        "noir_interior",
+        "action_drone",
+        "subway_train",
+        "space_station",
+        "tavern_crowd",
+        "cyber_rain_alley",
+        "ocean_waves",
+    }
+)
 
 
 def wav_duration_sec(path: Path) -> float:
@@ -436,89 +460,72 @@ def apply_voice_style_dsp(wav_bytes: bytes, style: str = "speech") -> bytes:
 
 
 def _categorize_sfx(sfx_text: str) -> str:
-    upper = normalize_sfx_text(sfx_text)
-    for category, tokens in _SFX_CATEGORY_RULES:
-        if any(tok in upper for tok in tokens):
-            return category
-    return "impact"
+    return categorize_sfx_detailed(sfx_text)
 
 
 def sfx_cache_key(sfx_text: str) -> str:
     clean = normalize_sfx_text(sfx_text) or "SFX"
-    digest = hashlib.sha256(clean.encode("utf-8")).hexdigest()[:12]
+    digest = hashlib.sha256(f"{SFX_SYNTH_VERSION}|{clean}".encode()).hexdigest()[:12]
     return f"sfx_{digest}"
 
 
 def synthesize_sfx_stinger_wav(sfx_text: str, sample_rate: int = 24000) -> bytes:
-    """Synthesize a deterministic 16-bit PCM WAV procedural SFX stinger from comic SFX text."""
-    sr = max(8000, int(sample_rate))
-    clean = normalize_sfx_text(sfx_text) or "THUD"
-    category = _categorize_sfx(clean)
-    seed_bytes = hashlib.sha256(clean.encode("utf-8")).digest()
-    rng = np.random.default_rng(int.from_bytes(seed_bytes[:8], "little"))
+    """Synthesize a deterministic 16-bit PCM WAV procedural foley SFX stinger."""
+    return _synth_foley_sfx_wav(sfx_text, sample_rate=sample_rate)
 
-    if category == "impact":
-        dur = 0.52
-        t = np.linspace(0.0, dur, int(sr * dur), endpoint=False)
-        freq = 38.0 + 135.0 * np.exp(-t * 16.0)
-        phase = 2.0 * np.pi * np.cumsum(freq) / sr
-        body = np.sin(phase) * np.exp(-t * 8.5)
-        noise = rng.normal(0.0, 1.0, size=t.size)
-        transient = noise * np.exp(-t * 28.0) * 0.45
-        sig = body * 0.85 + transient
-    elif category == "whoosh":
-        dur = 0.48
-        n = int(sr * dur)
-        t = np.linspace(0.0, dur, n, endpoint=False)
-        noise = rng.normal(0.0, 1.0, size=n)
-        freqs = np.fft.rfftfreq(n, d=1.0 / sr)
-        band = np.exp(-0.5 * ((freqs - 950.0) / 550.0) ** 2)
-        shaped = np.fft.irfft(np.fft.rfft(noise) * band, n=n)
-        env = np.sin(np.pi * t / dur) ** 1.6
-        sweep_tone = np.sin(2.0 * np.pi * np.cumsum(260.0 + 520.0 * np.sin(np.pi * t / dur)) / sr) * 0.18
-        sig = (shaped * 1.8 + sweep_tone) * env
-    elif category == "crack_zap":
-        dur = 0.42
-        n = int(sr * dur)
-        t = np.linspace(0.0, dur, n, endpoint=False)
-        freq = 320.0 + 1500.0 * np.exp(-t * 12.0)
-        phase = 2.0 * np.pi * np.cumsum(freq) / sr
-        buzz = np.tanh(2.2 * np.sin(phase)) * np.exp(-t * 10.0)
-        sparks = np.where(rng.random(n) > 0.96, rng.normal(0.0, 1.0, size=n), 0.0) * np.exp(-t * 7.5)
-        sig = buzz * 0.65 + sparks * 0.75
-    elif category == "creak_ambience":
-        dur = 0.62
-        n = int(sr * dur)
-        t = np.linspace(0.0, dur, n, endpoint=False)
-        lfo = 1.0 + 0.35 * np.sin(2.0 * np.pi * 6.5 * t)
-        carrier = np.sin(2.0 * np.pi * np.cumsum(235.0 * lfo) / sr)
-        overtone = 0.45 * np.sin(2.0 * np.pi * np.cumsum(510.0 * lfo) / sr)
-        env = np.sin(np.pi * t / dur) ** 0.85 * (0.65 + 0.35 * np.sin(2.0 * np.pi * 11.0 * t))
-        sig = (carrier + overtone) * env
-    else:  # chime
-        dur = 0.68
-        n = int(sr * dur)
-        t = np.linspace(0.0, dur, n, endpoint=False)
-        base_f = 780.0
-        sig = (
-            0.60 * np.sin(2.0 * np.pi * base_f * t) * np.exp(-t * 4.2)
-            + 0.32 * np.sin(2.0 * np.pi * (base_f * 2.0) * t) * np.exp(-t * 5.8)
-            + 0.18 * np.sin(2.0 * np.pi * (base_f * 2.76) * t) * np.exp(-t * 7.2)
-        )
 
-    # Fade edges 5ms for click-free playback
-    fade = min(sig.size // 6, max(1, int(0.005 * sr)))
-    if fade > 1:
-        sig[:fade] *= np.linspace(0.0, 1.0, fade)
-        sig[-fade:] *= np.linspace(1.0, 0.0, fade)
+def _try_synthesize_external_sfx(
+    sfx_text: str,
+    sfx_engine: EngineConfig | None,
+) -> tuple[bytes, str] | None:
+    """Optionally call an opted-in ElevenLabs or custom HTTP neural SFX sidecar; None on fallback."""
+    if sfx_engine is None or not sfx_engine.enabled:
+        return None
+    import urllib.request
 
-    sig = _rms_master(sig, target_rms=0.125, peak_ceiling=0.68)
-    return _encode_pcm16_wav(sig, sample_rate=sr, nchannels=1)
+    extra = sfx_engine.extra or {}
+    custom_ep = str(extra.get("sfx_endpoint") or "").strip().rstrip("/")
+    prompt = f"crisp graphic novel comic book sound effect: {normalize_sfx_text(sfx_text).lower()}, dry studio foley"
+    try:
+        if custom_ep.startswith(("http://", "https://")):
+            payload = json.dumps({"prompt": prompt, "text": sfx_text, "duration_sec": 0.9}).encode("utf-8")
+            req = urllib.request.Request(
+                custom_ep,
+                data=payload,
+                headers={"Content-Type": "application/json", "Accept": "audio/wav"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=12.0) as resp:
+                raw = resp.read()
+            if len(raw) >= 44 and raw[:4] == b"RIFF":
+                return raw, str(extra.get("sfx_model") or "external_neural_sfx")
+        if sfx_engine.adapter == "elevenlabs_tts" and bool(extra.get("enable_sfx")):
+            key_env = (sfx_engine.api_key_env or "ELEVENLABS_API_KEY").strip()
+            api_key = (os.environ.get(key_env) or "").strip()
+            if not api_key:
+                return None
+            url = f"{(sfx_engine.endpoint or 'https://api.elevenlabs.io/v1').rstrip('/')}/sound-generation?output_format=pcm_24000"
+            payload = json.dumps({"text": prompt, "duration_seconds": 0.9}).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                headers={"xi-api-key": api_key, "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15.0) as resp:
+                pcm_raw = resp.read()
+            if len(pcm_raw) >= 480:
+                usable = pcm_raw[: len(pcm_raw) - (len(pcm_raw) % 2)]
+                arr = np.frombuffer(usable, dtype="<i2").astype(np.float64) / 32768.0
+                return _encode_pcm16_wav(arr, sample_rate=24000, nchannels=1), "elevenlabs_sfx"
+    except Exception:
+        return None
+    return None
 
 
 def _categorize_ambient_mood(mood: str) -> str:
     low = str(mood or "").strip().lower()
-    if low in {"rain", "neon_city", "forest_wind", "water_canal", "ember_fire", "noir_interior", "action_drone"}:
+    if low in _CANONICAL_AMBIENT_CATEGORIES:
         return low
     for category, tokens in _AMBIENT_MOOD_RULES:
         if any(tok in low for tok in tokens):
@@ -601,6 +608,55 @@ def synthesize_ambient_bed_wav(
         burst_env = np.power(0.5 + 0.5 * np.sin(2.0 * np.pi * (round(3.0 * dur) / dur) * t), 8.0)
         f_warm = round(92.0 * dur) / dur
         sig = hearth * 1.15 + crackle_src * burst_env * 0.55 + 0.12 * np.sin(2.0 * np.pi * f_warm * t)
+    elif category == "subway_train":
+        # Rhythmic periodic rail clatter + deep tunnel air drone
+        w_rumble = np.where((freqs >= 45.0) & (freqs <= 520.0), 1.0 / np.maximum(freqs, 45.0), 0.01)
+        w_rumble[0] = 0.0
+        tunnel = np.fft.irfft(white_spec * w_rumble, n=n)
+        cadence = np.power(0.5 + 0.5 * np.sin(2.0 * np.pi * (round(1.5 * dur) / dur) * t), 6.0)
+        cadence += 0.7 * np.power(0.5 + 0.5 * np.sin(2.0 * np.pi * (round(1.5 * dur) / dur) * t - 0.55), 10.0)
+        f_hum = round(58.0 * dur) / dur
+        f_whine = round(310.0 * dur) / dur
+        sig = tunnel * 1.15 + tunnel * cadence * 0.6 + 0.24 * np.sin(2.0 * np.pi * f_hum * t) + 0.06 * np.sin(2.0 * np.pi * f_whine * t)
+    elif category == "space_station":
+        # Filtered cabin life-support air + shimmering harmonic hull resonance
+        w_air = np.exp(-0.5 * ((freqs - 280.0) / 170.0) ** 2)
+        w_air[0] = 0.0
+        air = np.fft.irfft(white_spec * w_air, n=n)
+        f1 = round(64.0 * dur) / dur
+        f2 = round(128.0 * dur) / dur
+        f3 = round(192.0 * dur) / dur
+        lfo = 0.7 + 0.3 * np.sin(2.0 * np.pi * (1.0 / dur) * t)
+        hull = (0.34 * np.sin(2.0 * np.pi * f1 * t) + 0.16 * np.sin(2.0 * np.pi * f2 * t) + 0.09 * np.sin(2.0 * np.pi * f3 * t)) * lfo
+        sig = air * 0.95 + hull
+    elif category == "tavern_crowd":
+        # Warm formant-band vocal murmur with gentle periodic conversational ebb
+        w_murmur = (
+            np.exp(-0.5 * ((freqs - 340.0) / 160.0) ** 2)
+            + 0.6 * np.exp(-0.5 * ((freqs - 760.0) / 220.0) ** 2)
+            + 0.25 * np.exp(-0.5 * ((freqs - 1500.0) / 350.0) ** 2)
+        )
+        w_murmur[0] = 0.0
+        murmur = np.fft.irfft(white_spec * w_murmur, n=n)
+        ebb = 0.72 + 0.28 * np.sin(2.0 * np.pi * (round(1.0 * dur) / dur) * t)
+        sig = murmur * ebb * 1.15
+    elif category == "cyber_rain_alley":
+        # Crisp urban rain + low synth pad + neon transformer hum
+        w_rain = np.where((freqs >= 450.0) & (freqs <= 6200.0), 1.0 / np.sqrt(np.maximum(freqs, 220.0)), 0.03)
+        w_rain[0] = 0.0
+        rain_layer = np.fft.irfft(white_spec * w_rain, n=n)
+        f_neon = round(120.0 * dur) / dur
+        f_pad = round(165.0 * dur) / dur
+        lfo = 0.65 + 0.35 * np.sin(2.0 * np.pi * (1.0 / dur) * t)
+        synth = 0.18 * np.sin(2.0 * np.pi * f_neon * t) + 0.14 * np.sin(2.0 * np.pi * f_pad * t) * lfo
+        sig = rain_layer * 0.95 + synth
+    elif category == "ocean_waves":
+        # Rolling surf noise swelling periodically across the loop
+        w_surf = np.where((freqs >= 90.0) & (freqs <= 3200.0), 1.0 / np.sqrt(np.maximum(freqs, 90.0)), 0.02)
+        w_surf[0] = 0.0
+        surf = np.fft.irfft(white_spec * w_surf, n=n)
+        swell = 0.35 + 0.65 * np.power(0.5 + 0.5 * np.sin(2.0 * np.pi * (round(1.0 * dur) / dur) * t), 2.2)
+        sig = surf * swell * 1.1
     else:  # noir_interior
         weights = np.where((freqs >= 70.0) & (freqs <= 900.0), 1.0 / np.maximum(freqs, 70.0), 0.015)
         weights[0] = 0.0
@@ -648,15 +704,21 @@ def ensure_sfx_stinger_wav(
     *,
     cache_key: str | None = None,
     force: bool = False,
+    sfx_engine: EngineConfig | None = None,
 ) -> dict[str, Any]:
-    """Ensure a deterministic procedural SFX stinger WAV exists in project_dir/audio/ and return metadata."""
+    """Ensure a deterministic physical-modeling (or optional neural) SFX stinger WAV exists."""
     clean = normalize_sfx_text(sfx_text) or "THUD"
     key = cache_key or sfx_cache_key(clean)
     audio_dir = project_dir / "audio"
     target_path = audio_dir / f"{key}.wav"
     existed = target_path.is_file() and target_path.stat().st_size >= 44
+    used_model = "procedural_sfx_v2"
     if force or not existed:
-        wav_bytes = synthesize_sfx_stinger_wav(clean)
+        ext = _try_synthesize_external_sfx(clean, sfx_engine)
+        if ext is not None:
+            wav_bytes, used_model = ext
+        else:
+            wav_bytes = synthesize_sfx_stinger_wav(clean)
         _atomic_write_bytes(target_path, wav_bytes)
     dur = wav_duration_sec(target_path) or 0.55
     return {
@@ -665,8 +727,9 @@ def ensure_sfx_stinger_wav(
         "audio_url": f"/api/projects/{project_slug}/files/audio/{key}.wav",
         "duration_sec": dur,
         "cached": (existed and not force),
-        "engine_id": None,
-        "model": "procedural_sfx",
+        "engine_id": sfx_engine.id if (sfx_engine is not None and used_model != "procedural_sfx_v2") else None,
+        "model": used_model,
+        "category": categorize_sfx_detailed(clean),
         "fallback_mode": None,
     }
 
