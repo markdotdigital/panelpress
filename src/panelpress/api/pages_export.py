@@ -139,6 +139,7 @@ class ExportMotionComicBody(BaseModel):
     engine_id: str | None = None
     stereo: bool = True
     reverb_amount: float = Field(default=0.18, ge=0.0, le=0.6)
+    page_numbers: list[int] | None = Field(default=None, max_length=64)
     async_mode: bool = False
 
 
@@ -1732,6 +1733,7 @@ def export_motion_comic(
                 requested_engine_id=req.engine_id,
                 stereo=req.stereo,
                 reverb_amount=req.reverb_amount,
+                page_numbers=req.page_numbers,
                 cancel_event=cancel_event,
                 progress_cb=_on_progress,
             )
@@ -1796,6 +1798,7 @@ def export_motion_comic(
             requested_engine_id=req.engine_id,
             stereo=req.stereo,
             reverb_amount=req.reverb_amount,
+            page_numbers=req.page_numbers,
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

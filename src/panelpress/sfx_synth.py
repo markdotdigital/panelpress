@@ -32,6 +32,8 @@ SFX_CATEGORIES: tuple[str, ...] = (
     "tech_ping",
     "footstep_patter",
     "breath_vocal",
+    "magic_shimmer",
+    "crowd_applause",
 )
 
 _DETAILED_SFX_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -41,6 +43,14 @@ _DETAILED_SFX_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("electric_zap", ("KZZZT", "ZZZT", "BZZT", "ZAP", "SPARK", "TZZT", "ELECTR", "ARC", "SURGE")),
     ("thunder", ("THUNDER", "RUMBLE")),
     ("engine_roar", ("VWOOOM", "VROOM", "ROAR", "MOTOR", "TURBO", "ENGINE", "REV")),
+    (
+        "magic_shimmer",
+        ("SHIMMER", "ARCANE", "SPELL", "PORTAL", "WARP", "TELEPORT", "AURA", "CONJURE", "MYSTIC", "SPARKLE"),
+    ),
+    (
+        "crowd_applause",
+        ("APPLAUSE", "CHEER", "CLAP", "OVATION", "CHANT", "BRAVO", "CROWD"),
+    ),
     (
         "whoosh_speed",
         ("WHOOSH", "FWOOSH", "SWOOSH", "SWISH", "WHISH", "WHIZZ", "WHIZ", "DASH", "ZIP", "ZOOM", "GUST", "FSHH", "FLAP", "WHIR"),
@@ -389,6 +399,43 @@ def synthesize_sfx_stinger_wav(
             thud = np.sin(2.0 * np.pi * (78.0 * pitch_m) * dt) * np.exp(-dt * 28.0) * 0.7
             scuff = _bandpass_fft(noise, sr, 420.0, 2100.0) * np.exp(-dt * 38.0) * 0.55
             sig += step_gain * (thud + scuff) * m
+
+    elif category == "magic_shimmer":
+        dur, n, t = _time(0.92)
+        notes = (523.25, 659.25, 783.99, 1046.50, 1318.51, 1567.98)
+        chimes = np.zeros(n, dtype=np.float64)
+        for idx, base_f in enumerate(notes):
+            onset = int((0.02 + idx * 0.065) * sr)
+            if onset >= n - 16:
+                continue
+            rem = n - onset
+            tt = np.arange(rem, dtype=np.float64) / sr
+            f = base_f * pitch_m * (1.0 + 0.012 * np.sin(2.0 * np.pi * 7.5 * tt))
+            chimes[onset:] += (0.28 / (1.0 + idx * 0.14)) * np.sin(2.0 * np.pi * f * tt) * np.exp(-tt * (4.2 + idx * 0.45))
+        airy = _bandpass_fft(rng.normal(0.0, 1.0, size=n), sr, 1800.0 * pitch_m, 6400.0 * pitch_m)
+        airy *= np.sin(np.pi * np.clip(t / dur, 0.0, 1.0)) ** 1.3 * 0.35
+        sig = chimes + airy
+
+    elif category == "crowd_applause":
+        dur, n, t = _time(1.10)
+        noise = rng.normal(0.0, 1.0, size=n)
+        claps = np.zeros(n, dtype=np.float64)
+        for _ in range(28):
+            onset = int(rng.uniform(0.01, max(0.05, dur - 0.14)) * sr)
+            clen = min(n - onset, int(rng.uniform(0.018, 0.045) * sr))
+            if clen <= 12:
+                continue
+            tt = np.arange(clen, dtype=np.float64) / sr
+            burst = _bandpass_fft(
+                rng.normal(0.0, 1.0, size=clen),
+                sr,
+                float(rng.uniform(850.0, 1450.0)) * pitch_m,
+                float(rng.uniform(2800.0, 5200.0)) * pitch_m,
+            )
+            claps[onset : onset + clen] += burst * np.exp(-tt * 75.0) * float(rng.uniform(0.4, 0.9))
+        chorus = _bandpass_fft(noise, sr, 340.0 * pitch_m, 1400.0 * pitch_m)
+        env = np.sin(np.pi * np.clip(t / dur, 0.0, 1.0)) ** 0.7
+        sig = (claps * 0.95 + chorus * 0.55) * env
 
     else:  # breath_vocal
         dur, n, t = _time(0.56)

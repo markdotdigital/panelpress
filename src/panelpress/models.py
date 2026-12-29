@@ -49,6 +49,8 @@ KomaTemplateId = Literal[
     "character_spotlight_3panel",
     "dramatic_reveal_triptych_3panel",
     "kinetic_shatter_6panel",
+    "golden_spiral_5panel",
+    "cinematic_flashback_4panel",
 ]
 
 PanelType = Literal["character", "environment"]
@@ -478,7 +480,7 @@ class PanelRender(BaseModel):
 
 class LoraSpec(BaseModel):
     file: str = Field(min_length=1, max_length=256)
-    weight: float = Field(default=0.75, ge=0.0, le=2.0)
+    weight: float = Field(default=0.75, ge=-2.0, le=2.0)
     mode: Literal["all", "base", "refiner"] = "all"
 
 
@@ -893,6 +895,8 @@ PageChromeBorderStyle = Literal[
     "cyanotype_grid",
     "woodcut_carved",
     "clay_diorama",
+    "art_deco_gilded",
+    "charcoal_deckle",
 ]
 
 PrintFinishMode = Literal[
@@ -910,6 +914,8 @@ PrintFinishMode = Literal[
     "cyanotype_print",
     "woodcut_relief",
     "miniature_tiltshift",
+    "gold_foil_emboss",
+    "charcoal_vellum",
 ]
 
 

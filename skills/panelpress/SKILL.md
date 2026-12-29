@@ -1,6 +1,6 @@
 ---
 name: panelpress
-description: Drive PanelPress Studio officially via MCP (`panelpress mcp` or `POST /mcp`, 64 tools + Resources + Prompts) to discover 27 comic styles (with 12 Print Finishes & Auto-LoRA binding), 28 Koma-Wari templates, and craft recipes, create/update/delete projects, manage Cast Bibles & turnaround character sheets, orchestrate the Longform Chapter Engine, coordinate with the built-in Director, run async renders/batch pages/A-B style-model shootouts & masked inpaints, audit/autofix/auto-polish/lock/crop slots (with Tiiny NPU PP-OCRv6 baked-text QA & self-healing), synthesize distinct-voice spatial stereo Audio Dramas (including per-character Chatterbox/Kokoro routing) & export mastered WAV mixes and synced Motion Comic MP4 videos with animated title cards, visually QA every cell via `inspect_image`, and export 300 DPI Tankobon PDFs, CBZs, and Webtoons.
+description: Drive PanelPress Studio officially via MCP (`panelpress mcp` or `POST /mcp`, 66 tools + Resources + Prompts) to discover 29 comic styles (with 14 Print Finishes & Auto-LoRA binding), 30 Koma-Wari templates, and craft recipes, compile scripts into pages (`script_to_storyboard`), apply SDXL expression/speed sliders (`apply_slot_expression_preset`), create/update/delete projects, manage Cast Bibles & turnaround character sheets (plus zero-shot voice-clone reference clips), orchestrate the Longform Chapter Engine, coordinate with the built-in Director, run async renders/batch pages/A-B style-model shootouts & masked inpaints, audit/autofix/auto-polish/lock/crop slots (with Tiiny NPU PP-OCRv6 baked-text QA & self-healing), synthesize distinct-voice spatial stereo Audio Dramas (20 foley categories, 16 ambient beds/musical underscores, per-character Chatterbox/Kokoro routing) & export mastered WAV mixes and synced Motion Comic MP4 videos with animated title cards and `.srt`/`.vtt` subtitle sidecars, visually QA every cell via `inspect_image`, and export 300 DPI Tankobon PDFs, CBZs, and Webtoons.
 ---
 
 # PanelPress Studio Agent Skill
@@ -96,10 +96,12 @@ Turn any scripted comic issue into an interactive voice-acted audio drama:
 
 ---
 
-## 5. Discovery Tools, Resources & Prompts (64 Tools Total)
+## 5. Discovery Tools, Resources & Prompts (66 Tools Total)
 
-- **Catalog, Polish, Shootout & Diagnostics Tools:**
-  - `list_styles()` (REST: `GET /api/styles` or `GET /api/style-presets`) — inspect all 27 comic style presets, 20 border chromes, 12 print finishes, Auto-LoRA bindings, SFX defaults, and paper tint hints.
+- **Catalog, Storyboard, Expression, Polish, Shootout & Diagnostics Tools:**
+  - `list_styles()` (REST: `GET /api/styles` or `GET /api/style-presets`) — inspect all 29 comic style presets, 22 border chromes, 14 print finishes, Auto-LoRA bindings, SFX defaults, and paper tint hints.
+  - `script_to_storyboard(slug, scenes, style_preset?)` — compile a multi-scene story outline into Koma-Wari pages in one call with pacing-matched template selection, 4-chunk prompts, balloons, captions, and SFX.
+  - `apply_slot_expression_preset(slug, slot_id, smile?, surprise?, age?, fix_hands?, hyper_8step?)` — attach or adjust bipolar SDXL expression/speed slider LoRAs on a slot while preserving other custom LoRAs.
   - `get_craft_recipes(style_preset?)` — read camera, lighting, and shot-framing recipes.
   - `list_engine_models(engine_id, style_preset?)` — inspect installed models and style-matched recommendations on an engine.
   - `apply_style_preset(slug, style_preset)` — apply a preset's palette, chrome border, print finish, fonts, and SFX defaults across a project.

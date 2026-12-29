@@ -86,6 +86,68 @@ def ease_in_out_cubic(t: float) -> float:
     return 1.0 - ((-2.0 * x + 2.0) ** 3) / 2.0
 
 
+def format_srt_timestamp(seconds: float) -> str:
+    """Format a non-negative timestamp in seconds to SubRip `HH:MM:SS,mmm`."""
+    total_ms = max(0, int(round(float(seconds) * 1000.0)))
+    hrs, rem = divmod(total_ms, 3_600_000)
+    mins, rem = divmod(rem, 60_000)
+    secs, ms = divmod(rem, 1000)
+    return f"{hrs:02d}:{mins:02d}:{secs:02d},{ms:03d}"
+
+
+def format_vtt_timestamp(seconds: float) -> str:
+    """Format a non-negative timestamp in seconds to WebVTT `HH:MM:SS.mmm`."""
+    total_ms = max(0, int(round(float(seconds) * 1000.0)))
+    hrs, rem = divmod(total_ms, 3_600_000)
+    mins, rem = divmod(rem, 60_000)
+    secs, ms = divmod(rem, 1000)
+    return f"{hrs:02d}:{mins:02d}:{secs:02d}.{ms:03d}"
+
+
+def build_subtitle_sidecars(
+    timings: list[dict[str, Any]],
+    *,
+    time_offset_sec: float = 0.0,
+) -> tuple[str, str, int]:
+    """
+    Build synchronized SubRip (.srt) and WebVTT (.vtt) subtitle files from mastered
+    audio beat timings, shifting cues by `time_offset_sec` (e.g., animated title-card lead)
+    and stripping inline stage cues like `(whispering)` / `[shouting]`.
+    """
+    offset = max(0.0, float(time_offset_sec or 0.0))
+    cues: list[tuple[float, float, str]] = []
+    for beat in timings or []:
+        kind = str(beat.get("kind") or "balloon").strip().lower()
+        if kind in ("silent_panel", "sfx"):
+            continue
+        raw_txt = sanitize_comic_text(str(beat.get("text") or "")).strip()
+        if kind == "balloon":
+            clean_txt, _, _ = parse_dialogue_stage_cues(raw_txt, explicit_style="speech")
+        else:
+            clean_txt = raw_txt
+        if not clean_txt:
+            continue
+        speaker = str(beat.get("speaker") or "").strip()
+        prefix = (
+            f"{speaker.upper()}: "
+            if speaker and speaker.lower() not in ("narrator", "visual beat", "caption", "system")
+            else ""
+        )
+        start_s = max(0.0, float(beat.get("start_sec") or 0.0) + offset)
+        end_raw = float(beat.get("speech_end_sec") or beat.get("end_sec") or (start_s + 1.0)) + offset
+        end_s = max(start_s + 0.15, end_raw)
+        cues.append((start_s, end_s, f"{prefix}{clean_txt}"))
+
+    srt_blocks: list[str] = []
+    vtt_blocks: list[str] = ["WEBVTT", ""]
+    for idx, (st, en, line) in enumerate(cues, start=1):
+        srt_blocks.append(f"{idx}\n{format_srt_timestamp(st)} --> {format_srt_timestamp(en)}\n{line}\n")
+        vtt_blocks.append(f"{idx}\n{format_vtt_timestamp(st)} --> {format_vtt_timestamp(en)}\n{line}\n")
+    srt_text = "\n".join(srt_blocks)
+    vtt_text = "\n".join(vtt_blocks)
+    return srt_text, vtt_text, len(cues)
+
+
 def compute_stage_viewport(
     panel_bbox: list[float] | tuple[float, ...] | None,
     out_size: tuple[int, int],
@@ -539,6 +601,7 @@ def export_motion_comic_video(
     requested_engine_id: str | None = None,
     stereo: bool = True,
     reverb_amount: float = 0.18,
+    page_numbers: list[int] | None = None,
     cancel_event: threading.Event | None = None,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
@@ -623,6 +686,7 @@ def export_motion_comic_video(
         requested_engine_id=requested_engine_id,
         stereo=stereo,
         reverb_amount=reverb_amount,
+        page_numbers=page_numbers,
     )
     _raise_if_cancelled("Motion Comic export cancelled after audio mix")
     wav_path = pdir / str(audio_meta["audio_path"])
@@ -662,12 +726,22 @@ def export_motion_comic_video(
         timings[-1] = dict(timings[-1])
         timings[-1]["end_sec"] = audio_dur
 
+    selected_pages = audio_meta.get("page_numbers")
+    page_suffix = (
+        f"_p{'-'.join(str(p) for p in selected_pages[:6])}"
+        if isinstance(selected_pages, list) and selected_pages
+        else ""
+    )
     comic_frames = max(1, int(math.ceil(audio_dur * eff_fps)))
     total_frames = title_frames + comic_frames
-    out_rel = f"exports/{project.slug}_motion_comic_{preset}.mp4"
+    out_rel = f"exports/{project.slug}_motion_comic_{preset}{page_suffix}.mp4"
     out_path = pdir / out_rel
-    poster_rel = f"exports/{project.slug}_motion_comic_{preset}_poster.jpg"
+    poster_rel = f"exports/{project.slug}_motion_comic_{preset}{page_suffix}_poster.jpg"
     poster_path = pdir / poster_rel
+    srt_rel = f"exports/{project.slug}_motion_comic_{preset}{page_suffix}.srt"
+    srt_path = pdir / srt_rel
+    vtt_rel = f"exports/{project.slug}_motion_comic_{preset}{page_suffix}.vtt"
+    vtt_path = pdir / vtt_rel
 
     # Cache at most 2 page stage pairs (current + previous) to keep RAM bounded
     page_stage_cache: dict[int, tuple[Image.Image, Image.Image]] = {}
@@ -1013,6 +1087,13 @@ def export_motion_comic_video(
             base_st.close()
             dim_st.close()
 
+    srt_text, vtt_text, cue_count = build_subtitle_sidecars(
+        timings,
+        time_offset_sec=exact_title_sec,
+    )
+    srt_path.write_text(srt_text, encoding="utf-8")
+    vtt_path.write_text(vtt_text, encoding="utf-8")
+
     size_bytes = out_path.stat().st_size
     _emit_progress(
         "completed",
@@ -1032,6 +1113,12 @@ def export_motion_comic_video(
             if poster_saved and poster_path.is_file()
             else None
         ),
+        "srt_path": srt_rel,
+        "srt_url": f"/api/projects/{project.slug}/files/{srt_rel}",
+        "vtt_path": vtt_rel,
+        "vtt_url": f"/api/projects/{project.slug}/files/{vtt_rel}",
+        "subtitle_cue_count": cue_count,
+        "page_numbers": selected_pages,
         "audio_path": str(audio_meta["audio_path"]),
         "audio_url": str(audio_meta["audio_url"]),
         "duration_sec": round(total_dur, 3),

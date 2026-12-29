@@ -21,6 +21,7 @@ import type {
   KomaTemplateId,
   KomaTemplateMeta,
   NormPoint,
+  PageAutoPolishResponse,
   PageRenderBatchState,
   ProjectState,
   ProjectSummary,
@@ -153,6 +154,13 @@ export function App() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [bootLoading, setBootLoading] = useState(true);
   const [pageBatch, setPageBatch] = useState<PageRenderBatchState | null>(null);
+  const [autoPolishJob, setAutoPolishJob] = useState<{
+    jobId: string;
+    pageNumber: number;
+    progressPct: number | null;
+    detail: string;
+  } | null>(null);
+  const autoPolishPollActiveRef = useRef(false);
   const [failedBatch, setFailedBatch] = useState<{
     pageNumber: number;
     slotIds: string[];
@@ -178,7 +186,10 @@ export function App() {
   useEffect(() => {
     const onResize = () => setIsDesktop(window.innerWidth >= 1024);
     window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      autoPolishPollActiveRef.current = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -1463,24 +1474,89 @@ export function App() {
 
   const handleAutoPolishPage = async () => {
     if (!project || !activePage) return;
+    const targetSlug = project.slug;
+    const targetPageNum = activePage.page_number;
     setBusyAction("auto_polish");
-    try {
-      const res = await api.autoPolishPage(project.slug, activePage.page_number, {
-        use_vlm: false,
-        save_snapshot: true,
-      });
+    autoPolishPollActiveRef.current = true;
+    const finishPolish = async (res: PageAutoPolishResponse | Record<string, unknown>) => {
+      const typed = res as {
+        page_number?: number;
+        before_score?: number;
+        after_score?: number;
+        fixes_applied?: unknown[];
+        ocr_healed_slots?: unknown[];
+      };
       bumpCacheBust();
-      await loadProjectBySlug(project.slug);
-      const fixCount = res.fixes_applied?.length ?? 0;
+      await loadProjectBySlug(targetSlug);
+      const fixCount = typed.fixes_applied?.length ?? 0;
+      const ocrCount = typed.ocr_healed_slots?.length ?? 0;
+      const totalChanges = fixCount + ocrCount;
+      const suffix = ocrCount > 0 ? ` (${ocrCount} OCR healed)` : "";
       pushToast(
-        fixCount > 0 ? "success" : "info",
-        fixCount > 0
-          ? `Auto-Polished Page ${res.page_number}: ${fixCount} fix(es) (${res.before_score} → ${res.after_score}/100)`
-          : `Page ${res.page_number} already clean (${res.after_score}/100)`
+        totalChanges > 0 ? "success" : "info",
+        totalChanges > 0
+          ? `Auto-Polished Page ${typed.page_number ?? targetPageNum}: ${totalChanges} fix(es)${suffix} (${typed.before_score ?? "?"} → ${typed.after_score ?? "?"}/100)`
+          : `Page ${typed.page_number ?? targetPageNum} already clean (${typed.after_score ?? "?"}/100)`
       );
+    };
+    try {
+      const initial = await api.autoPolishPage(targetSlug, targetPageNum, {
+        use_vlm: false,
+        heal_ocr_text: true,
+        save_snapshot: true,
+        async_mode: true,
+      });
+      if (!autoPolishPollActiveRef.current) return;
+      if (initial.job_id && initial.status === "running") {
+        const jid = initial.job_id;
+        setAutoPolishJob({
+          jobId: jid,
+          pageNumber: targetPageNum,
+          progressPct: 10,
+          detail: `Polishing Page ${targetPageNum}...`,
+        });
+        while (autoPolishPollActiveRef.current) {
+          const st = await api.fetchJobStatus<Record<string, unknown>>(jid);
+          if (!autoPolishPollActiveRef.current) break;
+          setAutoPolishJob({
+            jobId: jid,
+            pageNumber: targetPageNum,
+            progressPct: typeof st.progress_pct === "number" ? st.progress_pct : null,
+            detail: st.detail || st.stage || `Polishing Page ${targetPageNum}...`,
+          });
+          if (st.status === "completed") {
+            if (st.result) {
+              await finishPolish(st.result);
+            } else {
+              bumpCacheBust();
+              await loadProjectBySlug(targetSlug);
+              pushToast("success", `Auto-Polished Page ${targetPageNum}.`);
+            }
+            break;
+          }
+          if (st.status === "cancelled") {
+            pushToast("info", `Auto-Polish cancelled on Page ${targetPageNum}.`);
+            break;
+          }
+          if (st.status === "approval_needed" || st.approval_needed) {
+            pushToast("error", st.error || "Engine approval required for OCR inpaint healing.");
+            break;
+          }
+          if (st.status === "failed" || st.status !== "running") {
+            throw new Error(st.error || "Auto-polish page failed");
+          }
+          await new Promise((r) => window.setTimeout(r, 400));
+        }
+      } else {
+        await finishPolish(initial);
+      }
     } catch (err) {
-      handleApiError(err, "Auto-polish page failed");
+      if (autoPolishPollActiveRef.current) {
+        handleApiError(err, "Auto-polish page failed");
+      }
     } finally {
+      autoPolishPollActiveRef.current = false;
+      setAutoPolishJob(null);
       setBusyAction(null);
     }
   };
@@ -2762,6 +2838,44 @@ export function App() {
                       {busyAction === "page_critic" ? "Critiquing..." : "Run Page Critic"}
                     </button>
                   </div>
+                </div>
+              )}
+
+              {autoPolishJob && (
+                <div
+                  data-testid="auto-polish-progress-bar"
+                  role="status"
+                  aria-live="polite"
+                  className="mx-3 mb-1.5 px-3 py-2 rounded-lg bg-emerald-500/10 border border-emerald-400/35 flex items-center gap-3"
+                >
+                  <div className="flex-1 min-w-0 space-y-1">
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-emerald-100">
+                      <span className="truncate font-medium">{autoPolishJob.detail}</span>
+                      {autoPolishJob.progressPct !== null && (
+                        <span className="font-mono text-[10px] shrink-0">
+                          {Math.round(autoPolishJob.progressPct)}%
+                        </span>
+                      )}
+                    </div>
+                    <progress
+                      className="studio-progress w-full h-1.5"
+                      aria-label={`Auto-Polish progress for Page ${autoPolishJob.pageNumber}`}
+                      max={100}
+                      value={
+                        autoPolishJob.progressPct !== null && autoPolishJob.progressPct > 0
+                          ? autoPolishJob.progressPct
+                          : undefined
+                      }
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="cancel-auto-polish-btn"
+                    onClick={() => void api.cancelBackgroundJob(autoPolishJob.jobId)}
+                    className="px-2.5 py-1 rounded bg-[#E5484D]/20 hover:bg-[#E5484D]/35 border border-[#E5484D]/50 text-[10px] font-medium text-[#E6E8EC] cursor-pointer shrink-0"
+                  >
+                    Cancel
+                  </button>
                 </div>
               )}
 

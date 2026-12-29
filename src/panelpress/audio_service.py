@@ -345,6 +345,10 @@ _SFX_CATEGORY_RULES: list[tuple[str, tuple[str, ...]]] = [
 ]
 
 _AMBIENT_MOOD_RULES: list[tuple[str, tuple[str, ...]]] = [
+    ("cathedral_organ", ("cathedral", "chapel", "stained glass", "organ", "sanctuary", "abbey", "vespers", "rose window", "choir")),
+    ("noir_jazz_lounge", ("jazz", "lounge", "speakeasy", "art deco", "cabaret", "woodcut", "smoky club", "velvet", "detective office", "gatsby")),
+    ("whimsical_musicbox", ("music box", "musicbox", "claymation", "papercut", "toyshop", "carousel", "automaton", "fairy tale", "fable", "diorama", "clockwork")),
+    ("blueprint_telemetry", ("blueprint", "cyanotype", "schematic", "telemetry", "laboratory", "observatory", "radar room", "control room", "mecha bay")),
     ("cyber_rain_alley", ("cyber rain", "neon rain", "rainy alley", "blade runner", "cyberpunk rain", "wet neon")),
     ("space_station", ("space", "orbital", "starship", "airlock", "space station", "cockpit", "hull", "docking", "sci-fi ship")),
     ("subway_train", ("subway", "metro", "train", "platform", "rail", "commuter", "transit", "track")),
@@ -373,6 +377,10 @@ _CANONICAL_AMBIENT_CATEGORIES: frozenset[str] = frozenset(
         "tavern_crowd",
         "cyber_rain_alley",
         "ocean_waves",
+        "cathedral_organ",
+        "noir_jazz_lounge",
+        "whimsical_musicbox",
+        "blueprint_telemetry",
     }
 )
 
@@ -988,6 +996,71 @@ def synthesize_ambient_bed_wav(
         surf = np.fft.irfft(white_spec * w_surf, n=n)
         swell = 0.35 + 0.65 * np.power(0.5 + 0.5 * np.sin(2.0 * np.pi * (round(1.0 * dur) / dur) * t), 2.2)
         sig = surf * swell * 1.1
+    elif category == "cathedral_organ":
+        # Deep cathedral pipe-organ open fifths + reverberant stone hall air
+        w_air = np.where((freqs >= 120.0) & (freqs <= 1200.0), 1.0 / np.maximum(freqs, 120.0), 0.01)
+        w_air[0] = 0.0
+        stone_air = np.fft.irfft(white_spec * w_air, n=n)
+        f_root = round(73.42 * dur) / dur   # D2
+        f_fifth = round(110.00 * dur) / dur # A2
+        f_oct = round(146.83 * dur) / dur   # D3
+        f_maj = round(220.00 * dur) / dur   # A3
+        breath = 0.72 + 0.28 * np.sin(2.0 * np.pi * (1.0 / dur) * t)
+        organ = (
+            0.38 * np.sin(2.0 * np.pi * f_root * t)
+            + 0.26 * np.sin(2.0 * np.pi * f_fifth * t)
+            + 0.20 * np.sin(2.0 * np.pi * f_oct * t)
+            + 0.11 * np.sin(2.0 * np.pi * f_maj * t)
+        ) * breath
+        sig = organ + stone_air * 0.45
+    elif category == "noir_jazz_lounge":
+        # Warm muted upright bass pedal walk + brushed ride shimmer + cozy lounge air
+        w_brush = np.where((freqs >= 1800.0) & (freqs <= 6400.0), 1.0 / np.sqrt(np.maximum(freqs, 900.0)), 0.0)
+        w_brush[0] = 0.0
+        brush = np.fft.irfft(white_spec * w_brush, n=n)
+        swing = 0.25 + 0.75 * np.power(0.5 + 0.5 * np.sin(2.0 * np.pi * (round(2.0 * dur) / dur) * t), 4.0)
+        f_b1 = round(65.41 * dur) / dur  # C2
+        f_b2 = round(98.00 * dur) / dur  # G2
+        f_ch = round(196.00 * dur) / dur # G3
+        bass = (
+            0.42 * np.sin(2.0 * np.pi * f_b1 * t)
+            + 0.22 * np.sin(2.0 * np.pi * f_b2 * t) * (0.55 + 0.45 * np.cos(2.0 * np.pi * (1.0 / dur) * t))
+            + 0.10 * np.sin(2.0 * np.pi * f_ch * t)
+        )
+        sig = bass + brush * swing * 0.18
+    elif category == "whimsical_musicbox":
+        # Gentle periodic music-box pentatonic celesta notes over warm tabletop room tone
+        w_room = np.where((freqs >= 90.0) & (freqs <= 900.0), 1.0 / np.maximum(freqs, 90.0), 0.01)
+        w_room[0] = 0.0
+        room = np.fft.irfft(white_spec * w_room, n=n)
+        melody = (523.25, 659.25, 783.99, 1046.50, 783.99, 659.25, 587.33, 659.25)
+        chimes = np.zeros(n, dtype=np.float64)
+        step_sec = dur / float(len(melody))
+        for idx, freq in enumerate(melody):
+            onset = int(round(idx * step_sec * sr))
+            span = min(n - onset, int(round(step_sec * 1.4 * sr)))
+            if span <= 8:
+                continue
+            tt = np.arange(span, dtype=np.float64) / float(sr)
+            note = (0.34 * np.sin(2.0 * np.pi * freq * tt) + 0.12 * np.sin(2.0 * np.pi * (freq * 2.0) * tt)) * np.exp(-tt * 6.5)
+            chimes[onset : onset + span] += note
+        sig = chimes + room * 0.55
+    elif category == "blueprint_telemetry":
+        # Precision drafting-lab hum + soft periodic radar/oscilloscope harmonic telemetry pulses
+        w_hum = np.exp(-0.5 * ((freqs - 240.0) / 140.0) ** 2)
+        w_hum[0] = 0.0
+        lab_air = np.fft.irfft(white_spec * w_hum, n=n)
+        f_base = round(110.0 * dur) / dur
+        f_ping = round(880.0 * dur) / dur
+        f_ping2 = round(1320.0 * dur) / dur
+        pulse1 = np.power(0.5 + 0.5 * np.sin(2.0 * np.pi * (round(1.0 * dur) / dur) * t), 16.0)
+        pulse2 = np.power(0.5 + 0.5 * np.sin(2.0 * np.pi * (round(1.0 * dur) / dur) * t - 1.8), 20.0)
+        sig = (
+            lab_air * 0.75
+            + 0.18 * np.sin(2.0 * np.pi * f_base * t)
+            + 0.16 * np.sin(2.0 * np.pi * f_ping * t) * pulse1
+            + 0.10 * np.sin(2.0 * np.pi * f_ping2 * t) * pulse2
+        )
     else:  # noir_interior
         weights = np.where((freqs >= 70.0) & (freqs <= 900.0), 1.0 / np.maximum(freqs, 70.0), 0.015)
         weights[0] = 0.0
@@ -2486,6 +2559,7 @@ def export_audio_drama_mix(
     sample_rate: int = 24000,
     stereo: bool = True,
     reverb_amount: float = 0.18,
+    page_numbers: list[int] | None = None,
 ) -> dict[str, Any]:
     """Mix dialogue/captions, foley SFX, and sidechain-ducked ambient beds into a mastered spatial WAV."""
     project = project_store.get_project(slug)
@@ -2503,6 +2577,21 @@ def export_audio_drama_mix(
         engine_registry=engine_registry,
         requested_engine_id=eff_eng_id,
     )
+    selected_pages: list[int] | None = None
+    if page_numbers is not None:
+        cleaned_pages = sorted({int(p) for p in page_numbers if int(p) >= 1})
+        if not cleaned_pages:
+            raise ValueError("page_numbers must contain at least one valid page number (>= 1)")
+        existing_pages = {p.page_number for p in project.pages}
+        valid_pages = [p for p in cleaned_pages if p in existing_pages]
+        if not valid_pages:
+            raise ValueError(f"None of the requested page_numbers {cleaned_pages} exist in project {slug!r}")
+        selected_pages = valid_pages
+        allowed_set = set(valid_pages)
+        script = dict(script)
+        script["beats"] = [
+            b for b in list(script.get("beats") or []) if int(b.get("page_number") or 0) in allowed_set
+        ]
     audio_dir = pdir / "audio"
     exports_dir = pdir / "exports"
     exports_dir.mkdir(parents=True, exist_ok=True)
@@ -2790,8 +2879,13 @@ def export_audio_drama_mix(
             master = _apply_edge_fades(master, sr, fade_in_sec=0.02, fade_out_sec=0.12)
             n_frames = int(master.size)
 
-    out_rel = f"exports/{project.slug}_audio_drama.wav"
-    out_path = exports_dir / f"{project.slug}_audio_drama.wav"
+    page_suffix = (
+        f"_p{'-'.join(str(p) for p in selected_pages[:6])}"
+        if selected_pages is not None
+        else ""
+    )
+    out_rel = f"exports/{project.slug}_audio_drama{page_suffix}.wav"
+    out_path = exports_dir / f"{project.slug}_audio_drama{page_suffix}.wav"
     _atomic_write_bytes(out_path, _encode_pcm16_wav(master, sample_rate=sr, nchannels=nch))
     dur = round(float(n_frames) / float(sr), 3)
     return {
@@ -2808,6 +2902,7 @@ def export_audio_drama_mix(
         "stereo": eff_stereo,
         "reverb_amount": round(eff_reverb, 3),
         "spatial_panned_beats": spatial_panned_beats if eff_stereo else 0,
+        "page_numbers": selected_pages,
         "beat_timings": beat_timings,
         "warnings": warnings[:20],
     }

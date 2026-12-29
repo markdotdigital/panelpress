@@ -965,6 +965,7 @@ class ExportAudioDramaResponse(BaseModel):
     stereo: bool = True
     reverb_amount: float = 0.18
     spatial_panned_beats: int = 0
+    page_numbers: list[int] | None = None
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -977,6 +978,12 @@ class ExportMotionComicResponse(BaseModel):
     video_url: str
     poster_path: str | None = None
     poster_url: str | None = None
+    srt_path: str | None = None
+    srt_url: str | None = None
+    vtt_path: str | None = None
+    vtt_url: str | None = None
+    subtitle_cue_count: int = 0
+    page_numbers: list[int] | None = None
     audio_path: str
     audio_url: str
     duration_sec: float
@@ -1026,6 +1033,20 @@ class SlotShootoutPromoteResponse(BaseModel):
     pinned_model: str | None = None
     composite_url: str
     slot: Slot
+    project: ProjectState
+
+
+class CastVoiceRefResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    slug: str
+    cast_id: str
+    voice_ref_audio_path: str | None = None
+    voice_ref_audio_url: str | None = None
+    voice_ref_text: str = ""
+    size_bytes: int = 0
+    content_type: str | None = None
     project: ProjectState
 
 

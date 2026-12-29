@@ -1229,6 +1229,98 @@ KOMA_TEMPLATES: dict[str, dict[str, Any]] = {
             },
         ],
     },
+    "golden_spiral_5panel": {
+        "description": "Fibonacci golden-ratio spiral cascade guiding the reader inward from a commanding top anchor through sweeping turns to a tight focal eye.",
+        "is_cover": False,
+        "cover_role": None,
+        "slot_count": 5,
+        "slot_ids": ["s1", "s2", "s3", "s4", "s5"],
+        "inset_slots": [],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "top_spiral_anchor",
+                "bbox": (32, 68, 1248, 960),
+                "polygon": [(32, 68), (1248, 68), (1248, 960), (32, 960)],
+                "is_inset": False,
+                "native_size": (1152, 832),
+            },
+            {
+                "slot_id": "s2",
+                "role": "bottom_left_spiral_sweep",
+                "bbox": (32, 980, 696, 1784),
+                "polygon": [(32, 980), (696, 980), (696, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (832, 896),
+            },
+            {
+                "slot_id": "s3",
+                "role": "mid_right_spiral_turn",
+                "bbox": (716, 980, 1248, 1436),
+                "polygon": [(716, 980), (1248, 980), (1248, 1436), (716, 1436)],
+                "is_inset": False,
+                "native_size": (832, 704),
+            },
+            {
+                "slot_id": "s4",
+                "role": "bottom_right_inner_beat",
+                "bbox": (716, 1456, 996, 1784),
+                "polygon": [(716, 1456), (996, 1456), (996, 1784), (716, 1784)],
+                "is_inset": False,
+                "native_size": (640, 768),
+            },
+            {
+                "slot_id": "s5",
+                "role": "bottom_right_focal_eye",
+                "bbox": (1016, 1456, 1248, 1784),
+                "polygon": [(1016, 1456), (1248, 1456), (1248, 1784), (1016, 1784)],
+                "is_inset": False,
+                "native_size": (576, 768),
+            },
+        ],
+    },
+    "cinematic_flashback_4panel": {
+        "description": "Wide present-day establishing header, diagonally cleaved dual-memory middle tier, and panoramic bottom reckoning bar.",
+        "is_cover": False,
+        "cover_role": None,
+        "slot_count": 4,
+        "slot_ids": ["s1", "s2", "s3", "s4"],
+        "inset_slots": [],
+        "slots": [
+            {
+                "slot_id": "s1",
+                "role": "top_present_panorama",
+                "bbox": (32, 68, 1248, 540),
+                "polygon": [(32, 68), (1248, 68), (1248, 540), (32, 540)],
+                "is_inset": False,
+                "native_size": (1280, 512),
+            },
+            {
+                "slot_id": "s2",
+                "role": "mid_left_memory_shard",
+                "bbox": (32, 560, 684, 1264),
+                "polygon": [(32, 560), (684, 560), (580, 1264), (32, 1264)],
+                "is_inset": False,
+                "native_size": (832, 896),
+            },
+            {
+                "slot_id": "s3",
+                "role": "mid_right_echo_shard",
+                "bbox": (604, 560, 1248, 1264),
+                "polygon": [(708, 560), (1248, 560), (1248, 1264), (604, 1264)],
+                "is_inset": False,
+                "native_size": (832, 896),
+            },
+            {
+                "slot_id": "s4",
+                "role": "bottom_reckoning_bar",
+                "bbox": (32, 1284, 1248, 1784),
+                "polygon": [(32, 1284), (1248, 1284), (1248, 1784), (32, 1784)],
+                "is_inset": False,
+                "native_size": (1280, 512),
+            },
+        ],
+    },
 }
 
 KOMA_TEMPLATE_META = KOMA_TEMPLATES
@@ -1295,6 +1387,12 @@ TEMPLATE_ALIASES: dict[str, str] = {
     "kinetic_shatter": "kinetic_shatter_6panel",
     "shatter_6panel": "kinetic_shatter_6panel",
     "action_shatter": "kinetic_shatter_6panel",
+    "golden_spiral": "golden_spiral_5panel",
+    "fibonacci_5panel": "golden_spiral_5panel",
+    "spiral_reveal": "golden_spiral_5panel",
+    "flashback_4panel": "cinematic_flashback_4panel",
+    "memory_inset": "cinematic_flashback_4panel",
+    "montage_4panel": "cinematic_flashback_4panel",
 }
 
 
@@ -1358,12 +1456,15 @@ STORY_TEMPLATE_GUIDE: dict[str, str] = {
     "character_spotlight_3panel": "towering full-height left character portrait spotlight + 2 slanted right expression/detail beats (3 panels)",
     "dramatic_reveal_triptych_3panel": "narrow vertical tension lead-in beside a massive 2/3-width monumental reveal + wide epilogue strip (3 panels)",
     "kinetic_shatter_6panel": "explosive 6-panel diagonal-shard action spread for climactic shockwaves and fractured fights (6 panels)",
+    "golden_spiral_5panel": "Fibonacci golden-ratio spiral cascade guiding the eye from wide anchor to tight focal detail (5 panels)",
+    "cinematic_flashback_4panel": "wide present panorama + diagonally cleaved dual-memory middle tier + wide reckoning payoff (4 panels)",
     "front_cover_hero": "Tankobon front cover only (2 panels, cover)",
     "back_cover_dossier": "Tankobon back cover & synopsis dossier only (2 panels, cover)",
 }
 
 _INTERIOR_ROTATION_4 = (
     "turning_point_4panel",
+    "cinematic_flashback_4panel",
     "silent_decompression_4panel",
     "escalation_hero_insets",
     "manga_action_slash_4panel",
@@ -1374,6 +1475,7 @@ _INTERIOR_ROTATION_4 = (
 )
 _INTERIOR_ROTATION_5 = (
     "establishing_5panel",
+    "golden_spiral_5panel",
     "dialogue_duel_5panel",
     "diagonal_shonen_clash_5panel",
     "panorama_and_beats_5panel",

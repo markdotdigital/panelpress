@@ -11,6 +11,7 @@ import type {
   AutoCastVoicesResponse,
   AutonomyLevel,
   CastMember,
+  CastVoiceRefResponse,
   ChapterProductionJob,
   ChapterStartRequest,
   ChatThread,
@@ -491,9 +492,15 @@ export async function runPageCritic(
 export async function autoPolishPage(
   slug: string,
   pageNumber: number,
-  body?: { use_vlm?: boolean; save_snapshot?: boolean }
-): Promise<PageAutoPolishResponse> {
-  const { data } = await requestJson<PageAutoPolishResponse>(
+  body?: {
+    use_vlm?: boolean;
+    save_snapshot?: boolean;
+    heal_ocr_text?: boolean;
+    engine_id?: string | null;
+    async_mode?: boolean;
+  }
+): Promise<PageAutoPolishResponse & Partial<AsyncJobQueuedResponse>> {
+  const { data } = await requestJson<PageAutoPolishResponse & Partial<AsyncJobQueuedResponse>>(
     `/api/projects/${encodeURIComponent(slug)}/pages/${pageNumber}/auto-polish`,
     {
       method: "POST",
@@ -1395,6 +1402,46 @@ export async function exportAudioDrama(
     {
       method: "POST",
       body: JSON.stringify(payload),
+    }
+  );
+  return data;
+}
+
+export async function uploadCastVoiceRef(
+  slug: string,
+  profileId: string,
+  file: File,
+  refText = ""
+): Promise<CastVoiceRefResponse> {
+  const fd = new FormData();
+  fd.append("file", file);
+  fd.append("ref_text", refText);
+  const resp = await fetch(
+    `/api/projects/${encodeURIComponent(slug)}/cast/${encodeURIComponent(profileId)}/voice-ref`,
+    {
+      method: "POST",
+      body: fd,
+    }
+  );
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(
+      typeof (data as { detail?: unknown })?.detail === "string"
+        ? (data as { detail: string }).detail
+        : `Voice reference upload failed (HTTP ${resp.status})`
+    );
+  }
+  return data as CastVoiceRefResponse;
+}
+
+export async function deleteCastVoiceRef(
+  slug: string,
+  profileId: string
+): Promise<CastVoiceRefResponse> {
+  const { data } = await requestJson<CastVoiceRefResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/cast/${encodeURIComponent(profileId)}/voice-ref`,
+    {
+      method: "DELETE",
     }
   );
   return data;

@@ -58,6 +58,8 @@ const BORDER_STYLE_OPTIONS: Array<{ value: PageChromeBorderStyle; label: string 
   { value: "cyanotype_grid", label: "Cyanotype Grid" },
   { value: "woodcut_carved", label: "Woodcut Carved" },
   { value: "clay_diorama", label: "Clay Diorama" },
+  { value: "art_deco_gilded", label: "Art Deco Gilded" },
+  { value: "charcoal_deckle", label: "Charcoal Deckle" },
 ];
 
 const PRINT_FINISH_OPTIONS: Array<{ value: PrintFinishMode; label: string }> = [
@@ -74,6 +76,8 @@ const PRINT_FINISH_OPTIONS: Array<{ value: PrintFinishMode; label: string }> = [
   { value: "cyanotype_print", label: "Cyanotype Blueprint" },
   { value: "woodcut_relief", label: "Woodcut Relief Print" },
   { value: "miniature_tiltshift", label: "Miniature Tilt-Shift" },
+  { value: "gold_foil_emboss", label: "Gold Foil Emboss" },
+  { value: "charcoal_vellum", label: "Charcoal Laid Vellum" },
   { value: "bw_screentone", label: "B&W Manga Screentone" },
 ];
 
@@ -1009,6 +1013,60 @@ export const DEFAULT_STYLE_PRESETS: StylePresetInfo[] = [
     "paper_tint_hint": "#F7F1E8",
     "negative_style_guard": "flat 2d anime, cel shading, crisp vector lineart, harsh monochrome ink",
     "visual_dna": "hand-sculpted plasticine stop-motion claymation diorama still, subtle thumbprint clay surface texture, miniature handcrafted felt and balsa-wood set props, warm tungsten studio practical lighting, shallow macro miniature depth of field"
+  },
+  {
+    "id": "art_deco_gilded_noir",
+    "label": "Gilded Art Deco Noir",
+    "description": "1920s Metropolis brass-and-obsidian Art Deco comic panels with stepped gold-leaf borders and Gold Foil Emboss print finish.",
+    "keywords": ["art deco", "gatsby", "metropolis", "1920s", "jazz age", "deco noir", "gilded", "gold leaf"],
+    "dialogue_font": "acme",
+    "sfx_font": "bangers",
+    "title_font": "acme",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#EAB308",
+      "header_bg_color": "#0F1116",
+      "border_color": "#181920",
+      "gutter_color": "#F4F5F8",
+      "border_width": 4,
+      "border_style": "art_deco_gilded",
+      "print_finish": "gold_foil_emboss"
+    },
+    "cover_accent_color": "#EAB308",
+    "sfx_color": "#FACC15",
+    "sfx_outline_color": "#0F1116",
+    "default_sfx_style": "kinetic_slant",
+    "paper_tint_hint": "#F4EFE2",
+    "negative_style_guard": "photorealistic, modern smartphone, sloppy sketch, neon cyber vaporwave, blurry photograph",
+    "visual_dna": "1920s Art Deco Metropolis graphic novel illustration, geometric gold-leaf and champagne brass sunburst motifs, deep obsidian shadows, dramatic architectural vertical symmetry, sleek lacquered noir glamour, NOT photorealistic"
+  },
+  {
+    "id": "chiaroscuro_charcoal_sketch",
+    "label": "Charcoal & Chalk Sketchbook",
+    "description": "Expressive raw charcoal-and-white-chalk graphic memoir panels on warm toned vellum with deckled borders and Charcoal Vellum finish.",
+    "keywords": ["charcoal", "chalk", "sketchbook", "graphite", "pencil", "vellum", "conte", "storyboard sketch"],
+    "dialogue_font": "patrick_hand",
+    "sfx_font": "walter_turncoat",
+    "title_font": "patrick_hand_sc",
+    "render_mode": "color",
+    "reading_direction": "ltr",
+    "page_chrome": {
+      "header_accent_color": "#D6C5A9",
+      "header_bg_color": "#1C1917",
+      "border_color": "#292524",
+      "gutter_color": "#F4F5F8",
+      "border_width": 3,
+      "border_style": "charcoal_deckle",
+      "print_finish": "charcoal_vellum"
+    },
+    "cover_accent_color": "#D6C5A9",
+    "sfx_color": "#F5EFE6",
+    "sfx_outline_color": "#1C1917",
+    "default_sfx_style": "noir_ink",
+    "paper_tint_hint": "#EFE6D5",
+    "negative_style_guard": "photorealistic, glossy 3d render, neon plastic, saturated anime cel, digital airbrush",
+    "visual_dna": "expressive fine-art compressed charcoal and white chalk graphic novel drawing on warm toned tan cotton vellum paper, tactile crosshatching strokes, dramatic chiaroscuro rim highlights, raw hand-drawn artist sketchbook energy, NOT photorealistic"
   }
 ];
 

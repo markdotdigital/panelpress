@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import os
+import re
+import tempfile
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile, status
 from pydantic import BaseModel, Field
 
 from panelpress.api.errors import CENTRALIZED_VALUE_EXCEPTIONS
 from panelpress.api.responses import (
     AutoCastVoicesResponse,
+    CastVoiceRefResponse,
     ExportAudioDramaResponse,
     PlaybackScriptResponse,
     PlaybackSynthesizeResponse,
@@ -85,6 +89,31 @@ class ExportAudioDramaRequest(BaseModel):
     engine_id: str | None = None
     stereo: bool = True
     reverb_amount: float = Field(default=0.18, ge=0.0, le=0.6)
+    page_numbers: list[int] | None = Field(default=None, max_length=64)
+
+
+_VOICE_REF_MAX_BYTES = 15 * 1024 * 1024
+_SAFE_CAST_FILE_RE = re.compile(r"[^a-zA-Z0-9_-]+")
+
+
+def _detect_voice_ref_audio_format(raw: bytes, filename: str | None) -> tuple[str, str]:
+    """Validate audio magic bytes and return canonical `(ext, mime)` or raise ValueError."""
+    if len(raw) < 12:
+        raise ValueError("Reference audio file is empty or too short (min 12 bytes).")
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
+        return ".wav", "audio/wav"
+    if raw[:4] == b"OggS":
+        return ".ogg", "audio/ogg"
+    if raw[:4] == b"fLaC":
+        return ".flac", "audio/flac"
+    if raw[:3] == b"ID3" or (raw[0] == 0xFF and (raw[1] & 0xE0) == 0xE0):
+        return ".mp3", "audio/mpeg"
+    if len(raw) >= 12 and raw[4:8] == b"ftyp":
+        return ".m4a", "audio/mp4"
+    ext = Path(str(filename or "")).suffix.lower()
+    raise ValueError(
+        f"Unsupported or unrecognized audio file {ext or '(unknown)'}; upload WAV, MP3, OGG, FLAC, or M4A."
+    )
 
 
 @router.get("/api/projects/{slug}/playback/script", response_model=PlaybackScriptResponse)
@@ -419,8 +448,147 @@ def export_audio_drama_endpoint(
             requested_engine_id=req.engine_id,
             stereo=req.stereo,
             reverb_amount=req.reverb_amount,
+            page_numbers=req.page_numbers,
         )
     except CENTRALIZED_VALUE_EXCEPTIONS:
         raise
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.post(
+    "/api/projects/{slug}/cast/{profile_id}/voice-ref",
+    response_model=CastVoiceRefResponse,
+    response_model_by_alias=False,
+)
+async def upload_cast_voice_ref_audio(
+    request: Request,
+    slug: str,
+    profile_id: str,
+    file: UploadFile = File(...),
+    ref_text: str = Form(default=""),
+) -> dict[str, Any]:
+    """Upload a zero-shot voice-cloning reference audio clip (3-15s WAV/MP3/OGG/FLAC/M4A) for a cast member."""
+    store = request.app.state.project_store
+    try:
+        clean_slug = validate_slug(slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    raw = await file.read(_VOICE_REF_MAX_BYTES + 1)
+    if len(raw) > _VOICE_REF_MAX_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"Voice reference audio exceeds maximum size of {_VOICE_REF_MAX_BYTES // (1024 * 1024)} MB.",
+        )
+    try:
+        ext, mime = _detect_voice_ref_audio_format(raw, file.filename)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    with store.get_lock(clean_slug):
+        try:
+            project = store.get_project(clean_slug)
+        except CENTRALIZED_VALUE_EXCEPTIONS:
+            raise
+        if profile_id not in project.cast:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Cast profile {profile_id!r} not found",
+            )
+        pdir = store.project_dir(clean_slug)
+        refs_dir = pdir / "audio" / "voice_refs"
+        refs_dir.mkdir(parents=True, exist_ok=True)
+        safe_stem = _SAFE_CAST_FILE_RE.sub("_", profile_id.strip()) or "cast"
+        rel_path = f"audio/voice_refs/{safe_stem}_ref{ext}"
+        dest = refs_dir / f"{safe_stem}_ref{ext}"
+
+        # Clean up any previous ref file with a different extension for this cast profile
+        member = project.cast[profile_id]
+        old_rel = str(member.voice_ref_audio_path or "").strip()
+        if old_rel and old_rel != rel_path:
+            old_safe = resolve_safe_repo_path(old_rel, pdir)
+            if old_safe is not None and old_safe.is_file() and old_safe.parent == refs_dir:
+                old_safe.unlink(missing_ok=True)
+
+        fd, tmp_name = tempfile.mkstemp(prefix=".vref_", suffix=ext, dir=str(refs_dir))
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+            os.replace(tmp_name, dest)
+        except Exception:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
+
+        member.voice_ref_audio_path = rel_path
+        clean_ref_text = str(ref_text or "").strip()
+        if clean_ref_text:
+            member.voice_ref_text = clean_ref_text
+        saved = store.save_project(project)
+
+    return {
+        "ok": True,
+        "slug": clean_slug,
+        "cast_id": profile_id,
+        "voice_ref_audio_path": rel_path,
+        "voice_ref_audio_url": f"/api/projects/{clean_slug}/files/{rel_path}",
+        "voice_ref_text": saved.cast[profile_id].voice_ref_text,
+        "size_bytes": len(raw),
+        "content_type": mime,
+        "project": saved.model_dump(mode="json"),
+    }
+
+
+@router.delete(
+    "/api/projects/{slug}/cast/{profile_id}/voice-ref",
+    response_model=CastVoiceRefResponse,
+    response_model_by_alias=False,
+)
+def delete_cast_voice_ref_audio(
+    request: Request,
+    slug: str,
+    profile_id: str,
+) -> dict[str, Any]:
+    """Clear a cast member's zero-shot voice-cloning reference clip."""
+    store = request.app.state.project_store
+    try:
+        clean_slug = validate_slug(slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    with store.get_lock(clean_slug):
+        try:
+            project = store.get_project(clean_slug)
+        except CENTRALIZED_VALUE_EXCEPTIONS:
+            raise
+        if profile_id not in project.cast:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Cast profile {profile_id!r} not found",
+            )
+        pdir = store.project_dir(clean_slug)
+        refs_dir = (pdir / "audio" / "voice_refs").resolve()
+        member = project.cast[profile_id]
+        old_rel = str(member.voice_ref_audio_path or "").strip()
+        if old_rel:
+            old_safe = resolve_safe_repo_path(old_rel, pdir)
+            if old_safe is not None and old_safe.is_file() and old_safe.resolve().parent == refs_dir:
+                old_safe.unlink(missing_ok=True)
+        member.voice_ref_audio_path = None
+        member.voice_ref_text = ""
+        saved = store.save_project(project)
+
+    return {
+        "ok": True,
+        "slug": clean_slug,
+        "cast_id": profile_id,
+        "voice_ref_audio_path": None,
+        "voice_ref_audio_url": None,
+        "voice_ref_text": "",
+        "size_bytes": 0,
+        "content_type": None,
+        "project": saved.model_dump(mode="json"),
+    }

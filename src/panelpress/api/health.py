@@ -88,6 +88,9 @@ def get_health(
             "npu_ocr_qa": True,
             "ocr_auto_heal": True,
             "ab_shootout_lab": True,
+            "subtitle_sidecars": True,
+            "voice_clone_ref_upload": True,
+            "script_to_storyboard": True,
             "series_clone": True,
         },
     }

@@ -890,6 +890,8 @@ describe("Slice 3 components SSR rendering", () => {
           character_spotlight_3panel: TEMPLATE_META,
           dramatic_reveal_triptych_3panel: TEMPLATE_META,
           kinetic_shatter_6panel: TEMPLATE_META,
+          golden_spiral_5panel: TEMPLATE_META,
+          cinematic_flashback_4panel: TEMPLATE_META,
         }}
         engines={withDt}
         onSelectProject={() => {}}

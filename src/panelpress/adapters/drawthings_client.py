@@ -854,6 +854,13 @@ def normalize_drawthings_knobs(
         and not has_dmd2
         and ("wai_shuffle_noob" in m_low or "v_pred" in m_low or "vpred" in m_low)
     )
+    is_playground_v25 = (
+        not is_qwen21
+        and not is_zimage_any
+        and not is_flux3_klein
+        and not is_anima
+        and ("playground_v2.5" in m_low or "playground_v25" in m_low or "playground-v2.5" in m_low)
+    )
 
     if is_qwen21 or is_flux3_klein or is_ideogram46 or is_ideogram4 or is_minimax_h3:
         default_sampler = "DDIM Trailing"
@@ -861,6 +868,8 @@ def normalize_drawthings_knobs(
         default_sampler = "LCM"
     elif is_sdxl_turbo:
         default_sampler = "DPM++ SDE Karras"
+    elif is_playground_v25:
+        default_sampler = "DPM++ 2M Karras"
     elif (
         is_zimage_any
         or is_krea2
@@ -955,6 +964,8 @@ def normalize_drawthings_knobs(
         default_cfg = 1.5
     elif is_sdxl_turbo:
         default_cfg = 2.0
+    elif is_playground_v25:
+        default_cfg = 3.0
     else:
         default_cfg = 5.5
 
@@ -986,6 +997,7 @@ def normalize_drawthings_knobs(
         or has_lightning
         or has_turbo_lora
         or is_sdxl_turbo
+        or is_playground_v25
         or is_vpred_sdxl
         or is_flux3_base
         or is_ideogram4_instant
@@ -1263,6 +1275,16 @@ def normalize_drawthings_knobs(
             if eff_sampler in ("DPM++ 2M AYS", "DDIM Trailing", ""):
                 eff_sampler = "DPM++ SDE Karras"
             eff_shift = 1.0
+        elif is_playground_v25:
+            if eff_steps < 16 or eff_steps > 40:
+                eff_steps = 26
+            if eff_cfg > 5.0 or eff_cfg < 1.8:
+                eff_cfg = 3.0
+            if eff_sampler in ("DPM++ 2M AYS", "DDIM Trailing", "Euler A Trailing", ""):
+                eff_sampler = "DPM++ 2M Karras"
+            eff_shift = 1.0
+            eff_clip = 1
+            eff_rds = False
         elif is_vpred_sdxl:
             if eff_sampler in ("DDIM Trailing", "DPM++ 2M AYS", "DPM++ 2M Karras", ""):
                 eff_sampler = "Euler A Trailing"

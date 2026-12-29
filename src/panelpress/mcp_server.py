@@ -1312,6 +1312,11 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "ambient_gain": {"type": "number", "description": "Ambient bed gain 0.0-1.0 (default 0.24)."},
             "stereo": {"type": "boolean", "description": "Render true spatial stereo WAV panned by panel/balloon position (default true)."},
             "reverb_amount": {"type": "number", "description": "Scene-aware room acoustics early-reflection amount 0.0-0.6 (default 0.18)."},
+            "page_numbers": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "Optional subset of 1-based page numbers to include (for teaser or chapter reels).",
+            },
             "engine_id": {"type": "string", "description": "Optional TTS engine override."},
         },
         required=["slug"],
@@ -1322,7 +1327,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "export_motion_comic_video",
-        "Render a broadcast-ready H.264/AAC Motion Comic MP4 video synchronized to the Spatial Stereo Audio Drama with Ken Burns panel pans, spotlight dimming, and SFX impact shake.",
+        "Render a broadcast-ready H.264/AAC Motion Comic MP4 video (plus synced .srt/.vtt subtitle sidecars) synchronized to the Spatial Stereo Audio Drama with Ken Burns panel pans, spotlight dimming, and SFX impact shake.",
         {
             "slug": {"type": "string", "description": "Target project slug."},
             "aspect_ratio": {"type": "string", "enum": ["landscape", "portrait", "square"], "description": "Output framing: landscape (1280x720), portrait (720x1280), or square (1080x1080)."},
@@ -1338,6 +1343,11 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "include_ambient": {"type": "boolean", "description": "Include crossfaded sidechain-ducked ambient beds (default true)."},
             "stereo": {"type": "boolean", "description": "Render spatial stereo audio track (default true)."},
             "reverb_amount": {"type": "number", "description": "Room acoustics reverb 0.0-0.6 (default 0.18)."},
+            "page_numbers": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "Optional subset of 1-based page numbers to export as a teaser or chapter reel.",
+            },
             "engine_id": {"type": "string", "description": "Optional TTS engine override."},
         },
         required=["slug"],
@@ -1383,6 +1393,50 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "override_locked": {"type": "boolean", "description": "Allow promotion on locked/approved slots (default false)."},
         },
         required=["slug", "slot_id", "render_id"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "script_to_storyboard",
+        "Compile a structured multi-scene script outline into Koma-Wari pages in one call, auto-selecting cinematic templates by beat count and pacing, and populating visual chunks, balloons, captions, SFX, and cast locks.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "scenes": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 12,
+                "description": "Ordered scene/page entries: {title?, template_id?, pacing?, location_id?, beats: [{description, subject_pose?, wardrobe_props?, lighting_mood?, medium_camera?, speaker?, dialogue?, dialogue_style?, caption?, sfx?, cast_ids?, panel_type?, shot_scale?}]}.",
+                "items": {"type": "object"},
+            },
+            "style_preset": {"type": "string", "description": "Optional style preset ID to apply before storyboarding."},
+            "replace_existing_empty": {
+                "type": "boolean",
+                "description": "Reuse Page 1 if it has no rendered panels or dialogue yet (default true).",
+            },
+        },
+        required=["slug", "scenes"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=False,
+    ),
+    _tool_spec(
+        "apply_slot_expression_preset",
+        "Attach or adjust SDXL facial expression and speed LoRA sliders (smile, surprise, age, fix_hands, hyper_8step) cleanly on a slot while preserving other custom LoRAs.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "slot_id": {"type": "string", "description": "Target slot ID (e.g. 's1')."},
+            "page_number": {"type": "integer", "description": "1-based page number (default 1)."},
+            "smile": {"type": "number", "description": "Optional Smiling Slider LoRA weight (-2.0 to 2.0; 0 removes it)."},
+            "surprise": {"type": "number", "description": "Optional Surprised Look Slider LoRA weight (-2.0 to 2.0; 0 removes it)."},
+            "age": {"type": "number", "description": "Optional Age Slider LoRA weight (-2.0 to 2.0; 0 removes it)."},
+            "fix_hands": {"type": "boolean", "description": "Enable/disable Fix Hands Slider LoRA (weight 0.85)."},
+            "hyper_8step": {"type": "boolean", "description": "Enable/disable Hyper SDXL 8-Step speed LoRA (weight 0.80)."},
+            "clear_existing_sliders": {"type": "boolean", "description": "Remove all previously attached expression/speed slider LoRAs first (default false)."},
+        },
+        required=["slug", "slot_id"],
         read_only=False,
         destructive=False,
         idempotent=True,
@@ -2591,6 +2645,270 @@ class PanelPressMCPServer:
             if not is_err and isinstance(data, dict) and "project" in data:
                 data = {k: v for k, v in data.items() if k != "project"}
             return _text_result(data, is_error=is_err)
+
+        if name == "script_to_storyboard":
+            raw_scenes = args.get("scenes")
+            if not isinstance(raw_scenes, list) or not raw_scenes:
+                raise ValueError("scenes must be a non-empty list of scene objects")
+            if args.get("style_preset"):
+                _, sp_data, sp_err = await self._request_json(
+                    client,
+                    "PATCH",
+                    f"/api/projects/{slug}",
+                    json_body={"style_preset": str(args["style_preset"]).strip()},
+                )
+                if sp_err:
+                    return _text_result(sp_data, is_error=True)
+
+            _, proj_data, p_err = await self._request_json(client, "GET", f"/api/projects/{slug}")
+            if p_err or not isinstance(proj_data, dict):
+                return _text_result(proj_data, is_error=True)
+            proj_obj = proj_data.get("project") if isinstance(proj_data.get("project"), dict) else proj_data
+            pages_list = list(proj_obj.get("pages") or [])
+            replace_empty = bool(args.get("replace_existing_empty", True))
+            can_reuse_p1 = False
+            if replace_empty and len(pages_list) == 1:
+                p1_slots = list((pages_list[0].get("slots") or {}).values())
+                has_content = any(
+                    s.get("active_render_id")
+                    or any(str(c or "").strip() for c in (s.get("chunks") or []))
+                    or bool(s.get("balloons"))
+                    or bool(s.get("captions"))
+                    for s in p1_slots
+                )
+                can_reuse_p1 = not has_content
+
+            def _pick_tpl(beat_n: int, pacing: str, explicit_tpl: str) -> str:
+                if explicit_tpl:
+                    return explicit_tpl
+                p_low = pacing.lower()
+                if beat_n <= 1:
+                    return "full_bleed_splash_1panel"
+                if beat_n == 2:
+                    return "splash_hero_2beat"
+                if beat_n == 3:
+                    if "reveal" in p_low or "triptych" in p_low:
+                        return "dramatic_reveal_triptych_3panel"
+                    if "spotlight" in p_low or "character" in p_low:
+                        return "character_spotlight_3panel"
+                    return "widescreen_3tier_cinema"
+                if beat_n == 4:
+                    if "flashback" in p_low or "memory" in p_low:
+                        return "cinematic_flashback_4panel"
+                    if "action" in p_low or "fight" in p_low or "slash" in p_low:
+                        return "manga_action_slash_4panel"
+                    if "quiet" in p_low or "slow" in p_low:
+                        return "silent_decompression_4panel"
+                    return "turning_point_4panel"
+                if beat_n == 5:
+                    if "spiral" in p_low or "reveal" in p_low:
+                        return "golden_spiral_5panel"
+                    if "dialogue" in p_low or "duel" in p_low:
+                        return "dialogue_duel_5panel"
+                    if "action" in p_low or "clash" in p_low:
+                        return "diagonal_shonen_clash_5panel"
+                    return "establishing_5panel"
+                if beat_n == 6:
+                    if "action" in p_low or "climax" in p_low or "shatter" in p_low:
+                        return "kinetic_shatter_6panel"
+                    if "parallel" in p_low or "split" in p_low:
+                        return "dual_parallel_split_6panel"
+                    return "asymmetric_6panel_grid"
+                return "cinematic_9panel_grid" if beat_n >= 7 else "establishing_5panel"
+
+            storyboard_pages: list[dict[str, Any]] = []
+            next_new_page_num = max(
+                [int(p.get("page_number") or 0) for p in pages_list] + [0]
+            ) + 1
+            for idx, raw_scene in enumerate(raw_scenes[:12]):
+                if not isinstance(raw_scene, dict):
+                    continue
+                beats = [b for b in (raw_scene.get("beats") or []) if isinstance(b, dict)]
+                if not beats:
+                    continue
+                tpl_id = _pick_tpl(
+                    len(beats),
+                    str(raw_scene.get("pacing") or ""),
+                    str(raw_scene.get("template_id") or "").strip(),
+                )
+                scene_title = str(raw_scene.get("title") or f"Scene {idx + 1}").strip()
+                scene_loc = str(raw_scene.get("location_id") or "").strip() or None
+
+                if idx == 0 and can_reuse_p1:
+                    page_num = int(pages_list[0].get("page_number") or 1)
+                else:
+                    page_num = next_new_page_num
+                    next_new_page_num += 1
+                    _, add_data, add_err = await self._request_json(
+                        client,
+                        "POST",
+                        f"/api/projects/{slug}/pages/{page_num}",
+                        json_body={"template_id": tpl_id, "scene_header": scene_title},
+                    )
+                    if add_err or not isinstance(add_data, dict):
+                        return _text_result(add_data, is_error=True)
+                    created_page = add_data.get("page") if isinstance(add_data.get("page"), dict) else {}
+                    page_num = int(created_page.get("page_number") or page_num)
+
+                slots_payload: dict[str, dict[str, Any]] = {}
+                for b_idx, beat in enumerate(beats, start=1):
+                    sid = f"s{b_idx}"
+                    desc = str(beat.get("description") or "").strip()
+                    chunks = [
+                        str(beat.get("subject_pose") or desc or "Expressive comic story beat").strip(),
+                        str(beat.get("wardrobe_props") or "").strip(),
+                        str(beat.get("lighting_mood") or "dramatic cinematic lighting").strip(),
+                        str(beat.get("medium_camera") or "clean editorial graphic novel framing").strip(),
+                    ]
+                    cast_ids = [
+                        str(c).strip()
+                        for c in (beat.get("cast_ids") or [])
+                        if str(c).strip()
+                    ]
+                    panel_type = str(beat.get("panel_type") or ("character" if cast_ids else "environment")).strip()
+                    balloons: list[dict[str, Any]] = []
+                    dlg = str(beat.get("dialogue") or "").strip()
+                    if dlg:
+                        balloons.append(
+                            {
+                                "speaker": str(beat.get("speaker") or (cast_ids[0] if cast_ids else "Hero")).strip(),
+                                "text": dlg,
+                                "style": str(beat.get("dialogue_style") or "speech").strip().lower(),
+                                "position": "auto",
+                            }
+                        )
+                    captions: list[dict[str, Any]] = []
+                    cap = str(beat.get("caption") or "").strip()
+                    if cap:
+                        captions.append({"text": cap, "position": "top"})
+                    sfx_items: list[dict[str, Any]] = []
+                    raw_sfx = str(beat.get("sfx") or "").strip()
+                    if raw_sfx:
+                        sfx_items.append({"text": raw_sfx, "position": "auto"})
+                    slot_entry: dict[str, Any] = {
+                        "panel_type": panel_type,
+                        "chunks": chunks,
+                        "character_profile_ids": cast_ids,
+                        "balloons": balloons,
+                        "captions": captions,
+                        "sfx": sfx_items,
+                    }
+                    if beat.get("shot_scale"):
+                        slot_entry["shot_scale"] = str(beat["shot_scale"]).strip()
+                    if beat.get("location_id") or scene_loc:
+                        slot_entry["location_id"] = str(beat.get("location_id") or scene_loc).strip()
+                    slots_payload[sid] = slot_entry
+
+                _, upd_data, upd_err = await self._request_json(
+                    client,
+                    "PATCH",
+                    f"/api/projects/{slug}/pages/{page_num}",
+                    json_body={
+                        "template_id": tpl_id,
+                        "scene_header": scene_title,
+                        "slots": slots_payload,
+                    },
+                )
+                if upd_err:
+                    return _text_result(upd_data, is_error=True)
+                storyboard_pages.append(
+                    {
+                        "page_number": page_num,
+                        "template_id": tpl_id,
+                        "scene_header": scene_title,
+                        "slot_count": len(slots_payload),
+                    }
+                )
+
+            return _text_result(
+                {
+                    "ok": True,
+                    "slug": slug,
+                    "pages_storyboarded": len(storyboard_pages),
+                    "pages": storyboard_pages,
+                }
+            )
+
+        if name == "apply_slot_expression_preset":
+            slot_id = str(args.get("slot_id") or "").strip()
+            if not slot_id:
+                raise ValueError("slot_id is required")
+            page_num = max(1, int(args.get("page_number") or 1))
+            _, proj_data, p_err = await self._request_json(client, "GET", f"/api/projects/{slug}")
+            if p_err or not isinstance(proj_data, dict):
+                return _text_result(proj_data, is_error=True)
+            proj_obj = proj_data.get("project") if isinstance(proj_data.get("project"), dict) else proj_data
+            target_page = next((p for p in (proj_obj.get("pages") or []) if p.get("page_number") == page_num), None)
+            if target_page is None:
+                return _text_result({"ok": False, "error": f"Page {page_num} not found"}, is_error=True)
+            target_slot = (target_page.get("slots") or {}).get(slot_id)
+            if not isinstance(target_slot, dict):
+                return _text_result({"ok": False, "error": f"Slot {slot_id!r} not found on page {page_num}"}, is_error=True)
+            if str(target_slot.get("panel_type") or "character") == "environment":
+                return _text_result(
+                    {
+                        "ok": False,
+                        "error": (
+                            f"Slot {slot_id!r} has panel_type='environment', which disables character/slot LoRAs. "
+                            "Switch panel_type to 'character' first via update_page_slots."
+                        ),
+                    },
+                    is_error=True,
+                )
+
+            slider_files = {
+                "smile": "smiling_slider_lora_f16.ckpt",
+                "surprise": "surprised_look_slider_lora_f16.ckpt",
+                "age": "age_slider_lora_f16.ckpt",
+                "fix_hands": "fix_hands_slider_lora_f16.ckpt",
+                "hyper_8step": "hyper_sdxl_8_step_lora_f16.ckpt",
+            }
+            managed_set = set(slider_files.values())
+            existing_loras = [
+                dict(item)
+                for item in (target_slot.get("loras") or [])
+                if isinstance(item, dict) and str(item.get("file") or "").strip()
+            ]
+            if bool(args.get("clear_existing_sliders", False)):
+                existing_loras = [it for it in existing_loras if str(it.get("file")) not in managed_set]
+
+            def _set_lora_weight(fname: str, weight: float | None) -> None:
+                nonlocal existing_loras
+                existing_loras = [it for it in existing_loras if str(it.get("file")) != fname]
+                if weight is not None and abs(float(weight)) >= 0.01:
+                    clamped = round(max(-2.0, min(2.0, float(weight))), 2)
+                    existing_loras.append({"file": fname, "weight": clamped, "mode": "all"})
+
+            for key in ("smile", "surprise", "age"):
+                if key in args and args[key] is not None:
+                    _set_lora_weight(slider_files[key], float(args[key]))
+            if "fix_hands" in args and args["fix_hands"] is not None:
+                _set_lora_weight(slider_files["fix_hands"], 0.85 if bool(args["fix_hands"]) else None)
+            if "hyper_8step" in args and args["hyper_8step"] is not None:
+                _set_lora_weight(slider_files["hyper_8step"], 0.80 if bool(args["hyper_8step"]) else None)
+
+            _, upd_data, upd_err = await self._request_json(
+                client,
+                "PATCH",
+                f"/api/projects/{slug}/pages/{page_num}",
+                json_body={"slots": {slot_id: {"loras": existing_loras}}},
+            )
+            if upd_err:
+                return _text_result(upd_data, is_error=True)
+            persisted_loras = existing_loras
+            if isinstance(upd_data, dict) and isinstance(upd_data.get("page"), dict):
+                saved_slot = (upd_data["page"].get("slots") or {}).get(slot_id)
+                if isinstance(saved_slot, dict) and isinstance(saved_slot.get("loras"), list):
+                    persisted_loras = saved_slot["loras"]
+            return _text_result(
+                {
+                    "ok": True,
+                    "slug": slug,
+                    "page_number": page_num,
+                    "slot_id": slot_id,
+                    "loras": persisted_loras,
+                }
+            )
 
         if name == "get_project_diagnostics":
             _, proj_data, p_err = await self._request_json(client, "GET", f"/api/projects/{slug}")

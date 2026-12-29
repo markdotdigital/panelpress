@@ -428,6 +428,41 @@ def apply_style_print_finish(
         out = np.clip(warm, 0.0, 255.0)
         return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
 
+    if mode == "gold_foil_emboss":
+        # 1920s Art Deco lacquered shadow depth + gilded champagne-gold highlight luster + fine cotton tooth
+        luma = (0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2])[:, :, None]
+        # Deepen obsidian blacks while adding warm metallic sheen to bright gold/champagne speculars
+        contrasted = np.clip((arr - 122.0) * 1.12 + 120.0, 0.0, 255.0)
+        gold_mask = np.clip((luma - 155.0) / 100.0, 0.0, 1.0)
+        gold_tint = np.array([1.07, 1.02, 0.88], dtype=np.float32)
+        gilded = contrasted * (1.0 - gold_mask * 0.45) + (contrasted * gold_tint) * (gold_mask * 0.45)
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        sheen = (np.sin((xx + yy) * 0.035) * 4.5) * gold_mask[:, :, 0]
+        grain = rng.normal(0.0, 2.2, size=(h, w, 1)).astype(np.float32)
+        out = np.clip(gilded + sheen[:, :, None] + grain, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
+    if mode == "charcoal_vellum":
+        # Raw compressed charcoal & white chalk tonal grade on warm tan laid vellum paper
+        gray = np.asarray(src.convert("L"), dtype=np.float32) / 255.0
+        curved = np.clip((gray - 0.48) * 1.38 + 0.50, 0.0, 1.0)
+        charcoal_rgb = np.array([26.0, 23.0, 21.0], dtype=np.float32)
+        vellum_rgb = np.array([224.0, 212.0, 190.0], dtype=np.float32)
+        chalk_rgb = np.array([248.0, 244.0, 236.0], dtype=np.float32)
+        low_t = np.clip(curved / 0.72, 0.0, 1.0)[:, :, None]
+        hi_t = np.clip((curved - 0.72) / 0.28, 0.0, 1.0)[:, :, None]
+        mapped = np.where(
+            curved[:, :, None] < 0.72,
+            charcoal_rgb + (vellum_rgb - charcoal_rgb) * low_t,
+            vellum_rgb + (chalk_rgb - vellum_rgb) * hi_t,
+        )
+        # Subtle laid paper tooth (fine horizontal laid lines + fibrous grain)
+        yy = np.arange(h, dtype=np.float32)[:, None]
+        laid = np.sin(yy * 1.35) * 2.2
+        tooth = rng.normal(0.0, 3.6, size=(h, w, 1)).astype(np.float32)
+        out = np.clip(mapped + laid[:, :, None] + tooth, 0.0, 255.0)
+        return Image.fromarray(np.rint(out).astype(np.uint8), mode="RGB")
+
     return src
 
 
@@ -459,6 +494,8 @@ _BORDER_STYLE_AUTO_FINISH: dict[str, str] = {
     "cyanotype_grid": "cyanotype_print",
     "woodcut_carved": "woodcut_relief",
     "clay_diorama": "miniature_tiltshift",
+    "art_deco_gilded": "gold_foil_emboss",
+    "charcoal_deckle": "charcoal_vellum",
 }
 
 
@@ -722,6 +759,19 @@ def _draw_panel_border_chrome(
         draw.polygon(expand_polygon(poly, 2), outline=bcolor, width=max(4, bwidth + 1))
         draw.polygon(poly, outline=accent, width=2)
         draw.polygon(expand_polygon(poly, -4), outline=bcolor, width=2)
+    elif bstyle == "art_deco_gilded":
+        # 1920s Metropolis stepped gold-foil Art Deco border with geometric corner fan notches
+        draw.polygon(poly, outline=bcolor, width=max(4, bwidth))
+        draw.polygon(expand_polygon(poly, -4), outline=accent, width=2)
+        draw.polygon(expand_polygon(poly, -8), outline=bcolor, width=1)
+        for px, py in expand_polygon(poly, -3):
+            draw.rectangle([px - 6, py - 6, px + 6, py + 6], outline=accent, width=2)
+            draw.rectangle([px - 2, py - 2, px + 2, py + 2], fill=accent)
+    elif bstyle == "charcoal_deckle":
+        # Raw hand-drawn sketchbook charcoal rule with soft double-pass deckle offset
+        draw.polygon(poly, outline=bcolor, width=max(3, bwidth))
+        draw.polygon([(x + 1, y + 1) for x, y in expand_polygon(poly, -3)], outline=bcolor, width=1)
+        draw.polygon([(x - 1, y - 1) for x, y in expand_polygon(poly, -5)], outline=accent, width=1)
     else:
         draw.polygon(poly, outline=bcolor, width=bwidth)
 

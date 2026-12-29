@@ -158,6 +158,8 @@ _CANONICAL_GENRE_FALLBACKS: dict[str, tuple[str, ...]] = {
     "blueprint_cyber_manual": ("blueprint_cyber_manual", "cyberpunk_hyperreal", "ligne_claire_euro", "risograph_zine"),
     "woodcut_linocut_noir": ("woodcut_linocut_noir", "bw_noir_manga", "sumie_brush_scroll", "horror_occult"),
     "claymation_stopmotion": ("claymation_stopmotion", "papercut_diorama", "whimsical_fantasy", "gouache_impasto_epic"),
+    "art_deco_gilded_noir": ("art_deco_gilded_noir", "art_nouveau_mucha", "vice_sunset_gta", "bw_noir_manga"),
+    "chiaroscuro_charcoal_sketch": ("chiaroscuro_charcoal_sketch", "woodcut_linocut_noir", "sumie_brush_scroll", "bw_noir_manga"),
 }
 
 

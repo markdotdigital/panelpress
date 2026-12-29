@@ -792,6 +792,22 @@ def _slot_expects_diegetic_signage(slot: Slot | None) -> bool:
     return bool(_INTENTIONAL_SIGNAGE_RE.search(blob))
 
 
+_BLUEPRINT_SCHEMATIC_STYLE_RE = re.compile(
+    r"\b(?:blueprint|cyanotype|schematic|technical\s+manual|cutaway|diagram|cad|architectural\s+plan)\b",
+    re.IGNORECASE,
+)
+
+
+def _slot_is_blueprint_schematic(slot: Slot | None, style_preset: str | None = None) -> bool:
+    preset_low = str(style_preset or "").strip().lower()
+    if preset_low in {"blueprint_cyber_manual", "blueprint", "cyanotype"}:
+        return True
+    if slot is None:
+        return False
+    blob = " ".join(str(c or "") for c in (slot.chunks or []))
+    return bool(_BLUEPRINT_SCHEMATIC_STYLE_RE.search(blob))
+
+
 def _run_panel_ocr_audit(
     *,
     image_path: Path,
@@ -799,6 +815,7 @@ def _run_panel_ocr_audit(
     config_manager: ConfigManager | None,
     engine_registry: EngineRegistry | None,
     priority: Literal["interactive", "background"] = "interactive",
+    style_preset: str | None = None,
 ) -> dict[str, Any]:
     """Run optional resident Tiiny PP-OCRv6 baked-text/subtitle inspection on a raw panel."""
     empty: dict[str, Any] = {
@@ -835,6 +852,7 @@ def _run_panel_ocr_audit(
         return empty
 
     allows_signage = _slot_expects_diegetic_signage(slot)
+    is_blueprint_style = _slot_is_blueprint_schematic(slot, style_preset=style_preset)
     img_w = max(1, int(res.get("width") or 1))
     img_h = max(1, int(res.get("height") or 1))
     detected_texts: list[str] = []
@@ -887,6 +905,13 @@ def _run_panel_ocr_audit(
             if valid_box is not None:
                 boxes.append(valid_box)
         elif not allows_signage and conf >= 0.62 and len(alnum) >= 3:
+            if is_blueprint_style:
+                # Blueprint/cyanotype drafting linework frequently produces short callout fragments
+                # (e.g. "FIG 1", "MK-IV", "A1", "04") or grid-line hallucinations; only flag genuine
+                # high-confidence multi-word prose blocks (>= 2 words, >= 8 alnum chars, conf >= 0.86).
+                word_tokens = [w for w in re.findall(r"[A-Za-z]{2,}", raw_txt)]
+                if not (conf >= 0.86 and len(alnum) >= 8 and len(word_tokens) >= 2):
+                    continue
             has_baked_text = True
             detected_texts.append(raw_txt)
             if valid_box is not None:
@@ -1311,6 +1336,7 @@ def audit_panel_image(
             config_manager=config_manager,
             engine_registry=engine_registry,
             priority=priority,
+            style_preset=proj_style_preset,
         )
         if ocr_res.get("ran"):
             ocr_model = ocr_res.get("ocr_model")

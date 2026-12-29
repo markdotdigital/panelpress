@@ -26,7 +26,9 @@ export type KomaTemplateId =
   | "manga_action_slash_4panel"
   | "character_spotlight_3panel"
   | "dramatic_reveal_triptych_3panel"
-  | "kinetic_shatter_6panel";
+  | "kinetic_shatter_6panel"
+  | "golden_spiral_5panel"
+  | "cinematic_flashback_4panel";
 
 export type PanelType = "character" | "environment";
 export type ShotScale =
@@ -574,7 +576,9 @@ export type PageChromeBorderStyle =
   | "stained_glass_lead"
   | "cyanotype_grid"
   | "woodcut_carved"
-  | "clay_diorama";
+  | "clay_diorama"
+  | "art_deco_gilded"
+  | "charcoal_deckle";
 
 export type PrintFinishMode =
   | "none"
@@ -590,7 +594,9 @@ export type PrintFinishMode =
   | "cathedral_glow"
   | "cyanotype_print"
   | "woodcut_relief"
-  | "miniature_tiltshift";
+  | "miniature_tiltshift"
+  | "gold_foil_emboss"
+  | "charcoal_vellum";
 
 export interface PageChromeConfig {
   header_accent_color: string;
@@ -1579,6 +1585,7 @@ export interface ExportMotionComicRequest {
   synthesize_missing?: boolean;
   stereo?: boolean;
   reverb_amount?: number;
+  page_numbers?: number[] | null;
   engine_id?: string | null;
   async_mode?: boolean;
 }
@@ -1590,6 +1597,12 @@ export interface ExportMotionComicResponse {
   video_url: string;
   poster_path?: string | null;
   poster_url?: string | null;
+  srt_path?: string | null;
+  srt_url?: string | null;
+  vtt_path?: string | null;
+  vtt_url?: string | null;
+  subtitle_cue_count?: number;
+  page_numbers?: number[] | null;
   audio_path: string;
   audio_url: string;
   duration_sec: number;
@@ -1714,6 +1727,18 @@ export interface SlotShootoutPromoteResponse {
   pinned_model?: string | null;
   composite_url: string;
   slot: Slot;
+  project: ProjectState;
+}
+
+export interface CastVoiceRefResponse {
+  ok: boolean;
+  slug: string;
+  cast_id: string;
+  voice_ref_audio_path: string | null;
+  voice_ref_audio_url: string | null;
+  voice_ref_text: string;
+  size_bytes: number;
+  content_type?: string | null;
   project: ProjectState;
 }
 

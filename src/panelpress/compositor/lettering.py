@@ -2276,28 +2276,36 @@ def render_panel_lettering(
                 lines = wrap_vertical_manga_text(text, cap_font, max(60, int(bw) - 28))
                 bh = _positive_dim_or(bubble.get("height"), max(46, len(lines) * 18 + 20))
             elif bool(slot.get("is_inset", False)) or pw < 480:
-                compact_font = get_comic_font(12, bold=True, font_id=dialogue_font)
-                default_compact_w = min(
-                    244 if is_scalloped_est else 168,
-                    max(136 if is_scalloped_est else 108, int(pw * (0.58 if is_scalloped_est else 0.34))),
-                )
+                is_tall_narrow = (not bool(slot.get("is_inset", False))) and pw >= 260 and (ph / float(max(1, pw))) >= 2.0
+                compact_font = get_comic_font(13 if is_tall_narrow else 12, bold=True, font_id=dialogue_font)
+                if is_tall_narrow:
+                    default_compact_w = min(
+                        268 if is_scalloped_est else 248,
+                        max(168, int(pw * (0.74 if is_scalloped_est else 0.68))),
+                    )
+                else:
+                    default_compact_w = min(
+                        244 if is_scalloped_est else 168,
+                        max(136 if is_scalloped_est else 108, int(pw * (0.58 if is_scalloped_est else 0.34))),
+                    )
                 bw = _positive_dim_or(bubble.get("width"), default_compact_w)
-                inner_pad = (max(56, int(bw * 0.32)) if is_scalloped_est else 24)
+                inner_pad = (max(56, int(bw * 0.32)) if is_scalloped_est else (28 if is_tall_narrow else 24))
                 est_lines = wrap_vertical_manga_text(text, compact_font, max(44, int(bw) - inner_pad))
                 if bubble.get("width") is None and len(est_lines) == 1:
                     single_w = measure_text_width(compact_font, est_lines[0])
                     bw = min(bw, max(80, int(single_w + (60 if is_scalloped_est else 36))))
+                line_step = 16 if is_tall_narrow else 15
                 est_bh = _positive_dim_or(
                     bubble.get("height"),
-                    max(52 if len(est_lines) == 1 else 68, len(est_lines) * 15 + (50 if is_scalloped_est else 24)),
+                    max(52 if len(est_lines) == 1 else 68, len(est_lines) * line_step + (50 if is_scalloped_est else 26)),
                 )
-                if bw > est_bh * 1.15 and len(est_lines) >= 2 and not is_scalloped_est:
+                if bw > est_bh * 1.15 and len(est_lines) >= 2 and not is_scalloped_est and not is_tall_narrow:
                     bw = max(108, int(bw * 0.88))
                 lines = wrap_vertical_manga_text(text, compact_font, max(44, int(bw) - inner_pad))
                 min_compact_h = 52 if len(lines) == 1 else 68
                 bh = _positive_dim_or(
                     bubble.get("height"),
-                    max(min_compact_h, len(lines) * 15 + (50 if is_scalloped_est else 24)),
+                    max(min_compact_h, len(lines) * line_step + (50 if is_scalloped_est else 26)),
                 )
             else:
                 default_std_w = min(

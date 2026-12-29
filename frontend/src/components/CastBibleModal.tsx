@@ -29,11 +29,13 @@ import {
   autoCastVoices,
   type CastSheetPreviewResponse,
   type CastSheetQaResponse,
+  deleteCastVoiceRef,
   fetchEngineModels,
   patchProject,
   previewCastSheet,
   previewVoice,
   projectFileUrl,
+  uploadCastVoiceRef,
   upsertLocation,
 } from "../api/client";
 import { filterCompatibleLoras, filterImageCheckpoints } from "../utils/slice3";
@@ -228,6 +230,8 @@ export function CastBibleModal({
   const [previewByProfile, setPreviewByProfile] = useState<Record<string, CastSheetPreviewResponse>>({});
   const [previewBusyProfileId, setPreviewBusyProfileId] = useState<string | null>(null);
   const [previewErrorByProfile, setPreviewErrorByProfile] = useState<Record<string, string>>({});
+  const [voiceRefBusyProfileId, setVoiceRefBusyProfileId] = useState<string | null>(null);
+  const [voiceRefMsgByProfile, setVoiceRefMsgByProfile] = useState<Record<string, string>>({});
   const [sheetQaByProfile, setSheetQaByProfile] = useState<Record<string, CastSheetQaResponse>>({});
   const [sheetQaBusyProfileId, setSheetQaBusyProfileId] = useState<string | null>(null);
   const [sheetQaErrorByProfile, setSheetQaErrorByProfile] = useState<Record<string, string>>({});
@@ -1867,6 +1871,146 @@ export function CastBibleModal({
                             }
                             className="w-full h-8 accent-[#00CEC9] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00CEC9]"
                           />
+                        </div>
+                        <div
+                          data-testid={`cast-voice-ref-panel-${member.id}`}
+                          className="sm:col-span-2 mt-1 p-2 rounded bg-[#0E1016] border border-white/[0.07] space-y-1.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[10px] font-medium text-[#C5CBD8]">
+                              Zero-Shot Voice Clone Reference Clip (WAV/MP3/OGG/M4A)
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <label
+                                htmlFor={`cast-voice-ref-input-${member.id}`}
+                                className={`px-2 py-1 rounded text-[10px] font-medium border cursor-pointer transition-colors ${
+                                  voiceRefBusyProfileId === member.id
+                                    ? "bg-white/5 border-white/10 text-[#8C93A3] opacity-60 pointer-events-none"
+                                    : "bg-[#00CEC9]/15 hover:bg-[#00CEC9]/25 border-[#00CEC9]/45 text-[#00CEC9]"
+                                }`}
+                              >
+                                {voiceRefBusyProfileId === member.id
+                                  ? "Uploading..."
+                                  : member.voice_ref_audio_path
+                                  ? "Replace Clip"
+                                  : "Upload Ref Clip"}
+                              </label>
+                              <input
+                                id={`cast-voice-ref-input-${member.id}`}
+                                data-testid={`cast-voice-ref-input-${member.id}`}
+                                type="file"
+                                accept=".wav,.mp3,.ogg,.flac,.m4a,audio/*"
+                                className="sr-only"
+                                onChange={async (e) => {
+                                  const f = e.target.files?.[0];
+                                  e.target.value = "";
+                                  if (!f) return;
+                                  setVoiceRefBusyProfileId(member.id);
+                                  setVoiceRefMsgByProfile((prev) => ({ ...prev, [member.id]: "" }));
+                                  try {
+                                    const res = await uploadCastVoiceRef(
+                                      project.slug,
+                                      member.id,
+                                      f,
+                                      member.voice_ref_text ?? ""
+                                    );
+                                    updateMemberField(member.id, {
+                                      voice_ref_audio_path: res.voice_ref_audio_path,
+                                      voice_ref_text: res.voice_ref_text,
+                                    });
+                                    onProjectUpdated?.(res.project);
+                                    setVoiceRefMsgByProfile((prev) => ({
+                                      ...prev,
+                                      [member.id]: `Uploaded ${(res.size_bytes / 1024).toFixed(1)} KB reference clip.`,
+                                    }));
+                                  } catch (err) {
+                                    setVoiceRefMsgByProfile((prev) => ({
+                                      ...prev,
+                                      [member.id]:
+                                        err instanceof Error ? err.message : "Voice ref upload failed",
+                                    }));
+                                  } finally {
+                                    setVoiceRefBusyProfileId(null);
+                                  }
+                                }}
+                              />
+                              {member.voice_ref_audio_path && (
+                                <button
+                                  type="button"
+                                  data-testid={`cast-voice-ref-delete-${member.id}`}
+                                  disabled={voiceRefBusyProfileId === member.id}
+                                  onClick={async () => {
+                                    setVoiceRefBusyProfileId(member.id);
+                                    try {
+                                      const res = await deleteCastVoiceRef(project.slug, member.id);
+                                      updateMemberField(member.id, {
+                                        voice_ref_audio_path: null,
+                                        voice_ref_text: "",
+                                      });
+                                      onProjectUpdated?.(res.project);
+                                      setVoiceRefMsgByProfile((prev) => ({
+                                        ...prev,
+                                        [member.id]: "Cleared voice reference clip.",
+                                      }));
+                                    } catch (err) {
+                                      setVoiceRefMsgByProfile((prev) => ({
+                                        ...prev,
+                                        [member.id]:
+                                          err instanceof Error ? err.message : "Failed to clear clip",
+                                      }));
+                                    } finally {
+                                      setVoiceRefBusyProfileId(null);
+                                    }
+                                  }}
+                                  className="px-2 py-1 rounded text-[10px] font-medium bg-[#E5484D]/15 hover:bg-[#E5484D]/25 border border-[#E5484D]/40 text-[#FCA5A5] cursor-pointer disabled:opacity-50"
+                                >
+                                  Clear
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          {member.voice_ref_audio_path && (
+                            <div className="space-y-1">
+                              <audio
+                                data-testid={`cast-voice-ref-player-${member.id}`}
+                                controls
+                                preload="metadata"
+                                src={projectFileUrl(project.slug, member.voice_ref_audio_path, cacheBust)}
+                                className="w-full h-8"
+                              />
+                              <p className="text-[10px] font-mono text-[#8C93A3] truncate">
+                                {member.voice_ref_audio_path}
+                              </p>
+                            </div>
+                          )}
+                          <div>
+                            <label
+                              htmlFor={`cast-voice-ref-text-${member.id}`}
+                              className="block text-[10px] text-[#8C93A3] mb-0.5"
+                            >
+                              Reference Clip Transcript (improves Qwen3-TTS Base voice cloning)
+                            </label>
+                            <input
+                              id={`cast-voice-ref-text-${member.id}`}
+                              data-testid={`cast-voice-ref-text-${member.id}`}
+                              type="text"
+                              placeholder="Exact words spoken in the 3-15s reference audio clip"
+                              value={member.voice_ref_text ?? ""}
+                              onChange={(e) =>
+                                updateMemberField(member.id, { voice_ref_text: e.target.value })
+                              }
+                              className="w-full min-h-[30px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                            />
+                          </div>
+                          {voiceRefMsgByProfile[member.id] && (
+                            <p
+                              role="status"
+                              aria-live="polite"
+                              className="text-[10px] text-[#00CEC9]"
+                            >
+                              {voiceRefMsgByProfile[member.id]}
+                            </p>
+                          )}
                         </div>
                       </div>
                     </div>

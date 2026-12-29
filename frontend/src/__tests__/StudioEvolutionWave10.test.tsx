@@ -179,8 +179,8 @@ const SAMPLE_ENGINES: EngineEntry[] = [
 ];
 
 describe("Wave 10 Studio UI/UX upgrades", () => {
-  it("renders 27 style presets including woodcut_linocut_noir & claymation_stopmotion", () => {
-    expect(DEFAULT_STYLE_PRESETS).toHaveLength(27);
+  it("renders 29 style presets including woodcut_linocut_noir & claymation_stopmotion", () => {
+    expect(DEFAULT_STYLE_PRESETS).toHaveLength(29);
     const html = renderToStaticMarkup(
       <StylePresetGallery
         presets={DEFAULT_STYLE_PRESETS}

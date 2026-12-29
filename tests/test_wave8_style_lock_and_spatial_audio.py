@@ -509,7 +509,7 @@ def test_auto_polish_page_endpoint_and_mcp_tool_repair_defects(tmp_path: Path) -
 
 
 def test_all_23_presets_have_valid_print_finish_and_gutter_invariant() -> None:
-    assert len(GENRE_STYLE_PRESETS) == 27
+    assert len(GENRE_STYLE_PRESETS) == 29
     for pid, preset in GENRE_STYLE_PRESETS.items():
         chrome = PageChromeConfig.model_validate(preset["page_chrome"])
         assert chrome.gutter_color.upper() == "#F4F5F8", f"{pid} violated #F4F5F8 gutter invariant"
@@ -1043,6 +1043,6 @@ def test_llms_txt_reports_live_23_styles_count(tmp_path: Path) -> None:
     with TestClient(app) as client:
         r = client.get("/llms.txt")
         assert r.status_code == 200
-        assert "27 styles" in r.text
-        assert "28 Koma-Wari" in r.text
+        assert "29 styles" in r.text
+        assert "30 Koma-Wari" in r.text
         assert "auto_polish_page" in r.text

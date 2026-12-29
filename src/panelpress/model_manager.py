@@ -238,6 +238,11 @@ _RECOMMENDED_CHECKPOINT_SPECS: dict[str, tuple[int, tuple[str, ...], str]] = {
         ("graphic_novel", "photoreal", "cyberpunk", "fast_turbo"),
         "Fast 8-step Western comic, stained-glass, fantasy & claymation SDXL Turbo",
     ),
+    "playground_v2.5_q6p_q8p.ckpt": (
+        41,
+        ("graphic_novel", "photoreal", "anime"),
+        "High-aesthetic EDM diffusion for Art Deco, woodcut, claymation & painterly comic plates",
+    ),
 }
 
 # Curated recommended LoRAs: (rank_score, style_tags, recommended_for)

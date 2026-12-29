@@ -36,7 +36,7 @@ def _decode_pcm(wav_bytes: bytes) -> tuple[np.ndarray, int]:
 
 
 def test_all_18_sfx_categories_produce_distinct_mastered_wavs() -> None:
-    assert len(SFX_CATEGORIES) == 18
+    assert len(SFX_CATEGORIES) == 20
     samples = {
         "explosion": "KABOOM",
         "glass_shatter": "SHATTER",
@@ -56,6 +56,8 @@ def test_all_18_sfx_categories_produce_distinct_mastered_wavs() -> None:
         "tech_ping": "PING",
         "footstep_patter": "PATTER",
         "breath_vocal": "GASP",
+        "magic_shimmer": "SHIMMER",
+        "crowd_applause": "APPLAUSE",
     }
     assert set(samples.keys()) == set(SFX_CATEGORIES)
     wavs: dict[str, bytes] = {}

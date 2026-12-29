@@ -373,6 +373,7 @@ export function ComicPlayerModal({
   const [videoAspect, setVideoAspect] = useState<MotionAspectRatio>("landscape");
   const [videoSubtitles, setVideoSubtitles] = useState(false);
   const [videoTitleCard, setVideoTitleCard] = useState(true);
+  const [videoPageScope, setVideoPageScope] = useState<"all" | "current">("all");
   const [exportingVideo, setExportingVideo] = useState(false);
   const [exportVideoJobId, setExportVideoJobId] = useState<string | null>(null);
   const [exportVideoProgressPct, setExportVideoProgressPct] = useState<number | null>(null);
@@ -380,6 +381,9 @@ export function ComicPlayerModal({
   const videoPollActiveRef = useRef(false);
   const [exportVideoUrl, setExportVideoUrl] = useState<string | null>(null);
   const [exportVideoPoster, setExportVideoPoster] = useState<string | null>(null);
+  const [exportVideoSrtUrl, setExportVideoSrtUrl] = useState<string | null>(null);
+  const [exportVideoVttUrl, setExportVideoVttUrl] = useState<string | null>(null);
+  const [exportVideoCueCount, setExportVideoCueCount] = useState<number>(0);
   const [exportVideoAspect, setExportVideoAspect] = useState<MotionAspectRatio>("landscape");
   const [exportVideoMeta, setExportVideoMeta] = useState<string | null>(null);
   const [exportVideoDims, setExportVideoDims] = useState<{ w: number; h: number }>({ w: 1280, h: 720 });
@@ -403,6 +407,9 @@ export function ComicPlayerModal({
     setExportVideoStageText("");
     setExportVideoUrl(null);
     setExportVideoPoster(null);
+    setExportVideoSrtUrl(null);
+    setExportVideoVttUrl(null);
+    setExportVideoCueCount(0);
     setExportVideoMeta(null);
     setExportVideoError(null);
   }, [project.slug]);
@@ -2035,6 +2042,34 @@ export function ComicPlayerModal({
                 className="h-3.5 w-3.5 accent-[#00CEC9] cursor-pointer"
               />
             </label>
+            {project.pages.length > 1 && (
+              <div className="flex items-center justify-between gap-2 text-[11px] text-[#A6ADBC]">
+                <span>Export Scope</span>
+                <div className="flex items-center gap-1 bg-[#12141A] p-0.5 rounded-lg border border-white/[0.08]">
+                  {(
+                    [
+                      { id: "all", label: `All (${project.pages.length}p)` },
+                      { id: "current", label: `Page ${activePageNum}` },
+                    ] as const
+                  ).map((sc) => (
+                    <button
+                      key={sc.id}
+                      type="button"
+                      data-testid={`video-scope-${sc.id}`}
+                      aria-pressed={videoPageScope === sc.id}
+                      onClick={() => setVideoPageScope(sc.id)}
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-mono cursor-pointer transition-colors ${
+                        videoPageScope === sc.id
+                          ? "bg-[#00CEC9]/25 text-[#00CEC9] font-semibold"
+                          : "text-[#8C93A3] hover:text-[#E6E8EC]"
+                      }`}
+                    >
+                      {sc.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
@@ -2055,8 +2090,17 @@ export function ComicPlayerModal({
                         ? `${rawPoster}&t=${bust}`
                         : `${rawPoster}?t=${bust}`
                       : null;
+                    const rawSrt = res.srt_url ?? (res.srt_path ? projectFileUrl(project.slug, res.srt_path, bust) : null);
+                    const rawVtt = res.vtt_url ?? (res.vtt_path ? projectFileUrl(project.slug, res.vtt_path, bust) : null);
                     setExportVideoUrl(vUrl);
                     setExportVideoPoster(pUrl);
+                    setExportVideoSrtUrl(
+                      rawSrt ? (rawSrt.includes("?") ? `${rawSrt}&t=${bust}` : `${rawSrt}?t=${bust}`) : null
+                    );
+                    setExportVideoVttUrl(
+                      rawVtt ? (rawVtt.includes("?") ? `${rawVtt}&t=${bust}` : `${rawVtt}?t=${bust}`) : null
+                    );
+                    setExportVideoCueCount(Number(res.subtitle_cue_count ?? 0));
                     const effAr =
                       res.aspect_ratio === "portrait" || res.aspect_ratio === "square"
                         ? res.aspect_ratio
@@ -2082,6 +2126,10 @@ export function ComicPlayerModal({
                       ambient_gain: ambientGain,
                       stereo: spatialStereo,
                       reverb_amount: reverbAmount,
+                      page_numbers:
+                        videoPageScope === "current" && project.pages.length > 1
+                          ? [activePageNum]
+                          : null,
                       engine_id: selectedTtsEngineId || null,
                       async_mode: true,
                     });
@@ -2179,7 +2227,16 @@ export function ComicPlayerModal({
                   poster={exportVideoPoster ?? undefined}
                   src={exportVideoUrl}
                   className="w-full max-h-44 rounded-lg bg-black border border-white/10"
-                />
+                >
+                  {exportVideoVttUrl && (
+                    <track
+                      kind="subtitles"
+                      srcLang="en"
+                      label="English Subtitles"
+                      src={exportVideoVttUrl}
+                    />
+                  )}
+                </video>
                 <a
                   data-testid="export-motion-comic-link"
                   href={exportVideoUrl}
@@ -2189,6 +2246,31 @@ export function ComicPlayerModal({
                   <span className="truncate font-medium">Download Motion Comic MP4</span>
                   <span className="font-mono shrink-0">{exportVideoMeta}</span>
                 </a>
+                {(exportVideoSrtUrl || exportVideoVttUrl) && (
+                  <div className="flex items-center gap-1.5" data-testid="export-subtitle-sidecars">
+                    {exportVideoSrtUrl && (
+                      <a
+                        data-testid="export-motion-comic-srt-link"
+                        href={exportVideoSrtUrl}
+                        download={`${project.slug}_motion_comic_${exportVideoAspect}.srt`}
+                        className="flex-1 min-h-[28px] px-2 rounded bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.1] text-[10px] text-[#C5CBD8] flex items-center justify-center gap-1 font-mono"
+                      >
+                        <span>Subtitles (.srt)</span>
+                        {exportVideoCueCount > 0 && <span>· {exportVideoCueCount}</span>}
+                      </a>
+                    )}
+                    {exportVideoVttUrl && (
+                      <a
+                        data-testid="export-motion-comic-vtt-link"
+                        href={exportVideoVttUrl}
+                        download={`${project.slug}_motion_comic_${exportVideoAspect}.vtt`}
+                        className="flex-1 min-h-[28px] px-2 rounded bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.1] text-[10px] text-[#C5CBD8] flex items-center justify-center gap-1 font-mono"
+                      >
+                        <span>WebVTT (.vtt)</span>
+                      </a>
+                    )}
+                  </div>
+                )}
               </div>
             )}
             {exportVideoError && (

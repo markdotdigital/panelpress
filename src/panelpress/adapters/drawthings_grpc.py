@@ -1394,6 +1394,33 @@ PACK_MODEL_SPECS: dict[str, dict[str, Any]] = {
                 "dreamshaper_xl_v2.1_turbo_open_clip_vit_bigg14_f16.ckpt",
             ),
         },
+        "playground_v2.5_q6p_q8p.ckpt": {
+            "name": "Playground v2.5 (8-bit)",
+            "file": "playground_v2.5_q6p_q8p.ckpt",
+            "version": "sdxl_base_v0.9",
+            "modifier": "none",
+            "conditioning": "noise",
+            "autoencoder": "sdxl_vae_v1.0_f16.ckpt",
+            "clip_encoder": "clip_vit_l14_f16.ckpt",
+            "text_encoder": "open_clip_vit_bigg14_f16.ckpt",
+            "default_scale": 16,
+            "upcast_attention": False,
+            "prefix": "",
+            "objective": {"edm": {"sigma_data": 0.5}},
+            "noise_discretization": {
+                "edm": {"_0": {"sigma_min": 0.002, "sigma_data": 0.5, "sigma_max": 80}}
+            },
+            "latents_mean": [-1.6574, 1.886, -1.383, 2.5155],
+            "latents_std": [8.4927, 5.9022, 6.5498, 5.2299],
+            "latents_scaling_factor": 0.5,
+            "media_type": "image",
+            "_community": True,
+            "_companions": (
+                "sdxl_vae_v1.0_f16.ckpt",
+                "clip_vit_l14_f16.ckpt",
+                "open_clip_vit_bigg14_f16.ckpt",
+            ),
+        },
     },
     "loras": {
         "fooocus_inpaint_v2.6_lora_q8p.ckpt": {
