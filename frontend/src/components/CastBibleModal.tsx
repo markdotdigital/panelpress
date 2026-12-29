@@ -1679,6 +1679,8 @@ export function CastBibleModal({
                                 text: sampleLine,
                                 instruct: (member.voice_description ?? "").trim(),
                                 cast_id: member.id,
+                                voice_id: (member.voice_id ?? "").trim() || null,
+                                speed: member.voice_speed ?? 1.0,
                               });
                               if (res.audio_url && typeof Audio !== "undefined") {
                                 const audio = new Audio(`${res.audio_url}?cb=${Date.now()}`);
@@ -1718,6 +1720,69 @@ export function CastBibleModal({
                         }
                         className="w-full min-h-[34px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-xs text-[#E6E8EC]"
                       />
+                      <div className="mt-2 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div>
+                          <label
+                            htmlFor={`cast-voice-id-${member.id}`}
+                            className="block text-[10px] text-[#8C93A3] mb-0.5"
+                          >
+                            Voice ID (Timbre / Kokoro)
+                          </label>
+                          <input
+                            id={`cast-voice-id-${member.id}`}
+                            type="text"
+                            list="panelpress-tts-voice-ids"
+                            data-testid={`cast-voice-id-${member.id}`}
+                            placeholder="auto-assign (e.g. af_heart, am_michael)"
+                            value={member.voice_id ?? ""}
+                            onChange={(e) =>
+                              updateMemberField(member.id, {
+                                voice_id: e.target.value.trim() ? e.target.value : null,
+                              })
+                            }
+                            className="w-full min-h-[32px] px-2 rounded bg-[#12141A] border border-white/[0.08] text-[11px] text-[#E6E8EC]"
+                          />
+                          <datalist id="panelpress-tts-voice-ids">
+                            <option value="af_heart" />
+                            <option value="af_bella" />
+                            <option value="af_nova" />
+                            <option value="am_michael" />
+                            <option value="am_echo" />
+                            <option value="bm_george" />
+                            <option value="bf_emma" />
+                            <option value="warm" />
+                            <option value="narrator" />
+                            <option value="bright" />
+                          </datalist>
+                        </div>
+                        <div>
+                          <label
+                            htmlFor={`cast-voice-speed-${member.id}`}
+                            className="flex items-center justify-between text-[10px] text-[#8C93A3] mb-0.5"
+                          >
+                            <span>Voice Speed</span>
+                            <span className="font-mono text-[#E6E8EC]">
+                              {(member.voice_speed ?? 1.0).toFixed(2)}×
+                            </span>
+                          </label>
+                          <input
+                            id={`cast-voice-speed-${member.id}`}
+                            type="range"
+                            data-testid={`cast-voice-speed-${member.id}`}
+                            aria-valuetext={`${(member.voice_speed ?? 1.0).toFixed(2)}x speed`}
+                            min={0.7}
+                            max={1.4}
+                            step={0.05}
+                            value={member.voice_speed ?? 1.0}
+                            onChange={(e) =>
+                              updateMemberField(member.id, {
+                                voice_speed: Number(e.target.value),
+                              })
+                            }
+                            className="w-full h-8 accent-[#00CEC9] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00CEC9]"
+                          />
+                        </div>
+                      </div>
                     </div>
                     <details
                       data-testid={`cast-persona-section-${member.id}`}

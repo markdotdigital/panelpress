@@ -31,6 +31,7 @@ import type {
   Page,
   RenderProgressState,
   SfxItem,
+  SfxStyle,
   Slot,
 } from "../types/api";
 import { isQaPassed, isVlmAudited } from "../types/api";
@@ -1500,6 +1501,80 @@ export function B5Canvas({
                     }}
                     className="w-9 h-[34px] rounded bg-[#181B22] border border-white/[0.08] cursor-pointer"
                   />
+                  <select
+                    data-testid="letter-inline-sfx-style"
+                    aria-label="SFX visual style"
+                    value={selectedSfx.sfx_style ?? "classic_burst"}
+                    onChange={(e) => {
+                      const nextStyle = e.target.value as SfxStyle;
+                      setLetterDirty(true);
+                      setLetterSfx((prev) =>
+                        prev.map((s) =>
+                          s.id === selectedSfx.id ? { ...s, sfx_style: nextStyle } : s
+                        )
+                      );
+                    }}
+                    className="min-h-[34px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-[11px] text-[#E6E8EC] cursor-pointer"
+                  >
+                    <option value="classic_burst">Classic Burst</option>
+                    <option value="impact_burst">Impact Burst</option>
+                    <option value="kinetic_slant">Kinetic Slant</option>
+                    <option value="neon_glow">Neon Glow</option>
+                    <option value="noir_ink">Noir Ink</option>
+                    <option value="whisper_float">Whisper Float</option>
+                  </select>
+                  <label className="flex items-center gap-1 text-[10px] text-[#8C93A3]">
+                    <span>Angle</span>
+                    <input
+                      type="range"
+                      data-testid="letter-inline-sfx-angle"
+                      aria-label="SFX rotation angle"
+                      aria-valuetext={`${selectedSfx.angle ?? 0} degrees`}
+                      min={-45}
+                      max={45}
+                      step={1}
+                      value={selectedSfx.angle ?? 0}
+                      onChange={(e) => {
+                        const ang = Number(e.target.value);
+                        setLetterDirty(true);
+                        setLetterSfx((prev) =>
+                          prev.map((s) =>
+                            s.id === selectedSfx.id ? { ...s, angle: ang } : s
+                          )
+                        );
+                      }}
+                      className="w-16 accent-[#E5484D] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E5484D]"
+                    />
+                    <span className="font-mono w-7 text-right text-[#E6E8EC]">
+                      {selectedSfx.angle ?? 0}°
+                    </span>
+                  </label>
+                  <label className="flex items-center gap-1 text-[10px] text-[#8C93A3]">
+                    <span>Scale</span>
+                    <input
+                      type="range"
+                      data-testid="letter-inline-sfx-scale"
+                      aria-label="SFX scale"
+                      aria-valuetext={`${(selectedSfx.scale ?? 1).toFixed(2)}x`}
+                      min={0.5}
+                      max={2.0}
+                      step={0.05}
+                      value={selectedSfx.scale ?? 1.0}
+                      onChange={(e) => {
+                        const sc = Number(e.target.value);
+                        setLetterDirty(true);
+                        setLetterSfx((prev) =>
+                          prev.map((s) =>
+                            s.id === selectedSfx.id ? { ...s, scale: sc } : s
+                          )
+                        );
+                      }}
+                      className="w-16 accent-[#E5484D] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E5484D]"
+                    />
+                    <span className="font-mono w-7 text-right text-[#E6E8EC]">
+                      {(selectedSfx.scale ?? 1.0).toFixed(1)}×
+                    </span>
+                  </label>
                   <button
                     type="button"
                     data-testid="letter-inline-reset-auto"
@@ -2676,7 +2751,16 @@ export function B5Canvas({
                       left: `${pt[0] * 100}%`,
                       top: `${pt[1] * 100}%`,
                       color: s.color,
-                      textShadow: `0 1px 2px ${s.outline_color}`,
+                      transform: `translate(-50%, -50%) rotate(${s.angle ?? 0}deg) scale(${s.scale ?? 1})${s.sfx_style === "kinetic_slant" ? " skewX(-12deg)" : ""}`,
+                      textShadow:
+                        s.sfx_style === "neon_glow"
+                          ? `0 0 8px ${s.color}, 0 0 18px ${s.color}, 0 1px 2px ${s.outline_color}`
+                          : s.sfx_style === "impact_burst"
+                          ? `-2px -2px 0 ${s.outline_color}, 2px -2px 0 ${s.outline_color}, -2px 2px 0 ${s.outline_color}, 2px 2px 0 ${s.outline_color}`
+                          : `0 1px 2px ${s.outline_color}`,
+                      opacity: s.sfx_style === "whisper_float" ? 0.78 : 1,
+                      fontStyle: s.sfx_style === "kinetic_slant" ? "italic" : "normal",
+                      letterSpacing: s.sfx_style === "whisper_float" ? "0.14em" : undefined,
                       zIndex: isActive ? 25 : 10,
                       touchAction: "none",
                       WebkitUserSelect: "none",

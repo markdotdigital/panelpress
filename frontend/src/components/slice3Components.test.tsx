@@ -878,6 +878,14 @@ describe("Slice 3 components SSR rendering", () => {
           vertical_drop_3panel: TEMPLATE_META,
           silent_decompression_4panel: TEMPLATE_META,
           inset_bleed_reveal_3panel: TEMPLATE_META,
+          full_bleed_splash_1panel: TEMPLATE_META,
+          manga_4koma_strip: TEMPLATE_META,
+          diagonal_shonen_clash_5panel: TEMPLATE_META,
+          cinematic_9panel_grid: TEMPLATE_META,
+          l_shape_anchor_4panel: TEMPLATE_META,
+          panorama_and_beats_5panel: TEMPLATE_META,
+          dual_parallel_split_6panel: TEMPLATE_META,
+          spotlight_center_5panel: TEMPLATE_META,
         }}
         engines={withDt}
         onSelectProject={() => {}}

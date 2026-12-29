@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import type { KomaTemplateId, KomaTemplateMeta, Page } from "../types/api";
 import { projectFileUrl } from "../api/client";
+import { TemplateMiniPreview } from "./TemplateMiniPreview";
 
 interface PageStripProps {
   slug: string;
@@ -43,6 +44,7 @@ export function PageStrip({
 }: PageStripProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [tplFilter, setTplFilter] = useState<"all" | "1_3" | "4_5" | "6_plus" | "covers">("all");
 
   const activePage = pages.find((p) => p.page_number === activePageNumber) ?? pages[0];
   const canDelete = pages.length > 1;
@@ -162,7 +164,7 @@ export function PageStrip({
       {menuOpen && activePage && (
         <div
           data-testid="page-options-popover"
-          className="absolute right-2 top-[60px] w-[min(340px,calc(100vw-16px))] bg-[#12141A] border border-white/[0.12] rounded-xl shadow-2xl p-3 space-y-3 z-40"
+          className="absolute right-2 top-[60px] w-[min(440px,calc(100vw-16px))] max-h-[75dvh] overflow-y-auto bg-[#12141A] border border-white/[0.12] rounded-xl shadow-2xl p-3 space-y-3 z-40"
         >
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-[#E6E8EC]">
@@ -252,6 +254,84 @@ export function PageStrip({
                 {templates[activePage.template_id].description}
               </p>
             )}
+
+            <div className="mt-3 space-y-2">
+              <div className="flex flex-wrap items-center gap-1" role="tablist" aria-label="Filter panel templates">
+                {(
+                  [
+                    ["all", "All"],
+                    ["1_3", "1–3"],
+                    ["4_5", "4–5"],
+                    ["6_plus", "6+"],
+                    ["covers", "Covers"],
+                  ] as const
+                ).map(([fid, label]) => (
+                  <button
+                    key={fid}
+                    type="button"
+                    role="tab"
+                    aria-selected={tplFilter === fid}
+                    data-testid={`template-filter-${fid}`}
+                    onClick={() => setTplFilter(fid)}
+                    className={`min-h-[26px] px-2 rounded-full text-[10px] font-medium border cursor-pointer ${
+                      tplFilter === fid
+                        ? "bg-[#E5484D]/20 border-[#E5484D] text-[#E6E8EC]"
+                        : "bg-[#181B22] border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC]"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              <div
+                data-testid="template-visual-grid"
+                className="grid grid-cols-3 sm:grid-cols-4 gap-1.5 max-h-[240px] overflow-y-auto pr-0.5"
+              >
+                {Object.entries(templates)
+                  .filter(([, meta]) => {
+                    if (tplFilter === "all") return true;
+                    if (tplFilter === "covers") return meta.is_cover;
+                    if (meta.is_cover) return false;
+                    if (tplFilter === "1_3") return meta.slot_count <= 3;
+                    if (tplFilter === "4_5") return meta.slot_count >= 4 && meta.slot_count <= 5;
+                    return meta.slot_count >= 6;
+                  })
+                  .map(([id, meta]) => {
+                    const isCurrent = id === activePage.template_id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        disabled={busy}
+                        data-testid={`template-card-${id}`}
+                        aria-pressed={isCurrent}
+                        onClick={() =>
+                          runAction(() =>
+                            onSwitchTemplate(activePage.page_number, id as KomaTemplateId)
+                          )
+                        }
+                        title={meta.description}
+                        className={`p-1.5 rounded-lg border flex flex-col items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 ${
+                          isCurrent
+                            ? "bg-[#1F232C] border-[#E5484D] text-[#E6E8EC]"
+                            : "bg-[#181B22]/70 border-white/[0.08] text-[#8C93A3] hover:border-white/25 hover:text-[#E6E8EC]"
+                        }`}
+                      >
+                        <TemplateMiniPreview
+                          meta={meta}
+                          templateId={id}
+                          active={isCurrent}
+                          className="w-10 h-[56px]"
+                        />
+                        <span className="text-[9px] leading-tight text-center line-clamp-2 w-full">
+                          {id.replace(/_/g, " ")}
+                        </span>
+                      </button>
+                    );
+                  })}
+              </div>
+            </div>
           </div>
         </div>
       )}

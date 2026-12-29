@@ -14,7 +14,15 @@ export type KomaTemplateId =
   | "asymmetric_6panel_grid"
   | "vertical_drop_3panel"
   | "silent_decompression_4panel"
-  | "inset_bleed_reveal_3panel";
+  | "inset_bleed_reveal_3panel"
+  | "full_bleed_splash_1panel"
+  | "manga_4koma_strip"
+  | "diagonal_shonen_clash_5panel"
+  | "cinematic_9panel_grid"
+  | "l_shape_anchor_4panel"
+  | "panorama_and_beats_5panel"
+  | "dual_parallel_split_6panel"
+  | "spotlight_center_5panel";
 
 export type PanelType = "character" | "environment";
 export type ShotScale =
@@ -86,6 +94,14 @@ export interface Caption {
   lock_coords: boolean;
 }
 
+export type SfxStyle =
+  | "classic_burst"
+  | "impact_burst"
+  | "kinetic_slant"
+  | "neon_glow"
+  | "noir_ink"
+  | "whisper_float";
+
 export interface SfxItem {
   id: string;
   text: string;
@@ -93,6 +109,9 @@ export interface SfxItem {
   coords: NormPoint | null;
   color: string;
   outline_color: string;
+  angle?: number;
+  sfx_style?: SfxStyle;
+  scale?: number;
 }
 
 export interface VlmQaReport {
@@ -317,6 +336,8 @@ export interface CastMember {
   default_wardrobe: string;
   accessories: string;
   voice_description?: string;
+  voice_id?: string | null;
+  voice_speed?: number;
   voice_ref_audio_path?: string | null;
   voice_ref_text?: string;
   archetype?: string;
@@ -527,7 +548,13 @@ export type PageChromeBorderStyle =
   | "sleek_editorial"
   | "rough_heavy"
   | "storybook_frame"
-  | "rounded_thin";
+  | "rounded_thin"
+  | "european_clean"
+  | "woodblock_double"
+  | "riso_offset"
+  | "vintage_ink"
+  | "gallery_matte"
+  | "brush_raw";
 
 export interface PageChromeConfig {
   header_accent_color: string;
@@ -550,6 +577,10 @@ export interface StylePresetInfo {
   reading_direction: ReadingDirection;
   page_chrome: PageChromeConfig;
   cover_accent_color: string;
+  sfx_color?: string;
+  sfx_outline_color?: string;
+  default_sfx_style?: SfxStyle;
+  paper_tint_hint?: string;
   visual_dna: string;
 }
 
@@ -1428,6 +1459,32 @@ export interface SlotAutofixResponse {
   qa_report: VlmQaReport;
   slot: Slot;
   project: ProjectState;
+}
+
+export interface ExportAudioDramaRequest {
+  voice_mode?: PlaybackVoiceMode;
+  single_voice_instruct?: string;
+  include_sfx?: boolean;
+  include_ambient?: boolean;
+  voice_gain?: number;
+  sfx_gain?: number;
+  ambient_gain?: number;
+  gap_ms?: number;
+  start_page?: number;
+  engine_id?: string | null;
+}
+
+export interface ExportAudioDramaResponse {
+  ok: boolean;
+  slug: string;
+  output_path: string;
+  download_url?: string;
+  sample_rate: number;
+  duration_sec: number;
+  beat_count: number;
+  bytes: number;
+  rms?: number;
+  peak?: number;
 }
 
 export interface McpDiscoveryResponse {

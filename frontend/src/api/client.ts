@@ -23,6 +23,8 @@ import type {
   EngineModelsResponse,
   EngineProbeResult,
   EngineRole,
+  ExportAudioDramaRequest,
+  ExportAudioDramaResponse,
   FontsResponse,
   GuardPolicy,
   HealthResponse,
@@ -1334,10 +1336,31 @@ export async function synthesizePlaybackBeats(
 
 export async function previewVoice(
   slug: string,
-  payload: { text: string; instruct?: string; cast_id?: string | null; engine_id?: string | null }
+  payload: {
+    text: string;
+    instruct?: string;
+    cast_id?: string | null;
+    voice_id?: string | null;
+    speed?: number;
+    engine_id?: string | null;
+  }
 ): Promise<SynthesizeBeatResult> {
   const { data } = await requestJson<SynthesizeBeatResult>(
     `/api/projects/${encodeURIComponent(slug)}/playback/voice-preview`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+  return data;
+}
+
+export async function exportAudioDrama(
+  slug: string,
+  payload: ExportAudioDramaRequest = {}
+): Promise<ExportAudioDramaResponse> {
+  const { data } = await requestJson<ExportAudioDramaResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/playback/export-mix`,
     {
       method: "POST",
       body: JSON.stringify(payload),

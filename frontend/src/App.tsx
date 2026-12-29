@@ -64,6 +64,7 @@ import { PanelQuickDrawer } from "./components/PanelQuickDrawer";
 import { TelemetryDrawer } from "./components/TelemetryDrawer";
 import { ComicPlayerModal } from "./components/ComicPlayerModal";
 import { McpConnectModal } from "./components/McpConnectModal";
+import { KeyboardShortcutsModal } from "./components/KeyboardShortcutsModal";
 import { DEFAULT_BUNDLED_FONTS, cssFontFamilyFor, ensureFontFacesLoaded } from "./utils/fonts";
 import { countMissingCastSheets, getMissingCastMembersForSlots } from "./utils/castRefs";
 
@@ -117,6 +118,7 @@ export function App() {
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
   const [mcpModalOpen, setMcpModalOpen] = useState(false);
+  const [shortcutsModalOpen, setShortcutsModalOpen] = useState(false);
   const [sampleLoading, setSampleLoading] = useState(false);
   const [quickDrawerOpen, setQuickDrawerOpen] = useState(false);
   const [bundledFonts, setBundledFonts] = useState<FontCatalogEntry[]>(DEFAULT_BUNDLED_FONTS);
@@ -178,6 +180,83 @@ export function App() {
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName ?? "";
+      if (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        Boolean(target?.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key === "?") {
+        e.preventDefault();
+        setShortcutsModalOpen((v) => !v);
+        return;
+      }
+      const anyBlockingModalOpen =
+        projectsModalOpen ||
+        enginesDrawerOpen ||
+        activityDrawerOpen ||
+        coverModalOpen ||
+        castModalOpen ||
+        worldbookModalOpen ||
+        chapterModalOpen ||
+        playerModalOpen ||
+        onboardingOpen ||
+        mcpModalOpen ||
+        shortcutsModalOpen;
+      if (e.key === "c" || e.key === "C") {
+        if (!anyBlockingModalOpen && projectRef.current) {
+          e.preventDefault();
+          setCastModalOpen(true);
+        }
+        return;
+      }
+      if (anyBlockingModalOpen) return;
+      if (e.key === "1") {
+        setCanvasMode("view");
+      } else if (e.key === "2") {
+        setCanvasMode("letter");
+      } else if (e.key === "3") {
+        setCanvasMode("mask");
+      } else if (e.key === " " && projectRef.current) {
+        e.preventDefault();
+        setPlayerModalOpen(true);
+      } else if (e.key === "ArrowLeft" && projectRef.current) {
+        const curPages = projectRef.current.pages;
+        setActivePageNumber((prev) => {
+          const idx = curPages.findIndex((p) => p.page_number === prev);
+          return idx > 0 ? curPages[idx - 1].page_number : prev;
+        });
+      } else if (e.key === "ArrowRight" && projectRef.current) {
+        const curPages = projectRef.current.pages;
+        setActivePageNumber((prev) => {
+          const idx = curPages.findIndex((p) => p.page_number === prev);
+          return idx >= 0 && idx < curPages.length - 1 ? curPages[idx + 1].page_number : prev;
+        });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    projectsModalOpen,
+    enginesDrawerOpen,
+    activityDrawerOpen,
+    coverModalOpen,
+    castModalOpen,
+    worldbookModalOpen,
+    chapterModalOpen,
+    playerModalOpen,
+    onboardingOpen,
+    mcpModalOpen,
+    shortcutsModalOpen,
+  ]);
 
   const refreshEnginesAndHealth = useCallback(async () => {
     try {
@@ -3038,6 +3117,10 @@ export function App() {
       />
 
       <McpConnectModal open={mcpModalOpen} onClose={() => setMcpModalOpen(false)} />
+      <KeyboardShortcutsModal
+        open={shortcutsModalOpen}
+        onClose={() => setShortcutsModalOpen(false)}
+      />
 
       {project && (
         <WorldbookModal

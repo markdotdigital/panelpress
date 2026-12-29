@@ -35,6 +35,7 @@ import type {
 } from "../types/api";
 import {
   autoCastVoices,
+  exportAudioDrama,
   getPlaybackScript,
   projectFileUrl,
   synthesizePlaybackBeats,
@@ -168,13 +169,15 @@ export function syncAmbientAudio(
     ambientBedUrl: string | null | undefined;
     muted: boolean;
     enabled?: boolean;
+    volume?: number;
     cacheBust: number;
     currentSrcRef: { current: string };
   }
 ): void {
   if (!ambientEl) return;
   const ambientOn = opts.enabled !== false;
-  ambientEl.volume = opts.muted || !ambientOn ? 0 : AMBIENT_BED_VOLUME;
+  const targetVol = typeof opts.volume === "number" ? Math.max(0, Math.min(1, opts.volume)) : AMBIENT_BED_VOLUME;
+  ambientEl.volume = opts.muted || !ambientOn ? 0 : targetVol;
   ambientEl.muted = opts.muted;
 
   if (!opts.open) {
@@ -349,6 +352,13 @@ export function ComicPlayerModal({
   );
   const [includeSfx, setIncludeSfx] = useState(true);
   const [ambientEnabled, setAmbientEnabled] = useState(true);
+  const [voiceGain, setVoiceGain] = useState(1.0);
+  const [sfxGain, setSfxGain] = useState(0.9);
+  const [ambientGain, setAmbientGain] = useState(AMBIENT_BED_VOLUME);
+  const [exportingMix, setExportingMix] = useState(false);
+  const [exportMixUrl, setExportMixUrl] = useState<string | null>(null);
+  const [exportMixMeta, setExportMixMeta] = useState<string | null>(null);
+  const [exportMixError, setExportMixError] = useState<string | null>(null);
   const [autoAdvance, setAutoAdvance] = useState(true);
   const [speed, setSpeed] = useState(1.0);
   const [muted, setMuted] = useState(false);
@@ -829,10 +839,17 @@ export function ComicPlayerModal({
       ambientBedUrl: activeBeat?.ambient_bed_url,
       muted,
       enabled: ambientEnabled,
+      volume: ambientGain,
       cacheBust,
       currentSrcRef: ambientSrcRef,
     });
-  }, [open, isPlaying, activeBeat?.ambient_bed_url, muted, ambientEnabled, cacheBust]);
+  }, [open, isPlaying, activeBeat?.ambient_bed_url, muted, ambientEnabled, ambientGain, cacheBust]);
+
+  useEffect(() => {
+    if (!audioRef.current) return;
+    const isSfx = activeBeat?.kind === "sfx";
+    audioRef.current.volume = Math.max(0, Math.min(1, isSfx ? sfxGain : voiceGain));
+  }, [activeBeat?.kind, sfxGain, voiceGain]);
 
   // Keyboard navigation
   useEffect(() => {
@@ -1694,10 +1711,116 @@ export function ComicPlayerModal({
               <option value="1.25">1.25×</option>
             </select>
           </label>
+          <div data-testid="player-channel-mixer" className="space-y-1.5 pt-1.5 border-t border-white/[0.06]">
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-[#8C93A3]">
+              Channel Mixer
+            </p>
+            <label className="flex items-center justify-between gap-2 text-[11px] text-[#A6ADBC]">
+              <span className="w-14 shrink-0">Voice</span>
+              <input
+                type="range"
+                data-testid="mixer-voice-gain"
+                aria-label="Voice channel volume"
+                aria-valuetext={`${Math.round(voiceGain * 100)}%`}
+                min={0}
+                max={1.5}
+                step={0.05}
+                value={voiceGain}
+                onChange={(e) => setVoiceGain(Number(e.target.value))}
+                className="flex-1 accent-[#00CEC9] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00CEC9]"
+              />
+              <span className="font-mono text-[10px] w-9 text-right text-[#E6E8EC]">
+                {Math.round(voiceGain * 100)}%
+              </span>
+            </label>
+            <label className="flex items-center justify-between gap-2 text-[11px] text-[#A6ADBC]">
+              <span className="w-14 shrink-0">SFX</span>
+              <input
+                type="range"
+                data-testid="mixer-sfx-gain"
+                aria-label="SFX channel volume"
+                aria-valuetext={`${Math.round(sfxGain * 100)}%`}
+                min={0}
+                max={1.5}
+                step={0.05}
+                value={sfxGain}
+                onChange={(e) => setSfxGain(Number(e.target.value))}
+                className="flex-1 accent-amber-400 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+              />
+              <span className="font-mono text-[10px] w-9 text-right text-[#E6E8EC]">
+                {Math.round(sfxGain * 100)}%
+              </span>
+            </label>
+            <label className="flex items-center justify-between gap-2 text-[11px] text-[#A6ADBC]">
+              <span className="w-14 shrink-0">Ambient</span>
+              <input
+                type="range"
+                data-testid="mixer-ambient-gain"
+                aria-label="Ambient channel volume"
+                aria-valuetext={`${Math.round(ambientGain * 100)}%`}
+                min={0}
+                max={0.6}
+                step={0.02}
+                value={ambientGain}
+                onChange={(e) => setAmbientGain(Number(e.target.value))}
+                className="flex-1 accent-emerald-400 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400"
+              />
+              <span className="font-mono text-[10px] w-9 text-right text-[#E6E8EC]">
+                {Math.round(ambientGain * 100)}%
+              </span>
+            </label>
+          </div>
         </div>
 
         {/* Export & Share */}
         <div className="space-y-2 pt-2 border-t border-white/[0.08]">
+          <button
+            type="button"
+            data-testid="export-audio-drama-btn"
+            disabled={exportingMix}
+            onClick={async () => {
+              setExportingMix(true);
+              setExportMixError(null);
+              try {
+                const res = await exportAudioDrama(project.slug, {
+                  voice_mode: voiceMode,
+                  include_sfx: includeSfx,
+                  include_ambient: ambientEnabled,
+                  voice_gain: voiceGain,
+                  sfx_gain: sfxGain,
+                  ambient_gain: ambientGain,
+                  engine_id: selectedTtsEngineId || null,
+                });
+                const dlUrl = res.download_url || projectFileUrl(project.slug, res.output_path, Date.now());
+                setExportMixUrl(dlUrl);
+                setExportMixMeta(
+                  `${res.duration_sec.toFixed(1)}s · ${(res.bytes / 1024).toFixed(0)} KB · ${res.beat_count} beats`
+                );
+              } catch (err) {
+                setExportMixError(err instanceof Error ? err.message : "Audio Drama export failed");
+              } finally {
+                setExportingMix(false);
+              }
+            }}
+            className="w-full min-h-[36px] px-2.5 rounded-lg bg-[#E5484D]/20 hover:bg-[#E5484D]/30 border border-[#E5484D]/50 text-[11px] font-medium text-[#E6E8EC] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <FileDown className="w-3.5 h-3.5 text-[#E5484D]" />
+            <span>{exportingMix ? "Mastering WAV..." : "Export Audio Drama (.wav)"}</span>
+          </button>
+          {exportMixUrl && (
+            <a
+              data-testid="export-audio-drama-link"
+              href={exportMixUrl}
+              download={`${project.slug}_audio_drama.wav`}
+              className="w-full min-h-[32px] px-2.5 rounded-lg bg-emerald-500/15 border border-emerald-400/40 text-[10px] text-emerald-200 flex items-center justify-between gap-2"
+            >
+              <span className="truncate font-medium">Download mastered WAV</span>
+              <span className="font-mono shrink-0">{exportMixMeta}</span>
+            </a>
+          )}
+          {exportMixError && (
+            <p className="text-[10px] text-[#E5484D]">{exportMixError}</p>
+          )}
           <button
             type="button"
             data-testid="player-copy-watch-link"
@@ -1796,7 +1919,7 @@ export function ComicPlayerModal({
               {beatDisplay.sfxBadgeText ? (
                 <span
                   data-testid="player-sfx-badge"
-                  className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-[10px] font-bold uppercase tracking-wide text-amber-200 shrink-0"
+                  className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-[10px] font-bold uppercase tracking-wide text-amber-200 shrink-0 motion-safe:animate-pulse"
                 >
                   {beatDisplay.sfxBadgeText}
                 </span>
@@ -1833,31 +1956,66 @@ export function ComicPlayerModal({
               : "opacity-0 translate-y-2 pointer-events-none"
           }`}
         >
-          {/* Scrubber */}
+          {/* Scrubber & Color-Coded Beat Timeline */}
           {beats.length > 0 && (
-            <div className="flex items-center gap-2">
-              <span className="text-[10px] font-mono text-white/75 w-12 shrink-0">
-                {activeIndex + 1} / {beats.length}
-              </span>
-              <input
-                type="range"
-                aria-label="Comic playback beat scrubber"
-                min={0}
-                max={Math.max(0, beats.length - 1)}
-                value={activeIndex}
-                onChange={(e) => {
-                  stopBeatAudio();
-                  setProgressPct(0);
-                  setActiveIndex(Number(e.target.value));
-                  wakeHud();
-                }}
-                className="flex-1 accent-[#E5484D] cursor-pointer"
-              />
-              <div className="w-12 h-1 rounded-full bg-white/15 overflow-hidden shrink-0">
-                <div
-                  className="h-full bg-[#00CEC9] transition-all duration-150"
-                  style={{ width: `${progressPct}%` }}
+            <div className="space-y-1">
+              <div
+                data-testid="watch-timeline-scrubber"
+                role="group"
+                aria-label="Beat timeline markers"
+                className="flex items-center gap-[2px] h-2.5 w-full"
+              >
+                {beats.map((b, idx) => {
+                  const isActive = idx === activeIndex;
+                  const segColor =
+                    b.kind === "sfx"
+                      ? "bg-amber-400"
+                      : b.kind === "caption" || b.kind === "cover_title" || b.kind === "cover_synopsis"
+                      ? "bg-slate-400"
+                      : "bg-[#00CEC9]";
+                  return (
+                    <button
+                      key={b.beat_id}
+                      type="button"
+                      aria-label={`Jump to beat ${idx + 1}: ${b.kind}`}
+                      title={`#${idx + 1} ${b.kind}: ${(b.text || b.sfx_text || "").slice(0, 40)}`}
+                      onClick={() => {
+                        stopBeatAudio();
+                        setProgressPct(0);
+                        setActiveIndex(idx);
+                        wakeHud();
+                      }}
+                      className={`flex-1 rounded-xs transition-all cursor-pointer ${segColor} ${
+                        isActive ? "h-2.5 opacity-100 ring-1 ring-white" : "h-1.5 opacity-45 hover:opacity-85"
+                      }`}
+                    />
+                  );
+                })}
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] font-mono text-white/75 w-12 shrink-0">
+                  {activeIndex + 1} / {beats.length}
+                </span>
+                <input
+                  type="range"
+                  aria-label="Comic playback beat scrubber"
+                  min={0}
+                  max={Math.max(0, beats.length - 1)}
+                  value={activeIndex}
+                  onChange={(e) => {
+                    stopBeatAudio();
+                    setProgressPct(0);
+                    setActiveIndex(Number(e.target.value));
+                    wakeHud();
+                  }}
+                  className="flex-1 accent-[#E5484D] cursor-pointer"
                 />
+                <div className="w-12 h-1 rounded-full bg-white/15 overflow-hidden shrink-0">
+                  <div
+                    className="h-full bg-[#00CEC9] transition-all duration-150"
+                    style={{ width: `${progressPct}%` }}
+                  />
+                </div>
               </div>
             </div>
           )}
