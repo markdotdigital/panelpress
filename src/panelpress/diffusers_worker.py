@@ -22,7 +22,9 @@ import gc
 import inspect
 import io
 import os
+import re
 import secrets
+import shutil
 import threading
 import time
 from collections.abc import Sequence
@@ -30,9 +32,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+import numpy as np
 from fastapi import FastAPI, Header, HTTPException, status
 from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
+
+from panelpress.adapters.base import extract_mask_luma
 
 DEFAULT_OPEN_DIFFUSERS_MODELS: tuple[str, ...] = (
     "Alpha-VLLM/Lumina-Image-2.0",
@@ -85,7 +90,36 @@ def parse_size_string(size: str | None, *, default: tuple[int, int] = (1024, 102
     return (w_aligned, h_aligned)
 
 
-def decode_data_uri_image(raw_uri: str, *, mode: str = "RGB") -> Image.Image:
+_SAFE_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,127})?$")
+
+
+def validate_worker_model_id(
+    model_id: str,
+    *,
+    allowed_models: Sequence[str] | None = None,
+    strict_models: bool = False,
+) -> str:
+    """Validate HuggingFace model identifier and reject path traversal or local filesystem paths."""
+    cleaned = str(model_id or "").strip()
+    if not cleaned:
+        raise ValueError("Model identifier must not be empty")
+    if (
+        cleaned.startswith(("/", "\\", "~", "."))
+        or ".." in cleaned
+        or "://" in cleaned
+        or not _SAFE_MODEL_ID_RE.match(cleaned)
+    ):
+        raise ValueError(
+            f"Invalid or unsafe model identifier {model_id!r}; expected a HuggingFace repo ID (org/model)"
+        )
+    if strict_models and allowed_models is not None and cleaned not in set(allowed_models):
+        raise ValueError(
+            f"Model {cleaned!r} is not in this worker's allowed model list"
+        )
+    return cleaned
+
+
+def decode_data_uri_image(raw_uri: str, *, mode: str | None = "RGB") -> Image.Image:
     raw = str(raw_uri or "").strip()
     if raw.startswith("data:"):
         if "base64," not in raw:
@@ -96,7 +130,39 @@ def decode_data_uri_image(raw_uri: str, *, mode: str = "RGB") -> Image.Image:
     except (binascii.Error, ValueError) as exc:
         raise ValueError(f"Invalid base64 image payload: {exc}") from exc
     with Image.open(io.BytesIO(blob)) as im:
-        return im.convert(mode).copy()
+        im.load()
+        return im.convert(mode).copy() if mode is not None else im.copy()
+
+
+def validate_worker_mask_image(mask_raw: Image.Image) -> Image.Image:
+    """Directive 5 fail-fast mask validation (`python -O`-safe) returning validated binary L mask."""
+    w, h = mask_raw.size
+    if w < 64 or h < 64:
+        raise ValueError(f"Directive 5 violation: mask dimensions {w}x{h} must be >= 64x64")
+    working = mask_raw
+    converted: Image.Image | None = None
+    if mask_raw.mode in ("P", "PA") or "transparency" in mask_raw.info:
+        converted = mask_raw.convert("RGBA")
+        working = converted
+    mask_l = extract_mask_luma(working)
+    try:
+        arr = np.asarray(mask_l, dtype=np.uint8)
+        active_mask = arr > 127
+        active_pixels = int(np.count_nonzero(active_mask))
+        if active_pixels < 100:
+            raise ValueError(
+                f"Fail-fast Directive 5: mask contains {active_pixels} active pixels (< 100 required)"
+            )
+        bin_arr = np.where(active_mask, np.uint8(255), np.uint8(0))
+        return Image.fromarray(bin_arr, mode="L")
+    finally:
+        mask_l.close()
+        if converted is not None:
+            converted.close()
+
+
+class InsufficientStorageError(RuntimeError):
+    """Raised when cache tmpfs/disk lacks minimum free headroom to download a checkpoint."""
 
 
 @dataclass(frozen=True)
@@ -147,6 +213,8 @@ class TorchDiffusersBackend:
         cache_dir: str | Path | None = None,
         device: str = "auto",
         dtype: str = "bf16",
+        evict_cache_on_swap: bool = False,
+        min_cache_free_gb: float = 2.0,
     ) -> None:
         self._lock = threading.Lock()
         self._default_model = str(default_model).strip()
@@ -161,6 +229,8 @@ class TorchDiffusersBackend:
         self._cache_dir = Path(cache_dir).expanduser() if cache_dir else None
         self._device_pref = str(device or "auto").strip().lower()
         self._dtype_pref = str(dtype or "bf16").strip().lower()
+        self._evict_cache_on_swap = bool(evict_cache_on_swap)
+        self._min_cache_free_gb = max(0.0, float(min_cache_free_gb))
         self._loaded_model_id: str | None = None
         self._loaded_mode: str = "t2i"
         self._pipeline: Any = None
@@ -175,14 +245,56 @@ class TorchDiffusersBackend:
     def list_models(self) -> list[str]:
         return list(self._allowed_models)
 
+    def _hub_model_cache_dir(self, model_id: str) -> Path | None:
+        if self._cache_dir is None:
+            return None
+        safe_key = f"models--{model_id.replace('/', '--')}"
+        hub_root = (self._cache_dir / "hub").resolve()
+        candidate = (hub_root / safe_key).resolve()
+        try:
+            if not candidate.is_relative_to(hub_root) or candidate == hub_root:
+                return None
+        except ValueError:
+            return None
+        return candidate
+
+    def _evict_model_cache_locked(self, model_id: str | None) -> None:
+        if not self._evict_cache_on_swap or not model_id:
+            return
+        cache_path = self._hub_model_cache_dir(model_id)
+        if cache_path is not None and cache_path.is_dir():
+            shutil.rmtree(cache_path, ignore_errors=True)
+
+    def _check_cache_headroom_locked(self, model_id: str) -> None:
+        if self._cache_dir is None or self._min_cache_free_gb <= 0.0:
+            return
+        existing = self._hub_model_cache_dir(model_id)
+        if existing is not None and existing.is_dir():
+            return
+        usage = shutil.disk_usage(self._cache_dir)
+        free_gb = usage.free / float(1024**3)
+        if free_gb < self._min_cache_free_gb:
+            raise InsufficientStorageError(
+                f"Cache directory {self._cache_dir} has only {free_gb:.2f} GiB free "
+                f"(< {self._min_cache_free_gb:.2f} GiB minimum) to download {model_id!r}"
+            )
+
     def status_snapshot(self) -> dict[str, Any]:
-        return {
+        snap: dict[str, Any] = {
             "default_model": self._default_model,
             "loaded_model": self._loaded_model_id,
             "loaded_mode": self._loaded_mode if self._pipeline is not None else None,
             "pipeline": self._pipeline_name or None,
             "cache_dir": str(self._cache_dir) if self._cache_dir else None,
+            "evict_cache_on_swap": self._evict_cache_on_swap,
         }
+        if self._cache_dir is not None and self._cache_dir.exists():
+            try:
+                usage = shutil.disk_usage(self._cache_dir)
+                snap["cache_free_gib"] = round(usage.free / float(1024**3), 2)
+            except OSError:
+                pass
+        return snap
 
     def _evict_locked(self) -> None:
         if self._pipeline is not None:
@@ -232,7 +344,12 @@ class TorchDiffusersBackend:
         if self._pipeline is not None and self._loaded_model_id == model_id and self._loaded_mode == mode:
             return self._pipeline, dev, torch
 
+        prev_model_id = self._loaded_model_id
         self._evict_locked()
+        if prev_model_id and prev_model_id != model_id:
+            self._evict_model_cache_locked(prev_model_id)
+        self._check_cache_headroom_locked(model_id)
+
         load_kwargs: dict[str, Any] = {"torch_dtype": dt}
         if self._cache_dir is not None:
             load_kwargs["cache_dir"] = str(self._cache_dir / "hub")
@@ -241,12 +358,24 @@ class TorchDiffusersBackend:
         pipe: Any = None
         if mode == "inpaint":
             auto_inpaint = getattr(diffusers, "AutoPipelineForInpainting", None)
-            if auto_inpaint is not None:
+            if auto_inpaint is None:
+                raise ValueError(f"Installed diffusers package does not expose AutoPipelineForInpainting for {model_id!r}")
+            try:
                 pipe = auto_inpaint.from_pretrained(model_id, **load_kwargs)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Model {model_id!r} does not support inpaint mode via Diffusers AutoPipeline: {exc}"
+                ) from exc
         elif mode == "img2img":
             auto_i2i = getattr(diffusers, "AutoPipelineForImage2Image", None)
-            if auto_i2i is not None:
+            if auto_i2i is None:
+                raise ValueError(f"Installed diffusers package does not expose AutoPipelineForImage2Image for {model_id!r}")
+            try:
                 pipe = auto_i2i.from_pretrained(model_id, **load_kwargs)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Model {model_id!r} does not support img2img mode via Diffusers AutoPipeline: {exc}"
+                ) from exc
 
         if pipe is None:
             if "lumina-image-2" in low and hasattr(diffusers, "Lumina2Pipeline"):
@@ -329,8 +458,10 @@ class TorchDiffusersBackend:
                 if "strength" in sig_params:
                     kwargs["strength"] = max(0.05, min(1.0, float(req.strength)))
                 if mode == "inpaint" and req.mask_image is not None and "mask_image" in sig_params:
-                    kwargs["mask_image"] = req.mask_image.convert("L").resize(
-                        (req.width, req.height), Image.Resampling.NEAREST
+                    kwargs["mask_image"] = ImageOps.fit(
+                        req.mask_image.convert("L"),
+                        (req.width, req.height),
+                        method=Image.Resampling.NEAREST,
                     )
 
             with torch.inference_mode():
@@ -391,6 +522,9 @@ def create_diffusers_worker_app(
     api_key_env: str | None = None,
     device: str = "auto",
     dtype: str = "bf16",
+    evict_cache_on_swap: bool = False,
+    min_cache_free_gb: float = 2.0,
+    strict_models: bool = False,
     backend: DiffusersWorkerBackend | None = None,
 ) -> FastAPI:
     """Build a FastAPI OpenAI-compatible image generation worker app."""
@@ -400,6 +534,8 @@ def create_diffusers_worker_app(
         cache_dir=cache_dir,
         device=device,
         dtype=dtype,
+        evict_cache_on_swap=evict_cache_on_swap,
+        min_cache_free_gb=min_cache_free_gb,
     )
     key_env = str(api_key_env or "").strip() or None
 
@@ -461,34 +597,69 @@ def create_diffusers_worker_app(
 
         init_im: Image.Image | None = None
         mask_im: Image.Image | None = None
+        raw_mask: Image.Image | None = None
         try:
+            if body.mask and not body.init_image:
+                raise ValueError("Directive 5 violation: mask requires init_image")
             if body.init_image:
                 init_im = decode_data_uri_image(body.init_image, mode="RGB")
             if body.mask:
-                mask_im = decode_data_uri_image(body.mask, mode="L")
+                raw_mask = decode_data_uri_image(body.mask, mode=None)
+                mask_im = validate_worker_mask_image(raw_mask)
         except ValueError as exc:
+            if init_im is not None:
+                init_im.close()
+            if raw_mask is not None:
+                raw_mask.close()
+            if mask_im is not None:
+                mask_im.close()
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+        finally:
+            if raw_mask is not None:
+                raw_mask.close()
 
-        req_model = str(body.model or "").strip() or (
+        raw_model = str(body.model or "").strip() or (
             worker_backend.list_models()[0] if worker_backend.list_models() else default_model
         )
         try:
-            result = worker_backend.generate(
-                WorkerGenerationRequest(
-                    model=req_model,
-                    prompt=body.prompt,
-                    negative_prompt=str(body.negative_prompt or "").strip(),
-                    width=width,
-                    height=height,
-                    seed=body.seed,
-                    num_inference_steps=body.num_inference_steps,
-                    guidance_scale=body.guidance_scale,
-                    sampler=body.sampler,
-                    strength=body.strength,
-                    init_image=init_im,
-                    mask_image=mask_im,
-                )
+            req_model = validate_worker_model_id(
+                raw_model,
+                allowed_models=worker_backend.list_models(),
+                strict_models=strict_models,
             )
+        except ValueError as exc:
+            if init_im is not None:
+                init_im.close()
+            if mask_im is not None:
+                mask_im.close()
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+
+        results: list[WorkerGenerationResult] = []
+        try:
+            for idx in range(body.n):
+                iter_seed = (int(body.seed) + idx) if body.seed is not None else None
+                results.append(
+                    worker_backend.generate(
+                        WorkerGenerationRequest(
+                            model=req_model,
+                            prompt=body.prompt,
+                            negative_prompt=str(body.negative_prompt or "").strip(),
+                            width=width,
+                            height=height,
+                            seed=iter_seed,
+                            num_inference_steps=body.num_inference_steps,
+                            guidance_scale=body.guidance_scale,
+                            sampler=body.sampler,
+                            strength=body.strength,
+                            init_image=init_im,
+                            mask_image=mask_im,
+                        )
+                    )
+                )
+        except InsufficientStorageError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_507_INSUFFICIENT_STORAGE, detail=str(exc)
+            ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
         except Exception as exc:
@@ -502,21 +673,25 @@ def create_diffusers_worker_app(
             if mask_im is not None:
                 mask_im.close()
 
+        first = results[0]
+        total_elapsed = round(sum(r.elapsed_sec for r in results), 3)
         return {
             "created": int(time.time()),
-            "model": result.model,
+            "model": first.model,
             "data": [
                 {
-                    "b64_json": base64.b64encode(result.png_bytes).decode("ascii"),
+                    "b64_json": base64.b64encode(r.png_bytes).decode("ascii"),
                     "revised_prompt": body.prompt,
                 }
+                for r in results
             ],
             "meta": {
-                "width": result.width,
-                "height": result.height,
-                "seed": result.seed,
-                "worker_elapsed_sec": result.elapsed_sec,
-                **result.meta,
+                "width": first.width,
+                "height": first.height,
+                "seed": first.seed,
+                "seeds": [r.seed for r in results],
+                "worker_elapsed_sec": total_elapsed,
+                **first.meta,
             },
         }
 
@@ -552,6 +727,22 @@ def build_worker_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--device", default="auto", help="Device preference: auto|cuda|mps|cpu")
     parser.add_argument("--dtype", default="bf16", help="Torch dtype: bf16|fp16|fp32")
+    parser.add_argument(
+        "--evict-cache-on-swap",
+        action="store_true",
+        help="Evict the previous model's hub cache directory inside --cache-dir when swapping checkpoints",
+    )
+    parser.add_argument(
+        "--min-cache-free-gb",
+        type=float,
+        default=2.0,
+        help="Minimum free GiB required in --cache-dir before downloading an uncached model (default: 2.0)",
+    )
+    parser.add_argument(
+        "--strict-models",
+        action="store_true",
+        help="Reject generation requests for models outside --model/--models",
+    )
     return parser
 
 
@@ -569,6 +760,9 @@ def run_diffusers_worker(argv: Sequence[str] | None = None) -> int:
         api_key_env=args.api_key_env,
         device=args.device,
         dtype=args.dtype,
+        evict_cache_on_swap=args.evict_cache_on_swap,
+        min_cache_free_gb=args.min_cache_free_gb,
+        strict_models=args.strict_models,
     )
     uvicorn.run(app, host=args.host, port=args.port)
     return 0

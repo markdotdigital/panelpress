@@ -699,6 +699,7 @@ class OpenAIImageAdapter:
                 },
             )
 
+        worker_meta = data.get("meta") if isinstance(data, dict) and isinstance(data.get("meta"), dict) else {}
         return AdapterRenderResult(
             render_id=req.render_id,
             image_path=req.out_path,
@@ -707,9 +708,18 @@ class OpenAIImageAdapter:
             seed=req.seed,
             engine_id=engine.id,
             model=chosen_model or "openai_image",
-            sampler="cloud",
+            sampler=req.sampler or "cloud",
             steps=req.steps,
             cfg_scale=req.cfg_scale,
             is_inpaint=True,
             elapsed_sec=round(time.time() - t0, 2),
+            metadata={
+                "reference_count": len(extra_refs),
+                "native_openai": native_openai,
+                **{
+                    k: v
+                    for k, v in worker_meta.items()
+                    if k in {"vram_peak_mib", "worker_elapsed_sec", "device", "pipeline"}
+                },
+            },
         )

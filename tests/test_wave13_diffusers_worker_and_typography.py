@@ -4,6 +4,7 @@ double balloons (`linked_to`), and per-character curved SFX lettering (`curve`).
 
 from __future__ import annotations
 
+import base64
 import io
 from pathlib import Path
 from typing import Any
@@ -23,14 +24,22 @@ from panelpress.adapters.cloud_image import (
 from panelpress.adapters.openai_image import OpenAIImageAdapter
 from panelpress.app import create_app
 from panelpress.compositor.koma import render_koma_page
-from panelpress.compositor.lettering import draw_sfx, render_panel_lettering
+from panelpress.compositor.lettering import (
+    draw_balloon_bridge,
+    draw_manga_balloon,
+    draw_sfx,
+    render_panel_lettering,
+)
 from panelpress.diffusers_worker import (
     DEFAULT_OPEN_DIFFUSERS_MODELS,
+    InsufficientStorageError,
+    TorchDiffusersBackend,
     WorkerGenerationRequest,
     WorkerGenerationResult,
     create_diffusers_worker_app,
     parse_size_string,
     resolve_worker_model_defaults,
+    validate_worker_model_id,
 )
 from panelpress.model_registry import get_model_registry
 from panelpress.models import Balloon, EngineConfig, Page, SfxItem, Slot
@@ -252,12 +261,16 @@ def test_wave13_diffusers_worker_and_openai_adapter_roundtrip_and_auth(
                 chunks=("Refine skylight", "", "", ""),
                 prompt="Refine skylight",
                 model="lumina_image_2_0",
+                sampler="DPM++ 2M AYS",
                 steps=30,
                 cfg_scale=4.0,
                 strength=0.65,
             ),
         )
         assert inp_res.is_inpaint is True
+        assert inp_res.sampler == "DPM++ 2M AYS"
+        assert inp_res.metadata["vram_peak_mib"] == 12100.5
+        assert inp_res.metadata["pipeline"] == "MockDiffusersPipeline"
         assert inpaint_out.is_file()
         assert len(backend.received) == 2
         rec1 = backend.received[1]
@@ -452,3 +465,180 @@ def test_wave13_connected_double_balloons_and_curved_sfx_compositing(tmp_path: P
         )
         with Image.open(out_b5) as b5_im:
             assert b5_im.size == (PAGE_W, PAGE_H) and b5_im.mode == "RGB"
+
+
+def test_wave13_diffusers_worker_hardening_mask_n_security_and_cache_eviction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _MockDiffusersBackend(["Alpha-VLLM/Lumina-Image-2.0"])
+    worker_app = create_diffusers_worker_app(
+        default_model="Alpha-VLLM/Lumina-Image-2.0",
+        strict_models=True,
+        backend=backend,
+    )
+
+    def _b64_png(im: Image.Image) -> str:
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+    init_uri = _b64_png(Image.new("RGB", (512, 512), (40, 50, 60)))
+    empty_mask_uri = _b64_png(Image.new("RGBA", (512, 512), (0, 0, 0, 0)))
+    tiny_mask_uri = _b64_png(Image.new("RGBA", (32, 32), (255, 255, 255, 255)))
+    valid_mask_uri = _b64_png(Image.new("RGBA", (512, 512), (255, 255, 255, 255)))
+
+    with TestClient(worker_app) as client:
+        # Directive 5 directly on worker: empty mask, tiny mask, and mask without init_image fail fast 422
+        assert client.post(
+            "/v1/images/generations",
+            json={"prompt": "fix hands", "size": "512x512", "init_image": init_uri, "mask": empty_mask_uri},
+        ).status_code == 422
+        assert client.post(
+            "/v1/images/generations",
+            json={"prompt": "fix hands", "size": "512x512", "init_image": init_uri, "mask": tiny_mask_uri},
+        ).status_code == 422
+        assert client.post(
+            "/v1/images/generations",
+            json={"prompt": "fix hands", "size": "512x512", "mask": valid_mask_uri},
+        ).status_code == 422
+
+        # Model path traversal & strict allowlist fail fast 422
+        assert client.post(
+            "/v1/images/generations",
+            json={"prompt": "hi", "size": "512x512", "model": "/etc/passwd"},
+        ).status_code == 422
+        assert client.post(
+            "/v1/images/generations",
+            json={"prompt": "hi", "size": "512x512", "model": "../secret/model"},
+        ).status_code == 422
+        assert client.post(
+            "/v1/images/generations",
+            json={"prompt": "hi", "size": "512x512", "model": "other-org/unlisted-model"},
+        ).status_code == 422
+        assert len(backend.received) == 0
+
+        # Multi-image `n=3` honors count and increments deterministic seed
+        r_multi = client.post(
+            "/v1/images/generations",
+            json={"prompt": "comic skyline", "size": "512x512", "n": 3, "seed": 500},
+        )
+        assert r_multi.status_code == 200
+        payload = r_multi.json()
+        assert len(payload["data"]) == 3
+        assert payload["meta"]["seeds"] == [500, 501, 502]
+        assert len(backend.received) == 3
+
+    # Unit checks for validate_worker_model_id, cache swap eviction & headroom guard (507)
+    assert validate_worker_model_id("Alpha-VLLM/Lumina-Image-2.0") == "Alpha-VLLM/Lumina-Image-2.0"
+    with pytest.raises(ValueError):
+        validate_worker_model_id("file:///tmp/evil")
+
+    cache_root = tmp_path / "hf_cache"
+    old_model_dir = cache_root / "hub" / "models--Alpha-VLLM--Lumina-Image-2.0"
+    old_model_dir.mkdir(parents=True)
+    (old_model_dir / "weights.bin").write_bytes(b"fake")
+
+    t_backend = TorchDiffusersBackend(
+        default_model="Alpha-VLLM/Lumina-Image-2.0",
+        cache_dir=cache_root,
+        evict_cache_on_swap=True,
+        min_cache_free_gb=10.0,
+    )
+    assert t_backend.status_snapshot()["evict_cache_on_swap"] is True
+    assert "cache_free_gib" in t_backend.status_snapshot()
+    t_backend._evict_model_cache_locked("Alpha-VLLM/Lumina-Image-2.0")
+    assert not old_model_dir.exists()
+
+    # Simulate low tmpfs headroom -> InsufficientStorageError (maps to HTTP 507 on worker endpoint)
+    import shutil as _shutil
+
+    monkeypatch.setattr(_shutil, "disk_usage", lambda _p: _shutil._ntuple_diskusage(100, 99, 1024**3))
+    with pytest.raises(InsufficientStorageError):
+        t_backend._check_cache_headroom_locked("lodestones/Chroma1-HD")
+
+
+def test_wave13_bridge_edge_cases_and_curved_sfx_tight_bounds() -> None:
+    # 1. Overlapping speech balloons fuse seamlessly with 0 interior black seam pixels
+    im_ov = Image.new("RGB", (500, 300), (20, 30, 50))
+    d_ov = ImageDraw.Draw(im_ov)
+    box_a = (60.0, 80.0, 260.0, 200.0)
+    box_b = (230.0, 90.0, 430.0, 210.0)
+    draw_manga_balloon(d_ov, "First", "Nova", box_a, (160, 260), draw_text=False)
+    draw_manga_balloon(d_ov, "Second", "Nova", box_b, (330, 260), draw_tail=False, draw_text=False)
+    draw_balloon_bridge(d_ov, box_a, box_b)
+    ov_crop = np.asarray(im_ov.crop((235, 134, 258, 156)), dtype=np.uint8)
+    assert int(np.count_nonzero(np.max(ov_crop, axis=2) < 80)) == 0
+
+    # 2. Wide shout starburst bridge penetrates past 0.90*rx valleys (0 dark teeth in channel)
+    im_sh = Image.new("RGB", (700, 300), (20, 30, 50))
+    d_sh = ImageDraw.Draw(im_sh)
+    sa = (20.0, 60.0, 300.0, 220.0)
+    sb = (380.0, 60.0, 660.0, 220.0)
+    draw_manga_balloon(d_sh, "HEY!", "Nova", sa, (160, 280), style="shout", draw_text=False)
+    draw_manga_balloon(d_sh, "NOW!", "Nova", sb, (520, 280), style="shout", draw_tail=False, draw_text=False)
+    draw_balloon_bridge(d_sh, sa, sb, style_a="shout", style_b="shout")
+    sh_band = np.asarray(im_sh.crop((285, 134, 395, 146)), dtype=np.uint8)
+    assert int(np.count_nonzero(np.max(sh_band, axis=2) < 120)) == 0
+
+    # 3. Overlapping thought clouds fuse cleanly without dark interior dots
+    im_th = Image.new("RGB", (500, 300), (20, 30, 50))
+    d_th = ImageDraw.Draw(im_th)
+    draw_manga_balloon(d_th, "Hmm", "Nova", box_a, (160, 260), style="thought", draw_text=False)
+    draw_manga_balloon(d_th, "Wait", "Nova", box_b, (330, 260), style="thought", draw_tail=False, draw_text=False)
+    draw_balloon_bridge(d_th, box_a, box_b, style_a="thought", style_b="thought")
+    th_crop = np.asarray(im_th.crop((235, 134, 258, 156)), dtype=np.uint8)
+    assert int(np.count_nonzero(np.max(th_crop, axis=2) < 80)) == 0
+
+    # 4. Whisper bridge uses dashed edges rather than a continuous solid line
+    im_wh = Image.new("RGB", (600, 300), (20, 30, 50))
+    d_wh = ImageDraw.Draw(im_wh)
+    wa = (40.0, 60.0, 240.0, 200.0)
+    wb = (360.0, 60.0, 560.0, 200.0)
+    draw_manga_balloon(d_wh, "psst", "Nova", wa, (140, 260), style="whisper", draw_text=False)
+    draw_manga_balloon(d_wh, "quiet", "Nova", wb, (460, 260), style="whisper", draw_tail=False, draw_text=False)
+    draw_balloon_bridge(d_wh, wa, wb, style_a="whisper", style_b="whisper")
+    wh_top = np.asarray(im_wh.crop((255, 114, 345, 128)), dtype=np.uint8)
+    col_has_edge = np.any((wh_top[:, :, 0] < 120) & (wh_top[:, :, 0] > 40) & (wh_top[:, :, 2] > 80), axis=0)
+    assert 0.35 <= float(np.mean(col_has_edge)) <= 0.78
+
+    # 5. Multiple id-less dict balloons linking to the same target all connect & suppress redundant tails
+    im_nid = Image.new("RGB", (640, 480), (15, 20, 35))
+    smeta = {"slot_id": "s1", "bbox": (0, 0, 640, 480), "polygon": [(0, 0), (640, 0), (640, 480), (0, 480)], "is_inset": False}
+    pdata = {
+        "slot_id": "s1",
+        "panel_id": "p1_s1",
+        "panel_type": "character",
+        "dialogue": [
+            {"id": "bal_1", "speaker": "A", "text": "One", "coords": [0.35, 0.08, 0.65, 0.28], "lock_coords": True},
+            {"speaker": "A", "text": "Two", "coords": [0.04, 0.45, 0.34, 0.65], "lock_coords": True, "linked_to": "bal_1"},
+            {"speaker": "A", "text": "Three", "coords": [0.66, 0.45, 0.96, 0.65], "lock_coords": True, "linked_to": "bal_1"},
+        ],
+    }
+    res_nid = render_panel_lettering(im_nid, smeta, pdata, slot_rgb_override=im_nid.copy())
+    assert [b["draw_tail"] for b in res_nid["resolved_balloons"]] == [True, False, False]
+
+    # 6. Short high-scale curved SFX stays centered without patch clipping, and scaled curved burst clamps inside panel
+    im_s = Image.new("RGB", (500, 300), (0, 0, 0))
+    draw_sfx(ImageDraw.Draw(im_s), "!!", (250.0, 150.0), scale=2.0, curve=1.0, sfx_style="neon_glow", angle=0.0)
+    arr_s = np.asarray(im_s, dtype=np.uint8)
+    _, xs_s = np.where(np.max(arr_s, axis=2) > 5)
+    assert abs(0.5 * (float(xs_s.min()) + float(xs_s.max())) - 250.0) < 8.0
+
+    im_p = Image.new("RGB", (640, 640), (10, 12, 20))
+    slot_big = Slot(
+        slot_id="s1",
+        panel_id="p1_s1",
+        sfx=[SfxItem(text="KABOOM!", coords=(0.5, 0.08), scale=1.8, curve=0.9, sfx_style="impact_burst")],
+    )
+    summ_big = render_panel_lettering(
+        im_p,
+        {"slot_id": "s1", "bbox": (0, 0, 640, 640), "polygon": [(0, 0), (640, 0), (640, 640), (0, 640)], "is_inset": False},
+        slot_big,
+        slot_rgb_override=im_p.copy(),
+    )
+    arr_p = np.asarray(im_p, dtype=np.uint8)
+    ys_p, _ = np.where(np.max(np.abs(arr_p.astype(int) - np.array([10, 12, 20])), axis=2) > 20)
+    assert int(ys_p.min()) >= 5
+    rep_box = summ_big["resolved_sfx"][0]["canvas_bbox"]
+    assert abs(rep_box[1] - float(ys_p.min())) <= 8.0
+    assert abs(rep_box[3] - float(ys_p.max())) <= 8.0

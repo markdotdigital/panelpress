@@ -183,4 +183,37 @@ describe("Wave 13: Connected Balloons, Curved SFX, Letter Undo/Redo & Live Print
     expect(html).toContain("Codex Filigree");
     expect(html).toContain("5px");
   });
+
+  it("deduplicates bidirectional balloon bridges and suppresses redundant tail preview for same-speaker linked balloons", () => {
+    const page = makeWave13Page();
+    // Make link bidirectional and clear secondary tail_target (same speaker Nova)
+    page.slots.s1.balloons[0].linked_to = "bal_2";
+    page.slots.s1.balloons[1].tail_target = null;
+
+    const html = renderToStaticMarkup(
+      <B5Canvas
+        slug="wave13-dedup"
+        page={page}
+        templateMeta={TEMPLATE_RADIAL}
+        mode="letter"
+        activeSlotId="s1"
+        renderProgress={{}}
+        engines={[]}
+        defaultImageEngineId={null}
+        cacheBust={1}
+        onSelectSlot={vi.fn()}
+        onSwipePage={vi.fn()}
+        onToggleSlotLock={vi.fn().mockResolvedValue(undefined)}
+        onCommitLettering={vi.fn().mockResolvedValue(undefined)}
+        onExitLetterMode={vi.fn()}
+        onSubmitInpaint={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+
+    const bridgeMatches = html.match(/data-testid="letter-balloon-bridge-\d+"/g) ?? [];
+    expect(bridgeMatches).toHaveLength(1);
+    // Only balloon #1 draws a dashed tail guide line; balloon #2's redundant tail is suppressed WYSIWYG
+    const dashedTailGuides = html.match(/stroke="#E5484D" stroke-width="0.6"/g) ?? [];
+    expect(dashedTailGuides).toHaveLength(1);
+  });
 });

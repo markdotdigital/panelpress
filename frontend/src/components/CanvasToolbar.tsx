@@ -173,6 +173,32 @@ export function CanvasToolbar({
   const chromeSummaryRef = useRef<HTMLElement | null>(null);
   const [alignRight, setAlignRight] = useState(false);
   const [chromeAlignRight, setChromeAlignRight] = useState(false);
+  const [draftBorderWidth, setDraftBorderWidth] = useState<number>(pageChrome?.border_width ?? 4);
+  const borderWidthTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (typeof pageChrome?.border_width === "number") {
+      setDraftBorderWidth(pageChrome.border_width);
+    }
+  }, [pageChrome?.border_width]);
+
+  useEffect(() => {
+    return () => {
+      if (borderWidthTimerRef.current !== null) {
+        window.clearTimeout(borderWidthTimerRef.current);
+      }
+    };
+  }, []);
+
+  const commitBorderWidth = (width: number) => {
+    if (borderWidthTimerRef.current !== null) {
+      window.clearTimeout(borderWidthTimerRef.current);
+      borderWidthTimerRef.current = null;
+    }
+    if (onUpdatePageChrome && pageChrome && width !== pageChrome.border_width) {
+      onUpdatePageChrome({ border_width: width });
+    }
+  };
 
   const closeMoreMenu = () => {
     if (moreRef.current) {
@@ -494,22 +520,32 @@ export function CanvasToolbar({
               <div className="flex items-center justify-between text-[11px] text-[#E6E8EC]">
                 <span>Border Width</span>
                 <span className="font-mono text-[10px] text-[#00CEC9]">
-                  {pageChrome.border_width}px
+                  {draftBorderWidth}px
                 </span>
               </div>
               <input
                 type="range"
                 data-testid="toolbar-border-width-slider"
                 aria-label="Panel border width"
-                aria-valuetext={`${pageChrome.border_width} pixels`}
+                aria-valuetext={`${draftBorderWidth} pixels`}
                 disabled={Boolean(busyAction)}
                 min={1}
                 max={12}
                 step={1}
-                value={pageChrome.border_width}
-                onChange={(e) =>
-                  onUpdatePageChrome({ border_width: Number(e.target.value) })
-                }
+                value={draftBorderWidth}
+                onChange={(e) => {
+                  const nextW = Number(e.target.value);
+                  setDraftBorderWidth(nextW);
+                  if (borderWidthTimerRef.current !== null) {
+                    window.clearTimeout(borderWidthTimerRef.current);
+                  }
+                  borderWidthTimerRef.current = window.setTimeout(() => {
+                    commitBorderWidth(nextW);
+                  }, 220);
+                }}
+                onPointerUp={() => commitBorderWidth(draftBorderWidth)}
+                onKeyUp={() => commitBorderWidth(draftBorderWidth)}
+                onBlur={() => commitBorderWidth(draftBorderWidth)}
                 className="w-full accent-[#00CEC9] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00CEC9]"
               />
             </label>

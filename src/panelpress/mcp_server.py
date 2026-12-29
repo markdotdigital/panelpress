@@ -563,11 +563,13 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "Patch a page's template_id, scene_header, cover_meta, and/or individual slot prompts and lettering. "
             "Set panel_type='character' (default) with character_profile_ids to enable Cast Bible reference locks, "
             "or panel_type='environment' to disable character locks. "
-            "Lettering fields: balloons=[{speaker, text, style ('speech'|'thought'|'shout'|'whisper'), "
+            "Lettering fields: balloons=[{id, speaker, text, style ('speech'|'thought'|'shout'|'whisper'), "
             "position ('auto'|'top_left'|'top_right'|'bottom_left'|'bottom_right'|'top_center'|'bottom_center'), "
-            "coords: [x0,y0,x1,y1], tail_target: [x,y]}], "
+            "coords: [x0,y0,x1,y1], tail_target: [x,y], linked_to: '<partner_balloon_id>'}], "
             "captions=[{text, position ('auto'|'top'|'bottom'|'top_left'|'top_right'|'bottom_left'|'bottom_right'), coords: [x0,y0,x1,y1]}], "
-            "sfx=[{text, position, coords: [x,y], color: '#fd79a8', outline_color: '#10131a'}]."
+            "sfx=[{text, position, coords: [x,y], color: '#fd79a8', outline_color: '#10131a', "
+            "sfx_style ('auto'|'impact_burst'|'kinetic_slant'|'neon_glow'|'noir_ink'|'whisper_float'), "
+            "angle (-45..45), scale (0.5..2.0), curve (-1.0..1.0)}]."
         ),
         {
             "slug": {"type": "string", "description": "Target project slug."},

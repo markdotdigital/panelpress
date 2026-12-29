@@ -781,12 +781,22 @@ export function App() {
         prevProj.tone_harmonization !== updated.tone_harmonization ||
         JSON.stringify(prevProj.page_chrome ?? null) !==
           JSON.stringify(updated.page_chrome ?? null));
-    if (visualSettingsChanged && activePage?.composite_path) {
+    const hasRenderedArt = Boolean(
+      activePage &&
+        Object.values(activePage.slots).some((s) => Array.isArray(s.renders) && s.renders.length > 0)
+    );
+    if (visualSettingsChanged && activePage && (activePage.composite_path || hasRenderedArt)) {
+      setBusyAction("composite");
       try {
         await api.compositePage(updated.slug, activePage.page_number, false);
         bumpCacheBust();
+        if (!activePage.composite_path) {
+          await loadProjectBySlug(updated.slug);
+        }
       } catch {
         // Non-fatal if composite refresh cannot run immediately
+      } finally {
+        setBusyAction((cur) => (cur === "composite" ? null : cur));
       }
     }
   };
@@ -2800,9 +2810,10 @@ export function App() {
                 onToggleRawArt={() => setShowRawArt((v) => !v)}
                 pageChrome={project.page_chrome}
                 onUpdatePageChrome={(patch) => {
-                  void handlePatchProject(project.slug, {
+                  const latest = projectRef.current ?? project;
+                  void handlePatchProject(latest.slug, {
                     page_chrome: {
-                      ...project.page_chrome,
+                      ...latest.page_chrome,
                       ...patch,
                     },
                   })

@@ -2085,9 +2085,14 @@ export function SlotSheet({
                     type="button"
                     onClick={() => {
                       if (aimingBalloonIdx === idx) setAimingBalloonIdx(null);
+                      const removedId = b.id;
                       updateDraft((prev) => ({
                         ...prev,
-                        balloons: prev.balloons.filter((_, i) => i !== idx),
+                        balloons: prev.balloons
+                          .filter((_, i) => i !== idx)
+                          .map((item) =>
+                            item.linked_to === removedId ? { ...item, linked_to: null } : item
+                          ),
                       }));
                     }}
                     aria-label="Remove balloon"
