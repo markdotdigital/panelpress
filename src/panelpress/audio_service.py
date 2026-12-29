@@ -139,6 +139,32 @@ def _get_engine_probed_voices(
     return []
 
 
+def resolve_beat_tts_engine_id(
+    project: ProjectState,
+    member: CastMember | None,
+    *,
+    voice_mode: Literal["cast", "single"] = "cast",
+    requested_engine_id: str | None = None,
+) -> str | None:
+    """
+    Resolve effective TTS engine ID consistently across playback scripting,
+    beat synthesis, and Audio Drama / Motion Comic mastering:
+    - An explicit session override (`requested_engine_id` differing from `project.default_tts_engine_id`)
+      wins for all beats.
+    - Otherwise in `cast` mode, a character's pinned `member.voice_engine_id` wins.
+    - Otherwise fall back to `requested_engine_id` or `project.default_tts_engine_id`.
+    """
+    req_clean = str(requested_engine_id or "").strip() or None
+    proj_default = str(project.default_tts_engine_id or "").strip() or None
+    if req_clean and req_clean != proj_default:
+        return req_clean
+    if voice_mode == "cast" and member is not None:
+        char_eng = str(member.voice_engine_id or "").strip() or None
+        if char_eng:
+            return char_eng
+    return req_clean or proj_default
+
+
 def _voice_pool_for_engine(
     engine: EngineConfig | None,
     engine_registry: EngineRegistry | None = None,
@@ -1429,11 +1455,12 @@ def build_playback_script(
                     narrator_voice_description=narrator_base,
                 )
 
-            # Allow per-character TTS engine pinning (e.g., tower-chatterbox for expressive leads)
-            char_eng_id = (
-                str(member.voice_engine_id or "").strip() or None
-                if (voice_mode == "cast" and member is not None)
-                else None
+            # Allow per-character TTS engine pinning (e.g., local-chatterbox for expressive leads)
+            resolved_beat_eng_id = resolve_beat_tts_engine_id(
+                project,
+                member,
+                voice_mode=voice_mode,
+                requested_engine_id=requested_engine_id,
             )
             beat_tier = tier
             beat_eng = active_tts_eng
@@ -1441,16 +1468,15 @@ def build_playback_script(
             beat_model = resolved_tts_model
             beat_use_kokoro = use_kokoro_keys
             if (
-                char_eng_id
+                resolved_beat_eng_id
                 and config_manager is not None
                 and engine_registry is not None
-                and (not requested_engine_id or requested_engine_id == project.default_tts_engine_id)
-                and (active_tts_eng is None or char_eng_id != active_tts_eng.id)
+                and (active_tts_eng is None or resolved_beat_eng_id != active_tts_eng.id)
             ):
                 c_tier, c_eng, c_adapter, _, _ = _resolve_tts_routing(
                     config_manager,
                     engine_registry,
-                    requested_engine_id=char_eng_id,
+                    requested_engine_id=resolved_beat_eng_id,
                 )
                 if c_eng is not None and c_adapter is not None:
                     beat_tier = c_tier
@@ -2544,14 +2570,11 @@ def export_audio_drama_mix(
             eff_speed = float(member.voice_speed if member else 1.0) * float(
                 beat.get("prosody_speed_mult") or 1.0
             )
-            beat_eng_id = (
-                requested_engine_id
-                or (
-                    str(member.voice_engine_id or "").strip() or None
-                    if (voice_mode == "cast" and member is not None)
-                    else None
-                )
-                or project.default_tts_engine_id
+            beat_eng_id = resolve_beat_tts_engine_id(
+                project,
+                member,
+                voice_mode=voice_mode,
+                requested_engine_id=requested_engine_id,
             )
             synth = synthesize_text_cached(
                 project_slug=project.slug,

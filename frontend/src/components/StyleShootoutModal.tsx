@@ -15,6 +15,7 @@ import {
   promoteShootoutWinner,
   runSlotShootout,
 } from "../api/client";
+import { filterImageCheckpoints } from "../utils/slice3";
 import { DEFAULT_STYLE_PRESETS } from "./ProjectModal";
 
 interface StyleShootoutModalProps {
@@ -23,6 +24,7 @@ interface StyleShootoutModalProps {
   slug: string;
   pageNumber: number;
   slot: Slot;
+  currentStylePreset?: string | null;
   stylePresets?: StylePresetInfo[];
   installedModels?: EngineModelEntry[];
   defaultEngineId?: string | null;
@@ -56,6 +58,7 @@ export function StyleShootoutModal({
   slug,
   pageNumber,
   slot,
+  currentStylePreset = null,
   stylePresets,
   installedModels = [],
   defaultEngineId = null,
@@ -63,13 +66,12 @@ export function StyleShootoutModal({
 }: StyleShootoutModalProps) {
   const titleId = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const pollActiveRef = useRef(false);
   const presets = stylePresets && stylePresets.length > 0 ? stylePresets : DEFAULT_STYLE_PRESETS;
-  const checkpointModels = installedModels.filter(
-    (m) => m.installed && (m.asset_kind ?? "checkpoint") === "checkpoint"
-  );
+  const checkpointModels = filterImageCheckpoints(installedModels);
 
   const [candidates, setCandidates] = useState<DraftCandidate[]>(() =>
-    makeDefaultCandidates(undefined, checkpointModels)
+    makeDefaultCandidates(currentStylePreset, checkpointModels)
   );
   const [sharedSeedInput, setSharedSeedInput] = useState<string>("");
   const [running, setRunning] = useState(false);
@@ -78,7 +80,17 @@ export function StyleShootoutModal({
   const [stageText, setStageText] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<SlotShootoutResponse | null>(null);
+  const [resultCacheBust, setResultCacheBust] = useState<number>(0);
   const [promotingId, setPromotingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      pollActiveRef.current = false;
+    }
+    return () => {
+      pollActiveRef.current = false;
+    };
+  }, [open]);
 
   useEffect(() => {
     const dlg = dialogRef.current;
@@ -98,6 +110,7 @@ export function StyleShootoutModal({
 
   // Light-dismiss fallback for browsers without native `closedby="any"` (per Modern Web Guidance)
   useEffect(() => {
+    if (!open) return;
     const dlg = dialogRef.current;
     if (!dlg || typeof HTMLDialogElement === "undefined") return;
     if ("closedBy" in HTMLDialogElement.prototype) return;
@@ -126,7 +139,7 @@ export function StyleShootoutModal({
       dlg.removeEventListener("pointerdown", onDown);
       dlg.removeEventListener("pointerup", onUp);
     };
-  }, []);
+  }, [open]);
 
   if (!open) return null;
 
@@ -156,6 +169,7 @@ export function StyleShootoutModal({
   };
 
   const handleRunShootout = async () => {
+    pollActiveRef.current = true;
     setRunning(true);
     setError(null);
     setResult(null);
@@ -178,39 +192,64 @@ export function StyleShootoutModal({
         async_mode: true,
       });
 
+      if (!pollActiveRef.current) return;
       if (Array.isArray(resp.candidates)) {
+        setResultCacheBust(Date.now());
         setResult(resp as SlotShootoutResponse);
         setProgressPct(100);
         setStageText("Shootout complete");
+      } else if ((resp as unknown as { approval_needed?: boolean; reason?: string }).approval_needed) {
+        setError(
+          (resp as unknown as { reason?: string }).reason ||
+            "Protected engine requires human approval before running A/B Shootout."
+        );
       } else if (resp.job_id) {
         const jid = resp.job_id;
         setJobId(jid);
-        for (;;) {
+        while (pollActiveRef.current) {
           const st = await fetchJobStatus<SlotShootoutResponse>(jid);
+          if (!pollActiveRef.current) break;
           if (typeof st.progress_pct === "number") {
             setProgressPct(st.progress_pct);
           }
           setStageText(st.detail || st.stage || "Rendering candidates...");
-          if (st.status === "completed" && st.result) {
-            setProgressPct(100);
-            setResult(st.result);
+          if (st.status === "completed") {
+            if (st.result) {
+              setProgressPct(100);
+              setResultCacheBust(Date.now());
+              setResult(st.result);
+            } else {
+              setError("Shootout completed without candidate results.");
+            }
+            break;
+          }
+          if (st.status === "approval_needed" || st.approval_needed) {
+            setError(
+              st.error ||
+                "Protected engine requires human approval in Engine Manager before running A/B Shootout."
+            );
             break;
           }
           if (st.status === "cancelled") {
             setError("Shootout cancelled.");
             break;
           }
-          if (st.status === "failed") {
-            throw new Error(st.error || "Shootout failed");
+          if (st.status === "failed" || st.status !== "running") {
+            throw new Error(st.error || `Shootout stopped (${st.status})`);
           }
           await new Promise((r) => window.setTimeout(r, 650));
         }
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "A/B Shootout failed");
+      if (pollActiveRef.current) {
+        setError(err instanceof Error ? err.message : "A/B Shootout failed");
+      }
     } finally {
-      setRunning(false);
-      setJobId(null);
+      if (pollActiveRef.current) {
+        setRunning(false);
+        setJobId(null);
+      }
+      pollActiveRef.current = false;
     }
   };
 
@@ -454,7 +493,7 @@ export function StyleShootoutModal({
                       <div className="relative bg-black/60 aspect-[4/3] flex items-center justify-center overflow-hidden">
                         {cand.image_url ? (
                           <img
-                            src={`${cand.image_url}?t=${Date.now()}`}
+                            src={`${cand.image_url}?t=${resultCacheBust || 1}`}
                             alt={cand.label}
                             className="w-full h-full object-contain"
                           />

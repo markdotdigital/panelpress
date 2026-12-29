@@ -18,6 +18,7 @@ JobKind = Literal[
     "render_location_sheet",
     "export_video",
     "ab_shootout",
+    "auto_polish",
 ]
 JobStatus = Literal["running", "completed", "failed", "approval_needed", "cancelled"]
 
@@ -142,6 +143,21 @@ class JobManager:
         ).start()
         return self.get_status(job_id) or {"job_id": job_id, "status": "running"}
 
+    def set_active_engine(
+        self,
+        job_id: str,
+        *,
+        engine_id: str | None,
+        adapter_type: str | None = None,
+    ) -> None:
+        """Update the currently executing engine/adapter on a multi-step job for live cancellation."""
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            if rec is None or rec.get("status") != "running":
+                return
+            rec["engine_id"] = engine_id
+            rec["_adapter_type"] = adapter_type
+
     def update_progress(
         self,
         job_id: str,
@@ -155,6 +171,9 @@ class JobManager:
             rec = self._jobs.get(job_id)
             if rec is None:
                 return None
+            if rec.get("status") != "running":
+                payload = {k: v for k, v in rec.items() if not str(k).startswith("_")}
+                return sanitize_for_json(payload)
             if progress_pct is not None:
                 rec["progress_pct"] = round(max(0.0, min(100.0, float(progress_pct))), 1)
             if stage is not None:

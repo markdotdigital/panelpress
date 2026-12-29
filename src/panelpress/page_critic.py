@@ -1073,15 +1073,20 @@ def build_ocr_erase_mask_png(
             y0 = max(0, int(math.floor(ny0 * h)) - px_pad_y)
             x1 = min(w - 1, int(math.ceil(nx1 * w)) + px_pad_x)
             y1 = min(h - 1, int(math.ceil(ny1 * h)) + px_pad_y)
-            # Guarantee at least a 20x20 patch (>= 400 active pixels > Directive 5 >= 100 floor)
+            # Guarantee at least a 20x20 patch (>= 400 active pixels > Directive 5 >= 100 floor),
+            # clamping back inward when the box hugs the right/bottom panel edges.
             if (x1 - x0 + 1) < 20:
                 cx = (x0 + x1) // 2
                 x0 = max(0, cx - 10)
-                x1 = min(w - 1, x0 + 20)
+                x1 = min(w - 1, x0 + 19)
+                if (x1 - x0 + 1) < 20:
+                    x0 = max(0, x1 - 19)
             if (y1 - y0 + 1) < 20:
                 cy = (y0 + y1) // 2
                 y0 = max(0, cy - 10)
-                y1 = min(h - 1, y0 + 20)
+                y1 = min(h - 1, y0 + 19)
+                if (y1 - y0 + 1) < 20:
+                    y0 = max(0, y1 - 19)
             draw.rectangle([x0, y0, x1, y1], fill=255)
             drawn += 1
 

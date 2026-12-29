@@ -40,6 +40,7 @@ from panelpress.shootout_service import (
     promote_shootout_winner,
     run_slot_shootout,
 )
+from panelpress.style_presets import resolve_style_preset
 
 router = APIRouter(prefix="/api", tags=["render"])
 
@@ -506,7 +507,11 @@ def slot_shootout_endpoint(
                 render_service=svc,
             )
 
-        # Preflight slot & lock validation before submitting background shootout job
+        # Preflight slot, lock, & candidate style validation before submitting background shootout job
+        for cand in resolved_req.candidates:
+            raw_sp = str(cand.style_preset or "").strip()
+            if raw_sp and resolve_style_preset(raw_sp) is None:
+                raise ValueError(f"Unknown style_preset {raw_sp!r} in shootout candidate")
         project = svc.project_store.get_project(clean_slug)
         page, slot = svc.project_store.resolve_slot(
             project, slot_id, page_number=resolved_req.page_number
@@ -515,6 +520,14 @@ def slot_shootout_endpoint(
             raise SlotLockedError(
                 f"Slot {slot.panel_id} is locked/approved; pass override_locked=True to run A/B shootout."
             )
+        initial_engine_id: str | None = None
+        initial_adapter_type: str | None = None
+        try:
+            first_eng, _ = svc._resolve_engine(resolved_req.candidates[0].engine_id, slot, project)
+            initial_engine_id = first_eng.id
+            initial_adapter_type = first_eng.adapter
+        except Exception:
+            pass
         job_id = f"sjob_{uuid4().hex[:10]}"
         mgr = get_job_manager(request)
         sync_req = resolved_req.model_copy(
@@ -534,6 +547,9 @@ def slot_shootout_endpoint(
                     },
                 )
 
+            def _on_eng_start(eng_id: str, adp_type: str) -> None:
+                mgr.set_active_engine(job_id, engine_id=eng_id, adapter_type=adp_type)
+
             return run_slot_shootout(
                 slug=clean_slug,
                 slot_id_or_panel_id=slot.slot_id,
@@ -541,6 +557,8 @@ def slot_shootout_endpoint(
                 render_service=svc,
                 cancel_event=cancel_event,
                 progress_cb=_on_prog,
+                job_id=job_id,
+                on_engine_start=_on_eng_start,
             )
 
         mgr.submit(
@@ -551,6 +569,8 @@ def slot_shootout_endpoint(
                 "slot_id": slot.slot_id,
                 "panel_id": slot.panel_id,
                 "page_number": page.page_number,
+                "engine_id": initial_engine_id,
+                "_adapter_type": initial_adapter_type,
                 "stage": "queued",
                 "detail": f"Queued {len(sync_req.candidates)}-candidate A/B shootout",
             },

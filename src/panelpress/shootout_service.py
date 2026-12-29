@@ -12,6 +12,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from panelpress.adapters.cloud_image import RenderCancelledError
+from panelpress.approval_gate import ApprovalRequiredError
 from panelpress.compositor.koma import render_koma_page
 from panelpress.models import (
     LoraSpec,
@@ -72,6 +73,8 @@ def run_slot_shootout(
     render_service: RenderService,
     cancel_event: threading.Event | None = None,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    job_id: str | None = None,
+    on_engine_start: Callable[[str, str], None] | None = None,
 ) -> dict[str, Any]:
     """
     Render 2..4 style/model candidates on a single slot without permanently mutating
@@ -81,6 +84,18 @@ def run_slot_shootout(
     clean_slug = validate_slug(slug)
     store = render_service.project_store
     sse_bus = render_service.sse_bus
+
+    # Fail fast on any unknown style_preset before mutating state or touching GPU queues
+    resolved_presets: list[dict[str, Any] | None] = []
+    for cand in req.candidates:
+        raw_sp = str(cand.style_preset or "").strip()
+        if raw_sp:
+            preset_obj = resolve_style_preset(raw_sp)
+            if preset_obj is None:
+                raise ValueError(f"Unknown style_preset {raw_sp!r} in shootout candidate")
+            resolved_presets.append(preset_obj)
+        else:
+            resolved_presets.append(None)
 
     with store.get_lock(clean_slug):
         project = store.get_project(clean_slug)
@@ -95,11 +110,13 @@ def run_slot_shootout(
         target_slot_id = slot.slot_id
         target_panel_id = slot.panel_id
         orig_active_render_id = slot.active_render_id
+        orig_crop_center = slot.crop_center
         orig_chunks = list(slot.chunks)
         orig_negative = str(slot.negative_prompt or "")
         orig_model = slot.model
         orig_loras = copy.deepcopy(slot.loras)
         orig_project_style = project.style_preset
+        orig_had_composite = bool(page.composite_path)
 
     base_seed = (
         int(req.shared_seed)
@@ -137,7 +154,7 @@ def run_slot_shootout(
             if cancel_event is not None and cancel_event.is_set():
                 raise RenderCancelledError("A/B Shootout cancelled by user")
 
-            preset_obj = resolve_style_preset(cand.style_preset) if cand.style_preset else None
+            preset_obj = resolved_presets[idx]
             preset_id = str(preset_obj["id"]) if preset_obj is not None else None
             label = (
                 cand.label.strip()
@@ -188,9 +205,16 @@ def run_slot_shootout(
                 sl_f.chunks = cand_chunks[:4]
                 sl_f.negative_prompt = cand_neg
                 sl_f.loras = cand_lora_models
-                if preset_id is not None:
-                    fresh.style_preset = preset_id
+                # Always reset to orig_project_style when candidate omits style_preset (prevents leakage)
+                fresh.style_preset = preset_id if preset_id is not None else orig_project_style
                 store.save_project(fresh)
+
+            if on_engine_start is not None:
+                try:
+                    eng_obj, _ = render_service._resolve_engine(cand.engine_id, sl_f, fresh)
+                    on_engine_start(eng_obj.id, eng_obj.adapter)
+                except Exception:
+                    pass
 
             cand_seed = int(cand.seed) if cand.seed is not None else base_seed
             t0 = time.monotonic()
@@ -201,6 +225,7 @@ def run_slot_shootout(
                 steps=cand.steps,
                 cfg_scale=cand.cfg_scale,
                 seed=cand_seed,
+                job_id=job_id,
                 override_locked=True,
                 require_prompt=False,
                 async_mode=False,
@@ -212,7 +237,7 @@ def run_slot_shootout(
                     render_req,
                     cancel_event=cancel_event,
                 )
-            except RenderCancelledError:
+            except (RenderCancelledError, ApprovalRequiredError):
                 raise
             except Exception as exc:
                 results.append(
@@ -296,18 +321,27 @@ def run_slot_shootout(
                 }
             )
     finally:
-        # Always restore original project style + slot prompt/model/loras (non-destructive shootout)
+        # Always restore original project style + slot prompt/model/loras/active_render/crop_center
         with store.get_lock(clean_slug):
             fresh = store.get_project(clean_slug)
             fresh.style_preset = orig_project_style
-            sl_f = fresh.pages[target_page_number - 1].slots[target_slot_id]
+            pg_f = fresh.pages[target_page_number - 1]
+            sl_f = pg_f.slots[target_slot_id]
             sl_f.chunks = orig_chunks
             sl_f.negative_prompt = orig_negative
             sl_f.model = orig_model
             sl_f.loras = orig_loras
+            sl_f.crop_center = orig_crop_center
             if orig_active_render_id and any(r.render_id == orig_active_render_id for r in sl_f.renders):
                 sl_f.active_render_id = orig_active_render_id
+            elif orig_active_render_id is None:
+                sl_f.active_render_id = None
             store.save_project(fresh)
+        if orig_had_composite:
+            try:
+                render_service._refresh_existing_page_composite(clean_slug, target_page_number)
+            except Exception:
+                pass
 
     # Pick recommended winner among succeeded candidates
     succeeded = [r for r in results if r.get("ok") and r.get("render_id")]
@@ -324,6 +358,7 @@ def run_slot_shootout(
         )
         recommended_winner_render_id = str(best["render_id"])
 
+    selected_for_empty_slot = False
     with store.get_lock(clean_slug):
         final_project = store.get_project(clean_slug)
         final_slot = final_project.pages[target_page_number - 1].slots[target_slot_id]
@@ -332,6 +367,12 @@ def run_slot_shootout(
             final_slot.active_render_id = recommended_winner_render_id
             final_project = store.save_project(final_project)
             final_slot = final_project.pages[target_page_number - 1].slots[target_slot_id]
+            selected_for_empty_slot = True
+    if selected_for_empty_slot and orig_had_composite:
+        try:
+            render_service._refresh_existing_page_composite(clean_slug, target_page_number)
+        except Exception:
+            pass
 
     payload_out: dict[str, Any] = {
         "ok": True,

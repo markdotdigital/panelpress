@@ -681,3 +681,461 @@ def test_ab_style_model_shootout_lab_and_mcp_tools(tmp_path: Path) -> None:
         time.sleep(0.1)
     else:
         pytest.fail("Async shootout job timed out")
+
+
+# ---------------------------------------------------------------------------
+# 7. Wave 10 Review Hardening Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_shootout_style_leakage_invalid_style_approval_and_cancel_rollback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from panelpress.adapters.base import AdapterRenderResult
+    from panelpress.adapters.cloud_image import RenderCancelledError
+    from panelpress.approval_gate import ApprovalRequiredError
+
+    client, app = _make_app(tmp_path)
+    assert client.post(
+        "/api/projects",
+        json={"slug": "sh-hardening", "title": "Hardening", "page_count": 1},
+    ).status_code == 201
+    store = app.state.project_store
+    proj = store.get_project("sh-hardening")
+    proj.style_preset = "color_shonen"
+    proj.pages[0].slots["s1"].chunks = ["Knight", "armor", "cathedral", "graphic novel"]
+    store.save_project(proj)
+
+    # 1. Unknown style_preset fails fast with HTTP 400 (sync & async)
+    r_unknown = client.post(
+        "/api/projects/sh-hardening/slots/s1/shootout",
+        json={
+            "candidates": [
+                {"label": "Bad", "style_preset": "not_a_real_style", "engine_id": "blueprint-local"},
+                {"label": "Good", "style_preset": "woodcut_linocut_noir", "engine_id": "blueprint-local"},
+            ]
+        },
+    )
+    assert r_unknown.status_code == 400
+
+    # 2. Candidate 0 sets woodcut_linocut_noir, Candidate 1 omits style_preset -> MUST reset to orig ("color_shonen")
+    seen_styles: list[str | None] = []
+    from panelpress.render_service import RenderService
+
+    orig_render_slot = RenderService.render_slot
+
+    def _spy_render_slot(self: Any, slug: str, slot_id: str, req: Any, **kw: Any) -> dict[str, Any]:
+        seen_styles.append(self.project_store.get_project(slug).style_preset)
+        return orig_render_slot(self, slug, slot_id, req, **kw)
+
+    monkeypatch.setattr(RenderService, "render_slot", _spy_render_slot)
+    r_leak = client.post(
+        "/api/projects/sh-hardening/slots/s1/shootout",
+        json={
+            "run_qa": False,
+            "candidates": [
+                {"label": "Woodcut", "style_preset": "woodcut_linocut_noir", "engine_id": "blueprint-local"},
+                {"label": "KeepCurrent", "style_preset": None, "engine_id": "blueprint-local"},
+            ],
+        },
+    )
+    assert r_leak.status_code == 200, r_leak.text
+    assert seen_styles == ["woodcut_linocut_noir", "color_shonen"]
+    monkeypatch.setattr(RenderService, "render_slot", orig_render_slot)
+
+    # 3. ApprovalRequiredError propagates cleanly (sync -> HTTP 202 approval_needed, async -> status=approval_needed)
+    def _raise_approval(*a: Any, **kw: Any) -> dict[str, Any]:
+        raise ApprovalRequiredError(
+            "Human approval required",
+            engine_id="protected-node",
+            reason="Human approval required",
+            panel_id="p1_s1",
+        )
+
+    monkeypatch.setattr(RenderService, "render_slot", _raise_approval)
+    r_appr = client.post(
+        "/api/projects/sh-hardening/slots/s1/shootout",
+        json={
+            "candidates": [
+                {"label": "A", "style_preset": "stained_glass_gothic", "engine_id": "blueprint-local"},
+                {"label": "B", "style_preset": "claymation_stopmotion", "engine_id": "blueprint-local"},
+            ]
+        },
+    )
+    assert r_appr.status_code == 202, r_appr.text
+    assert r_appr.json().get("approval_needed") is True
+
+    r_appr_async = client.post(
+        "/api/projects/sh-hardening/slots/s1/shootout",
+        json={
+            "async_mode": True,
+            "candidates": [
+                {"label": "A", "style_preset": "stained_glass_gothic", "engine_id": "blueprint-local"},
+                {"label": "B", "style_preset": "claymation_stopmotion", "engine_id": "blueprint-local"},
+            ],
+        },
+    )
+    assert r_appr_async.status_code == 202
+    ajob = r_appr_async.json()["job_id"]
+    for _ in range(50):
+        st = client.get(f"/api/jobs/{ajob}").json()
+        if st["status"] != "running":
+            assert st["status"] == "approval_needed", st
+            assert st["approval_needed"] is True
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail("Async shootout approval job timed out")
+    monkeypatch.setattr(RenderService, "render_slot", orig_render_slot)
+
+    # 4. Async shootout mid-flight cancel aborts adapter stream (cancelled_streams >= 1) and restores empty active_render_id=None
+    assert client.post(
+        "/api/projects",
+        json={"slug": "sh-cancel", "title": "Cancel Test", "page_count": 1},
+    ).status_code == 201
+    p_cancel = store.get_project("sh-cancel")
+    p_cancel.style_preset = "color_shonen"
+    p_cancel.pages[0].slots["s1"].chunks = ["Hero", "cloak", "standing", "comic"]
+    store.save_project(p_cancel)
+
+    cand2_started = threading.Event()
+    adapter_cancel_calls: list[tuple[str, str | None]] = []
+
+    class _SlowCancelAdapter:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def render_panel(self, engine: Any, req: Any, emit_event: Any = None) -> AdapterRenderResult:
+            self.calls += 1
+            if self.calls == 1:
+                _make_panel(req.output_path, color=(40, 80, 120))
+                return AdapterRenderResult(
+                    image_path=req.output_path,
+                    width=640,
+                    height=640,
+                    seed=req.seed,
+                    engine_id=engine.id,
+                    model="fake-model",
+                )
+            cand2_started.set()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if req.cancel_event is not None and req.cancel_event.is_set():
+                    raise RenderCancelledError("stream aborted")
+                time.sleep(0.02)
+            raise AssertionError("Candidate 2 was not cancelled in time")
+
+        def cancel(self, engine_id: str, *, job_id: str | None = None) -> int:
+            adapter_cancel_calls.append((engine_id, job_id))
+            return 1
+
+    slow_adapter = _SlowCancelAdapter()
+    app.state.engine_registry.register_image_adapter("blueprint", slow_adapter)
+
+    r_cstart = client.post(
+        "/api/projects/sh-cancel/slots/s1/shootout",
+        json={
+            "async_mode": True,
+            "run_qa": False,
+            "candidates": [
+                {"label": "First", "style_preset": "woodcut_linocut_noir", "engine_id": "blueprint-local"},
+                {"label": "Second", "style_preset": "claymation_stopmotion", "engine_id": "blueprint-local"},
+            ],
+        },
+    )
+    assert r_cstart.status_code == 202
+    cjob = r_cstart.json()["job_id"]
+    assert cand2_started.wait(timeout=5.0), "Candidate 2 did not start"
+
+    r_del = client.delete(f"/api/jobs/{cjob}")
+    assert r_del.status_code == 200
+    dbody = r_del.json()
+    assert dbody["cancelled"] is True
+    assert dbody["cancelled_streams"] >= 1
+    assert adapter_cancel_calls and adapter_cancel_calls[0][0] == "blueprint-local"
+
+    for _ in range(50):
+        st = client.get(f"/api/jobs/{cjob}").json()
+        if st["status"] == "cancelled":
+            break
+        time.sleep(0.05)
+    # Wait briefly for finally block to finish restoring state
+    time.sleep(0.1)
+    restored = store.get_project("sh-cancel")
+    assert restored.style_preset == "color_shonen"
+    assert restored.pages[0].slots["s1"].active_render_id is None
+
+
+def test_watch_mode_default_engine_preserves_chatterbox_and_preview_speed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wav_sample = _make_wav_bytes(0.25)
+    captured_payloads: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        status = 200
+        def __enter__(self) -> _FakeResp:
+            return self
+        def __exit__(self, *a: Any) -> None:
+            pass
+        def read(self) -> bytes:
+            return wav_sample
+
+    def _fake_urlopen(req: Any, timeout: float = 10.0) -> _FakeResp:
+        if req.data:
+            captured_payloads.append(json.loads(req.data.decode("utf-8")))
+        return _FakeResp()
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+
+    extra_yaml = (
+        "  - id: local-kokoro\n"
+        "    name: Local Kokoro\n"
+        "    role: tts\n"
+        "    adapter: openai_tts\n"
+        "    endpoint: http://127.0.0.1:5050/v1\n"
+        "    default_model: kokoro\n"
+        "    enabled: true\n"
+        "  - id: local-chatterbox\n"
+        "    name: Local Chatterbox\n"
+        "    role: tts\n"
+        "    adapter: openai_tts\n"
+        "    endpoint: http://127.0.0.1:5050/v1\n"
+        "    default_model: chatterbox\n"
+        "    enabled: true\n"
+    )
+    client, app = _make_app(tmp_path, extra_yaml)
+    assert client.post("/api/projects", json={"slug": "watch-tts", "title": "Watch TTS", "page_count": 1}).status_code == 201
+    assert client.put(
+        "/api/projects/watch-tts/cast/abbot",
+        json={
+            "name": "Abbot Corvus",
+            "voice_description": "Resonant baritone",
+            "voice_id": "default",
+            "voice_speed": 0.94,
+            "voice_engine_id": "local-chatterbox",
+            "voice_exaggeration": 1.18,
+            "voice_cfg_weight": 0.45,
+        },
+    ).status_code == 200
+
+    store = app.state.project_store
+    proj = store.get_project("watch-tts")
+    proj.default_tts_engine_id = "local-kokoro"
+    proj.pages[0].slots["s1"].balloons = [
+        Balloon(speaker="Abbot Corvus", text="Hold your lantern steady.", style="speech"),
+    ]
+    store.save_project(proj)
+
+    for eid, mdl in (("local-kokoro", "kokoro"), ("local-chatterbox", "chatterbox")):
+        app.state.engine_registry._probe_cache[eid] = type(
+            "_P",
+            (),
+            {"online": True, "status": "online", "active_model": mdl, "models": [mdl], "details": {"voices": ["default"]}, "inventory": {}},
+        )()
+
+    # 1. Watch Mode sends engine_id == project.default_tts_engine_id ("local-kokoro")
+    script_resp = client.get("/api/projects/watch-tts/playback/script?engine_id=local-kokoro")
+    assert script_resp.status_code == 200
+    beat = script_resp.json()["beats"][0]
+    assert beat["voice_engine_id"] == "local-chatterbox"
+
+    captured_payloads.clear()
+    synth_resp = client.post(
+        "/api/projects/watch-tts/playback/synthesize",
+        json={"beat_id": beat["beat_id"], "engine_id": "local-kokoro"},
+    )
+    assert synth_resp.status_code == 200
+    sdata = synth_resp.json()
+    assert sdata["engine_id"] == "local-chatterbox"
+    assert sdata["cache_key"] == beat["cache_key"]
+    assert captured_payloads[-1]["model"] == "chatterbox"
+
+    # 2. export_audio_drama_mix ALSO respects per-character Chatterbox when requested_engine_id == default
+    captured_payloads.clear()
+    mix = export_audio_drama_mix(
+        slug="watch-tts",
+        project_store=store,
+        config_manager=app.state.config_manager,
+        engine_registry=app.state.engine_registry,
+        requested_engine_id="local-kokoro",
+        synthesize_missing=True,
+    )
+    assert mix["ok"] is True and mix["spoken_count"] == 1
+
+    # 3. Voice preview respects unsaved `speed` slider override in request body
+    captured_payloads.clear()
+    vp = client.post(
+        "/api/projects/watch-tts/playback/voice-preview",
+        json={"cast_id": "abbot", "text": "Testing live slider speed.", "speed": 1.25},
+    )
+    assert vp.status_code == 200
+    assert captured_payloads[-1]["speed"] == pytest.approx(1.25)
+
+
+def test_auto_polish_ocr_fast_model_rollback_approval_async_and_corner_mask(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from panelpress.approval_gate import ApprovalRequiredError
+    from panelpress.render_service import RenderService
+
+    panel_img = _make_panel(tmp_path / "corner.png")
+    # Tiny OCR box at exact bottom-right corner with zero padding -> still >= 400 active pixels (Directive 5)
+    cmeta = build_ocr_erase_mask_png(
+        panel_img,
+        [(0.99, 0.99, 1.0, 1.0)],
+        tmp_path / "corner_mask.png",
+        pad_norm=0.0,
+        min_pad_px=0,
+    )
+    assert cmeta["active_pixels"] >= 400
+
+    client, app = _make_app(tmp_path)
+    assert client.post("/api/projects", json={"slug": "ocr-edge", "title": "OCR Edge", "page_count": 1}).status_code == 201
+    store = app.state.project_store
+    pdir = store.project_dir("ocr-edge")
+    _make_panel(pdir / "panels" / "p1_s1.png")
+
+    proj = store.get_project("ocr-edge")
+    s1 = proj.pages[0].slots["s1"]
+    s1.chunks = ["Hero", "cloak", "standing", "comic"]
+    s1.renders = [
+        PanelRender(
+            render_id="ren_orig_ocr",
+            image_path="panels/p1_s1.png",
+            width=640,
+            height=640,
+            seed=42,
+            engine_id="blueprint-local",
+            model="dreamshaper_xl_v2.1_turbo_q6p_q8p.ckpt",
+            qa_report=VlmQaReport(
+                passed=False,
+                score=54,
+                width=640,
+                height=640,
+                ocr_baked_text_detected=True,
+                ocr_detected_texts=["STUCK SUBTITLE"],
+                ocr_boxes=[(0.18, 0.87, 0.82, 0.94)],
+                ocr_model="pp-ocrv6-medium",
+                defects=["baked_subtitle_ocr"],
+            ),
+        )
+    ]
+    s1.active_render_id = "ren_orig_ocr"
+    store.save_project(proj)
+
+    # 1. ApprovalRequiredError propagates as HTTP 202 approval_needed (not silently swallowed!)
+    orig_inpaint = RenderService.inpaint_slot
+
+    def _raise_appr(*a: Any, **kw: Any) -> dict[str, Any]:
+        raise ApprovalRequiredError(
+            "Need lease",
+            engine_id="protected",
+            reason="Need lease",
+            panel_id="p1_s1",
+        )
+
+    monkeypatch.setattr(RenderService, "inpaint_slot", _raise_appr)
+    r_appr = client.post(
+        "/api/projects/ocr-edge/pages/1/auto-polish",
+        json={"heal_ocr_baked_text": True, "use_vlm": False},
+    )
+    assert r_appr.status_code == 202, r_appr.text
+    assert r_appr.json().get("approval_needed") is True
+
+    # 2. Failed inpaint (still_baked=True) rolls back active_render_id to ren_orig_ocr AND passes fast active model!
+    seen_inpaint_models: list[str | None] = []
+
+    def _spy_inpaint(self: Any, slug: str, slot_id: str, req: Any, **kw: Any) -> dict[str, Any]:
+        seen_inpaint_models.append(req.model)
+        return orig_inpaint(self, slug, slot_id, req, **kw)
+
+    monkeypatch.setattr(RenderService, "inpaint_slot", _spy_inpaint)
+    monkeypatch.setattr(
+        "panelpress.qa_service._run_panel_ocr_audit",
+        lambda **kw: {
+            "ran": True,
+            "has_bottom_subtitle": True,
+            "has_baked_text": True,
+            "detected_texts": ["STILL THERE"],
+            "boxes": [(0.2, 0.88, 0.8, 0.94)],
+            "ocr_model": "pp-ocrv6-medium",
+        },
+    )
+    monkeypatch.setattr(
+        "panelpress.qa_service.autofix_slot_from_qa",
+        lambda **kw: {"ok": True, "kept": False, "applied": []},
+    )
+    r_rb = client.post(
+        "/api/projects/ocr-edge/pages/1/auto-polish",
+        json={"heal_ocr_baked_text": True, "use_vlm": False},
+    )
+    assert r_rb.status_code == 200, r_rb.text
+    assert seen_inpaint_models == ["dreamshaper_xl_v2.1_turbo_q6p_q8p.ckpt"]
+    assert store.get_project("ocr-edge").pages[0].slots["s1"].active_render_id == "ren_orig_ocr"
+
+    # 3. Successful async OCR heal records true before_score (92) -> after_score (100)
+    monkeypatch.setattr(
+        "panelpress.qa_service._run_panel_ocr_audit",
+        lambda **kw: {
+            "ran": True,
+            "has_bottom_subtitle": False,
+            "has_baked_text": False,
+            "detected_texts": [],
+            "boxes": [],
+            "ocr_model": "pp-ocrv6-medium",
+        },
+    )
+    r_async_p = client.post(
+        "/api/projects/ocr-edge/pages/1/auto-polish",
+        json={"heal_ocr_baked_text": True, "use_vlm": False, "async_mode": True},
+    )
+    assert r_async_p.status_code == 202, r_async_p.text
+    pjob = r_async_p.json()["job_id"]
+    assert pjob.startswith("pjob_")
+    for _ in range(80):
+        st = client.get(f"/api/jobs/{pjob}").json()
+        if st["status"] in {"completed", "failed"}:
+            assert st["status"] == "completed", st
+            assert st["result"]["before_score"] == 92
+            assert st["result"]["after_score"] == 100
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail("Async auto-polish job timed out")
+
+
+def test_kinetic_shatter_gutter_clearance_and_zero_title_card_edge(tmp_path: Path) -> None:
+    # Verify kinetic_shatter_6panel has >= 20px vertical clearance across the full s3/s4 -> s5/s6 seam
+    ks = KOMA_TEMPLATES["kinetic_shatter_6panel"]
+    by_id = {s["slot_id"]: s["polygon"] for s in ks["slots"]}
+
+    def _edge_y(p0: tuple[int, int], p1: tuple[int, int], x: float) -> float:
+        t = (x - p0[0]) / float(p1[0] - p0[0])
+        return p0[1] + t * (p1[1] - p0[1])
+
+    s4_bl, s4_br = by_id["s4"][3], by_id["s4"][2]
+    s5_tl, s5_tr = by_id["s5"][0], by_id["s5"][1]
+    s6_tl, s6_tr = by_id["s6"][0], by_id["s6"][1]
+    for x in (520, 620, 740):
+        gap = _edge_y(s5_tl, s5_tr, x) - _edge_y(s4_bl, s4_br, x)
+        assert gap >= 20.0, f"Pinched gutter at x={x}: {gap:.1f}px"
+    for x in (764, 1000, 1248):
+        gap = _edge_y(s6_tl, s6_tr, x) - _edge_y(s4_bl, s4_br, x)
+        assert gap >= 20.0, f"Pinched gutter at x={x}: {gap:.1f}px"
+
+    # Explicit title_card_sec=0.0 disables title card cleanly instead of falling back to 2.4s
+    client, app = _make_app(tmp_path)
+    assert client.post("/api/projects", json={"slug": "tc-zero", "title": "Zero TC", "page_count": 1}).status_code == 201
+    r = client.post(
+        "/api/projects/tc-zero/export/video",
+        json={"include_title_card": True, "title_card_sec": 0.0, "fps": 12, "synthesize_missing": False},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["include_title_card"] is False
+    assert r.json()["title_card_sec"] == 0.0

@@ -463,6 +463,11 @@ def _render_title_card_frame(
 
         composited = Image.alpha_composite(frame.convert("RGBA"), overlay).convert("RGB")
         frame.close()
+        if p > 0.85:
+            fade_bg = max(0.0, (1.0 - p) / 0.15)
+            arr_bg = np.asarray(composited, dtype=np.float32) * fade_bg
+            composited.close()
+            return Image.fromarray(np.clip(np.rint(arr_bg), 0, 255).astype(np.uint8), mode="RGB")
         return composited
     finally:
         overlay.close()
@@ -555,9 +560,11 @@ def export_motion_comic_video(
     eff_fps = max(12, min(30, int(fps or 24)))
     eff_dim = max(0.0, min(0.7, float(spotlight_dim)))
     eff_zoom = max(0.0, min(0.18, float(ken_burns_zoom)))
+    raw_title_sec = 2.4 if title_card_sec is None else float(title_card_sec)
+    eff_include_title = bool(include_title_card and raw_title_sec > 0.0)
     eff_title_sec = (
-        round(max(1.0, min(6.0, float(title_card_sec or 2.4))), 2)
-        if include_title_card
+        round(max(1.0, min(6.0, raw_title_sec)), 2)
+        if eff_include_title
         else 0.0
     )
 
@@ -623,7 +630,9 @@ def export_motion_comic_video(
         raise MotionComicExportError(f"Mastered audio track missing at {wav_path}")
 
     audio_dur = max(0.5, float(audio_meta.get("duration_sec") or 0.5))
-    total_dur = audio_dur + eff_title_sec
+    title_frames = int(round(eff_title_sec * eff_fps)) if eff_title_sec > 0.0 else 0
+    exact_title_sec = (title_frames / float(eff_fps)) if title_frames > 0 else 0.0
+    total_dur = audio_dur + exact_title_sec
     timings: list[dict[str, Any]] = list(audio_meta.get("beat_timings") or [])
     if not timings:
         # Fallback: hold page 1 for the audio duration
@@ -653,7 +662,6 @@ def export_motion_comic_video(
         timings[-1] = dict(timings[-1])
         timings[-1]["end_sec"] = audio_dur
 
-    title_frames = int(round(eff_title_sec * eff_fps)) if eff_title_sec > 0.0 else 0
     comic_frames = max(1, int(math.ceil(audio_dur * eff_fps)))
     total_frames = title_frames + comic_frames
     out_rel = f"exports/{project.slug}_motion_comic_{preset}.mp4"
@@ -724,11 +732,11 @@ def export_motion_comic_video(
     tmp_mp4 = Path(tmp_name)
     tmp_mux_wav: Path | None = None
     mux_wav_path = wav_path
-    if title_frames > 0 and eff_title_sec > 0.0:
+    if title_frames > 0 and exact_title_sec > 0.0:
         wfd, wname = tempfile.mkstemp(prefix=".motion_intro_", suffix=".wav", dir=str(exports_dir))
         os.close(wfd)
         tmp_mux_wav = Path(wname)
-        mux_wav_path = _prepend_title_card_audio_wav(wav_path, eff_title_sec, tmp_mux_wav)
+        mux_wav_path = _prepend_title_card_audio_wav(wav_path, exact_title_sec, tmp_mux_wav)
 
     cmd = [
         ffmpeg_bin,
@@ -1034,8 +1042,8 @@ def export_motion_comic_video(
         "size_bytes": size_bytes,
         "aspect_ratio": preset,
         "burn_subtitles": bool(burn_subtitles),
-        "include_title_card": bool(include_title_card),
-        "title_card_sec": float(eff_title_sec),
+        "include_title_card": bool(eff_include_title),
+        "title_card_sec": float(round(exact_title_sec, 3)),
         "beat_count": int(audio_meta.get("beat_count") or len(timings)),
         "spoken_count": int(audio_meta.get("spoken_count") or 0),
         "sfx_count": int(audio_meta.get("sfx_count") or 0),

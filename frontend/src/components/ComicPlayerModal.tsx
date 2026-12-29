@@ -377,12 +377,22 @@ export function ComicPlayerModal({
   const [exportVideoJobId, setExportVideoJobId] = useState<string | null>(null);
   const [exportVideoProgressPct, setExportVideoProgressPct] = useState<number | null>(null);
   const [exportVideoStageText, setExportVideoStageText] = useState<string>("");
+  const videoPollActiveRef = useRef(false);
   const [exportVideoUrl, setExportVideoUrl] = useState<string | null>(null);
   const [exportVideoPoster, setExportVideoPoster] = useState<string | null>(null);
   const [exportVideoAspect, setExportVideoAspect] = useState<MotionAspectRatio>("landscape");
   const [exportVideoMeta, setExportVideoMeta] = useState<string | null>(null);
   const [exportVideoDims, setExportVideoDims] = useState<{ w: number; h: number }>({ w: 1280, h: 720 });
   const [exportVideoError, setExportVideoError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      videoPollActiveRef.current = false;
+    }
+    return () => {
+      videoPollActiveRef.current = false;
+    };
+  }, [open]);
 
   useEffect(() => {
     setExportMixUrl(null);
@@ -2058,6 +2068,7 @@ export function ComicPlayerModal({
                       `${res.width}x${res.height} · ${res.duration_sec.toFixed(1)}s · ${mb}MB`
                     );
                   };
+                  videoPollActiveRef.current = true;
                   try {
                     const initial = await exportMotionComicVideo(project.slug, {
                       aspect_ratio: videoAspect,
@@ -2074,39 +2085,54 @@ export function ComicPlayerModal({
                       engine_id: selectedTtsEngineId || null,
                       async_mode: true,
                     });
+                    if (!videoPollActiveRef.current) return;
                     if (initial.video_path || initial.video_url) {
                       applyResult(initial as ExportMotionComicResponse);
                     } else if (initial.job_id) {
                       const jid = initial.job_id;
                       setExportVideoJobId(jid);
-                      for (;;) {
+                      while (videoPollActiveRef.current) {
                         const st = await fetchJobStatus<ExportMotionComicResponse>(jid);
+                        if (!videoPollActiveRef.current) break;
                         if (typeof st.progress_pct === "number") {
                           setExportVideoProgressPct(st.progress_pct);
                         }
                         setExportVideoStageText(st.detail || st.stage || "Encoding MP4...");
-                        if (st.status === "completed" && st.result) {
-                          setExportVideoProgressPct(100);
-                          applyResult(st.result);
+                        if (st.status === "completed") {
+                          if (st.result) {
+                            setExportVideoProgressPct(100);
+                            applyResult(st.result);
+                          } else {
+                            setExportVideoError("Motion Comic export completed without video metadata.");
+                          }
                           break;
                         }
                         if (st.status === "cancelled") {
                           setExportVideoError("Motion Comic export cancelled.");
                           break;
                         }
-                        if (st.status === "failed") {
+                        if (st.status === "approval_needed" || st.approval_needed) {
+                          setExportVideoError(st.error || "Engine approval required for export.");
+                          break;
+                        }
+                        if (st.status === "failed" || st.status !== "running") {
                           throw new Error(st.error || "Motion Comic MP4 export failed");
                         }
                         await new Promise((r) => window.setTimeout(r, 450));
                       }
                     }
                   } catch (err) {
-                    setExportVideoError(
-                      err instanceof Error ? err.message : "Motion Comic MP4 export failed"
-                    );
+                    if (videoPollActiveRef.current) {
+                      setExportVideoError(
+                        err instanceof Error ? err.message : "Motion Comic MP4 export failed"
+                      );
+                    }
                   } finally {
-                    setExportingVideo(false);
-                    setExportVideoJobId(null);
+                    if (videoPollActiveRef.current) {
+                      setExportingVideo(false);
+                      setExportVideoJobId(null);
+                    }
+                    videoPollActiveRef.current = false;
                   }
                 }}
                 className="flex-1 min-h-[36px] px-2.5 rounded-lg bg-[#00CEC9]/20 hover:bg-[#00CEC9]/30 border border-[#00CEC9]/50 text-[11px] font-medium text-[#E6E8EC] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"

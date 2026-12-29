@@ -23,6 +23,7 @@ from panelpress.audio_service import (
     ensure_sfx_stinger_wav,
     export_audio_drama_mix,
     parse_dialogue_stage_cues,
+    resolve_beat_tts_engine_id,
     synthesize_text_cached,
 )
 from panelpress.project_store import resolve_safe_repo_path, validate_slug
@@ -62,6 +63,7 @@ class VoicePreviewRequest(BaseModel):
     engine_id: str | None = None
     style: Literal["speech", "thought", "shout", "whisper"] = "speech"
     voice: str | None = None
+    speed: float | None = Field(default=None, ge=0.7, le=1.4)
     speaker: str = ""
     exaggeration: float | None = Field(default=None, ge=0.25, le=2.0)
     cfg_weight: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -231,14 +233,11 @@ def synthesize_playback_beats(
         eff_speed = float(cast_member.voice_speed if cast_member is not None else 1.0) * float(
             beat.get("prosody_speed_mult") or 1.0
         )
-        beat_eng_id = (
-            body.engine_id
-            or (
-                str(cast_member.voice_engine_id or "").strip() or None
-                if (body.voice_mode == "cast" and cast_member is not None)
-                else None
-            )
-            or project.default_tts_engine_id
+        beat_eng_id = resolve_beat_tts_engine_id(
+            project,
+            cast_member,
+            voice_mode=body.voice_mode,
+            requested_engine_id=body.engine_id,
         )
         synth = synthesize_text_cached(
             project_slug=project.slug,
@@ -309,7 +308,7 @@ def preview_character_voice(
     ref_audio_path = None
     ref_text = ""
     eff_voice = body.voice
-    eff_speed = 1.0
+    eff_speed = body.speed if body.speed is not None else 1.0
     eff_exg = body.exaggeration
     eff_cfg = body.cfg_weight
     member_eng_id: str | None = None
@@ -321,7 +320,8 @@ def preview_character_voice(
             speaker = member.name.strip()
         if not eff_voice and member.voice_id:
             eff_voice = member.voice_id
-        eff_speed = member.voice_speed
+        if body.speed is None:
+            eff_speed = member.voice_speed
         if eff_exg is None:
             eff_exg = member.voice_exaggeration
         if eff_cfg is None:

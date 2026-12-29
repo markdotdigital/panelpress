@@ -1135,7 +1135,8 @@ export function SlotSheet({
             slug={slug}
             pageNumber={pageNumber}
             slot={draft}
-            installedModels={installedModels}
+            currentStylePreset={project?.style_preset ?? null}
+            installedModels={activeModelsForSlot}
             defaultEngineId={draft.engine_id || defaultImageEngineId}
             onPromoted={(updatedProj) => {
               onProjectUpdated?.(updatedProj);

@@ -14,6 +14,7 @@ from PIL import UnidentifiedImageError
 from pydantic import BaseModel, Field, ValidationError
 
 from panelpress.adapters.blueprint import BlueprintAdapter, register_blueprint_adapter
+from panelpress.adapters.cloud_image import RenderCancelledError
 from panelpress.adapters.registry import EngineRegistry
 from panelpress.api.responses import (
     ActiveRenderResponse,
@@ -28,6 +29,7 @@ from panelpress.api.responses import (
     PageCriticResponse,
     SlotCropResponse,
 )
+from panelpress.approval_gate import ApprovalRequiredError
 from panelpress.compositor.export import (
     build_comic_info_xml,
     build_continuity_progression_sheet,
@@ -86,6 +88,7 @@ class PageAutoPolishBody(BaseModel):
     heal_ocr_baked_text: bool = False
     ocr_heal_engine_id: str | None = None
     override_locked: bool = False
+    async_mode: bool = False
 
 
 class ActiveRenderBody(BaseModel):
@@ -479,40 +482,57 @@ def run_page_critic_endpoint(
     }
 
 
-@router.post(
-    "/api/projects/{slug}/pages/{n}/auto-polish",
-    response_model=PageAutoPolishResponse,
-    response_model_by_alias=False,
-)
-def auto_polish_page_endpoint(
-    request: Request,
-    slug: str,
+def _execute_auto_polish_page(
+    *,
+    app_state: Any,
+    clean_slug: str,
     n: int,
-    body: PageAutoPolishBody | None = Body(default=None),
+    req: PageAutoPolishBody,
+    render_service: Any | None = None,
+    cancel_event: Any | None = None,
+    progress_cb: Any | None = None,
+    on_engine_start: Any | None = None,
+    job_id: str | None = None,
 ) -> dict[str, Any]:
-    store = request.app.state.project_store
-    sse_bus = request.app.state.sse_bus
-    req = body or PageAutoPolishBody()
-
-    try:
-        clean_slug = validate_slug(slug)
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-        ) from exc
-
+    store = app_state.project_store
+    sse_bus = app_state.sse_bus
+    cfg_mgr = getattr(app_state, "config_manager", None)
+    eng_reg = getattr(app_state, "engine_registry", None)
     ts_ms = int(time.time() * 1000)
     ocr_fixes_applied: list[dict[str, Any]] = []
     pre_heal_snapshot_id: str | None = None
+    pre_heal_score: int | None = None
+
+    def _emit_prog(pct: float, stage: str, detail: str) -> None:
+        if progress_cb is not None:
+            try:
+                progress_cb({"progress_pct": pct, "stage": stage, "detail": detail})
+            except Exception:
+                pass
+
+    def _check_cancel(msg: str) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RenderCancelledError(msg)
+
+    _check_cancel("Auto-polish cancelled before start")
 
     if req.heal_ocr_baked_text:
-        from panelpress.api.slots_render import get_render_service
+        from panelpress.model_registry import resolve_model_capability
         from panelpress.models import SlotQaRequest
         from panelpress.qa_service import _run_panel_ocr_audit, autofix_slot_from_qa, run_slot_qa
+        from panelpress.render_service import RenderService, is_video_model_name
 
-        cfg_mgr = getattr(request.app.state, "config_manager", None)
-        eng_reg = getattr(request.app.state, "engine_registry", None)
-        r_svc = get_render_service(request)
+        r_svc = render_service
+        if r_svc is None:
+            r_svc = getattr(app_state, "render_service", None)
+            if not isinstance(r_svc, RenderService):
+                r_svc = RenderService(
+                    config_manager=cfg_mgr,
+                    project_store=store,
+                    sse_bus=sse_bus,
+                    engine_registry=eng_reg,
+                )
+                app_state.render_service = r_svc
 
         with store.get_lock(clean_slug):
             init_proj = store.get_project(clean_slug)
@@ -523,6 +543,41 @@ def auto_polish_page_endpoint(
                 )
             init_page = init_proj.pages[n - 1]
             pdir_ocr = store.project_dir(clean_slug)
+            pre_page_out = pdir_ocr / "pages" / f"page_{n:03d}.png"
+            pre_meta: dict[str, Any] = {}
+            try:
+                render_koma_page(
+                    init_page,
+                    str(pre_page_out),
+                    comic_title=init_proj.title,
+                    project_root=pdir_ocr,
+                    metadata_out=pre_meta,
+                    dialogue_font=init_proj.dialogue_font,
+                    sfx_font=init_proj.sfx_font,
+                    title_font=init_proj.title_font,
+                    render_mode=init_proj.render_mode,
+                    reading_direction=init_proj.reading_direction,
+                    page_chrome=init_proj.page_chrome,
+                    harmonize_tones=init_proj.tone_harmonization,
+                )
+                adj_init = (
+                    init_proj.pages[n - 2]
+                    if n > 1
+                    else (init_proj.pages[1] if len(init_proj.pages) > 1 else None)
+                )
+                pre_rep = audit_composited_page(
+                    init_page,
+                    pre_page_out,
+                    pre_meta,
+                    adjacent_page=adj_init,
+                    project=init_proj,
+                    project_dir=pdir_ocr,
+                    use_vlm=False,
+                )
+                pre_heal_score = int(pre_rep.score)
+            except Exception:
+                pre_heal_score = None
+
             slot_targets: list[tuple[str, Slot, Path, Any]] = []
             for sid_k, sl_obj in sorted(init_page.slots.items()):
                 act_r = next(
@@ -535,7 +590,14 @@ def auto_polish_page_endpoint(
                 if img_p is not None and img_p.is_file():
                     slot_targets.append((sid_k, sl_obj.model_copy(deep=True), img_p, act_r.model_copy(deep=True)))
 
-        for sid_k, sl_snap, img_p, act_r in slot_targets:
+        total_ocr_targets = max(1, len(slot_targets))
+        for idx_t, (sid_k, sl_snap, img_p, act_r) in enumerate(slot_targets):
+            _check_cancel("Auto-polish cancelled during OCR scan")
+            _emit_prog(
+                10.0 + (idx_t / float(total_ocr_targets)) * 55.0,
+                "ocr_heal",
+                f"Checking OCR baked text on slot {sid_k} ({idx_t + 1}/{len(slot_targets)})",
+            )
             if (sl_snap.locked or sl_snap.approval_state == "approved") and not req.override_locked:
                 continue
             qa_r = act_r.qa_report
@@ -570,6 +632,9 @@ def auto_polish_page_endpoint(
             if not has_baked:
                 continue
 
+            if pre_heal_score is not None and (qa_r is None or not getattr(qa_r, "ocr_baked_text_detected", False)):
+                pre_heal_score = max(0, pre_heal_score - 8)
+
             if req.save_snapshot and pre_heal_snapshot_id is None:
                 with store.get_lock(clean_slug):
                     sp_proj = store.get_project(clean_slug)
@@ -584,6 +649,28 @@ def auto_polish_page_endpoint(
                     sp_page.snapshots = (sp_page.snapshots + [pre_snap])[-20:]
                     store.save_project(sp_proj)
                     pre_heal_snapshot_id = pre_snap.snapshot_id
+
+            # Prefer the active render's fast inpaint-capable model when targeting the same engine
+            preferred_inpaint_model: str | None = None
+            target_heal_engine_id = req.ocr_heal_engine_id
+            if (
+                not sl_snap.model
+                and act_r.model
+                and act_r.model != "blueprint-grid-v1"
+                and not is_video_model_name(act_r.model)
+                and (target_heal_engine_id is None or target_heal_engine_id == act_r.engine_id)
+            ):
+                cap = resolve_model_capability(act_r.model)
+                if cap is None or cap.supports_inpaint:
+                    preferred_inpaint_model = act_r.model
+
+            if on_engine_start is not None:
+                try:
+                    cur_p = store.get_project(clean_slug)
+                    eng_obj, _ = r_svc._resolve_engine(target_heal_engine_id, sl_snap, cur_p)
+                    on_engine_start(eng_obj.id, eng_obj.adapter)
+                except Exception:
+                    pass
 
             healed_via_inpaint = False
             if ocr_boxes:
@@ -604,12 +691,16 @@ def auto_polish_page_endpoint(
                                 "garbled text, speech bubble, watermark, signature, letters"
                             ),
                             denoise_strength=0.82,
-                            engine_id=req.ocr_heal_engine_id,
+                            engine_id=target_heal_engine_id,
+                            model=preferred_inpaint_model,
+                            job_id=job_id,
                             override_locked=req.override_locked,
                             auto_align=True,
                             async_mode=False,
                         )
-                        inp_res = r_svc.inpaint_slot(clean_slug, sid_k, inp_req)
+                        inp_res = r_svc.inpaint_slot(
+                            clean_slug, sid_k, inp_req, cancel_event=cancel_event
+                        )
                         new_rid = str((inp_res.get("render") or {}).get("render_id") or "")
                         still_baked = False
                         if new_rid and cfg_mgr and eng_reg:
@@ -640,21 +731,33 @@ def auto_polish_page_endpoint(
                                     "after": {
                                         "render_id": new_rid,
                                         "mask_path": mask_rel,
+                                        "model": (inp_res.get("render") or {}).get("model"),
                                         "coverage_ratio": mask_meta["coverage_ratio"],
                                     },
                                     "reason": "Erased OCR-detected baked text/subtitles via targeted Directive-5 inpaint mask.",
                                 }
                             )
+                        elif new_rid:
+                            # Roll back failed inpaint so it never stays active or poisons fallback reroll
+                            with store.get_lock(clean_slug):
+                                rb_proj = store.get_project(clean_slug)
+                                rb_slot = rb_proj.pages[n - 1].slots[sid_k]
+                                if any(r.render_id == act_r.render_id for r in rb_slot.renders):
+                                    rb_slot.active_render_id = act_r.render_id
+                                    store.save_project(rb_proj)
+                except (ApprovalRequiredError, RenderCancelledError):
+                    raise
                 except Exception:
                     healed_via_inpaint = False
 
             if not healed_via_inpaint and cfg_mgr and eng_reg:
+                _check_cancel("Auto-polish cancelled before OCR reroll fallback")
                 try:
                     af_res = autofix_slot_from_qa(
                         slug=clean_slug,
                         slot_id_or_panel_id=sid_k,
                         page_number=n,
-                        engine_id=req.ocr_heal_engine_id,
+                        engine_id=target_heal_engine_id,
                         override_locked=req.override_locked,
                         config_manager=cfg_mgr,
                         project_store=store,
@@ -674,8 +777,13 @@ def auto_polish_page_endpoint(
                                 "reason": "Re-rolled panel with anti-subtitle prompt guards after OCR detected baked text.",
                             }
                         )
+                except (ApprovalRequiredError, RenderCancelledError):
+                    raise
                 except Exception:
                     pass
+
+    _check_cancel("Auto-polish cancelled before lettering polish")
+    _emit_prog(72.0, "lettering_polish", f"Polishing lettering, bounds & SFX on page {n}")
 
     with store.get_lock(clean_slug):
         project = store.get_project(clean_slug)
@@ -739,11 +847,12 @@ def auto_polish_page_endpoint(
                     combined_issues.append(prev_iss)
                     seen_keys.add(key)
         seed_report = before_report.model_copy(update={"issues": combined_issues})
-        before_score = int(
-            prev_report.score
-            if (prev_report is not None and prev_report.score < before_report.score)
-            else before_report.score
-        )
+        score_candidates = [int(before_report.score)]
+        if prev_report is not None:
+            score_candidates.append(int(prev_report.score))
+        if pre_heal_score is not None:
+            score_candidates.append(int(pre_heal_score))
+        before_score = min(score_candidates)
 
         snapshot_id: str | None = pre_heal_snapshot_id
         snap_candidate = PageSnapshot(
@@ -779,10 +888,10 @@ def auto_polish_page_endpoint(
 
         rel_composite = f"pages/{page_out.name}"
         target_page.composite_path = rel_composite
-        meta_cache = getattr(request.app.state, "page_composite_meta", None)
+        meta_cache = getattr(app_state, "page_composite_meta", None)
         if not isinstance(meta_cache, dict):
             meta_cache = {}
-            request.app.state.page_composite_meta = meta_cache
+            app_state.page_composite_meta = meta_cache
         meta_cache[(clean_slug, n)] = dict(meta_after)
 
         after_report = audit_composited_page(
@@ -875,6 +984,8 @@ def auto_polish_page_endpoint(
         adj_snap = adjacent_page.model_copy(deep=True) if adjacent_page is not None else None
 
     if req.use_vlm:
+        _check_cancel("Auto-polish cancelled before VLM verification")
+        _emit_prog(88.0, "vlm_critic", f"Running VLM Page Critic verification on page {n}")
         after_report = audit_composited_page(
             page_snap,
             page_out,
@@ -882,8 +993,8 @@ def auto_polish_page_endpoint(
             adjacent_page=adj_snap,
             project=proj_snap,
             project_dir=pdir,
-            config_manager=getattr(request.app.state, "config_manager", None),
-            engine_registry=getattr(request.app.state, "engine_registry", None),
+            config_manager=cfg_mgr,
+            engine_registry=eng_reg,
             use_vlm=True,
         )
         with store.get_lock(clean_slug):
@@ -903,6 +1014,7 @@ def auto_polish_page_endpoint(
             "updated_at": saved.updated_at,
         },
     )
+    _emit_prog(100.0, "completed", f"Auto-polish complete (score {before_score} -> {int(after_report.score)})")
     return {
         "ok": True,
         "page_number": n,
@@ -915,6 +1027,95 @@ def auto_polish_page_endpoint(
         "critic_report": after_report.model_dump(mode="json"),
         "page": updated_page.model_dump(mode="json"),
     }
+
+
+@router.post(
+    "/api/projects/{slug}/pages/{n}/auto-polish",
+    response_model=PageAutoPolishResponse,
+    response_model_by_alias=False,
+    responses={202: {"model": AsyncJobOrApprovalResponse}},
+)
+def auto_polish_page_endpoint(
+    request: Request,
+    slug: str,
+    n: int,
+    body: PageAutoPolishBody | None = Body(default=None),
+) -> Any:
+    req = body or PageAutoPolishBody()
+
+    try:
+        clean_slug = validate_slug(slug)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+
+    if req.async_mode:
+        store = request.app.state.project_store
+        project = store.get_project(clean_slug)
+        if n < 1 or n > len(project.pages):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Page {n} not found in project {clean_slug!r}",
+            )
+        job_id = f"pjob_{uuid4().hex[:10]}"
+        mgr = get_job_manager(request)
+        sync_req = req.model_copy(update={"async_mode": False})
+        app_state = request.app.state
+
+        def _run_polish(cancel_event: Any) -> dict[str, Any]:
+            def _on_prog(prog: dict[str, Any]) -> None:
+                mgr.update_progress(
+                    job_id,
+                    progress_pct=prog.get("progress_pct"),
+                    stage=prog.get("stage"),
+                    detail=prog.get("detail"),
+                )
+
+            def _on_eng_start(eng_id: str, adp_type: str) -> None:
+                mgr.set_active_engine(job_id, engine_id=eng_id, adapter_type=adp_type)
+
+            return _execute_auto_polish_page(
+                app_state=app_state,
+                clean_slug=clean_slug,
+                n=n,
+                req=sync_req,
+                cancel_event=cancel_event,
+                progress_cb=_on_prog,
+                on_engine_start=_on_eng_start,
+                job_id=job_id,
+            )
+
+        mgr.submit(
+            job_id,
+            meta={
+                "kind": "auto_polish",
+                "slug": clean_slug,
+                "page_number": n,
+                "stage": "queued",
+                "detail": f"Queued auto-polish on page {n}",
+            },
+            fn=_run_polish,
+            thread_name=f"panelpress-polish-{job_id}",
+        )
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content={
+                "ok": True,
+                "status": "running",
+                "job_id": job_id,
+                "slug": clean_slug,
+                "page_number": n,
+                "poll_url": f"/api/jobs/{job_id}",
+            },
+        )
+
+    return _execute_auto_polish_page(
+        app_state=request.app.state,
+        clean_slug=clean_slug,
+        n=n,
+        req=req,
+    )
 
 
 @router.post(

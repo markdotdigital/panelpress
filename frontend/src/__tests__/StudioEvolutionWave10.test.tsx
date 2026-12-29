@@ -61,7 +61,7 @@ function makeProject(): ProjectState {
         voice_description: "commanding dramatic alto",
         voice_id: "af_heart",
         voice_speed: 1.0,
-        voice_engine_id: "tower-chatterbox",
+        voice_engine_id: "local-chatterbox",
         voice_exaggeration: 1.15,
         voice_cfg_weight: 0.4,
         lora_name: null,
@@ -91,8 +91,8 @@ function makeProject(): ProjectState {
 
 const SAMPLE_ENGINES: EngineEntry[] = [
   {
-    id: "tower-chatterbox",
-    name: "Tower Chatterbox TTS (Local)",
+    id: "local-chatterbox",
+    name: "Local Chatterbox TTS",
     role: "tts",
     adapter: "openai_tts",
     enabled: true,
@@ -105,7 +105,7 @@ const SAMPLE_ENGINES: EngineEntry[] = [
     guard_policy: null,
     extra: {},
     last_probe: {
-      engine_id: "tower-chatterbox",
+      engine_id: "local-chatterbox",
       adapter: "openai_tts",
       status: "online",
       online: true,
@@ -134,8 +134,8 @@ const SAMPLE_ENGINES: EngineEntry[] = [
     requires_human_approval: false,
   },
   {
-    id: "tower-kokoro",
-    name: "Tower Kokoro TTS (Local)",
+    id: "local-kokoro",
+    name: "Local Kokoro TTS",
     role: "tts",
     adapter: "openai_tts",
     enabled: true,
@@ -148,7 +148,7 @@ const SAMPLE_ENGINES: EngineEntry[] = [
     guard_policy: null,
     extra: {},
     last_probe: {
-      engine_id: "tower-kokoro",
+      engine_id: "local-kokoro",
       adapter: "openai_tts",
       status: "online",
       online: true,
@@ -194,7 +194,7 @@ describe("Wave 10 Studio UI/UX upgrades", () => {
     expect(html).toContain("miniature tiltshift");
   });
 
-  it("renders StyleShootoutModal with native <dialog>, closedby, and accessible controls", () => {
+  it("renders StyleShootoutModal with native <dialog>, closedby, currentStylePreset, and filters out video checkpoints", () => {
     const html = renderToStaticMarkup(
       <StyleShootoutModal
         open={true}
@@ -202,7 +202,18 @@ describe("Wave 10 Studio UI/UX upgrades", () => {
         slug="wave10-ui"
         pageNumber={1}
         slot={makeSlot()}
+        currentStylePreset="woodcut_linocut_noir"
         installedModels={[
+          {
+            file: "wan_2.2_video_q8p.ckpt",
+            name: "Wan 2.2 Video",
+            family: "wan",
+            media_type: "video",
+            installed: true,
+            loaded: false,
+            source: "installed",
+            asset_kind: "checkpoint",
+          },
           {
             file: "dreamshaper_xl_v2.1_turbo_q6p_q8p.ckpt",
             name: "DreamShaper XL v2.1 Turbo",
@@ -234,6 +245,8 @@ describe("Wave 10 Studio UI/UX upgrades", () => {
     expect(html).not.toContain("aria-modal");
     expect(html).toContain("shootout-run-btn");
     expect(html).toContain("dreamshaper_xl_v2.1_turbo_q6p_q8p.ckpt");
+    expect(html).not.toContain("wan_2.2_video_q8p.ckpt");
+    expect(html).toContain('value="woodcut_linocut_noir" selected=""');
   });
 
   it("renders A/B Style & Model Shootout Lab button inside SlotSheet", () => {
@@ -276,7 +289,7 @@ describe("Wave 10 Studio UI/UX upgrades", () => {
       />
     );
     expect(html).toContain('data-testid="cast-voice-engine-ren"');
-    expect(html).toContain("Tower Chatterbox TTS (Local)");
+    expect(html).toContain("Local Chatterbox TTS");
     expect(html).toContain('data-testid="cast-voice-exaggeration-ren"');
     expect(html).toContain('data-testid="cast-voice-cfg-ren"');
   });
