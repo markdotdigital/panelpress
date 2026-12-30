@@ -727,3 +727,320 @@ def test_tiiny_zimage_enters_art_mode_when_npu_headroom_tight(
     assert entered_art_mode == [TIINY_ZIMAGE_MODEL]
     assert ensure_loaded_flags == [False]
 
+
+def test_unstyled_location_mood_dynamic_scores_and_page_numbers_subset(
+    tmp_path: Path,
+) -> None:
+    from PIL import Image
+
+    from panelpress.audio_service import build_playback_script, export_audio_drama_mix
+    from panelpress.models import LocationProfile
+
+    app = create_app(
+        projects_dir=tmp_path / "projects",
+        config_path=tmp_path / "studio.yaml",
+        local_config_path=tmp_path / "studio.local.yaml",
+    )
+    store = app.state.project_store
+
+    # 1) Unstyled 4-page project sharing one location ambient_mood -> dynamic arc MUST still progress
+    #    and page_music_themes MUST match every beat's actual music_theme.
+    p_uniform = store.create_project(slug="unstyled-uniform", title="Uniform Docks", page_count=4)
+    p_uniform.locations["docks"] = LocationProfile(
+        id="docks", name="Docks", ambient_mood="stormy_rain"
+    )
+    pdir_u = store.project_dir("unstyled-uniform")
+    for pg in p_uniform.pages:
+        img_p = pdir_u / f"pages/page_{pg.page_number:03d}.png"
+        img_p.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (64, 64), (16, 20, 28)).save(img_p)
+        pg.composite_path = f"pages/page_{pg.page_number:03d}.png"
+        for sl in pg.slots.values():
+            sl.location_id = "docks"
+            sl.balloons = []
+            sl.captions = []
+    store.save_project(p_uniform)
+
+    script_u = build_playback_script(p_uniform, pdir_u, dynamic_page_scores=True)
+    pm_u = script_u["page_music_themes"]
+    assert len(set(pm_u.values())) >= 2, f"Expected dynamic arc progression, got {pm_u}"
+    for beat in script_u["beats"]:
+        assert beat["music_theme"] == pm_u[str(beat["page_number"])]
+
+    # Silent-only stereo & mono export with dynamic_page_scores + auto_balance_music must stay clean
+    for stereo_mode in (True, False):
+        mix_sil = export_audio_drama_mix(
+            slug="unstyled-uniform",
+            project_store=store,
+            config_manager=app.state.config_manager,
+            engine_registry=app.state.engine_registry,
+            include_music=True,
+            include_ambient=True,
+            dynamic_page_scores=True,
+            auto_balance_music=True,
+            synthesize_missing=False,
+            stereo=stereo_mode,
+        )
+        assert mix_sil["score_transitions"] >= 2
+        assert mix_sil["mix_analysis"]["clipping_samples"] == 0
+        if mix_sil["mix_analysis"].get("ebur128_true_peak_dbtp") is not None:
+            assert mix_sil["mix_analysis"]["ebur128_true_peak_dbtp"] <= -0.3
+
+    # page_numbers subset MUST filter page_music_themes to only exported pages
+    mix_sub = export_audio_drama_mix(
+        slug="unstyled-uniform",
+        project_store=store,
+        config_manager=app.state.config_manager,
+        engine_registry=app.state.engine_registry,
+        include_music=True,
+        dynamic_page_scores=True,
+        synthesize_missing=False,
+        page_numbers=[2],
+    )
+    assert list(mix_sub["page_music_themes"].keys()) == ["2"]
+
+    # 2) Unstyled project with MULTIPLE distinct location moods preserves per-location themes
+    #    AND reports accurate page_music_themes matching each page's beats.
+    p_multi = store.create_project(slug="unstyled-multi", title="Multi Mood", page_count=2)
+    p_multi.locations["lounge"] = LocationProfile(
+        id="lounge", name="Lounge", ambient_mood="noir_jazz_lounge"
+    )
+    p_multi.locations["crypt"] = LocationProfile(
+        id="crypt", name="Crypt", ambient_mood="cathedral_organ"
+    )
+    pdir_m = store.project_dir("unstyled-multi")
+    for idx, loc_id in enumerate(("lounge", "crypt")):
+        pg = p_multi.pages[idx]
+        for sl in pg.slots.values():
+            sl.location_id = loc_id
+        pg.slots["s1"].captions = [Caption(text=f"Scene in {loc_id}.")]
+    store.save_project(p_multi)
+
+    script_m = build_playback_script(p_multi, pdir_m, dynamic_page_scores=True)
+    assert script_m["page_music_themes"]["1"] == "art_deco_jazz"
+    assert script_m["page_music_themes"]["2"] == "gothic_cathedral"
+    for beat in script_m["beats"]:
+        assert beat["music_theme"] == script_m["page_music_themes"][str(beat["page_number"])]
+
+
+def test_invalid_page_music_theme_rejected_with_422_and_legacy_model_safe(
+    tmp_path: Path,
+) -> None:
+    app = create_app(
+        projects_dir=tmp_path / "projects",
+        config_path=tmp_path / "studio.yaml",
+        local_config_path=tmp_path / "studio.local.yaml",
+    )
+    client = TestClient(app)
+    r_create = client.post(
+        "/api/projects",
+        json={"slug": "bad-theme-proj", "title": "Bad Theme", "page_count": 1},
+    )
+    assert r_create.status_code in (200, 201)
+
+    r_patch = client.patch(
+        "/api/projects/bad-theme-proj/pages/1",
+        json={"music_theme": "totally_fake_theme"},
+    )
+    assert r_patch.status_code == 422
+
+    r_add = client.post(
+        "/api/projects/bad-theme-proj/pages/2",
+        json={"template_id": "turning_point_4panel", "music_theme": "not_a_real_score"},
+    )
+    assert r_add.status_code == 422
+
+    r_comp = client.post(
+        "/api/projects/bad-theme-proj/pages/1/composite",
+        json={"music_theme": "bogus_score"},
+    )
+    assert r_comp.status_code == 422
+
+    # Legacy corrupted JSON deserialization on Page safely coerces unknown theme to None
+    legacy_pg = Page(page_number=1, music_theme="legacy_unknown_theme")
+    assert legacy_pg.music_theme is None
+
+
+def test_lmstudio_double_fallback_422_thinking_then_400_context_expansion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import urllib.error
+
+    from panelpress.adapters.writer import LMStudioAdapter
+
+    adp = LMStudioAdapter()
+    eng = EngineConfig(
+        id="lm-double",
+        name="LM Double",
+        role="writer",
+        adapter="lm_studio",
+        endpoint="http://127.0.0.1:1234",
+        default_model="qwen35",
+    )
+    monkeypatch.setattr(
+        adp,
+        "_discover_for_engine",
+        lambda *_a, **_kw: {
+            "up": True,
+            "url": "http://127.0.0.1:1234",
+            "models": ["qwen35"],
+            "loaded_models": ["qwen35"],
+        },
+    )
+    reloaded_ctxs: list[int] = []
+
+    def _fake_ensure(url: str, model: str, **kw: Any) -> bool:  # noqa: ARG001
+        if kw.get("force_reload"):
+            reloaded_ctxs.append(int(kw.get("context_length") or 0))
+        return True
+
+    monkeypatch.setattr("panelpress.adapters.writer.ensure_lmstudio_model_loaded", _fake_ensure)
+
+    seen_payloads: list[dict[str, Any]] = []
+
+    class _Resp:
+        def __init__(self, body: dict[str, Any]) -> None:
+            self._b = json.dumps(body).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._b
+
+        def __enter__(self) -> _Resp:
+            return self
+
+        def __exit__(self, *_a: Any) -> bool:
+            return False
+
+    def _fake_urlopen(req: Any, timeout: float = 10.0) -> _Resp:  # noqa: ARG001
+        body = json.loads(req.data.decode("utf-8"))
+        seen_payloads.append(body)
+        if len(seen_payloads) == 1:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                422,
+                "Unprocessable",
+                {},
+                io.BytesIO(b"unknown field chat_template_kwargs"),
+            )
+        if len(seen_payloads) == 2:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                400,
+                "Bad Request",
+                {},
+                io.BytesIO(
+                    b'{"error":"exceed_context_size_error","n_prompt_tokens":17000,"n_ctx":16384}'
+                ),
+            )
+        return _Resp({"model": "qwen35", "choices": [{"message": {"content": "Recovered!"}}]})
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+    out = adp.chat(eng, [{"role": "user", "content": "hi"}], enable_thinking=False)
+    assert out["content"] == "Recovered!"
+    assert len(seen_payloads) == 3
+    assert "chat_template_kwargs" in seen_payloads[0]
+    assert "chat_template_kwargs" not in seen_payloads[1]
+    # Third call after context reload must NOT re-inject the rejected chat_template_kwargs
+    assert "chat_template_kwargs" not in seen_payloads[2]
+    assert reloaded_ctxs and reloaded_ctxs[0] >= 21096
+
+
+def test_script_lint_catches_near_duplicate_looped_dialogue_across_pages() -> None:
+    from panelpress.script_lint import audit_story_coherence
+
+    proj = ProjectState(
+        slug="loop-check",
+        title="Loop Check",
+        pages=[
+            Page(
+                page_number=1,
+                template_id="splash_hero_2beat",
+                scene_header="DOCKS",
+                slots={
+                    "s1": Slot(
+                        slot_id="s1",
+                        panel_id="p1_s1",
+                        chunks=["Rook climbs tower", "coat", "lantern", "rain"],
+                        balloons=[
+                            Balloon(
+                                speaker="Rook",
+                                text="She's been quiet too long. Something's coming.",
+                            )
+                        ],
+                    ),
+                    "s2": Slot(
+                        slot_id="s2",
+                        panel_id="p1_s2",
+                        chunks=["Mara checks radio", "raincoat", "headphones", "tower"],
+                        balloons=[
+                            Balloon(
+                                speaker="Mara",
+                                text="One more night and the ferry hits Deadman's Shoal.",
+                            )
+                        ],
+                    ),
+                    "s3": Slot(
+                        slot_id="s3",
+                        panel_id="p1_s3",
+                        chunks=["foggy harbor", "sea", "wide", "night"],
+                    ),
+                },
+            ),
+            Page(
+                page_number=2,
+                template_id="splash_hero_2beat",
+                scene_header="RELAY ROOM",
+                slots={
+                    "s1": Slot(
+                        slot_id="s1",
+                        panel_id="p2_s1",
+                        chunks=["Mara confronts Rook", "raincoat", "console", "relay room"],
+                        captions=[Caption(text="Relay Room.")],
+                        balloons=[
+                            Balloon(
+                                speaker="Mara",
+                                text="Twelve minutes before the ferry hits Deadman's Shoal.",
+                            )
+                        ],
+                    ),
+                    "s2": Slot(
+                        slot_id="s2",
+                        panel_id="p2_s2",
+                        chunks=["Rook glares", "coat", "flashlight", "relay room"],
+                        balloons=[
+                            Balloon(
+                                speaker="Rook",
+                                text="The horn's been quiet too long. Something's coming -- I can feel it.",
+                            )
+                        ],
+                    ),
+                    "s3": Slot(
+                        slot_id="s3",
+                        panel_id="p2_s3",
+                        chunks=["sparking brass relay", "wires", "close-up", "relay room"],
+                    ),
+                },
+            ),
+        ],
+    )
+    rep = audit_story_coherence(proj)
+    rep_issues = [i for i in rep["issues"] if i["code"] == "repeated_line_across_issue"]
+    assert len(rep_issues) == 1
+    assert rep_issues[0]["location"] == "p2_s2.balloons[0]"
+
+
+def test_mcp_audio_export_schemas_expose_dynamic_page_scores_and_page_music_theme() -> None:
+    from panelpress.mcp_server import MCP_TOOLS
+
+    by_name = {t["name"]: t["inputSchema"]["properties"] for t in MCP_TOOLS}
+    for tool_name in (
+        "get_playback_script",
+        "export_audio_drama",
+        "export_motion_comic_video",
+        "export_episode_reel",
+        "export_all_issue_formats",
+    ):
+        assert "dynamic_page_scores" in by_name[tool_name], f"{tool_name} missing dynamic_page_scores"
+
+

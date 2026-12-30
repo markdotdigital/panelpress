@@ -1428,6 +1428,7 @@ export async function getPlaybackScript(
     startPage?: number;
     engineId?: string | null;
     musicTheme?: string | null;
+    dynamicPageScores?: boolean;
   }
 ): Promise<PlaybackScriptResponse> {
   const params = new URLSearchParams();
@@ -1437,6 +1438,9 @@ export async function getPlaybackScript(
   if (opts?.startPage !== undefined) params.set("start_page", String(opts.startPage));
   if (opts?.engineId) params.set("engine_id", opts.engineId);
   if (opts?.musicTheme) params.set("music_theme", opts.musicTheme);
+  if (opts?.dynamicPageScores !== undefined) {
+    params.set("dynamic_page_scores", String(opts.dynamicPageScores));
+  }
   const qs = params.toString();
   const { data } = await requestJson<PlaybackScriptResponse>(
     `/api/projects/${encodeURIComponent(slug)}/playback/script${qs ? `?${qs}` : ""}`
@@ -1455,6 +1459,7 @@ export async function synthesizePlaybackBeats(
     start_page?: number;
     engine_id?: string | null;
     music_theme?: string | null;
+    dynamic_page_scores?: boolean;
     force?: boolean;
   }
 ): Promise<SynthesizeBeatResult & { results?: SynthesizeBeatResult[] }> {

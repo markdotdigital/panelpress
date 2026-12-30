@@ -1129,14 +1129,9 @@ class ProjectStore:
                 existing_panel_ids=used_ids,
             )
             if music_theme is not None:
-                from panelpress.score_synth import normalize_music_theme
+                from panelpress.score_synth import validate_page_music_theme
 
-                clean_mt = str(music_theme).strip()
-                new_page.music_theme = (
-                    None
-                    if (not clean_mt or clean_mt.lower() == "auto")
-                    else (normalize_music_theme(clean_mt) or clean_mt)
-                )
+                new_page.music_theme = validate_page_music_theme(music_theme)
             project.pages.insert(idx, new_page)
             self._renumber_pages(project)
             saved = self._save_unlocked(project)
@@ -1387,14 +1382,9 @@ class ProjectStore:
                 target_page.scene_header = str(patch_data["scene_header"])
 
             if music_theme_explicit:
-                from panelpress.score_synth import normalize_music_theme
+                from panelpress.score_synth import validate_page_music_theme
 
-                clean_mt = str(raw_music_theme or "").strip()
-                target_page.music_theme = (
-                    None
-                    if (not clean_mt or clean_mt.lower() == "auto")
-                    else (normalize_music_theme(clean_mt) or clean_mt)
-                )
+                target_page.music_theme = validate_page_music_theme(raw_music_theme)
 
             if "dynamic_gutter_crossing" in patch_data:
                 target_page.dynamic_gutter_crossing = bool(patch_data["dynamic_gutter_crossing"])

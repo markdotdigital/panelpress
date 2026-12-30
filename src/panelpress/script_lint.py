@@ -932,6 +932,7 @@ def audit_story_coherence(project: ProjectState) -> dict[str, Any]:
     short_fragment_count = 0
     total_spoken_words = 0
     seen_lines: dict[str, str] = {}
+    seen_line_meta: list[tuple[str, str, set[str]]] = []
     sample_line_parrots = 0
     speaker_mismatches = 0
     unbridged_jumps = 0
@@ -966,17 +967,36 @@ def audit_story_coherence(project: ProjectState) -> dict[str, Any]:
                     short_fragment_count += 1
 
                 norm_txt = _norm_phrase(txt)
+                cur_bal_tokens = _content_word_set(txt)
+                cur_speaker_key = _norm_phrase(bal.speaker)
 
-                # 1. Repeated identical line across the issue
+                # 1. Repeated identical or near-duplicate line across the issue
                 if len(norm_txt) >= 8 and wlen >= 2:
-                    if norm_txt in seen_lines:
+                    dup_loc: str | None = seen_lines.get(norm_txt)
+                    if dup_loc is None and len(cur_bal_tokens) >= 4:
+                        for prev_loc, prev_spk, prev_toks in seen_line_meta:
+                            if len(prev_toks) < 4:
+                                continue
+                            inter = len(cur_bal_tokens & prev_toks)
+                            if inter < 4:
+                                continue
+                            union = len(cur_bal_tokens | prev_toks)
+                            jacc = inter / float(union) if union else 0.0
+                            containment = inter / float(min(len(cur_bal_tokens), len(prev_toks)))
+                            same_spk = bool(cur_speaker_key and cur_speaker_key == prev_spk)
+                            if jacc >= 0.72 or (
+                                containment >= 0.80 and same_spk and jacc >= 0.60
+                            ):
+                                dup_loc = prev_loc
+                                break
+                    if dup_loc is not None:
                         issues.append(
                             ScriptLintIssue(
                                 code="repeated_line_across_issue",
                                 severity="warning",
                                 location=loc,
                                 message=(
-                                    f"Balloon at {loc} repeats an earlier line from {seen_lines[norm_txt]}; "
+                                    f"Balloon at {loc} repeats an earlier line from {dup_loc}; "
                                     "advance the scene instead of looping dialogue."
                                 ),
                                 auto_cleaned=False,
@@ -986,6 +1006,8 @@ def audit_story_coherence(project: ProjectState) -> dict[str, Any]:
                         )
                     else:
                         seen_lines[norm_txt] = loc
+                        if len(cur_bal_tokens) >= 4:
+                            seen_line_meta.append((loc, cur_speaker_key, cur_bal_tokens))
 
                 # 2. Sample-line parroting check
                 member = _match_cast_for_speaker(project, bal.speaker)

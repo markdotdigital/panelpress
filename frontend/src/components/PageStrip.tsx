@@ -5,6 +5,7 @@ import {
   Copy,
   LayoutTemplate,
   MoreHorizontal,
+  Music,
   Plus,
   Trash2,
   X,
@@ -12,6 +13,20 @@ import {
 import type { KomaTemplateId, KomaTemplateMeta, Page } from "../types/api";
 import { projectFileUrl } from "../api/client";
 import { TemplateMiniPreview } from "./TemplateMiniPreview";
+
+const PAGE_MUSIC_THEME_OPTIONS: Array<{ id: string; label: string }> = [
+  { id: "", label: "Auto (Dynamic Page Arc)" },
+  { id: "noir_detective", label: "Noir Detective" },
+  { id: "art_deco_jazz", label: "Art Deco Jazz Lounge" },
+  { id: "shonen_heroic", label: "Shonen Heroic Drive" },
+  { id: "cyber_synthwave", label: "Cyber Synthwave" },
+  { id: "edo_shamisen", label: "Edo Shamisen & Flute" },
+  { id: "whimsical_storybook", label: "Whimsical Storybook Waltz" },
+  { id: "gothic_cathedral", label: "Gothic Cathedral Chorale" },
+  { id: "chiptune_16bit", label: "16-Bit RPG Adventure" },
+  { id: "quiet_melancholy", label: "Quiet Felt Piano" },
+  { id: "tense_thriller", label: "Tense Thriller Ostinato" },
+];
 
 interface PageStripProps {
   slug: string;
@@ -27,6 +42,7 @@ interface PageStripProps {
   onMovePage: (pageNumber: number, moveTo: number) => Promise<void>;
   onSwitchTemplate: (pageNumber: number, templateId: KomaTemplateId) => Promise<void>;
   onToggleDynamicGutter?: (pageNumber: number, enabled: boolean) => Promise<void>;
+  onChangeMusicTheme?: (pageNumber: number, musicTheme: string | null) => Promise<void>;
 }
 
 export function PageStrip({
@@ -43,6 +59,7 @@ export function PageStrip({
   onMovePage,
   onSwitchTemplate,
   onToggleDynamicGutter,
+  onChangeMusicTheme,
 }: PageStripProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -255,6 +272,37 @@ export function PageStrip({
                 className="w-4 h-4 accent-[#00CEC9] cursor-pointer shrink-0"
               />
             </label>
+
+            {onChangeMusicTheme && (
+              <div className="mb-2.5">
+                <label
+                  htmlFor="page-music-theme-select"
+                  className="flex items-center gap-1.5 text-[11px] font-medium text-[#8C93A3] mb-1"
+                >
+                  <Music className="w-3 h-3 text-[#00CEC9]" />
+                  <span>Page Musical Score Motif</span>
+                </label>
+                <select
+                  id="page-music-theme-select"
+                  data-testid="page-music-theme-select"
+                  value={activePage.music_theme ?? ""}
+                  disabled={busy}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    void runAction(() =>
+                      onChangeMusicTheme(activePage.page_number, raw ? raw : null)
+                    );
+                  }}
+                  className="w-full min-h-[36px] px-2.5 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC] focus:outline-none focus:border-[#00CEC9]"
+                >
+                  {PAGE_MUSIC_THEME_OPTIONS.map((opt) => (
+                    <option key={opt.id || "auto"} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             <label className="block text-[11px] font-medium text-[#8C93A3] mb-1.5">
               Page Panel Layout (keeps existing art)

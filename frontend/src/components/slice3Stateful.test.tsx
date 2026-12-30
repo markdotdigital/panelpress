@@ -5427,6 +5427,7 @@ describe("Slice 3 stateful regression tests", () => {
         slots: [],
       },
     } as unknown as Record<KomaTemplateId, KomaTemplateMeta>;
+    const onChangeMusicTheme = vi.fn().mockResolvedValue(undefined);
     await act(async () => {
       h.root.render(
         <PageStrip
@@ -5442,6 +5443,7 @@ describe("Slice 3 stateful regression tests", () => {
           onMovePage={vi.fn()}
           onSwitchTemplate={vi.fn()}
           onToggleDynamicGutter={onToggleDynamic}
+          onChangeMusicTheme={onChangeMusicTheme}
         />
       );
     });
@@ -5455,6 +5457,16 @@ describe("Slice 3 stateful regression tests", () => {
       );
     });
     expect(onToggleDynamic).toHaveBeenCalledWith(1, true);
+    const themeSel = h.container.querySelector('[data-testid="page-music-theme-select"]')!;
+    expect(themeSel).toBeTruthy();
+    await act(async () => {
+      setInputValue(themeSel, "tense_thriller");
+    });
+    expect(onChangeMusicTheme).toHaveBeenCalledWith(1, "tense_thriller");
+    await act(async () => {
+      setInputValue(themeSel, "");
+    });
+    expect(onChangeMusicTheme).toHaveBeenCalledWith(1, null);
 
     // 5. CastBibleModal: Voice Fingerprints update & save
     const onSaveCast = vi.fn().mockResolvedValue(undefined);
