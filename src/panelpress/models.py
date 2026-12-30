@@ -93,6 +93,7 @@ AdapterType = Literal[
     "qwen3_tts",
     "openai_tts",
     "elevenlabs_tts",
+    "gemini_tts",
 ]
 EngineStatus = Literal["online", "degraded", "offline", "approval_needed", "wedged", "unknown"]
 
@@ -211,6 +212,7 @@ class Balloon(BaseModel):
     lock_coords: bool = False
     tail_target: tuple[float, float] | None = None
     linked_to: str | None = None
+    cross_gutter: bool = False
 
     @field_validator("linked_to", mode="before")
     @classmethod
@@ -260,6 +262,7 @@ class Caption(BaseModel):
     position: str = "auto"
     coords: tuple[float, float, float, float] | None = None
     lock_coords: bool = False
+    cross_gutter: bool = False
 
     @field_validator("coords")
     @classmethod
@@ -286,6 +289,7 @@ class SfxItem(BaseModel):
     sfx_style: SfxStyle = "auto"
     scale: float = Field(default=1.0, ge=0.5, le=2.0)
     curve: float = Field(default=0.0, ge=-1.0, le=1.0)
+    cross_gutter: bool = False
 
     @field_validator("curve", mode="before")
     @classmethod
@@ -565,6 +569,9 @@ class Slot(BaseModel):
     balloons: list[Balloon] = Field(default_factory=list)
     captions: list[Caption] = Field(default_factory=list)
     sfx: list[SfxItem] = Field(default_factory=list)
+    breakout_edges: list[Literal["top", "bottom", "left", "right"]] = Field(default_factory=list)
+    breakout_strength: float = Field(default=0.0, ge=0.0, le=1.0)
+    breakout_mask_path: str | None = None
 
     seed: int | None = None
     engine_id: str | None = None
@@ -690,6 +697,7 @@ class Page(BaseModel):
     cover_meta: CoverMeta | None = None
     composite_path: str | None = None
     critic_report: PageCriticReport | None = None
+    dynamic_gutter_crossing: bool = False
     slots: dict[str, Slot] = Field(default_factory=dict)
     snapshots: list[PageSnapshot] = Field(default_factory=list)
 
@@ -811,6 +819,11 @@ class CastMember(BaseModel):
     archetype: str = ""
     personality: str = ""
     speech_style: str = ""
+    cadence: str = ""
+    subtext_avoidance: str = ""
+    verbal_habits: list[str] = Field(default_factory=list)
+    never_says: list[str] = Field(default_factory=list)
+    sample_lines: list[str] = Field(default_factory=list)
     relationships: str = ""
     lora_name: str | None = None
     lora_strength: float = Field(default=0.75, ge=0.0, le=2.0)
@@ -850,10 +863,22 @@ class CastMember(BaseModel):
     def _cap_persona_long(cls, v: Any) -> str:
         return "" if v is None else str(v).strip()[:600]
 
-    @field_validator("speech_style", mode="before")
+    @field_validator("speech_style", "cadence", "subtext_avoidance", mode="before")
     @classmethod
     def _cap_speech_style(cls, v: Any) -> str:
         return "" if v is None else str(v).strip()[:400]
+
+    @field_validator("verbal_habits", "never_says", "sample_lines", mode="before")
+    @classmethod
+    def _clean_voice_lists(cls, v: Any) -> list[str]:
+        if v is None:
+            return []
+        if isinstance(v, str):
+            items = [part.strip() for part in v.split(",") if part.strip()]
+            return [item[:180] for item in items[:8]]
+        if isinstance(v, (list, tuple)):
+            return [str(item).strip()[:180] for item in v if str(item or "").strip()][:8]
+        return []
 
 
 class CastMemberUpsertRequest(BaseModel):
@@ -874,6 +899,11 @@ class CastMemberUpsertRequest(BaseModel):
     archetype: str | None = None
     personality: str | None = None
     speech_style: str | None = None
+    cadence: str | None = None
+    subtext_avoidance: str | None = None
+    verbal_habits: list[str] | None = None
+    never_says: list[str] | None = None
+    sample_lines: list[str] | None = None
     relationships: str | None = None
     lora_name: str | None = None
     lora_strength: float | None = Field(default=None, ge=0.0, le=2.0)
@@ -1598,7 +1628,7 @@ class EngineConfig(BaseModel):
             and self.role != "writer"
         ):
             raise ValueError(f"Adapter {self.adapter!r} requires role='writer'")
-        if self.adapter in {"kokoro_tts", "qwen3_tts", "openai_tts", "elevenlabs_tts"} and self.role != "tts":
+        if self.adapter in {"kokoro_tts", "qwen3_tts", "openai_tts", "elevenlabs_tts", "gemini_tts"} and self.role != "tts":
             raise ValueError(f"Adapter {self.adapter!r} requires role='tts'")
         if self.adapter == "openrouter" and (not self.endpoint or not self.endpoint.strip()):
             self.endpoint = "https://openrouter.ai/api/v1"
@@ -1612,6 +1642,8 @@ class EngineConfig(BaseModel):
             self.endpoint = "https://api.openai.com/v1"
         elif self.adapter == "elevenlabs_tts" and (not self.endpoint or not self.endpoint.strip()):
             self.endpoint = "https://api.elevenlabs.io/v1"
+        elif self.adapter == "gemini_tts" and (not self.endpoint or not self.endpoint.strip()):
+            self.endpoint = "https://generativelanguage.googleapis.com/v1beta"
         elif self.adapter == "fal_ai" and (not self.endpoint or not self.endpoint.strip()):
             self.endpoint = "https://queue.fal.run"
         elif self.adapter == "gemini_image" and (not self.endpoint or not self.endpoint.strip()):
@@ -1628,7 +1660,9 @@ class EngineConfig(BaseModel):
                 self.api_key_env = "OPENAI_API_KEY"
         if self.adapter == "elevenlabs_tts" and not (self.api_key_env or "").strip():
             self.api_key_env = "ELEVENLABS_API_KEY"
-        if self.adapter in {"fal_ai", "gemini_image"}:
+        if self.adapter == "gemini_tts" and not (self.api_key_env or "").strip():
+            self.api_key_env = "GEMINI_API_KEY"
+        if self.adapter in {"fal_ai", "gemini_image", "gemini_tts"}:
             ep_norm = (self.endpoint or "").strip()
             if not (ep_norm.startswith("http://") or ep_norm.startswith("https://")):
                 raise ValueError(
@@ -1706,6 +1740,7 @@ class EngineCreateRequest(BaseModel):
     endpoint: str | None = None
     secret_env: str | None = None
     api_key_env: str | None = None
+    api_key: str | None = None
     default_model: str | None = None
     npu_cap_pct: int = Field(default=88, ge=1, le=100)
     device_limits: DeviceLimits | None = None
@@ -1729,6 +1764,7 @@ class EnginePatchRequest(BaseModel):
     endpoint: str | None = None
     secret_env: str | None = None
     api_key_env: str | None = None
+    api_key: str | None = None
     default_model: str | None = None
     npu_cap_pct: int | None = Field(default=None, ge=1, le=100)
     device_limits: DeviceLimits | None = None
@@ -1925,6 +1961,7 @@ class PagePatchRequest(BaseModel):
     template_id: str | None = None
     scene_header: str | None = None
     cover_meta: CoverMeta | dict[str, Any] | None = None
+    dynamic_gutter_crossing: bool | None = None
     new_order: list[int] | None = None
     move_to: int | None = Field(default=None, ge=1)
     slots: dict[str, dict[str, Any]] | None = None

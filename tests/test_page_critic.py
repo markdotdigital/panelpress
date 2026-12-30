@@ -445,3 +445,202 @@ def test_page_critic_cross_panel_consistency_and_vlm_hybrid(tmp_path: Path) -> N
     )
     assert rep_fallback.mode == "deterministic_local"
     assert rep_fallback.cross_panel_consistency_ok is True
+
+
+def test_page_critic_interior_safe_bounds_cross_gutter_and_neighbor_face_guard(
+    tmp_path: Path,
+) -> None:
+    p_img = _make_portrait_panel(tmp_path / "panel_cg.png", (30, 40, 65), (235, 195, 175))
+    page = _make_page_with_4_slots(tmp_path, img_a=p_img)
+    out_png = tmp_path / "page_cg.png"
+    Image.new("RGB", (1280, 1816), "#f4f5f8").save(out_png)
+
+    # 1. Intentional cross_gutter balloon & SFX crossing slot border inside _INTERIOR_SAFE_BOUNDS
+    #    (and tail_target_canvas just outside s1 near a recessed edge) must PASS cleanly.
+    meta_cg_ok = {
+        "template_id": "turning_point_4panel",
+        "is_cover": False,
+        "panel_lettering": [
+            {
+                "slot_id": "s1",  # bbox (32, 68, 628, 660)
+                "detected_face_bboxes": [[0.20, 0.25, 0.45, 0.55]],
+                "detected_eye_band_bboxes": [[0.22, 0.32, 0.43, 0.42]],
+                "resolved_balloons": [
+                    {
+                        "speaker": "Hero",
+                        "style": "speech",
+                        "draw_tail": True,
+                        "crossed_gutter": True,
+                        "tail_target_canvas": [635.0, 220.0],
+                        "canvas_bbox": [520.0, 82.0, 665.0, 170.0],
+                    }
+                ],
+                "resolved_sfx": [
+                    {
+                        "text": "CRACK!",
+                        "crossed_gutter": True,
+                        "canvas_bbox": [540.0, 560.0, 660.0, 675.0],
+                    }
+                ],
+            },
+            {
+                "slot_id": "s2",  # bbox (624, 68, 1248, 640) -> face far away on right side
+                "detected_face_bboxes": [[0.65, 0.25, 0.90, 0.55]],
+                "detected_eye_band_bboxes": [[0.67, 0.32, 0.88, 0.42]],
+                "resolved_balloons": [],
+                "resolved_sfx": [],
+            },
+        ],
+    }
+    rep_ok = audit_composited_page(page, out_png, meta_cg_ok, use_vlm=False)
+    assert rep_ok.tail_starburst_bounds_ok is True
+    assert rep_ok.balloon_face_ok is True
+    assert rep_ok.passed is True
+
+    # 2. Interior cross_gutter balloon & SFX clipping the y=0..55 folio header bar (y0=42 < 58) must FAIL
+    meta_header_clip = {
+        "template_id": "turning_point_4panel",
+        "is_cover": False,
+        "panel_lettering": [
+            {
+                "slot_id": "s1",
+                "resolved_balloons": [
+                    {
+                        "speaker": "Hero",
+                        "style": "speech",
+                        "draw_tail": False,
+                        "crossed_gutter": True,
+                        "canvas_bbox": [120.0, 42.0, 320.0, 120.0],
+                    }
+                ],
+                "resolved_sfx": [
+                    {
+                        "text": "BOOM!",
+                        "crossed_gutter": True,
+                        "canvas_bbox": [400.0, 44.0, 520.0, 110.0],
+                    }
+                ],
+            }
+        ],
+    }
+    rep_hdr = audit_composited_page(page, out_png, meta_header_clip, use_vlm=False)
+    assert rep_hdr.tail_starburst_bounds_ok is False
+    assert sum(1 for iss in rep_hdr.issues if iss.code == "clipped_balloon_or_starburst") == 2
+
+    # 3. Neighbor face/eye collision check when crossed_gutter=True
+    #    s2 bbox (624, 68, 1248, 640): face at [0.05..0.30, 0.20..0.55] -> x=[655..811], eye y=[182..250]
+    meta_neighbor_hit = {
+        "template_id": "turning_point_4panel",
+        "is_cover": False,
+        "panel_lettering": [
+            {
+                "slot_id": "s1",
+                "resolved_balloons": [
+                    {
+                        "speaker": "Hero",
+                        "style": "speech",
+                        "draw_tail": False,
+                        "crossed_gutter": True,
+                        "canvas_bbox": [580.0, 165.0, 740.0, 260.0],
+                    }
+                ],
+                "resolved_sfx": [],
+            },
+            {
+                "slot_id": "s2",
+                "detected_face_bboxes": [[0.05, 0.20, 0.30, 0.55]],
+                "detected_eye_band_bboxes": [[0.08, 0.26, 0.27, 0.36]],
+                "resolved_balloons": [],
+                "resolved_sfx": [],
+            },
+        ],
+    }
+    rep_nb = audit_composited_page(page, out_png, meta_neighbor_hit, use_vlm=False)
+    assert rep_nb.balloon_face_ok is False
+    assert any(
+        iss.code == "balloon_face_collision" and iss.details.get("crossed_gutter") is True
+        for iss in rep_nb.issues
+    )
+
+
+def test_openrouter_probe_https_timeout_loaded_models_and_vlm_default_fallback(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import io
+    import json
+    import urllib.request
+
+    from panelpress.adapters.writer import OpenRouterAdapter
+    from panelpress.qa_service import _discover_vlm_candidates
+
+    # 1. Verify OpenAICompatAdapter.probe uses 6.0s timeout on HTTPS and includes active in loaded_models
+    recorded_timeouts: list[float] = []
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            self.close()
+
+    def _fake_urlopen(req: Any, timeout: float = 0.0) -> _FakeResp:
+        recorded_timeouts.append(float(timeout))
+        payload = {"data": [{"id": "aion-labs/aion-1.0"}, {"id": "google/gemini-2.5-flash"}]}
+        return _FakeResp(json.dumps(payload).encode("utf-8"))
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-key-not-real")
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    or_eng = EngineConfig(
+        id="openrouter-cloud",
+        name="OpenRouter",
+        role="writer",
+        adapter="openrouter",
+        enabled=True,
+        endpoint="https://openrouter.ai/api/v1",
+        api_key_env="OPENROUTER_API_KEY",
+        default_model="google/gemini-2.5-flash",
+    )
+    probe_res = OpenRouterAdapter().probe(or_eng)
+    assert recorded_timeouts == [6.0]
+    assert probe_res.online is True
+    assert probe_res.active_model == "google/gemini-2.5-flash"
+    assert "google/gemini-2.5-flash" in probe_res.loaded_models
+
+    # 2. Verify _discover_vlm_candidates falls back to vision-capable default_model when probe.vlm_models is empty
+    cfg_mgr = ConfigManager(tmp_path / "studio.yaml", tmp_path / "studio.local.yaml")
+    cfg_mgr.upsert_engine(or_eng)
+    text_only_eng = EngineConfig(
+        id="text-only-or",
+        name="Text Only",
+        role="writer",
+        adapter="openai_compat",
+        enabled=True,
+        endpoint="https://api.example.com/v1",
+        default_model="meta-llama/llama-3.1-8b-instruct",
+    )
+    cfg_mgr.upsert_engine(text_only_eng)
+
+    class _EmptyVlmProbeAdapter(WriterEngineAdapter):
+        def probe(self, engine: EngineConfig) -> EngineProbeResult:
+            return EngineProbeResult(
+                engine_id=engine.id,
+                adapter=engine.adapter,
+                status="online",
+                online=True,
+                models=[],
+                vlm_models=[],
+                loaded_models=[],
+            )
+
+        def chat(self, engine: EngineConfig, messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+            return {"content": "{}"}
+
+    reg = EngineRegistry()
+    reg.register_writer_adapter("openrouter", _EmptyVlmProbeAdapter())
+    reg.register_writer_adapter("openai_compat", _EmptyVlmProbeAdapter())
+
+    cands, _warn, status = _discover_vlm_candidates(cfg_mgr, reg)
+    assert status == "ok"
+    assert [(e.id, m) for e, m in cands] == [("openrouter-cloud", "google/gemini-2.5-flash")]
+

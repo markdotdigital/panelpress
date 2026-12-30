@@ -565,7 +565,7 @@ def test_async_motion_comic_mp4_with_title_card_and_sse(tmp_path: Path) -> None:
 
 
 def test_ab_style_model_shootout_lab_and_mcp_tools(tmp_path: Path) -> None:
-    assert len(MCP_TOOLS) == 76
+    assert len(MCP_TOOLS) == 78
     tool_names = {t["name"] for t in MCP_TOOLS}
     assert "run_slot_shootout" in tool_names
     assert "promote_shootout_winner" in tool_names

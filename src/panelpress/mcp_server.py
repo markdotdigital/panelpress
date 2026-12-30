@@ -804,6 +804,11 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "archetype": {"type": "string", "description": "Narrative archetype (Director Chat only, never sent to image generators)."},
             "personality": {"type": "string", "description": "Personality, goals, flaws (Director Chat only)."},
             "speech_style": {"type": "string", "description": "Dialogue cadence and quirks (Director Chat only)."},
+            "cadence": {"type": "string", "description": "Voice Fingerprint: sentence rhythm & punctuation cadence (Writers' Room & Audio Acting only)."},
+            "subtext_avoidance": {"type": "string", "description": "Voice Fingerprint: what this character talks around or avoids naming directly."},
+            "verbal_habits": {"type": "array", "items": {"type": "string"}, "description": "Voice Fingerprint: signature verbal tics or phrasing habits."},
+            "never_says": {"type": "array", "items": {"type": "string"}, "description": "Voice Fingerprint: forbidden words/cliches this character never utters."},
+            "sample_lines": {"type": "array", "items": {"type": "string"}, "description": "Voice Fingerprint: 1-3 in-character sample dialogue lines."},
             "relationships": {"type": "string", "description": "Dynamics with other cast members (Director Chat only)."},
             "sheet_engine_id": {"type": "string", "description": "Optional locked image engine ID for this character's sheets."},
             "sheet_model": {"type": "string", "description": "Optional locked model ID for this character's sheets."},
@@ -904,16 +909,16 @@ MCP_TOOLS: list[dict[str, Any]] = [
     _tool_spec(
         "update_page_slots",
         (
-            "Patch a page's template_id, scene_header, cover_meta, and/or individual slot prompts and lettering. "
+            "Patch a page's template_id, scene_header, dynamic_gutter_crossing, cover_meta, and/or individual slot prompts and lettering. "
             "Set panel_type='character' (default) with character_profile_ids to enable Cast Bible reference locks, "
             "or panel_type='environment' to disable character locks. "
             "Lettering fields: balloons=[{id, speaker, text, style ('speech'|'thought'|'shout'|'whisper'), "
             "position ('auto'|'top_left'|'top_right'|'bottom_left'|'bottom_right'|'top_center'|'bottom_center'), "
-            "coords: [x0,y0,x1,y1], tail_target: [x,y], linked_to: '<partner_balloon_id>'}], "
-            "captions=[{text, position ('auto'|'top'|'bottom'|'top_left'|'top_right'|'bottom_left'|'bottom_right'), coords: [x0,y0,x1,y1]}], "
+            "coords: [x0,y0,x1,y1], tail_target: [x,y], linked_to: '<partner_balloon_id>', cross_gutter: bool}], "
+            "captions=[{text, position ('auto'|'top'|'bottom'|'top_left'|'top_right'|'bottom_left'|'bottom_right'), coords: [x0,y0,x1,y1], cross_gutter: bool}], "
             "sfx=[{text, position, coords: [x,y], color: '#fd79a8', outline_color: '#10131a', "
             "sfx_style ('auto'|'impact_burst'|'kinetic_slant'|'neon_glow'|'noir_ink'|'whisper_float'), "
-            "angle (-45..45), scale (0.5..2.0), curve (-1.0..1.0)}]. "
+            "angle (-45..45), scale (0.5..2.0), curve (-1.0..1.0), cross_gutter: bool}]. "
             "COORDS: all lettering coords are normalized 0..1 WITHIN THE PANEL (0,0 = top-left of the slot, "
             "1,1 = bottom-right); balloon/caption coords are a rect [x0,y0,x1,y1], sfx coords are the center point [x,y], "
             "tail_target is the [x,y] point the balloon tail points at. Supplying coords PINS the item there (lock_coords is "
@@ -927,6 +932,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "page_number": {"type": "integer", "description": "Target 1-based page number."},
             "template_id": {"type": "string", "description": "Optional new Koma-Wari template ID (see list_templates)."},
             "scene_header": {"type": "string", "description": "Optional running folio header."},
+            "dynamic_gutter_crossing": {"type": "boolean", "description": "Allow compositor to cross interior panel gutters cleanly with cross_gutter lettering."},
             "cover_meta": {"type": "object", "description": "Optional cover/back-cover metadata fields."},
             "slots": {
                 "type": "object",
@@ -936,8 +942,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "panel_type ('character'|'environment'), "
                     "shot_scale ('wide_shot'|'medium_shot'|'medium_close_up'|'close_up'|'extreme_close_up'), "
                     "character_profile_ids (list[str]), character_states (object mapping profile_id -> state_id), "
-                    "balloons (list[object]), captions (list[object]), "
-                    "sfx (list[object]), crop_center ([x, y] in 0..1), model (str), "
+                    "balloons (list[object], supporting cross_gutter), captions (list[object], supporting cross_gutter), "
+                    "sfx (list[object], supporting cross_gutter), breakout_edges (list of 'top'|'bottom'|'left'|'right'), "
+                    "breakout_strength (0.0..1.0), breakout_mask_path (optional project-relative PNG mask path), "
+                    "crop_center ([x, y] in 0..1), model (str), "
                     "reference_images (list[str] of project-relative image paths, e.g. a cast member's "
                     "sheet_paths entry from get_project or a location sheet render). "
                     "reference_images are always passed to the engine for that slot (even environment panels), "
@@ -1545,6 +1553,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "slug": {"type": "string", "description": "Target project slug."},
             "auto_clean": {"type": "boolean", "description": "Automatically clean fixable script issues (default true)."},
             "strict": {"type": "boolean", "description": "Return HTTP 422 if blocking lint issues remain (default false)."},
+            "strict_slop_gate": {"type": "boolean", "description": "Treat AI dialogue slop findings as blocking errors (default false)."},
         },
         required=["slug"],
         read_only=False,
@@ -2173,6 +2182,36 @@ MCP_TOOLS: list[dict[str, Any]] = [
         idempotent=True,
         open_world=True,
     ),
+    _tool_spec(
+        "audit_dialogue_slop",
+        "Run the deterministic Anti-Slop Dialogue Gate on a project: returns silent panel ratio, median/mean words per balloon, and flagged AI-slop defects without mutating state.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+        },
+        required=["slug"],
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    ),
+    _tool_spec(
+        "rewrite_dialogue_writers_room",
+        "Rewrite an issue's dialogue, captions, and dynamic cross-gutter/breakout cues through the 4-Pass Writers' Room + Line Editor while preserving 100% of existing rendered panel artwork.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "engine_id": {"type": "string", "description": "Optional writer LLM engine ID override."},
+            "model": {"type": "string", "description": "Optional writer model override."},
+            "deterministic_only": {"type": "boolean", "description": "Run deterministic line editor (merge ellipsis-split balloons, convert narrator leaks) without calling an LLM (default false)."},
+            "dry_run": {"type": "boolean", "description": "Preview before/after audit and proposed dialogue without saving changes (default false)."},
+            "max_editor_passes": {"type": "integer", "description": "Max Pass 4 ruthless line-editor passes (0..4, default 2)."},
+            "spine": {"type": "object", "description": "Optional WritersRoomSpine ({premise, human_conflict, protagonist_flaw, antagonist_logic, irreversible_turn, ending_resonance})."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=True,
+    ),
 ]
 
 MCP_RESOURCES: list[dict[str, Any]] = [
@@ -2770,6 +2809,11 @@ class PanelPressMCPServer:
                 "archetype",
                 "personality",
                 "speech_style",
+                "cadence",
+                "subtext_avoidance",
+                "verbal_habits",
+                "never_says",
+                "sample_lines",
                 "relationships",
                 "lora_name",
                 "lora_strength",
@@ -3806,6 +3850,23 @@ class PanelPressMCPServer:
             if not e_err and isinstance(e_data, dict):
                 return _text_result(e_data)
             return _text_result(e_data, is_error=True)
+
+        if name == "audit_dialogue_slop":
+            _, s_data, s_err = await self._request_json(
+                client, "GET", f"/api/projects/{slug}/writers-room/slop-audit"
+            )
+            return _text_result(s_data, is_error=s_err)
+
+        if name == "rewrite_dialogue_writers_room":
+            payload: dict[str, Any] = {
+                k: v for k, v in args.items() if k != "slug" and v is not None
+            }
+            _, r_data, r_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/writers-room/rewrite", json_body=payload
+            )
+            if not r_err and isinstance(r_data, dict):
+                return _text_result(_strip_project_blob(r_data))
+            return _text_result(r_data, is_error=r_err)
 
         raise ValueError(f"Unhandled tool {name!r}")
 

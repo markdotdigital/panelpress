@@ -22,13 +22,16 @@ import {
   fetchJobStatus,
   fetchProjectDiagnostics,
   fetchRecentTelemetry,
+  fetchSlopAudit,
   projectFileUrl,
+  rewriteDialogueWritersRoom,
 } from "../api/client";
 import type {
   LiveStreamEvent,
   ProjectDiagnosticsResponse,
   ProjectState,
   TelemetryEvent,
+  WritersRoomSlopAudit,
 } from "../types/api";
 
 export type CockpitTab = "activity" | "diagnostics" | "live";
@@ -135,6 +138,9 @@ export function TelemetryDrawer({
   const [diagError, setDiagError] = useState<string | null>(null);
   const [issuePolishBusy, setIssuePolishBusy] = useState(false);
   const [exportAllBusy, setExportAllBusy] = useState(false);
+  const [slopAuditBusy, setSlopAuditBusy] = useState(false);
+  const [writersRoomBusy, setWritersRoomBusy] = useState(false);
+  const [slopAudit, setSlopAudit] = useState<WritersRoomSlopAudit | null>(null);
   const [exportIncludeMedia, setExportIncludeMedia] = useState(false);
   const [issueActionStatus, setIssueActionStatus] = useState<string | null>(null);
   const [cancellingJobId, setCancellingJobId] = useState<string | null>(null);
@@ -160,6 +166,9 @@ export function TelemetryDrawer({
     setIssueActionStatus(null);
     setIssuePolishBusy(false);
     setExportAllBusy(false);
+    setSlopAuditBusy(false);
+    setWritersRoomBusy(false);
+    setSlopAudit(null);
   }, [activeSlug]);
 
   useEffect(() => {
@@ -835,6 +844,118 @@ export function TelemetryDrawer({
                     />
                     <span>Include Audio Drama WAV &amp; Motion Comic MP4 in export bundle</span>
                   </label>
+
+                  {/* Writers' Room Anti-Slop Audit & Dialogue Rewrite */}
+                  <div className="pt-1.5 border-t border-white/[0.06] space-y-1.5">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <button
+                        type="button"
+                        data-testid="cockpit-slop-audit-btn"
+                        disabled={slopAuditBusy || writersRoomBusy}
+                        onClick={async () => {
+                          const reqSlug = activeSlug;
+                          const seq = ++issueActionSeqRef.current;
+                          setSlopAuditBusy(true);
+                          setDiagError(null);
+                          try {
+                            const res = await fetchSlopAudit(reqSlug);
+                            if (issueActionSeqRef.current !== seq || activeSlugRef.current !== reqSlug) {
+                              return;
+                            }
+                            setSlopAudit(res.audit);
+                            const msg = `Slop Audit: ${res.audit.slop_issue_count} issue(s) · ${res.audit.silent_panel_pct}% silent · ${res.audit.median_words_per_balloon}w median`;
+                            setIssueActionStatus(msg);
+                            onToast?.(res.audit.passed ? "success" : "info", msg);
+                          } catch (err) {
+                            if (issueActionSeqRef.current !== seq || activeSlugRef.current !== reqSlug) {
+                              return;
+                            }
+                            const msg = err instanceof Error ? err.message : "Slop audit failed";
+                            setDiagError(msg);
+                            onToast?.("error", msg);
+                          } finally {
+                            if (issueActionSeqRef.current === seq && activeSlugRef.current === reqSlug) {
+                              setSlopAuditBusy(false);
+                            }
+                          }
+                        }}
+                        className="flex-1 min-h-[36px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.12] text-xs font-medium text-[#E6E8EC] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <ClipboardCheck className="w-3.5 h-3.5 text-[#00CEC9] shrink-0" aria-hidden="true" />
+                        <span>{slopAuditBusy ? "Auditing Dialogue..." : "Slop Audit"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="cockpit-writers-room-rewrite-btn"
+                        disabled={writersRoomBusy || slopAuditBusy}
+                        onClick={async () => {
+                          const reqSlug = activeSlug;
+                          const seq = ++issueActionSeqRef.current;
+                          setWritersRoomBusy(true);
+                          setDiagError(null);
+                          setIssueActionStatus("Running 4-Pass Writers' Room dialogue rewrite...");
+                          try {
+                            const res = await rewriteDialogueWritersRoom(reqSlug, {
+                              deterministic_only: false,
+                              max_editor_passes: 2,
+                            });
+                            if (issueActionSeqRef.current !== seq || activeSlugRef.current !== reqSlug) {
+                              return;
+                            }
+                            setSlopAudit(res.after);
+                            if (res.project) onProjectUpdated?.(res.project);
+                            const msg = `Writers' Room Rewrite: ${res.before.slop_issue_count} → ${res.after.slop_issue_count} slop issues · ${res.after.silent_panel_pct}% silent · ${res.after.median_words_per_balloon}w median`;
+                            setIssueActionStatus(msg);
+                            onToast?.("success", msg);
+                            await loadDiagnostics();
+                          } catch (err) {
+                            if (issueActionSeqRef.current !== seq || activeSlugRef.current !== reqSlug) {
+                              return;
+                            }
+                            const msg = err instanceof Error ? err.message : "Writers' Room rewrite failed";
+                            setDiagError(msg);
+                            setIssueActionStatus(null);
+                            onToast?.("error", msg);
+                          } finally {
+                            if (issueActionSeqRef.current === seq && activeSlugRef.current === reqSlug) {
+                              setWritersRoomBusy(false);
+                            }
+                          }
+                        }}
+                        className="flex-1 min-h-[36px] px-2.5 rounded-lg bg-[#E5484D]/15 hover:bg-[#E5484D]/25 border border-[#E5484D]/45 text-xs font-medium text-[#E6E8EC] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <Sparkles className="w-3.5 h-3.5 text-[#E5484D] shrink-0" aria-hidden="true" />
+                        <span>{writersRoomBusy ? "Rewriting Dialogue..." : "Rewrite Dialogue"}</span>
+                      </button>
+                    </div>
+                    {slopAudit && (
+                      <div
+                        data-testid="cockpit-slop-audit-summary"
+                        className="p-2 rounded-lg bg-[#181B22] border border-white/[0.08] space-y-1 text-[11px]"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-[#E6E8EC]">
+                            Writers&apos; Room Dialogue Audit
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded border font-mono text-[10px] font-bold ${
+                              slopAudit.passed
+                                ? "bg-emerald-500/15 border-emerald-400/40 text-emerald-300"
+                                : "bg-amber-500/15 border-amber-400/40 text-amber-200"
+                            }`}
+                          >
+                            {slopAudit.slop_issue_count} issue{slopAudit.slop_issue_count === 1 ? "" : "s"}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-2 font-mono text-[10px] text-[#A6ADBC]">
+                          <span>Silent: {slopAudit.silent_panel_pct}%</span>
+                          <span>Median: {slopAudit.median_words_per_balloon}w/balloon</span>
+                          <span>Balloons: {slopAudit.balloon_count}</span>
+                          <span>Captions: {slopAudit.caption_count}</span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
 

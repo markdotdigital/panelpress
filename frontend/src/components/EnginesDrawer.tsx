@@ -198,6 +198,12 @@ const ADAPTER_META: Record<
     roles: ["tts"],
     placeholder: "https://api.elevenlabs.io/v1",
   },
+  gemini_tts: {
+    label: "Google Gemini TTS (Cloud Expressive Voices)",
+    defaultRole: "tts",
+    roles: ["tts"],
+    placeholder: "https://generativelanguage.googleapis.com/v1beta",
+  },
   blueprint: {
     label: "Blueprint (Zero-GPU)",
     defaultRole: "image",
@@ -220,10 +226,20 @@ export function resolveAdapterSelectionDefaults(
     if (apiKeyEnv.trim() === "FAL_KEY") apiKeyEnv = "";
     if (defaultModel.trim() === "fal-ai/flux-pro/kontext") defaultModel = "";
   }
-  if (next !== "gemini_image") {
+  if (next !== "gemini_image" && next !== "gemini_tts") {
     if (endpoint.trim() === "https://generativelanguage.googleapis.com/v1beta") endpoint = "";
     if (apiKeyEnv.trim() === "GEMINI_API_KEY") apiKeyEnv = "";
+  }
+  if (next !== "gemini_image") {
     if (defaultModel.trim() === "gemini-2.5-flash-image") defaultModel = "";
+  }
+  if (next !== "gemini_tts") {
+    if (
+      defaultModel.trim() === "gemini-2.5-flash-preview-tts" ||
+      defaultModel.trim() === "gemini-2.5-pro-preview-tts"
+    ) {
+      defaultModel = "";
+    }
   }
   if (next !== "openai_image") {
     if (
@@ -308,6 +324,10 @@ export function resolveAdapterSelectionDefaults(
     if (!endpoint.trim()) endpoint = "https://api.elevenlabs.io/v1";
     if (!apiKeyEnv.trim()) apiKeyEnv = "ELEVENLABS_API_KEY";
     if (!defaultModel.trim()) defaultModel = "eleven_multilingual_v2";
+  } else if (next === "gemini_tts") {
+    if (!endpoint.trim()) endpoint = "https://generativelanguage.googleapis.com/v1beta";
+    if (!apiKeyEnv.trim()) apiKeyEnv = "GEMINI_API_KEY";
+    if (!defaultModel.trim()) defaultModel = "gemini-2.5-flash-preview-tts";
   }
 
   return {

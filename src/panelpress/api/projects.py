@@ -12,6 +12,7 @@ from fastapi import APIRouter, Body, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 
+from panelpress.adapters.tiiny import TiinyBusyError, is_tiiny_art_mode_active
 from panelpress.adapters.writer import strip_llm_thinking
 from panelpress.api.errors import (
     CENTRALIZED_ALL_SUBCLASSES,
@@ -55,6 +56,8 @@ from panelpress.api.responses import (
     WaiverListResponse,
     WaiverResponse,
     WorldbookPreviewResponse,
+    WritersRoomRewriteResponse,
+    WritersRoomSlopAuditResponse,
 )
 from panelpress.audio_service import build_playback_script
 from panelpress.jobs import get_job_manager
@@ -95,7 +98,7 @@ from panelpress.render_service import (
     EngineUnavailableError,
     RenderService,
 )
-from panelpress.script_lint import lint_project_script
+from panelpress.script_lint import audit_dialogue_slop, lint_project_script
 from panelpress.showrunner import (
     approve_plan,
     build_worldbook_scan_text,
@@ -111,6 +114,12 @@ from panelpress.storyboard_service import scaffold_storyboard_for_project
 from panelpress.style_presets import list_style_presets
 from panelpress.templates_meta import is_hidden_cover_inset_slot
 from panelpress.waivers import validate_waiver
+from panelpress.writers_room import (
+    WritersRoomSpine,
+    deterministic_line_editor,
+    rewrite_project_dialogue_with_llm,
+    summarize_writers_room_pages,
+)
 
 router = APIRouter(tags=["projects"])
 
@@ -118,6 +127,7 @@ router = APIRouter(tags=["projects"])
 class ScriptLintRequest(BaseModel):
     auto_clean: bool = True
     strict: bool = False
+    strict_slop_gate: bool = False
 
 
 def _get_render_service(request: Request) -> RenderService:
@@ -2189,7 +2199,11 @@ def lint_project_script_endpoint(
     with store.get_lock(clean_slug):
         project = store.get_project(clean_slug)
 
-        report = lint_project_script(project, auto_clean=req.auto_clean)
+        report = lint_project_script(
+            project,
+            auto_clean=req.auto_clean,
+            strict_slop_gate=req.strict_slop_gate,
+        )
         if report.auto_cleaned_count > 0:
             project = store.save_project(project)
 
@@ -2361,4 +2375,240 @@ def build_storyboard_endpoint(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
+
+
+class WritersRoomRewriteRequest(BaseModel):
+    engine_id: str | None = None
+    model: str | None = None
+    spine: WritersRoomSpine | None = None
+    max_editor_passes: int = Field(default=2, ge=0, le=4)
+    deterministic_only: bool = False
+    dry_run: bool = False
+
+
+@router.get(
+    "/api/projects/{slug}/writers-room/slop-audit",
+    response_model=WritersRoomSlopAuditResponse,
+    response_model_by_alias=False,
+)
+def writers_room_slop_audit_endpoint(request: Request, slug: str) -> dict[str, Any]:
+    """Run the deterministic Anti-Slop Dialogue Gate across the issue without mutating state."""
+    store = request.app.state.project_store
+    try:
+        clean_slug = validate_slug(slug)
+        project = store.get_project(clean_slug)
+    except CENTRALIZED_ALL_SUBCLASSES:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return {
+        "ok": True,
+        "slug": clean_slug,
+        "audit": audit_dialogue_slop(project),
+    }
+
+
+def _resolve_writers_room_engine(
+    config_manager: Any,
+    registry: Any,
+    project: Any,
+    requested_engine_id: str | None,
+) -> tuple[Any, Any]:
+    cfg = config_manager.load()
+    art_active = is_tiiny_art_mode_active()
+
+    def _writer_pair(eng: Any) -> tuple[Any, Any] | None:
+        if not eng or not eng.enabled or eng.role not in {"writer", "both"} or eng.adapter == "blueprint":
+            return None
+        adapter = registry.get_writer_adapter(eng.adapter)
+        if adapter is None:
+            return None
+        return eng, adapter
+
+    if requested_engine_id and requested_engine_id.strip():
+        req_id = requested_engine_id.strip()
+        cand = next((e for e in cfg.engines if e.id == req_id), None)
+        pair = _writer_pair(cand)
+        if pair is None:
+            return None, None
+        eng, adapter = pair
+        if eng.adapter == "tiiny_ai" and art_active:
+            raise TiinyBusyError(
+                "Tiiny NPU is currently rendering art; wait for the art job to finish or pass deterministic_only=true."
+            )
+        return eng, adapter
+
+    tiiny_blocked = False
+    ordered_ids: list[str] = []
+    if project.default_writer_engine_id:
+        ordered_ids.append(project.default_writer_engine_id)
+    candidates: list[tuple[Any, Any]] = []
+    for eid in ordered_ids:
+        cand = next((e for e in cfg.engines if e.id == eid), None)
+        pair = _writer_pair(cand)
+        if pair is not None:
+            candidates.append(pair)
+    for e in cfg.engines:
+        if e.id in ordered_ids:
+            continue
+        pair = _writer_pair(e)
+        if pair is not None:
+            candidates.append(pair)
+
+    for eng, adapter in candidates:
+        if eng.adapter == "tiiny_ai" and art_active:
+            tiiny_blocked = True
+            continue
+        return eng, adapter
+
+    if tiiny_blocked:
+        raise TiinyBusyError(
+            "Tiiny NPU is currently rendering art; wait for the art job to finish or pass deterministic_only=true."
+        )
+    return None, None
+
+
+@router.post(
+    "/api/projects/{slug}/writers-room/rewrite",
+    response_model=WritersRoomRewriteResponse,
+    response_model_by_alias=False,
+)
+def writers_room_rewrite_endpoint(
+    request: Request,
+    slug: str,
+    body: WritersRoomRewriteRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    """Rewrite dialogue, captions, and dynamic cross-gutter/breakout cues while preserving all panel art."""
+    store = request.app.state.project_store
+    config_manager = request.app.state.config_manager
+    registry = request.app.state.engine_registry
+    req = body or WritersRoomRewriteRequest()
+
+    try:
+        clean_slug = validate_slug(slug)
+        project = store.get_project(clean_slug)
+    except CENTRALIZED_ALL_SUBCLASSES:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    working = project.model_copy(deep=True)
+    before_audit = audit_dialogue_slop(working)
+    used_engine_id: str | None = None
+    used_model: str | None = None
+    editor_passes_run = 0
+    updated_slots = 0
+    merged_splits = 0
+    converted_leaks = 0
+
+    if req.deterministic_only:
+        det_res = deterministic_line_editor(working)
+        after_audit = det_res["slop_audit"]
+        merged_splits = int(det_res.get("merged_ellipsis_splits") or 0)
+        converted_leaks = int(det_res.get("converted_narrator_leaks") or 0)
+        updated_slots = sum(len(p.slots) for p in working.pages)
+        used_model = "deterministic-line-editor"
+    else:
+        selected_engine, writer_adapter = _resolve_writers_room_engine(
+            config_manager,
+            registry,
+            working,
+            req.engine_id,
+        )
+        if selected_engine is None or writer_adapter is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    "No enabled writer LLM engine is available for Writers' Room rewrite. "
+                    "Configure a Writer engine or pass deterministic_only=true."
+                ),
+            )
+        used_engine_id = selected_engine.id
+        used_model = req.model or selected_engine.default_model
+
+        def _llm_call(system_prompt: str, user_prompt: str) -> str:
+            nonlocal used_model
+            reply = writer_adapter.chat(
+                selected_engine,
+                [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                model=req.model,
+                temperature=0.45,
+                max_tokens=4096,
+            )
+            if reply.get("model"):
+                used_model = str(reply["model"])
+            clean_txt, _ = strip_llm_thinking(str(reply.get("content") or ""))
+            return clean_txt
+
+        try:
+            rw_res = rewrite_project_dialogue_with_llm(
+                working,
+                llm_call=_llm_call,
+                spine=req.spine,
+                max_editor_passes=req.max_editor_passes,
+            )
+        except CENTRALIZED_ALL_SUBCLASSES:
+            raise
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Writers' Room rewrite returned invalid payload: {exc}",
+            ) from exc
+        except (RuntimeError, OSError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Writers' Room writer engine error: {exc}",
+            ) from exc
+        before_audit = rw_res["before"]
+        after_audit = rw_res["after"]
+        editor_passes_run = int(rw_res.get("editor_passes_run") or 0)
+        updated_slots = int(rw_res.get("updated_slots") or 0)
+        merged_splits = int(rw_res.get("merged_ellipsis_splits") or 0)
+        converted_leaks = int(rw_res.get("converted_narrator_leaks") or 0)
+
+    saved_project_payload: dict[str, Any] | None = None
+    proposed_pages: list[dict[str, Any]] | None = None
+    if req.dry_run:
+        proposed_pages = summarize_writers_room_pages(working)
+    else:
+        with store.get_lock(clean_slug):
+            fresh = store.get_project(clean_slug)
+            work_by_num = {p.page_number: p for p in working.pages}
+            for pg in fresh.pages:
+                wpg = work_by_num.get(pg.page_number)
+                if wpg is None:
+                    continue
+                pg.dynamic_gutter_crossing = bool(wpg.dynamic_gutter_crossing)
+                for sid, sl in pg.slots.items():
+                    wsl = wpg.slots.get(sid)
+                    if wsl is None:
+                        continue
+                    # Strictly preserve all existing renders, locks, and visual chunks
+                    sl.balloons = wsl.balloons
+                    sl.captions = wsl.captions
+                    sl.breakout_edges = list(wsl.breakout_edges)
+                    sl.breakout_strength = float(wsl.breakout_strength)
+            saved = store.save_project(fresh)
+        after_audit = audit_dialogue_slop(saved)
+        saved_project_payload = saved.model_dump(mode="json")
+
+    return {
+        "ok": True,
+        "slug": clean_slug,
+        "dry_run": req.dry_run,
+        "deterministic_only": req.deterministic_only,
+        "engine_id": used_engine_id,
+        "model": used_model,
+        "editor_passes_run": editor_passes_run,
+        "updated_slots": updated_slots,
+        "merged_ellipsis_splits": merged_splits,
+        "converted_narrator_leaks": converted_leaks,
+        "before": before_audit,
+        "after": after_audit,
+        "proposed_pages": proposed_pages,
+        "project": saved_project_payload,
+    }
 

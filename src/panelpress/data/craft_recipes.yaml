@@ -12,6 +12,8 @@ empirical_benchmarks:
   disciplined_color_script_pct: 91.3
   mean_panels_per_page: 3.7
   median_panels_per_page: 4
+  gutter_bridging_rate_pct: 51.8
+  full_bleed_page_rate_pct: 20.0
 
 camera_composition_recipes:
   - id: three_plane_ots
@@ -286,3 +288,11 @@ page_rhythm_patterns:
   - id: vertical_scale_drop
     label: Vertical Architecture Drop
     directive: Use `vertical_drop_3panel` when altitude, falling, towering monoliths, or vertical pursuit carry the emotional weight of the page.
+
+  - id: gutter_bridging_eye_lead
+    label: Gutter-Bridging Eye-Lead Composition (51.8% Corpus Rate)
+    directive: Enable `dynamic_gutter_crossing` and selective `cross_gutter` balloons/captions so word bubbles step cleanly across panel frame borders and pull the reader's eye down the page without trapping every beat inside sterile rectangular boxes.
+
+  - id: foreground_panel_breakout
+    label: Foreground Panel-Frame Breakout
+    directive: On key dramatic beats, set `breakout_edges` (e.g. `["top"]` or `["right"]`) with `breakout_strength` so figures, heads, smoke, or foreground energy break past the ink panel border and overlap the gutter.

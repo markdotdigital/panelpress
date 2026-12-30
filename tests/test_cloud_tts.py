@@ -14,11 +14,15 @@ import pytest
 from panelpress.adapters.cloud_tts import (
     CLASSIC_OPENAI_VOICES,
     ELEVENLABS_PREMADE_VOICES,
+    GEMINI_TTS_DEFAULT_MODEL,
+    GEMINI_TTS_VOICES,
     KOKORO_COMPAT_VOICES,
     ElevenLabsTTSAdapter,
+    GeminiTTSAdapter,
     OpenAITTSAdapter,
     is_kokoro_compat_engine,
     select_elevenlabs_voice,
+    select_gemini_voice,
     select_openai_compat_voice,
     select_openai_voice,
 )
@@ -405,3 +409,319 @@ def test_generic_compat_uses_classic_voices_and_auto_skips_unconfigured_cloud(
     tier, picked, _, _, _ = _resolve_tts_routing(cm, reg)
     assert tier == "openai_tts"
     assert picked is not None and picked.id == "local-kokoro"
+
+
+def test_gemini_tts_config_defaults_and_voice_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    from panelpress.adapters.cloud_image import resolve_engine_secret_status
+    from panelpress.config import canonical_secret_env_name
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    eng = EngineConfig(
+        id="gemini-tts",
+        name="Gemini TTS",
+        role="tts",
+        adapter="gemini_tts",
+        enabled=True,
+    )
+    assert eng.endpoint == "https://generativelanguage.googleapis.com/v1beta"
+    assert eng.api_key_env == "GEMINI_API_KEY"
+    assert canonical_secret_env_name("gemini_tts") == "GEMINI_API_KEY"
+    assert resolve_engine_secret_status(eng) == ("GEMINI_API_KEY", False)
+
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyGeminiVoiceTest123456")
+    assert resolve_engine_secret_status(eng) == ("GEMINI_API_KEY", True)
+
+    with pytest.raises(ValueError, match="requires role='tts'"):
+        EngineConfig(id="bad-gem-role", name="Bad", role="image", adapter="gemini_tts")
+    with pytest.raises(ValueError, match="http:// or https://"):
+        EngineConfig(
+            id="bad-gem-ep",
+            name="Bad",
+            role="tts",
+            adapter="gemini_tts",
+            endpoint="ftp://bad.example",
+        )
+
+    reg = EngineRegistry()
+    assert isinstance(reg.get_tts_adapter("gemini_tts"), GeminiTTSAdapter)
+
+    assert select_gemini_voice("voice:kore calm lead") == "Kore"
+    assert select_gemini_voice("voice:charon deep") == "Charon"
+    assert select_gemini_voice("anything", voice_override="fenrir") == "Fenrir"
+    assert select_gemini_voice("Young bright female courier", speaker="Lyra") in {
+        "Zephyr",
+        "Leda",
+        "Aoede",
+        "Laomedeia",
+    }
+    assert select_gemini_voice("Deep baritone male commander", speaker="Vex") in {
+        "Charon",
+        "Algenib",
+        "Orus",
+        "Gacrux",
+    }
+    assert len(GEMINI_TTS_VOICES) == 30
+
+
+def test_gemini_tts_probe_synth_speed_redaction_and_size_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+    import urllib.error
+
+    secret = "AIzaSyGeminiCanarySecret99887766"
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    eng = EngineConfig(
+        id="gemini-tts",
+        name="Gemini TTS",
+        role="tts",
+        adapter="gemini_tts",
+        enabled=True,
+    )
+    adp = GeminiTTSAdapter()
+    off_probe = adp.probe(eng)
+    assert off_probe.online is False
+    assert off_probe.secret_configured is False
+
+    monkeypatch.setenv("GEMINI_API_KEY", secret)
+    raw_pcm = _make_fake_pcm16(0.5, 24000)
+    b64_pcm = base64.b64encode(raw_pcm).decode("ascii")
+    captured: list[dict[str, Any]] = []
+
+    def _fake_urlopen(req: Any, timeout: float = 0.0) -> _FakeHttpResponse:  # noqa: ARG001
+        if req.get_method() == "GET":
+            assert "?key=" not in req.full_url
+            assert req.get_header("X-goog-api-key") == secret
+            return _FakeHttpResponse(
+                json.dumps(
+                    {
+                        "models": [
+                            {"name": "models/gemini-2.5-flash-preview-tts"},
+                            {"name": "models/gemini-2.5-pro-preview-tts"},
+                            {"name": "models/gemini-2.5-flash"},
+                        ]
+                    }
+                ).encode("utf-8")
+            )
+        captured.append(
+            {
+                "url": req.full_url,
+                "api_key": req.get_header("X-goog-api-key"),
+                "payload": json.loads(req.data.decode("utf-8")),
+            }
+        )
+        return _FakeHttpResponse(
+            json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "inlineData": {
+                                            "mimeType": "audio/L16;rate=24000",
+                                            "data": b64_pcm,
+                                        }
+                                    }
+                                ]
+                            },
+                            "finishReason": "STOP",
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+    pr = adp.probe(eng)
+    assert pr.online is True
+    assert pr.secret_configured is True
+    assert "gemini-2.5-flash-preview-tts" in pr.models
+    assert pr.details["mode"] == "gemini_tts"
+
+    out_fast = adp.synthesize_speech(
+        eng,
+        "Get down now!",
+        instruct="Sharp female scout, voice:Zephyr",
+        speed=1.30,
+        style="shout",
+    )
+    out_slow = adp.synthesize_speech(
+        eng,
+        "Get down now!",
+        instruct="Sharp female scout, voice:Zephyr",
+        speed=0.75,
+        style="whisper",
+    )
+    assert out_fast["audio_bytes"][:4] == b"RIFF"
+    assert out_fast["voice"] == "Zephyr"
+    assert out_fast["mode"] == "gemini_tts"
+    assert out_fast["duration_sec"] < out_slow["duration_sec"]
+
+    req0 = captured[0]
+    assert req0["url"].endswith(
+        "/models/gemini-2.5-flash-preview-tts:generateContent"
+    )
+    assert req0["api_key"] == secret
+    gen_cfg = req0["payload"]["generationConfig"]
+    assert gen_cfg["responseModalities"] == ["AUDIO"]
+    assert gen_cfg["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Zephyr"
+    prompt_txt = req0["payload"]["contents"][0]["parts"][0]["text"]
+    assert "speak noticeably brisker" in prompt_txt
+    assert "do NOT read the brackets aloud" in prompt_txt
+
+    # Redaction check on HTTP error containing raw key
+    def _fake_http_err(req: Any, timeout: float = 0.0) -> Any:  # noqa: ARG001
+        raise urllib.error.HTTPError(
+            req.full_url,
+            403,
+            "Forbidden",
+            hdrs=None,  # type: ignore[arg-type]
+            fp=io.BytesIO(f"Invalid key {secret}".encode()),
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_http_err)
+    with pytest.raises(RuntimeError) as exc_info:
+        adp.synthesize_speech(eng, "Test error redaction.")
+    assert secret not in str(exc_info.value)
+    assert "[REDACTED]" in str(exc_info.value)
+
+    # Size limit check (> 25 MiB)
+    class _OversizeResp:
+        status = 200
+
+        def read(self, n: int = -1) -> bytes:
+            return b"x" * (n if n > 0 else (25 * 1024 * 1024 + 1))
+
+        def __enter__(self) -> _OversizeResp:
+            return self
+
+        def __exit__(self, *args: Any) -> bool:
+            return False
+
+    monkeypatch.setattr("urllib.request.urlopen", lambda _req, timeout=0.0: _OversizeResp())
+    with pytest.raises(RuntimeError, match="25 MiB"):
+        adp.synthesize_speech(eng, "Oversize check.")
+
+
+def test_gemini_tts_routing_priority_and_cache_key_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import base64
+
+    from panelpress.audio_service import build_playback_script, synthesize_text_cached
+    from panelpress.models import Balloon, CastMember, Page, ProjectState, Slot
+
+    cfg_path = tmp_path / "studio.yaml"
+    local_cfg = tmp_path / "studio.local.yaml"
+    cfg_path.write_text(
+        "server:\n  host: 127.0.0.1\n  port: 8090\n  projects_dir: ./projects\n"
+        "engines:\n"
+        "  - id: elevenlabs-tts\n    name: ElevenLabs\n    role: tts\n    adapter: elevenlabs_tts\n    enabled: true\n"
+        "  - id: openai-tts\n    name: OpenAI TTS\n    role: tts\n    adapter: openai_tts\n    enabled: true\n"
+        "  - id: gemini-tts\n    name: Gemini TTS\n    role: tts\n    adapter: gemini_tts\n    enabled: true\n"
+        "  - id: local-tiiny\n    name: Tiiny\n    role: both\n    adapter: tiiny_ai\n    enabled: true\n    endpoint: http://npu-box.local:8080\n",
+        encoding="utf-8",
+    )
+    cm = ConfigManager(config_path=cfg_path, local_config_path=local_cfg)
+    reg = EngineRegistry()
+
+    monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyRoutingPriorityTest12345")
+    tier, eng, _, _, _ = _resolve_tts_routing(cm, reg)
+    assert tier == "gemini_tts"
+    assert eng is not None and eng.id == "gemini-tts"
+
+    # OpenAI takes precedence over Gemini in auto-priority, but explicit engine_id overrides
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-routing-priority-openai-1234")
+    tier2, eng2, _, _, _ = _resolve_tts_routing(cm, reg)
+    assert tier2 == "openai_tts"
+    assert eng2 is not None and eng2.id == "openai-tts"
+
+    tier3, eng3, _, _, _ = _resolve_tts_routing(cm, reg, requested_engine_id="gemini-tts")
+    assert tier3 == "gemini_tts"
+    assert eng3 is not None and eng3.id == "gemini-tts"
+
+    # Cache key parity between build_playback_script and synthesize_text_cached
+    raw_pcm = _make_fake_pcm16(0.3, 24000)
+    b64_pcm = base64.b64encode(raw_pcm).decode("ascii")
+
+    def _fake_urlopen(req: Any, timeout: float = 0.0) -> _FakeHttpResponse:  # noqa: ARG001
+        return _FakeHttpResponse(
+            json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "inlineData": {
+                                            "mimeType": "audio/L16;rate=24000",
+                                            "data": b64_pcm,
+                                        }
+                                    }
+                                ]
+                            },
+                            "finishReason": "STOP",
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+    pdir = tmp_path / "projects" / "gem-cache"
+    pdir.mkdir(parents=True)
+    proj = ProjectState(
+        slug="gem-cache",
+        title="Gemini Cache Parity",
+        default_tts_engine_id="gemini-tts",
+        cast={
+            "lyra": CastMember(
+                id="lyra",
+                name="Lyra",
+                voice_description="Clear young female scout",
+                voice_id="Zephyr",
+            )
+        },
+        pages=[
+            Page(
+                page_number=1,
+                template_id="full_bleed_splash_1panel",
+                slots={
+                    "s1": Slot(
+                        slot_id="s1",
+                        panel_id="p1_s1",
+                        balloons=[Balloon(speaker="Lyra", text="Hold the line.", style="speech")],
+                    )
+                },
+            )
+        ],
+    )
+    script1 = build_playback_script(proj, pdir, config_manager=cm, engine_registry=reg)
+    assert script1["tts_model"] == GEMINI_TTS_DEFAULT_MODEL
+    beat = script1["beats"][0]
+    assert beat["voice"] == "Zephyr"
+    assert beat["cached"] is False
+
+    synth = synthesize_text_cached(
+        project_slug=proj.slug,
+        project_dir=pdir,
+        text=beat["text"],
+        instruct=beat["voice_instruct"],
+        config_manager=cm,
+        engine_registry=reg,
+        requested_engine_id="gemini-tts",
+        style=beat["style"],
+        speaker=beat["speaker"],
+        voice="Zephyr",
+    )
+    assert synth["cache_key"] == beat["cache_key"]
+    assert synth["cached"] is False
+
+    script2 = build_playback_script(proj, pdir, config_manager=cm, engine_registry=reg)
+    assert script2["beats"][0]["cached"] is True

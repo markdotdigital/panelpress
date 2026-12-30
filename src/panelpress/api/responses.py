@@ -1080,6 +1080,7 @@ class ExportAudioDramaResponse(BaseModel):
     music_theme: str | None = None
     spatial_panned_beats: int = 0
     page_numbers: list[int] | None = None
+    mix_analysis: dict[str, Any] | None = None
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -1118,6 +1119,7 @@ class ExportMotionComicResponse(BaseModel):
     include_music: bool = False
     music_gain: float = 0.0
     music_theme: str | None = None
+    mix_analysis: dict[str, Any] | None = None
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -1146,6 +1148,7 @@ class ExportEpisodeReelResponse(BaseModel):
     aspect_ratio: str
     include_chapter_bumpers: bool = True
     include_music: bool = True
+    mix_analysis: dict[str, Any] | None = None
 
 
 class AudioCatalogResponse(BaseModel):
@@ -1274,6 +1277,46 @@ class CastVoiceRefResponse(BaseModel):
     size_bytes: int = 0
     content_type: str | None = None
     project: ProjectState
+
+
+class WritersRoomSlopAuditData(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    passed: bool = True
+    slop_issue_count: int = 0
+    balloon_count: int = 0
+    caption_count: int = 0
+    interior_slot_count: int = 0
+    silent_slot_count: int = 0
+    silent_panel_pct: float = 0.0
+    median_words_per_balloon: float = 0.0
+    mean_words_per_balloon: float = 0.0
+    issues: list[FlexibleModel] = Field(default_factory=list)
+
+
+class WritersRoomSlopAuditResponse(BaseModel):
+    ok: bool = True
+    slug: str
+    audit: WritersRoomSlopAuditData
+
+
+class WritersRoomRewriteResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    slug: str
+    dry_run: bool = False
+    deterministic_only: bool = False
+    engine_id: str | None = None
+    model: str | None = None
+    editor_passes_run: int = 0
+    updated_slots: int = 0
+    merged_ellipsis_splits: int = 0
+    converted_narrator_leaks: int = 0
+    before: WritersRoomSlopAuditData
+    after: WritersRoomSlopAuditData
+    proposed_pages: list[FlexibleModel] | None = None
+    project: ProjectState | None = None
 
 
 # ---------------------------------------------------------------------------

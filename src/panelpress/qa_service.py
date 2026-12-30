@@ -20,6 +20,7 @@ from panelpress.adapters.tiiny import TiinyBusyError, is_qwen4_model_id, is_tiin
 from panelpress.adapters.writer import (
     VLM_HEURISTIC_TOKENS,
     _encode_image_to_b64_and_data_url,
+    _parse_openai_model_vision,
     extract_json_object,
 )
 from panelpress.charsheet_kit import _MONOCHROME_STYLE_TOKENS
@@ -432,7 +433,8 @@ def build_vlm_critic_messages(
         "IMPORTANT — Mid-Story Wardrobe Swaps: If the Panel Prompt explicitly requests a different outfit/costume/garment than the character's "
         "Cast Bible default_wardrobe (for example, swapping a gown/apron for a jumpsuit, armor, tuxedo, or spacesuit), the Panel Prompt's requested "
         "outfit takes precedence over the cast sheet's default outfit — verify the character wears the Panel Prompt's outfit while keeping their face, "
-        "hair, eyes, and species locked to the cast sheet (do NOT fail identity_match_ok or prompt_adherence_ok merely because an intentional wardrobe swap differs from default_wardrobe).\n\n"
+        "hair, eyes, and species locked to the cast sheet (do NOT fail identity_match_ok or prompt_adherence_ok merely because an intentional wardrobe swap differs from default_wardrobe). "
+        "Likewise, dramatic scene lighting (warm amber firelight, cool cyan moonlight, noir rim-light, or sunset glow) shifts surface tints intentionally; evaluate underlying hair, face, and outfit design rather than penalizing cinematic lighting contrast as identity drift.\n\n"
         "Required JSON schema:\n"
         '{"pass": bool, "score": int, "subject_count": int, "twin_clone_detected": bool, '
         '"finger_anatomy_ok": bool, "facial_coherence_ok": bool, '
@@ -619,6 +621,13 @@ def _discover_vlm_candidates(
                 not probe.models or requested_clean in probe.models
             ):
                 vlm_models.append(requested_clean)
+
+        if not vlm_models and eng.default_model:
+            default_mid = str(eng.default_model).strip()
+            if default_mid and _parse_openai_model_vision(None, default_mid) and (
+                not probe.models or default_mid in probe.models
+            ):
+                vlm_models.append(default_mid)
 
         if not vlm_models:
             continue

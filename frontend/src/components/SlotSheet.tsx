@@ -331,6 +331,8 @@ export function SlotSheet({
         balloons: draft.balloons,
         captions: draft.captions,
         sfx: draft.sfx,
+        breakout_edges: draft.breakout_edges ?? [],
+        breakout_strength: draft.breakout_strength ?? 0.0,
         seed: draft.seed,
         engine_id: draft.engine_id,
         model: draft.model,
@@ -1585,6 +1587,85 @@ export function SlotSheet({
           </div>
         </div>
 
+        {/* Panel Frame Breakout Controls */}
+        <div
+          data-testid="slot-breakout-controls"
+          className="p-2.5 rounded-xl bg-[#0B0C0F] border border-white/[0.08] space-y-2"
+        >
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <span className="text-[11px] font-semibold text-[#E6E8EC]">
+              Panel Frame Breakout
+            </span>
+            <span className="text-[10px] font-mono text-[#8C93A3]">
+              {(draft.breakout_edges ?? []).length > 0
+                ? `${(draft.breakout_edges ?? []).join(", ")} · ${Math.round(
+                    ((draft.breakout_strength ?? 0.72) || 0.72) * 100
+                  )}%`
+                : "Inside frame"}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {(["top", "bottom", "left", "right"] as const).map((edge) => {
+              const edges = draft.breakout_edges ?? [];
+              const active = edges.includes(edge);
+              return (
+                <button
+                  key={edge}
+                  type="button"
+                  data-testid={`slot-breakout-edge-${edge}`}
+                  aria-pressed={active}
+                  onClick={() =>
+                    updateDraft((prev) => {
+                      const cur = prev.breakout_edges ?? [];
+                      const nextEdges = cur.includes(edge)
+                        ? cur.filter((e) => e !== edge)
+                        : [...cur, edge];
+                      const nextStrength =
+                        nextEdges.length > 0
+                          ? prev.breakout_strength && prev.breakout_strength > 0
+                            ? prev.breakout_strength
+                            : 0.72
+                          : 0.0;
+                      return {
+                        ...prev,
+                        breakout_edges: nextEdges,
+                        breakout_strength: nextStrength,
+                      };
+                    })
+                  }
+                  className={`min-h-[36px] px-2.5 rounded-lg border text-[11px] font-medium capitalize cursor-pointer transition-colors ${
+                    active
+                      ? "bg-[#00CEC9]/20 border-[#00CEC9] text-[#00CEC9]"
+                      : "bg-[#181B22] border-white/[0.08] text-[#8C93A3] hover:text-[#E6E8EC]"
+                  }`}
+                >
+                  {edge}
+                </button>
+              );
+            })}
+            <label className="flex items-center gap-1.5 flex-1 min-w-[120px] pl-1 text-[10px] text-[#8C93A3]">
+              <span>Depth</span>
+              <input
+                type="range"
+                data-testid="slot-breakout-strength"
+                aria-label="Panel breakout depth strength"
+                min={0}
+                max={1}
+                step={0.05}
+                value={draft.breakout_strength ?? 0}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  updateDraft((prev) => ({
+                    ...prev,
+                    breakout_strength: Number.isFinite(val) ? clamp(val, 0, 1) : 0,
+                  }));
+                }}
+                className="flex-1 h-6 accent-[#00CEC9] cursor-pointer"
+              />
+            </label>
+          </div>
+        </div>
+
         {/* Characters & Visual References Card */}
         {project && (() => {
           const draftSlotForPreview: Slot = {
@@ -2178,12 +2259,31 @@ export function SlotSheet({
                   </div>
                 </div>
                 <div className="flex items-center justify-between gap-1.5 flex-wrap pt-0.5">
-                  <span className="text-[10px] font-mono text-[#8C93A3]">
-                    Tail:{" "}
-                    {b.tail_target
-                      ? `[${b.tail_target[0].toFixed(2)}, ${b.tail_target[1].toFixed(2)}]`
-                      : "Auto"}
-                  </span>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-[10px] font-mono text-[#8C93A3]">
+                      Tail:{" "}
+                      {b.tail_target
+                        ? `[${b.tail_target[0].toFixed(2)}, ${b.tail_target[1].toFixed(2)}]`
+                        : "Auto"}
+                    </span>
+                    <label className="min-h-[36px] px-2 rounded bg-[#12141A] border border-white/[0.08] inline-flex items-center gap-1.5 text-[10px] text-[#E6E8EC] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        data-testid={`balloon-cross-gutter-${idx}`}
+                        checked={Boolean(b.cross_gutter)}
+                        onChange={(e) =>
+                          updateDraft((prev) => ({
+                            ...prev,
+                            balloons: prev.balloons.map((item, i) =>
+                              i === idx ? { ...item, cross_gutter: e.target.checked } : item
+                            ),
+                          }))
+                        }
+                        className="w-3.5 h-3.5 accent-[#00CEC9] cursor-pointer"
+                      />
+                      <span>Cross Gutter</span>
+                    </label>
+                  </div>
                   <div className="flex items-center gap-1">
                     <button
                       type="button"
@@ -2256,33 +2356,52 @@ export function SlotSheet({
               </button>
             </div>
             {draft.captions.map((c, idx) => (
-              <div key={c.id} className="flex items-center gap-1.5">
-                <input
-                  type="text"
-                  value={c.text}
-                  onChange={(e) =>
-                    updateDraft((prev) => ({
-                      ...prev,
-                      captions: prev.captions.map((item, i) =>
-                        i === idx ? { ...item, text: e.target.value || " " } : item
-                      ),
-                    }))
-                  }
-                  className="flex-1 min-h-[40px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC]"
-                />
-                <button
-                  type="button"
-                  onClick={() =>
-                    updateDraft((prev) => ({
-                      ...prev,
-                      captions: prev.captions.filter((_, i) => i !== idx),
-                    }))
-                  }
-                  aria-label="Remove caption"
-                  className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg bg-[#181B22] border border-white/[0.08] text-[#8C93A3] hover:text-[#E5484D] cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
+              <div key={c.id} className="space-y-1">
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={c.text}
+                    onChange={(e) =>
+                      updateDraft((prev) => ({
+                        ...prev,
+                        captions: prev.captions.map((item, i) =>
+                          i === idx ? { ...item, text: e.target.value || " " } : item
+                        ),
+                      }))
+                    }
+                    className="flex-1 min-h-[40px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                  />
+                  <label className="min-h-[40px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] inline-flex items-center gap-1 text-[10px] text-[#E6E8EC] cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      data-testid={`caption-cross-gutter-${idx}`}
+                      checked={Boolean(c.cross_gutter)}
+                      onChange={(e) =>
+                        updateDraft((prev) => ({
+                          ...prev,
+                          captions: prev.captions.map((item, i) =>
+                            i === idx ? { ...item, cross_gutter: e.target.checked } : item
+                          ),
+                        }))
+                      }
+                      className="w-3.5 h-3.5 accent-[#00CEC9] cursor-pointer"
+                    />
+                    <span>Cross Gutter</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateDraft((prev) => ({
+                        ...prev,
+                        captions: prev.captions.filter((_, i) => i !== idx),
+                      }))
+                    }
+                    aria-label="Remove caption"
+                    className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg bg-[#181B22] border border-white/[0.08] text-[#8C93A3] hover:text-[#E5484D] cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </div>
             ))}
           </div>
@@ -2319,7 +2438,7 @@ export function SlotSheet({
               </button>
             </div>
             {draft.sfx.map((s, idx) => (
-              <div key={s.id} className="flex items-center gap-1.5">
+              <div key={s.id} className="flex items-center gap-1.5 flex-wrap">
                 <input
                   type="text"
                   value={s.text}
@@ -2331,7 +2450,7 @@ export function SlotSheet({
                       ),
                     }))
                   }
-                  className="flex-1 min-h-[40px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs font-semibold text-[#E6E8EC]"
+                  className="flex-1 min-w-[90px] min-h-[40px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs font-semibold text-[#E6E8EC]"
                 />
                 <input
                   type="text"
@@ -2346,6 +2465,23 @@ export function SlotSheet({
                   }
                   className="w-20 min-h-[40px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] text-xs font-mono text-[#E6E8EC]"
                 />
+                <label className="min-h-[40px] px-2 rounded-lg bg-[#181B22] border border-white/[0.08] inline-flex items-center gap-1 text-[10px] text-[#E6E8EC] cursor-pointer shrink-0">
+                  <input
+                    type="checkbox"
+                    data-testid={`sfx-cross-gutter-${idx}`}
+                    checked={Boolean(s.cross_gutter)}
+                    onChange={(e) =>
+                      updateDraft((prev) => ({
+                        ...prev,
+                        sfx: prev.sfx.map((item, i) =>
+                          i === idx ? { ...item, cross_gutter: e.target.checked } : item
+                        ),
+                      }))
+                    }
+                    className="w-3.5 h-3.5 accent-[#00CEC9] cursor-pointer"
+                  />
+                  <span>Cross Gutter</span>
+                </label>
                 <button
                   type="button"
                   onClick={() =>

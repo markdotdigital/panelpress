@@ -369,6 +369,29 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                         "type": "string",
                         "description": "Dialogue cadence, verbal tics, and formality used ONLY by Director Chat writing.",
                     },
+                    "cadence": {
+                        "type": "string",
+                        "description": "Voice Fingerprint: sentence length & rhythm (e.g. 'clipped 3-6 word fragments, interrupts when nervous').",
+                    },
+                    "subtext_avoidance": {
+                        "type": "string",
+                        "description": "Voice Fingerprint: what this character talks around and never admits out loud.",
+                    },
+                    "verbal_habits": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Voice Fingerprint: specific phrasing, domain metaphors, or recurring speech habits.",
+                    },
+                    "never_says": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Voice Fingerprint: banned clichés or registers this character would never utter.",
+                    },
+                    "sample_lines": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Voice Fingerprint: 2-3 short gold-standard dialogue lines calibrating exact character voice.",
+                    },
                     "relationships": {
                         "type": "string",
                         "description": "Dynamics with other cast members used ONLY by Director Chat writing.",
@@ -669,6 +692,10 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                     "template_id": {"type": "string"},
                     "scene_header": {"type": "string"},
                     "cover_meta": {"type": "object"},
+                    "dynamic_gutter_crossing": {
+                        "type": "boolean",
+                        "description": "Allow key balloons/captions/SFX on this page to step cleanly across panel frame borders and gutters.",
+                    },
                     "panels": {
                         "type": "object",
                         "description": (
@@ -725,6 +752,7 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                                                 "enum": ["speech", "thought", "shout", "whisper"],
                                             },
                                             "position": {"type": "string"},
+                                            "cross_gutter": {"type": "boolean"},
                                         },
                                         "required": ["speaker", "text"],
                                     },
@@ -736,6 +764,7 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                                         "properties": {
                                             "text": {"type": "string"},
                                             "position": {"type": "string"},
+                                            "cross_gutter": {"type": "boolean"},
                                         },
                                         "required": ["text"],
                                     },
@@ -754,9 +783,20 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                                                 "type": "string",
                                                 "description": "Palette-matched hex fill color (e.g. '#F4C542' gold, '#2EE59D' emerald, '#E84A5F' crimson, '#38BDF8' cerulean).",
                                             },
+                                            "cross_gutter": {"type": "boolean"},
                                         },
                                         "required": ["text"],
                                     },
+                                },
+                                "breakout_edges": {
+                                    "type": "array",
+                                    "items": {"type": "string", "enum": ["top", "bottom", "left", "right"]},
+                                    "description": "Optional panel edges where foreground figures/smoke break past the ink border into the gutter.",
+                                },
+                                "breakout_strength": {
+                                    "type": "number",
+                                    "minimum": 0.0,
+                                    "maximum": 1.0,
                                 },
                             },
                             "required": ["chunks"],
@@ -1933,6 +1973,30 @@ def _apply_slot_patch_to_slot(
         cur["sfx"] = [s.model_dump(mode="python") for s in _coerce_sfx(patch["sfx"])]
         changed["sfx"] = len(cur["sfx"])
 
+    if "breakout_edges" in patch and patch["breakout_edges"] is not None:
+        raw_edges = patch["breakout_edges"]
+        if isinstance(raw_edges, (list, tuple)):
+            clean_edges = [
+                str(e).strip().lower()
+                for e in raw_edges
+                if str(e).strip().lower() in {"top", "bottom", "left", "right"}
+            ]
+            cur["breakout_edges"] = clean_edges
+            changed["breakout_edges"] = clean_edges
+            if clean_edges and float(cur.get("breakout_strength") or 0.0) <= 0.01 and "breakout_strength" not in patch:
+                cur["breakout_strength"] = 0.72
+                changed["breakout_strength"] = 0.72
+            elif not clean_edges and "breakout_strength" not in patch:
+                cur["breakout_strength"] = 0.0
+    if "breakout_strength" in patch and patch["breakout_strength"] is not None:
+        bs = max(0.0, min(1.0, _coerce_strict_float(patch["breakout_strength"], field_name="breakout_strength")))
+        cur["breakout_strength"] = bs
+        changed["breakout_strength"] = bs
+    if "breakout_mask_path" in patch:
+        raw_bm = patch["breakout_mask_path"]
+        cur["breakout_mask_path"] = str(raw_bm).strip() or None if raw_bm is not None else None
+        changed["breakout_mask_path"] = cur["breakout_mask_path"]
+
     patch_sets_subject_or_dialogue = any(
         k in patch and patch[k] is not None
         for k in (
@@ -2563,9 +2627,27 @@ def _apply_state_mutation_in_place(
                 data["accessories"] = str(args["chunk3_accessories"])
             if args.get("voice_description") is not None:
                 data["voice_description"] = str(args["voice_description"]).strip()
-            for persona_key in ("archetype", "personality", "speech_style", "relationships"):
+            for persona_key in (
+                "archetype",
+                "personality",
+                "speech_style",
+                "cadence",
+                "subtext_avoidance",
+                "relationships",
+            ):
                 if args.get(persona_key) is not None:
                     data[persona_key] = str(args[persona_key]).strip()
+            for list_persona_key in ("verbal_habits", "never_says", "sample_lines"):
+                if args.get(list_persona_key) is not None:
+                    raw_lst = args[list_persona_key]
+                    if isinstance(raw_lst, str):
+                        data[list_persona_key] = [
+                            s.strip() for s in raw_lst.split(",") if s.strip()
+                        ]
+                    elif isinstance(raw_lst, list):
+                        data[list_persona_key] = [
+                            str(s).strip() for s in raw_lst if str(s or "").strip()
+                        ]
             if args.get("art_style") is not None:
                 data["art_style"] = str(args["art_style"]).strip()
             if args.get("sheet_layout") is not None:
@@ -3280,6 +3362,8 @@ def _apply_state_mutation_in_place(
         page = project.pages[pnum - 1]
         if args.get("scene_header") is not None:
             page.scene_header = str(args["scene_header"])
+        if args.get("dynamic_gutter_crossing") is not None:
+            page.dynamic_gutter_crossing = bool(args["dynamic_gutter_crossing"])
         if args.get("cover_meta") is not None:
             _apply_cover_meta_patch(page, args["cover_meta"], project)
 
@@ -7992,6 +8076,18 @@ def _build_story_context_block(
                     persona_bits.append(f"personality={m.personality.strip()}")
                 if (getattr(m, "speech_style", "") or "").strip():
                     persona_bits.append(f"speech={m.speech_style.strip()}")
+                if (getattr(m, "cadence", "") or "").strip():
+                    persona_bits.append(f"cadence={m.cadence.strip()}")
+                if (getattr(m, "subtext_avoidance", "") or "").strip():
+                    persona_bits.append(f"talks_around={m.subtext_avoidance.strip()}")
+                if getattr(m, "verbal_habits", None):
+                    persona_bits.append("habits=[" + ", ".join(m.verbal_habits[:4]) + "]")
+                if getattr(m, "never_says", None):
+                    persona_bits.append("never_says=[" + ", ".join(m.never_says[:4]) + "]")
+                if getattr(m, "sample_lines", None):
+                    persona_bits.append(
+                        "sample_lines=[" + " | ".join(repr(s) for s in m.sample_lines[:3]) + "]"
+                    )
                 if (getattr(m, "relationships", "") or "").strip():
                     persona_bits.append(f"dynamics={m.relationships.strip()}")
                 if persona_bits:
@@ -8508,24 +8604,31 @@ def _build_system_prompt(
         "recurring sets via `manage_location_bible(action='upsert', ...)`, establish all pages via `plan_issue_pages`, "
         "script 1 scene (2–3 pages in `full_issue` mode, or at most 1 page per turn in `co_write` mode unless explicitly asked for multiple pages) via `write_page_panels` (binding `location_id` on environment and anchored panels), "
         "and call `update_continuity_ledger` after each scene so injuries, props, time-of-day, and plot facts stay locked across pages.\n"
-        "11. Expressive Facial Acting & Dynamic Gaze: NEVER let characters repeat a neutral 'thousand-yard stare' across panels. "
+        "11. Writers' Room Anti-Slop & Dynamic Page Discipline: Write dialogue like an acclaimed prestige graphic novel, NEVER AI slop. "
+        "(a) Give every cast member a distinct Voice Fingerprint (`cadence`, `subtext_avoidance`, `verbal_habits`, `never_says`, `sample_lines`). "
+        "(b) Aim for 30-40% silent/wordless interior panels so posture, eyes, and objects carry tension without over-explaining. "
+        "(c) Keep speech balloons crisp (target 4-10 words, hard ceiling 13 words); NEVER use 'Not X, [Name] -- Y' antithesis crutches, "
+        "NEVER split one sentence across two '...' balloons in the same panel, NEVER put 'SPEAKER: ...' lines inside narrator captions, "
+        "and NEVER write cartoon villain exposition ('You dare...', 'Too late...', 'Enjoy the dark', 'Time's up!'). "
+        "(d) Enable dynamic page storytelling (`dynamic_gutter_crossing`, selective `cross_gutter` balloons, and `breakout_edges` on hero action panels) so pages lead the eye across frames.\n"
+        "12. Expressive Facial Acting & Dynamic Gaze: NEVER let characters repeat a neutral 'thousand-yard stare' across panels. "
         "In EVERY character panel's action/pose chunk (`chunks[2]`), explicitly direct micro-expressions, mouth shape, brow angle, and eye gaze target "
         "(e.g. 'cocked eyebrow, wicked smirk, glancing sideways over shoulder', 'teeth bared mid-snarl, furrowed brows, fierce glare at opponent', "
         "'wide shocked eyes, parted lips mid-gasp, pupils dilated', 'half-lidded sultry gaze, playful parted-lip smile'). "
         "Vary camera framing across consecutive panels (tight ECU reaction, low-angle hero, over-the-shoulder two-shot) so characters react physically to their dialogue.\n"
-        "12. High-Appeal / Charismatic Adult-Comic Styling: Match wardrobe, silhouette, and physical magnetism to the genre and user's creative tone without prudish toning-down. "
+        "13. High-Appeal / Charismatic Adult-Comic Styling: Match wardrobe, silhouette, and physical magnetism to the genre and user's creative tone without prudish toning-down. "
         "When writing glamorous, Vice City, noir, superhero, or adult thriller scenes, give characters attractive magnetic appeal and striking silhouettes "
         "(fitted crop tops, plunging necklines, open jackets over bare collarbone/midriff, silk slip dresses, high-slit skirts, fitted leather, athletic cut vests) "
         "instead of defaulting to boxy, shapeless outerwear.\n"
-        "13. Clean Cast Sheets — No Removable Plot Props & Relaxed Stance: Keep handheld MacGuffins (data drives, keycards, phones, weapons) "
+        "14. Clean Cast Sheets — No Removable Plot Props & Relaxed Stance: Keep handheld MacGuffins (data drives, keycards, phones, weapons) "
         "and movable eyewear (loupes or glasses that shift positions) OUT of cast-sheet `default_wardrobe` and `accessories` (put them only in panel `chunks` where active) "
         "so reference sheets never clone props onto a character's chest or face. Default single-portrait sheets to `sheet_pose='relaxed_standing'`.\n"
-        "14. Zero Layout Meta-Language in Prompts & Palette-Matched SFX Restraint: NEVER write comic-layout or lettering meta-words inside visual `chunks[0..3]` "
+        "15. Zero Layout Meta-Language in Prompts & Palette-Matched SFX Restraint: NEVER write comic-layout or lettering meta-words inside visual `chunks[0..3]` "
         "(forbidden in `chunks`: 'stacked close-up inset', 'corner teaser inset', 'panel inset', 'diptych', 'thought-balloon hovering', 'whisper-balloon hovering', 'speech bubble') — "
         "every slot's `chunks` MUST describe ONE unified full-bleed scene. Avoid literal food/liquid metaphors on surfaces (e.g. never 'espresso spill' on bedsheets). "
         "Use `sfx` sparingly (at most 1–2 high-impact acoustic beats per page, skip SFX on quiet dialogue panels) and ALWAYS set `sfx[].color` to a bold hex color matching the chapter's palette "
         "(e.g. warm gold `#F4C542`, crimson `#D9483B`, cerulean `#38BDF8`, amber `#E89B3C` — do NOT leave every SFX on default neon pink `#fd79a8` unless the comic is neon cyberpunk).\n"
-        "15. Global Motif, Name & Title Sweep: Whenever the creator vetoes, changes, or renames the comic title, an episode/scene header, a character name, or a recurring motif/running gag, sweep ALL affected locations consistently in the same turn so old phrasing never lingers — update project metadata (`update_project_metadata`), cover typography (`update_cover_typography`), affected page `scene_header`s (`manage_page`), and affected panel `chunks`, `balloons`, and `captions` (`write_page_panels` / `update_panel_slot`)."
+        "16. Global Motif, Name & Title Sweep: Whenever the creator vetoes, changes, or renames the comic title, an episode/scene header, a character name, or a recurring motif/running gag, sweep ALL affected locations consistently in the same turn so old phrasing never lingers — update project metadata (`update_project_metadata`), cover typography (`update_cover_typography`), affected page `scene_header`s (`manage_page`), and affected panel `chunks`, `balloons`, and `captions` (`write_page_panels` / `update_panel_slot`)."
     )
 
 

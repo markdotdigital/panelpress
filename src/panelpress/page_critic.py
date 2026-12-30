@@ -42,6 +42,12 @@ _PAGE_TRIM_BOUNDS: tuple[float, float, float, float] = (
     float(PAGE_W - 6),
     float(PAGE_H - 6),
 )
+_INTERIOR_SAFE_BOUNDS: tuple[float, float, float, float] = (
+    6.0,
+    58.0,
+    float(PAGE_W - 6),
+    float(PAGE_H - 6),
+)
 _SLOT_CLIP_TOLERANCE_PX = 2.0
 _CAPTION_SPEAKERS = frozenset({"caption", "narrator", "system"})
 _NON_VLM_QA_MODES = frozenset(
@@ -512,9 +518,13 @@ def _run_vlm_spread_critic(
         sys_prompt = (
             "You are a fast Post-Composite Comic Page Critic. Inspect ONLY Image 1 (the TARGET PAGE) "
             "for overlapping speech balloons on character eyes/faces, clipped balloon tails/starbursts, "
-            "clipped SFX, and reading flow. If Image 2 (an ADJACENT REFERENCE PAGE) is attached, use "
-            "Image 2 EXCLUSIVELY to verify cross-page character continuity (hair/costume/species); "
-            "NEVER report layout, balloon, caption, or SFX issues from Image 2 as defects of Image 1. "
+            "clipped SFX, and reading flow. Intentional cross-gutter speech balloons and recessed-frame "
+            "foreground character pop-outs are valid comic craft when faces and page trim stay clear. "
+            "If Image 2 (an ADJACENT REFERENCE PAGE) is attached, use Image 2 EXCLUSIVELY to verify "
+            "cross-page character continuity (hair/costume/species); NEVER report layout, balloon, "
+            "caption, or SFX issues from Image 2 as defects of Image 1. Do NOT penalize intentional "
+            "dramatic lighting contrast (e.g. warm amber firelight vs. cool cyan moonlight or chiaroscuro "
+            "rim-lighting) as character-model drift when hair, face, and costume design remain consistent. "
             "Respond ONLY with JSON: "
             '{"cross_panel_consistency_ok": bool, "notes": str, "issues": [{"code": str, "slot_id": str | null, "message": str}]}'
         )
@@ -697,30 +707,27 @@ def audit_composited_page(
     panel_lettering: list[dict[str, Any]] = [
         entry for entry in (meta.get("panel_lettering") or []) if isinstance(entry, dict)
     ]
+    trim_bounds = _PAGE_TRIM_BOUNDS if is_cover else _INTERIOR_SAFE_BOUNDS
 
-    # ------------------------------------------------------------------
-    # Checks 1, 2, 3, and 4 (per-slot lettering geometry & SFX)
-    # ------------------------------------------------------------------
-    seen_sfx_keys: set[tuple[str, str]] = set()
-
+    # Pre-collect face & eye canvas boxes across all panels so cross-gutter balloons/SFX
+    # are verified against BOTH home and neighbor panels' faces/eyes.
+    panel_faces_by_idx: list[list[tuple[float, float, float, float]]] = []
+    panel_eyes_by_idx: list[list[tuple[float, float, float, float]]] = []
     for entry in panel_lettering:
-        sid = str(entry.get("slot_id") or "").strip()
-        slot_bbox = slot_bbox_map.get(sid)
-        slot_obj = page.slots.get(sid) if sid in page.slots else None
-
-        # Map detected faces & eye bands from slot-local [0..1] to canvas pixels
-        face_canvases: list[tuple[float, float, float, float]] = []
-        eye_canvases: list[tuple[float, float, float, float]] = []
-        if slot_bbox is not None:
+        sid_e = str(entry.get("slot_id") or "").strip()
+        sbox_e = slot_bbox_map.get(sid_e)
+        faces_e: list[tuple[float, float, float, float]] = []
+        eyes_e: list[tuple[float, float, float, float]] = []
+        if sbox_e is not None:
             raw_faces = list(
                 entry.get("detected_face_bboxes")
                 or entry.get("detected_all_face_bboxes")
                 or ([] if entry.get("detected_face_bbox") is None else [entry.get("detected_face_bbox")])
             )
             for rf in raw_faces:
-                cb = _to_canvas_bbox(rf, slot_bbox)
+                cb = _to_canvas_bbox(rf, sbox_e)
                 if cb is not None:
-                    face_canvases.append(cb)
+                    faces_e.append(cb)
 
             raw_eyes = list(
                 entry.get("detected_eye_band_bboxes")
@@ -728,9 +735,24 @@ def audit_composited_page(
                 or ([] if entry.get("detected_eye_band_bbox") is None else [entry.get("detected_eye_band_bbox")])
             )
             for re_box in raw_eyes:
-                cb = _to_canvas_bbox(re_box, slot_bbox)
+                cb = _to_canvas_bbox(re_box, sbox_e)
                 if cb is not None:
-                    eye_canvases.append(cb)
+                    eyes_e.append(cb)
+        panel_faces_by_idx.append(faces_e)
+        panel_eyes_by_idx.append(eyes_e)
+
+    # ------------------------------------------------------------------
+    # Checks 1, 2, 3, and 4 (per-slot lettering geometry & SFX)
+    # ------------------------------------------------------------------
+    seen_sfx_keys: set[tuple[str, str]] = set()
+
+    for entry_idx, entry in enumerate(panel_lettering):
+        sid = str(entry.get("slot_id") or "").strip()
+        slot_bbox = slot_bbox_map.get(sid)
+        slot_obj = page.slots.get(sid) if sid in page.slots else None
+
+        face_canvases = panel_faces_by_idx[entry_idx]
+        eye_canvases = panel_eyes_by_idx[entry_idx]
 
         resolved_balloons = [
             b for b in (entry.get("resolved_balloons") or []) if isinstance(b, dict)
@@ -760,15 +782,25 @@ def audit_composited_page(
                 speech_style_idx += 1
                 speech_balloons_for_order.append((bal, cbox))
 
-            # Check 1: Balloon vs face & eye-band collisions
+            intentional_cross_gutter = bool(bal.get("crossed_gutter", False))
+
+            # Check 1: Balloon vs face & eye-band collisions (include neighbor faces when crossed_gutter=True)
+            check_eyes = list(eye_canvases)
+            check_faces = list(face_canvases)
+            if intentional_cross_gutter:
+                for other_idx in range(len(panel_lettering)):
+                    if other_idx != entry_idx:
+                        check_eyes.extend(panel_eyes_by_idx[other_idx])
+                        check_faces.extend(panel_faces_by_idx[other_idx])
+
             max_eye_overlap = 0.0
-            for eye_c in eye_canvases:
+            for eye_c in check_eyes:
                 frac = _rect_intersection_area(cbox, eye_c) / _rect_area(eye_c)
                 if frac > max_eye_overlap:
                     max_eye_overlap = frac
 
             max_face_overlap = 0.0
-            for face_c in face_canvases:
+            for face_c in check_faces:
                 frac = _rect_intersection_area(cbox, face_c) / _rect_area(face_c)
                 if frac > max_face_overlap:
                     max_face_overlap = frac
@@ -787,6 +819,7 @@ def audit_composited_page(
                         details={
                             "balloon_index": idx_b,
                             "speaker": speaker,
+                            "crossed_gutter": intentional_cross_gutter,
                             "eye_overlap_ratio": round(max_eye_overlap, 4),
                             "face_overlap_ratio": round(max_face_overlap, 4),
                             "canvas_bbox": [round(v, 1) for v in cbox],
@@ -796,9 +829,10 @@ def audit_composited_page(
 
             # Check 2: Starburst / balloon & tail bounds
             eff_box = _expand_box_about_center(cbox, 1.03) if bstyle == "shout" else cbox
-            outside_trim = _box_outside_bounds(eff_box, _PAGE_TRIM_BOUNDS, tol=0.0)
+            outside_trim = _box_outside_bounds(eff_box, trim_bounds, tol=0.0)
             outside_slot = (
                 (not is_cover)
+                and (not intentional_cross_gutter)
                 and (slot_bbox is not None)
                 and _box_outside_bounds(eff_box, slot_bbox, tol=_SLOT_CLIP_TOLERANCE_PX)
             )
@@ -831,9 +865,10 @@ def audit_composited_page(
                 except (TypeError, ValueError):
                     tpt = None
                 if tpt is not None and all(math.isfinite(v) for v in tpt):
-                    tail_outside_trim = _point_outside_bounds(tpt, _PAGE_TRIM_BOUNDS, tol=0.0)
+                    tail_outside_trim = _point_outside_bounds(tpt, trim_bounds, tol=0.0)
                     tail_outside_slot = (
                         (not is_cover)
+                        and (not intentional_cross_gutter)
                         and (slot_bbox is not None)
                         and _point_outside_bounds(tpt, slot_bbox, tol=_SLOT_CLIP_TOLERANCE_PX)
                     )
@@ -907,17 +942,71 @@ def audit_composited_page(
             if not raw_sfx_txt:
                 continue
             sfx_box = _coerce_bbox4(rsfx.get("canvas_bbox"))
-            if sfx_box is not None and _box_outside_bounds(sfx_box, _PAGE_TRIM_BOUNDS, tol=0.0):
-                tail_starburst_bounds_ok = False
-                issues.append(
-                    PageCriticIssue(
-                        code="clipped_balloon_or_starburst",
-                        severity="warning",
-                        slot_id=sid or None,
-                        message=f"SFX {raw_sfx_txt!r} in {sid or 'slot'} extends beyond page trim bounds.",
-                        details={"sfx_index": idx_s, "canvas_bbox": [round(v, 1) for v in sfx_box]},
-                    )
+            sfx_cross_gutter = bool(rsfx.get("crossed_gutter", False))
+            if sfx_box is not None:
+                sfx_outside_trim = _box_outside_bounds(sfx_box, trim_bounds, tol=0.0)
+                sfx_outside_slot = (
+                    (not is_cover)
+                    and (not sfx_cross_gutter)
+                    and (slot_bbox is not None)
+                    and _box_outside_bounds(sfx_box, slot_bbox, tol=_SLOT_CLIP_TOLERANCE_PX)
                 )
+                if sfx_outside_trim or sfx_outside_slot:
+                    tail_starburst_bounds_ok = False
+                    issues.append(
+                        PageCriticIssue(
+                            code="clipped_balloon_or_starburst",
+                            severity="warning",
+                            slot_id=sid or None,
+                            message=(
+                                f"SFX {raw_sfx_txt!r} in {sid or 'slot'} extends beyond "
+                                f"{'page trim' if sfx_outside_trim else 'slot'} bounds."
+                            ),
+                            details={
+                                "sfx_index": idx_s,
+                                "outside_trim": sfx_outside_trim,
+                                "outside_slot": sfx_outside_slot,
+                                "crossed_gutter": sfx_cross_gutter,
+                                "canvas_bbox": [round(v, 1) for v in sfx_box],
+                            },
+                        )
+                    )
+
+                if sfx_cross_gutter:
+                    sfx_check_eyes = list(eye_canvases)
+                    sfx_check_faces = list(face_canvases)
+                    for other_idx in range(len(panel_lettering)):
+                        if other_idx != entry_idx:
+                            sfx_check_eyes.extend(panel_eyes_by_idx[other_idx])
+                            sfx_check_faces.extend(panel_faces_by_idx[other_idx])
+                    max_sfx_eye = max(
+                        (_rect_intersection_area(sfx_box, ec) / _rect_area(ec) for ec in sfx_check_eyes),
+                        default=0.0,
+                    )
+                    max_sfx_face = max(
+                        (_rect_intersection_area(sfx_box, fc) / _rect_area(fc) for fc in sfx_check_faces),
+                        default=0.0,
+                    )
+                    if max_sfx_eye > 0.02 or max_sfx_face > 0.15:
+                        balloon_face_ok = False
+                        issues.append(
+                            PageCriticIssue(
+                                code="balloon_face_collision",
+                                severity="error",
+                                slot_id=sid or None,
+                                message=(
+                                    f"Cross-gutter SFX {raw_sfx_txt!r} in {sid or 'slot'} overlaps "
+                                    f"face/eye region (eye={max_sfx_eye:.2%}, face={max_sfx_face:.2%})."
+                                ),
+                                details={
+                                    "sfx_index": idx_s,
+                                    "crossed_gutter": True,
+                                    "eye_overlap_ratio": round(max_sfx_eye, 4),
+                                    "face_overlap_ratio": round(max_sfx_face, 4),
+                                    "canvas_bbox": [round(v, 1) for v in sfx_box],
+                                },
+                            )
+                        )
 
             norm_sfx = normalize_sfx_text(raw_sfx_txt)
             seen_sfx_keys.add((sid, norm_sfx))

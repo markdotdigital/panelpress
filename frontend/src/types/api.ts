@@ -62,7 +62,8 @@ export type AdapterType =
   | "kokoro_tts"
   | "qwen3_tts"
   | "openai_tts"
-  | "elevenlabs_tts";
+  | "elevenlabs_tts"
+  | "gemini_tts";
 
 export type EngineStatus =
   | "online"
@@ -93,6 +94,7 @@ export interface Balloon {
   lock_coords: boolean;
   tail_target: NormPoint | null;
   linked_to?: string | null;
+  cross_gutter?: boolean;
 }
 
 export interface Caption {
@@ -101,6 +103,7 @@ export interface Caption {
   position: string;
   coords: NormRect | null;
   lock_coords: boolean;
+  cross_gutter?: boolean;
 }
 
 export type SfxStyle =
@@ -123,6 +126,7 @@ export interface SfxItem {
   sfx_style?: SfxStyle;
   scale?: number;
   curve?: number;
+  cross_gutter?: boolean;
 }
 
 export interface VlmQaReport {
@@ -246,6 +250,9 @@ export interface Slot {
   balloons: Balloon[];
   captions: Caption[];
   sfx: SfxItem[];
+  breakout_edges?: Array<"top" | "bottom" | "left" | "right">;
+  breakout_strength?: number;
+  breakout_mask_path?: string | null;
   seed: number | null;
   engine_id: string | null;
   model: string | null;
@@ -296,6 +303,7 @@ export interface Page {
   cover_meta: CoverMeta | null;
   composite_path: string | null;
   critic_report?: PageCriticReport | null;
+  dynamic_gutter_crossing?: boolean;
   slots: Record<string, Slot>;
   snapshots: PageSnapshot[];
 }
@@ -365,6 +373,11 @@ export interface CastMember {
   archetype?: string;
   personality?: string;
   speech_style?: string;
+  cadence?: string;
+  subtext_avoidance?: string;
+  verbal_habits?: string[];
+  never_says?: string[];
+  sample_lines?: string[];
   relationships?: string;
   lora_name: string | null;
   lora_strength: number;
@@ -1716,6 +1729,24 @@ export interface ExportAudioDramaRequest {
   engine_id?: string | null;
 }
 
+export interface MixAnalysis {
+  integrated_lufs: number;
+  overall_rms_dbfs: number;
+  true_peak_dbfs: number;
+  clipping_samples: number;
+  dialogue_rms_dbfs: number | null;
+  music_under_speech_dbfs: number | null;
+  music_in_gaps_dbfs: number | null;
+  music_to_dialogue_db: number | null;
+  dynamic_range_db: number;
+  music_auto_trim_db: number;
+  quality_grade: "pass" | "warn" | "fail" | string;
+  diagnostics: string[];
+  ebur128_integrated_lufs?: number | null;
+  ebur128_true_peak_dbtp?: number | null;
+  ebur128_lra_lu?: number | null;
+}
+
 export interface ExportAudioDramaResponse {
   ok: boolean;
   slug: string;
@@ -1733,6 +1764,7 @@ export interface ExportAudioDramaResponse {
   music_gain?: number;
   music_theme?: string | null;
   spatial_panned_beats?: number;
+  mix_analysis?: MixAnalysis | null;
   warnings?: string[];
 }
 
@@ -1798,6 +1830,7 @@ export interface ExportMotionComicResponse {
   include_music?: boolean;
   music_gain?: number;
   music_theme?: string | null;
+  mix_analysis?: MixAnalysis | null;
   warnings?: string[];
 }
 
@@ -1854,6 +1887,72 @@ export interface ExportEpisodeReelResponse {
   aspect_ratio: MotionAspectRatio | string;
   include_chapter_bumpers?: boolean;
   include_music?: boolean;
+  mix_analysis?: MixAnalysis | null;
+}
+
+export interface WritersRoomSlopIssue {
+  code: string;
+  severity: string;
+  location: string;
+  message: string;
+  auto_cleaned?: boolean;
+  before?: string | null;
+  after?: string | null;
+}
+
+export interface WritersRoomSlopAudit {
+  passed: boolean;
+  slop_issue_count: number;
+  balloon_count: number;
+  caption_count: number;
+  interior_slot_count: number;
+  silent_slot_count: number;
+  silent_panel_pct: number;
+  median_words_per_balloon: number;
+  mean_words_per_balloon: number;
+  issues: WritersRoomSlopIssue[];
+}
+
+export interface WritersRoomSlopAuditResponse {
+  ok: boolean;
+  slug: string;
+  audit: WritersRoomSlopAudit;
+}
+
+export interface WritersRoomSpine {
+  premise?: string;
+  human_conflict?: string;
+  protagonist_flaw?: string;
+  antagonist_logic?: string;
+  irreversible_turn?: string;
+  ending_resonance?: string;
+  banned_cliches?: string[];
+}
+
+export interface WritersRoomRewriteRequest {
+  engine_id?: string | null;
+  model?: string | null;
+  spine?: WritersRoomSpine | null;
+  max_editor_passes?: number;
+  deterministic_only?: boolean;
+  dry_run?: boolean;
+}
+
+export interface WritersRoomRewriteResponse {
+  ok: boolean;
+  slug: string;
+  dry_run: boolean;
+  deterministic_only: boolean;
+  engine_id: string | null;
+  model: string | null;
+  editor_passes_run: number;
+  updated_slots: number;
+  merged_ellipsis_splits: number;
+  converted_narrator_leaks: number;
+  before: WritersRoomSlopAudit;
+  after: WritersRoomSlopAudit;
+  proposed_pages?: Array<Record<string, unknown>> | null;
+  project?: ProjectState | null;
 }
 
 export interface StoryboardPreviewPage {

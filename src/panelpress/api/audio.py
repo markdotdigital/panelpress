@@ -96,7 +96,8 @@ class ExportAudioDramaRequest(BaseModel):
     voice_gain: float = Field(default=1.0, ge=0.0, le=2.0)
     sfx_gain: float = Field(default=0.78, ge=0.0, le=2.0)
     ambient_gain: float = Field(default=0.24, ge=0.0, le=1.0)
-    music_gain: float = Field(default=0.22, ge=0.0, le=1.0)
+    music_gain: float = Field(default=0.46, ge=0.0, le=1.0)
+    auto_balance_music: bool = True
     music_theme: str | None = None
     beat_gap_sec: float = Field(default=0.34, ge=0.05, le=2.0)
     synthesize_missing: bool = True
@@ -498,6 +499,7 @@ def export_audio_drama_endpoint(
             sfx_gain=req.sfx_gain,
             ambient_gain=req.ambient_gain,
             music_gain=req.music_gain,
+            auto_balance_music=req.auto_balance_music,
             music_theme=req.music_theme,
             beat_gap_sec=req.beat_gap_sec,
             synthesize_missing=req.synthesize_missing,

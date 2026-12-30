@@ -16,15 +16,27 @@ from panelpress.audio_service import (
     _compute_effective_voice_speed,
     apply_voice_style_dsp,
     assign_distinct_project_voices,
+    measure_ffmpeg_ebur128,
+)
+from panelpress.compositor.video_export import (
+    export_episode_reel_video,
+    export_motion_comic_video,
+    resolve_ffmpeg_binary,
 )
 from panelpress.models import (
     Balloon,
     CastMember,
     EngineConfig,
     Page,
+    PanelRender,
     ProjectState,
     SfxItem,
     Slot,
+)
+from panelpress.score_synth import (
+    SCORE_SYNTH_VERSION,
+    SCORE_THEMES,
+    synthesize_music_score_wav,
 )
 
 
@@ -251,3 +263,187 @@ def test_export_audio_drama_mix_endpoint_creates_mastered_wav(tmp_path: Path, mo
         dl = client.get(mdata["audio_url"])
         assert dl.status_code == 200
         assert dl.content[:4] == b"RIFF"
+
+
+def test_score_synth_v3_all_themes_loop_seamless_warmth_and_peak_ceiling() -> None:
+    assert SCORE_SYNTH_VERSION == "v3"
+    assert len(SCORE_THEMES) == 10
+    for theme in SCORE_THEMES:
+        wav_bytes = synthesize_music_score_wav(theme, duration_sec=4.0, sample_rate=24000, stereo=True)
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            assert wf.getnchannels() == 2
+            assert wf.getframerate() == 24000
+            raw = np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2").astype(np.float64) / 32768.0
+        stereo = raw.reshape(-1, 2)
+        rms = float(np.sqrt(np.mean(stereo * stereo)))
+        peak = float(np.max(np.abs(stereo)))
+        assert 0.04 <= rms <= 0.16, f"{theme}: RMS {rms:.4f} out of range"
+        assert peak <= 0.48, f"{theme}: peak {peak:.4f} exceeded 0.48"
+
+        # Loop seam check: jump across wrap boundary must stay smooth relative to interior steps
+        for ch in range(2):
+            sig = stereo[:, ch]
+            interior_diff = float(np.percentile(np.abs(np.diff(sig)), 99))
+            seam_diff = abs(float(sig[0]) - float(sig[-1]))
+            assert seam_diff <= max(0.12, interior_diff * 3.5), f"{theme} ch={ch} seam jump {seam_diff:.4f}"
+
+        # Gentle >7.5 kHz HF rolloff check: high-band energy stays well below low/mid warmth
+        mono = stereo.mean(axis=1)
+        freqs = np.fft.rfftfreq(mono.size, d=1.0 / 24000.0)
+        mag2 = np.abs(np.fft.rfft(mono)) ** 2
+        low_mid = float(np.sum(mag2[(freqs >= 60.0) & (freqs <= 3500.0)]))
+        high_air = float(np.sum(mag2[freqs >= 7500.0]))
+        assert high_air < low_mid * 0.05, f"{theme}: excessive >7.5kHz brightness"
+
+
+def test_measure_ffmpeg_ebur128_parsing_and_video_export_mix_analysis(
+    tmp_path: Path, monkeypatch
+) -> None:
+    wav_path = tmp_path / "sample.wav"
+    wav_path.write_bytes(_tone_wav(320.0, 0.5))
+
+    # Graceful None when ffmpeg is unavailable
+    monkeypatch.setattr("panelpress.compositor.video_export.resolve_ffmpeg_binary", lambda: None)
+    assert measure_ffmpeg_ebur128(wav_path) is None
+    assert measure_ffmpeg_ebur128(tmp_path / "missing.wav", ffmpeg_bin="ffmpeg") is None
+
+    # Deterministic parsing of ffmpeg ebur128 Summary block
+    class _FakeProc:
+        returncode = 0
+        stderr = (
+            b"[Parsed_ebur128_0 @ 0x1] t: 0.4 M: -15.2 S: -15.2 I: -15.2 LUFS\n"
+            b"[Parsed_ebur128_0 @ 0x1] Summary:\n\n"
+            b"  Integrated loudness:\n"
+            b"    I:         -14.3 LUFS\n"
+            b"    Threshold: -24.5 LUFS\n\n"
+            b"  Loudness range:\n"
+            b"    LRA:         4.6 LU\n\n"
+            b"  True peak:\n"
+            b"    Peak:       -1.7 dBFS\n"
+        )
+
+    monkeypatch.setattr("panelpress.audio_service.subprocess.run", lambda *a, **kw: _FakeProc())
+    parsed = measure_ffmpeg_ebur128(wav_path, ffmpeg_bin="fake-ffmpeg")
+    assert parsed == {
+        "ebur128_integrated_lufs": -14.3,
+        "ebur128_lra_lu": 4.6,
+        "ebur128_true_peak_dbtp": -1.7,
+    }
+
+    # Restore real subprocess.run & resolve_ffmpeg_binary for live video export verification when available
+    monkeypatch.undo()
+    ffmpeg_bin = resolve_ffmpeg_binary()
+    if not ffmpeg_bin:
+        return
+
+    real_eb = measure_ffmpeg_ebur128(wav_path, ffmpeg_bin=ffmpeg_bin)
+    assert real_eb is not None
+    assert real_eb["ebur128_integrated_lufs"] is not None
+    assert real_eb["ebur128_true_peak_dbtp"] is not None
+
+    app = create_app(
+        projects_dir=tmp_path / "projects",
+        config_path=tmp_path / "studio.yaml",
+        local_config_path=tmp_path / "studio.local.yaml",
+    )
+    eng = EngineConfig(
+        id="fake-tts",
+        name="Fake TTS",
+        role="tts",
+        adapter="openai_tts",
+        enabled=True,
+        endpoint="http://127.0.0.1:5050/v1",
+        default_model="kokoro",
+    )
+    app.state.config_manager.upsert_engine(eng)
+    registry = app.state.engine_registry
+    monkeypatch.setattr(
+        registry,
+        "cached_probe",
+        lambda _e: EngineProbeResult(
+            engine_id="fake-tts",
+            adapter="openai_tts",
+            status="online",
+            online=True,
+            active_model="kokoro",
+            details={"voices": ["af_heart"]},
+        ),
+    )
+
+    class _FakeTts:
+        def synthesize_speech(self, _eng, _text, **_kwargs):
+            return {"audio_bytes": _tone_wav(freq_hz=350.0, dur_sec=0.5), "model": "kokoro", "voice": "af_heart"}
+
+    monkeypatch.setattr(registry, "get_tts_adapter", lambda _a: _FakeTts())
+
+    from PIL import Image
+
+    pdir = app.state.project_store.project_dir("ebur-video-test")
+    panel_p = pdir / "panels" / "p1_s1.png"
+    panel_p.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (512, 512), (40, 60, 90)).save(panel_p, format="PNG")
+
+    proj = ProjectState(
+        slug="ebur-video-test",
+        title="EBUR Video Test",
+        default_tts_engine_id="fake-tts",
+        pages=[
+            Page(
+                page_number=1,
+                template_id="full_bleed_splash_1panel",
+                slots={
+                    "s1": Slot(
+                        slot_id="s1",
+                        panel_id="p1_s1",
+                        active_render_id="r1",
+                        renders=[
+                            PanelRender(
+                                render_id="r1",
+                                image_path="panels/p1_s1.png",
+                                width=512,
+                                height=512,
+                                seed=1,
+                                engine_id="blueprint-local",
+                            )
+                        ],
+                        balloons=[Balloon(speaker="Hero", text="Audio loudness check.")],
+                    )
+                },
+            )
+        ],
+    )
+    app.state.project_store.save_project(proj)
+
+    mc_res = export_motion_comic_video(
+        slug="ebur-video-test",
+        project_store=app.state.project_store,
+        config_manager=app.state.config_manager,
+        engine_registry=registry,
+        fps=12,
+        include_music=True,
+        music_gain=0.45,
+        include_ambient=False,
+    )
+    ma = mc_res.get("mix_analysis")
+    assert isinstance(ma, dict)
+    assert ma.get("ebur128_integrated_lufs") is not None
+    assert ma.get("ebur128_true_peak_dbtp") is not None
+    assert ma["ebur128_true_peak_dbtp"] <= -0.3
+
+    reel_res = export_episode_reel_video(
+        primary_slug="ebur-video-test",
+        chapter_slugs=["ebur-video-test"],
+        project_store=app.state.project_store,
+        config_manager=app.state.config_manager,
+        engine_registry=registry,
+        fps=12,
+        include_chapter_bumpers=False,
+        include_music=True,
+        music_gain=0.45,
+        include_ambient=False,
+    )
+    rma = reel_res.get("mix_analysis")
+    assert isinstance(rma, dict)
+    assert rma.get("ebur128_integrated_lufs") is not None
+    assert rma.get("ebur128_true_peak_dbtp") is not None
+    assert rma["ebur128_true_peak_dbtp"] <= -0.3

@@ -1696,6 +1696,165 @@ def test_bw_manga_back_cover_clamps_cyan_dossier_accents_to_monochrome(tmp_path:
             assert max_chroma == 0
 
 
+def test_recessed_frame_breakout_zero_mirror_genuine_pixels_and_exclusions(tmp_path: Path) -> None:
+    """Recessed-frame breakouts expose #F4F5F8 gutter, redraw recessed chrome, never mirror RGB,
+    follow diagonal contours, skip is_inset panels, reject full-width scenery/fragment noise, and honor RGBA masks."""
+    from panelpress.compositor.koma import render_koma_page
+    from panelpress.models import Page, PageChromeConfig, Slot
+
+    # 1. Distinct horizontal color bands at exact native coordinates to prove ZERO mirroring:
+    #    y=0..10 green crown, y=10..24 magenta visor, y=24..160 cyan/orange cloak
+    tpl = "establishing_5panel"
+    s3_meta = KOMA_TEMPLATES[tpl]["slots"][2]
+    s3_bbox = s3_meta["bbox"]
+    pw3, ph3 = s3_bbox[2] - s3_bbox[0], s3_bbox[3] - s3_bbox[1]
+
+    fig_im = Image.new("RGB", (pw3, ph3), (18, 22, 34))
+    fd = ImageDraw.Draw(fig_im)
+    cx_local = pw3 // 2
+    # Slant-safe figure starting from row 0 (so even at slanted left/right top edges it touches outer edge)
+    fd.rectangle([cx_local - 55, 0, cx_local + 55, 22], fill=(35, 220, 65))      # green crown (top)
+    fd.rectangle([cx_local - 55, 22, cx_local + 55, 44], fill=(225, 45, 210))   # magenta visor
+    fd.rectangle([cx_local - 65, 44, cx_local + 65, 160], fill=(235, 140, 40))  # orange cloak (interior)
+    p_fig = tmp_path / "panels" / "p_fig.png"
+    p_fig.parent.mkdir(parents=True, exist_ok=True)
+    fig_im.save(p_fig)
+
+    # Full-width scenery slab (must be REJECTED)
+    scenery_im = Image.new("RGB", (pw3, ph3), (18, 22, 34))
+    ImageDraw.Draw(scenery_im).rectangle([10, 0, pw3 - 10, 120], fill=(210, 90, 60))
+    p_scenery = tmp_path / "panels" / "p_scenery.png"
+    scenery_im.save(p_scenery)
+
+    # Noisy multi-fragment texture (16 disconnected small dots/sparks, must be REJECTED)
+    noisy_im = Image.new("RGB", (pw3, ph3), (18, 22, 34))
+    nd = ImageDraw.Draw(noisy_im)
+    for k in range(14):
+        sx = 25 + k * ((pw3 - 60) // 13)
+        nd.rectangle([sx, 2, sx + 12, 22], fill=(240, 200, 60))
+        nd.rectangle([sx + 2, ph3 // 4, sx + 12, ph3 // 4 + 12], fill=(240, 200, 60))
+    p_noisy = tmp_path / "panels" / "p_noisy.png"
+    noisy_im.save(p_noisy)
+
+    slots: dict[str, Slot] = {}
+    for sid in KOMA_TEMPLATES[tpl]["slot_ids"]:
+        img_rel = "panels/p_fig.png" if sid == "s3" else ("panels/p_scenery.png" if sid == "s2" else "panels/p_noisy.png")
+        sl = Slot(
+            slot_id=sid,
+            panel_id=f"p1_{sid}",
+            active_render_id="r1",
+            renders=[
+                PanelRender(
+                    render_id="r1",
+                    image_path=img_rel,
+                    width=512,
+                    height=512,
+                    seed=1,
+                    engine_id="blueprint-local",
+                )
+            ],
+        )
+        if sid in ("s3", "s2", "s4"):
+            sl.breakout_edges = ["top"]
+            sl.breakout_strength = 0.8
+        slots[sid] = sl
+
+    out_png = tmp_path / "recessed_page.png"
+    meta: dict = {}
+    render_koma_page(
+        Page(page_number=1, template_id=tpl, slots=slots),
+        out_png,
+        comic_title="RECESSED TEST",
+        project_root=tmp_path,
+        metadata_out=meta,
+        page_chrome=PageChromeConfig(border_style="woodblock_double", border_width=4),
+    )
+    comp = np.asarray(Image.open(out_png))
+
+    # Only s3 succeeded; s2 (full-width scenery) and s4 (multi-fragment noise) were rejected
+    applied_ids = [b["slot_id"] for b in meta["breakouts_applied"]]
+    assert applied_ids == ["s3"]
+    ext = meta["breakouts_applied"][0]["extension_px"]
+    assert 20 <= ext <= 40
+
+    # At center x of s3, original top polygon edge is y=468; recessed frame is around y=468+ext
+    cx3 = (s3_bbox[0] + s3_bbox[2]) // 2
+    y_edge_3 = 468
+    # Exposed gutter wing (left of figure, inside [468+6 .. 468+ext-4]) is clean #F4F5F8 (244, 245, 248)
+    wing_px = comp[y_edge_3 + 12, s3_bbox[0] + 45]
+    assert np.all(wing_px >= 240), f"Expected #F4F5F8 exposed gutter in recessed wing, got {wing_px}"
+
+    # Genuine un-mirrored pixels at exact native coordinates (no [::-1] inversion!):
+    # Green crown stays near top (y_edge_3 + 10), magenta visor below it (y_edge_3 + 30)
+    px_crown = comp[y_edge_3 + 10, cx3]
+    px_visor = comp[y_edge_3 + 30, cx3]
+    assert px_crown[1] > 180 and px_crown[0] < 100, f"Expected green crown at native y, got {px_crown}"
+    assert px_visor[0] > 180 and px_visor[2] > 160 and px_visor[1] < 100, f"Expected magenta visor below crown, got {px_visor}"
+
+    # Above original polygon border (y_edge_3 - 10) is pure #F4F5F8 gutter (zero outward mirror smear)
+    px_above = comp[y_edge_3 - 10, cx3]
+    assert np.all(px_above >= 240), f"Mirror smear leaked above original border: {px_above}"
+
+    # Recessed ink border line appears on the wing at y = y_edge_3 + ext (dark ink pixel)
+    wing_border_slice = comp[y_edge_3 + ext - 4 : y_edge_3 + ext + 6, s3_bbox[0] + 45]
+    assert np.any(np.mean(wing_border_slice, axis=1) < 60), "Recessed ink border missing on wing"
+
+    # 2. Diagonal slanted polygon adherence + is_inset skip + explicit RGBA mask
+    tpl_d = "turning_point_4panel"
+    # s4 is floating inset -> must be skipped in Pass 1C even with breakout_edges=["top"]
+    # s1 has slanted bottom edge -> test explicit RGBA mask on s1 bottom
+    s1_bbox = KOMA_TEMPLATES[tpl_d]["slots"][0]["bbox"]
+    pw1, ph1 = s1_bbox[2] - s1_bbox[0], s1_bbox[3] - s1_bbox[1]
+    im_s1 = Image.new("RGB", (pw1, ph1), (20, 25, 40))
+    ImageDraw.Draw(im_s1).rectangle([pw1 // 2 - 60, ph1 - 120, pw1 // 2 + 60, ph1], fill=(230, 70, 70))
+    p_s1 = tmp_path / "panels" / "p_s1.png"
+    im_s1.save(p_s1)
+
+    rgba_mask = Image.new("RGBA", (pw1, ph1), (255, 255, 255, 0))
+    ImageDraw.Draw(rgba_mask).rectangle([pw1 // 2 - 50, ph1 - 110, pw1 // 2 + 50, ph1], fill=(10, 10, 10, 255))
+    p_mask = tmp_path / "panels" / "s1_mask.png"
+    rgba_mask.save(p_mask)
+
+    slots_d: dict[str, Slot] = {}
+    for sid in KOMA_TEMPLATES[tpl_d]["slot_ids"]:
+        sl = Slot(
+            slot_id=sid,
+            panel_id=f"p2_{sid}",
+            active_render_id="r1",
+            renders=[
+                PanelRender(
+                    render_id="r1",
+                    image_path="panels/p_s1.png",
+                    width=512,
+                    height=512,
+                    seed=1,
+                    engine_id="blueprint-local",
+                )
+            ],
+        )
+        if sid == "s1":
+            sl.breakout_edges = ["bottom"]
+            sl.breakout_strength = 0.75
+            sl.breakout_mask_path = str(p_mask)
+        elif sid == "s4":
+            sl.breakout_edges = ["top"]
+            sl.breakout_strength = 0.9
+        slots_d[sid] = sl
+
+    meta_d: dict = {}
+    out_d = tmp_path / "recessed_diag_inset.png"
+    render_koma_page(
+        Page(page_number=1, template_id=tpl_d, slots=slots_d),
+        out_d,
+        comic_title="INSET SKIP",
+        project_root=tmp_path,
+        metadata_out=meta_d,
+    )
+    assert [b["slot_id"] for b in meta_d["breakouts_applied"]] == ["s1"]
+    assert meta_d["breakouts_applied"][0]["recessed"] is True
+
+
+
 
 
 

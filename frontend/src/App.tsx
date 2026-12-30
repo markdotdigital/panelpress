@@ -2768,6 +2768,22 @@ export function App() {
                 onDeletePage={handleDeletePage}
                 onMovePage={handleMovePage}
                 onSwitchTemplate={handleSwitchTemplate}
+                onToggleDynamicGutter={async (pageNumber, enabled) => {
+                  if (!project) return;
+                  try {
+                    const { project: nextProj } = await api.patchPage(project.slug, pageNumber, {
+                      dynamic_gutter_crossing: enabled,
+                    });
+                    setProject(nextProj);
+                    pushToast(
+                      "success",
+                      `Dynamic Gutter Crossing ${enabled ? "enabled" : "disabled"} on Page ${pageNumber}`
+                    );
+                  } catch (err) {
+                    handleApiError(err, "Failed to update Dynamic Gutter Crossing");
+                    throw err;
+                  }
+                }}
               />
 
               <CanvasToolbar

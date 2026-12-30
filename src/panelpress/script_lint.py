@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from typing import Literal
+import statistics
+from typing import Any, Literal
 
 from panelpress.charsheet_kit import extract_hair_and_palette_locks
 from panelpress.models import (
@@ -27,7 +28,9 @@ __all__ = [
     "CANONICAL_SFX_LEXICON",
     "SFX_MOOD_BLACKLIST",
     "SFX_SPELLFIX_MAP",
+    "SLOP_LINT_CODES",
     "ScriptLintError",
+    "audit_dialogue_slop",
     "is_canonical_sfx",
     "lint_project_script",
     "normalize_sfx_text",
@@ -349,7 +352,431 @@ def _append_craft_advisories(
             )
 
 
-def lint_project_script(project: ProjectState, *, auto_clean: bool = True) -> ScriptLintReport:
+SLOP_LINT_CODES: frozenset[str] = frozenset(
+    {
+        "ai_slop_antithesis",
+        "ai_slop_cliche",
+        "ellipsis_split_balloon",
+        "overlong_balloon",
+        "narrator_dialogue_leak",
+        "redundant_narrator_caption",
+        "never_says_violation",
+        "low_silent_panel_ratio",
+        "voice_homogeneity",
+    }
+)
+
+_AI_SLOP_ANTITHESIS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"^\s*not\s+[A-Za-z0-9'\- ]{2,28},\s*[A-Z][A-Za-z0-9\-]{1,20}\s*(?:--|\u2014|[.!])",
+            re.IGNORECASE,
+        ),
+        "Not X, [Name] -- Y antithesis crutch",
+    ),
+    (
+        re.compile(
+            r"\b(?:it'?s|that'?s|this\s+is)\s+not\s+[^,.!?;]{2,36}\s*(?:--|\u2014|,)\s*(?:it'?s|that'?s)\s+",
+            re.IGNORECASE,
+        ),
+        "It's not X -- it's Y antithesis crutch",
+    ),
+    (
+        re.compile(
+            r"\byou\s+think\s+[^,.!?;]{3,40},?\s+but\s+",
+            re.IGNORECASE,
+        ),
+        "You think X, but Y exposition crutch",
+    ),
+)
+
+_AI_SLOP_CLICHE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\byou\s+dare\b", re.IGNORECASE), "you dare"),
+    (re.compile(r"\btoo\s+late,\s*(?:miss|mr|mister|dr|doctor|agent|detective|[A-Z][a-z]+)", re.IGNORECASE), "too late, [name]"),
+    (re.compile(r"\benjoy\s+the\s+dark\b", re.IGNORECASE), "enjoy the dark"),
+    (re.compile(r"\btime'?s\s+up,\s*[A-Z][a-z]+", re.IGNORECASE), "time's up, [name]"),
+    (re.compile(r"\bimpossible(?:\.\.\.|\u2026|!|\s+--|\s+\u2014)", re.IGNORECASE), "impossible...!"),
+    (re.compile(r"\blittle\s+did\s+(?:he|she|they)\s+know\b", re.IGNORECASE), "little did they know"),
+    (re.compile(r"\bat\s+what\s+cost\b", re.IGNORECASE), "at what cost"),
+    (re.compile(r"\bit'?s\s+quiet(?:\.\.\.|\u2026)\s*too\s+quiet\b", re.IGNORECASE), "it's quiet... too quiet"),
+    (re.compile(r"\bwe'?ve\s+got\s+company\b", re.IGNORECASE), "we've got company"),
+    (re.compile(r"\bnot\s+on\s+my\s+watch\b", re.IGNORECASE), "not on my watch"),
+    (re.compile(r"\bthis\s+changes\s+everything\b", re.IGNORECASE), "this changes everything"),
+    (re.compile(r"\bthe\s+calm\s+before\s+the\s+storm\b", re.IGNORECASE), "the calm before the storm"),
+    (re.compile(r"\bpays?\s+empires?\s+for\b", re.IGNORECASE), "pays empires for"),
+    (re.compile(r"\ball\s+according\s+to\s+plan\b", re.IGNORECASE), "all according to plan"),
+    (re.compile(r"\bend\s+of\s+the\s+line\b", re.IGNORECASE), "end of the line"),
+    (re.compile(r"\byou\s+haven'?t\s+seen\s+anything\s+yet\b", re.IGNORECASE), "you haven't seen anything yet"),
+)
+
+_NARRATOR_SPEAKER_PREFIX_RE = re.compile(
+    r"^\s*([A-Z][A-Z0-9\-]{1,18}(?:\s+[A-Z][A-Z0-9\-]{1,18})?)\s*:\s+\S"
+)
+
+
+def _match_cast_for_speaker(project: ProjectState, speaker: str) -> Any | None:
+    spk = str(speaker or "").strip().lower()
+    if not spk:
+        return None
+    for cid, member in project.cast.items():
+        if spk == cid.lower() or spk == (member.name or "").strip().lower():
+            return member
+    for _cid, member in project.cast.items():
+        first = (member.name or "").strip().lower().split(" ", 1)[0]
+        if first and spk == first:
+            return member
+    return None
+
+
+_SLOP_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the", "and", "that", "this", "with", "from", "have", "were", "been", "into",
+        "your", "their", "they", "them", "then", "than", "when", "what", "where", "here",
+        "there", "will", "would", "could", "should", "just", "only", "over", "under",
+        "about", "after", "before", "while", "still", "never", "always",
+    }
+)
+
+
+def _content_word_set(text: str) -> set[str]:
+    return {
+        w
+        for w in re.findall(r"[a-z0-9']+", str(text or "").lower())
+        if len(w) >= 3 and w not in _SLOP_STOPWORDS
+    }
+
+
+def _append_dialogue_slop_issues(
+    project: ProjectState,
+    issues: list[ScriptLintIssue],
+    *,
+    strict_slop_gate: bool = False,
+    include_extreme_length: bool = True,
+) -> None:
+    """Detect AI dialogue slop, ellipsis-split balloons, narrator leaks/bloat, and voice homogeneity."""
+    from panelpress.templates_meta import KOMA_TEMPLATES, resolve_template_id
+
+    sev: Literal["warning", "blocking"] = "blocking" if strict_slop_gate else "warning"
+    interior_total = 0
+    interior_silent = 0
+    interior_pages = 0
+    interior_captions = 0
+    speaker_lines: dict[str, list[str]] = {}
+
+    for page in project.pages:
+        tpl_id = resolve_template_id(page.template_id)
+        is_cover = bool(KOMA_TEMPLATES.get(tpl_id, {}).get("is_cover", False))
+        if not is_cover:
+            interior_pages += 1
+        ordered_slot_ids = [
+            sid for sid in KOMA_TEMPLATES.get(tpl_id, {}).get("slot_ids", []) if sid in page.slots
+        ] or sorted(page.slots.keys())
+
+        for sid in ordered_slot_ids:
+            slot = page.slots[sid]
+            panel_loc = slot.panel_id or f"p{page.page_number}_{sid}"
+
+            if not is_cover:
+                interior_total += 1
+                if not slot.balloons and not slot.captions:
+                    interior_silent += 1
+                interior_captions += len(slot.captions)
+
+            slot_balloon_words: set[str] = set()
+            for bal_w in slot.balloons:
+                slot_balloon_words.update(_content_word_set(bal_w.text))
+
+            # 1. Narrator/caption leaking spoken dialogue ("SPEAKER: ...") or redundant commentary
+            for c_idx, cap in enumerate(slot.captions):
+                cap_txt = str(cap.text or "").strip()
+                m_spk = _NARRATOR_SPEAKER_PREFIX_RE.match(cap_txt)
+                if m_spk:
+                    prefix_tok = m_spk.group(1).strip().lower()
+                    # Ignore legitimate timestamps/labels like "12:00 AM", "ACT I", "NOTE", "LOG"
+                    if prefix_tok not in {
+                        "log", "note", "file", "case", "date", "time", "loc", "day", "act", "scene", "chapter", "entry",
+                    }:
+                        issues.append(
+                            ScriptLintIssue(
+                                code="narrator_dialogue_leak",
+                                severity=sev,
+                                location=f"{panel_loc}.captions[{c_idx}]",
+                                message=(
+                                    f"Caption at {panel_loc}.captions[{c_idx}] uses speaker prefix "
+                                    f"{m_spk.group(1)!r}; put spoken dialogue in speech balloons, not captions."
+                                ),
+                                auto_cleaned=False,
+                                before=cap_txt,
+                                after=None,
+                            )
+                        )
+                        continue
+
+                if not is_cover and cap_txt:
+                    cap_words_all = [w for w in cap_txt.split() if w.strip()]
+                    cap_content = _content_word_set(cap_txt)
+                    overlap = cap_content & slot_balloon_words
+                    if len(cap_words_all) > 18:
+                        issues.append(
+                            ScriptLintIssue(
+                                code="redundant_narrator_caption",
+                                severity=sev,
+                                location=f"{panel_loc}.captions[{c_idx}]",
+                                message=(
+                                    f"Narrator caption at {panel_loc}.captions[{c_idx}] has {len(cap_words_all)} words "
+                                    "(exposition dump); cut or compress to a terse time/place or counterpoint anchor."
+                                ),
+                                auto_cleaned=False,
+                                before=cap_txt,
+                                after=None,
+                            )
+                        )
+                    elif (
+                        len(overlap) >= 3
+                        and cap_content
+                        and (len(overlap) / float(len(cap_content))) >= 0.60
+                    ):
+                        issues.append(
+                            ScriptLintIssue(
+                                code="redundant_narrator_caption",
+                                severity=sev,
+                                location=f"{panel_loc}.captions[{c_idx}]",
+                                message=(
+                                    f"Narrator caption at {panel_loc}.captions[{c_idx}] repeats spoken dialogue in the same panel; "
+                                    "delete redundant commentary and let the speech + art carry the beat."
+                                ),
+                                auto_cleaned=False,
+                                before=cap_txt,
+                                after=None,
+                            )
+                        )
+
+            # 2. Speech balloon slop checks
+            for b_idx, bal in enumerate(slot.balloons):
+                txt = str(bal.text or "").strip()
+                if not txt:
+                    continue
+                loc = f"{panel_loc}.balloons[{b_idx}]"
+                spk_key = str(bal.speaker or "Character").strip().lower()
+                speaker_lines.setdefault(spk_key, []).append(txt)
+
+                # 2a. Antithesis crutch
+                for pat, label in _AI_SLOP_ANTITHESIS_PATTERNS:
+                    if pat.search(txt):
+                        issues.append(
+                            ScriptLintIssue(
+                                code="ai_slop_antithesis",
+                                severity=sev,
+                                location=loc,
+                                message=f"Detected AI antithesis crutch ({label}) at {loc}; rewrite with direct subtext.",
+                                auto_cleaned=False,
+                                before=txt,
+                                after=None,
+                            )
+                        )
+                        break
+
+                # 2b. Cartoon / AI cliché
+                for pat, label in _AI_SLOP_CLICHE_PATTERNS:
+                    if pat.search(txt):
+                        issues.append(
+                            ScriptLintIssue(
+                                code="ai_slop_cliche",
+                                severity=sev,
+                                location=loc,
+                                message=f"Detected stock cartoon/AI cliche ({label!r}) at {loc}; replace with grounded character-specific phrasing.",
+                                auto_cleaned=False,
+                                before=txt,
+                                after=None,
+                            )
+                        )
+                        break
+
+                # 2c. Overlong balloon (>= 15 words; avoid duplicating >22 in non-strict lint_project_script)
+                words = [w for w in txt.split() if w.strip()]
+                if len(words) >= 15 and (include_extreme_length or strict_slop_gate or len(words) <= 22):
+                    issues.append(
+                        ScriptLintIssue(
+                            code="overlong_balloon",
+                            severity=sev,
+                            location=loc,
+                            message=(
+                                f"Speech balloon has {len(words)} words (real comic p90 is 13, median is 6); "
+                                "trim exposition or let facial acting carry the subtext."
+                            ),
+                            auto_cleaned=False,
+                            before=txt,
+                            after=None,
+                        )
+                    )
+
+                # 2d. Ellipsis-split double balloon by same speaker in same slot
+                if b_idx > 0:
+                    prev_bal = slot.balloons[b_idx - 1]
+                    prev_txt = str(prev_bal.text or "").strip()
+                    same_spk = (
+                        str(prev_bal.speaker or "").strip().lower()
+                        == str(bal.speaker or "").strip().lower()
+                    )
+                    if (
+                        same_spk
+                        and (prev_txt.endswith("...") or prev_txt.endswith("\u2026"))
+                        and (txt.startswith("...") or txt.startswith("\u2026"))
+                    ):
+                        issues.append(
+                            ScriptLintIssue(
+                                code="ellipsis_split_balloon",
+                                severity=sev,
+                                location=loc,
+                                message=(
+                                    f"Consecutive balloons by {bal.speaker!r} split a single sentence with '...' at {loc}; "
+                                    "tighten into one crisp line or move the turn to the next panel."
+                                ),
+                                auto_cleaned=False,
+                                before=f"{prev_txt} / {txt}",
+                                after=None,
+                            )
+                        )
+
+                # 2e. Cast Voice Fingerprint never_says enforcement
+                member = _match_cast_for_speaker(project, bal.speaker)
+                if member is not None and getattr(member, "never_says", None):
+                    low_txt = txt.lower()
+                    for banned in member.never_says:
+                        b_clean = str(banned or "").strip().lower()
+                        if b_clean and b_clean in low_txt:
+                            issues.append(
+                                ScriptLintIssue(
+                                    code="never_says_violation",
+                                    severity=sev,
+                                    location=loc,
+                                    message=(
+                                        f"{member.name} used forbidden phrase {banned!r} (in cast never_says) at {loc}."
+                                    ),
+                                    auto_cleaned=False,
+                                    before=txt,
+                                    after=None,
+                                )
+                            )
+                            break
+
+    # 3. Project-wide silent panel pacing & narrator caption density (multi-page scripts >= 8 interior panels)
+    if interior_total >= 8:
+        silent_ratio = interior_silent / float(interior_total)
+        if silent_ratio < 0.25:
+            issues.append(
+                ScriptLintIssue(
+                    code="low_silent_panel_ratio",
+                    severity=sev,
+                    location="project",
+                    message=(
+                        f"Only {interior_silent}/{interior_total} ({silent_ratio * 100:.0f}%) interior panels are wordless "
+                        "(target 30-40% silent panels so artwork and reactions breathe)."
+                    ),
+                    auto_cleaned=False,
+                    before=f"{silent_ratio * 100:.1f}%",
+                    after=">=30%",
+                )
+            )
+        caption_ratio = interior_captions / float(interior_total)
+        if interior_captions > max(3, interior_pages) and caption_ratio > 0.35:
+            issues.append(
+                ScriptLintIssue(
+                    code="redundant_narrator_caption",
+                    severity=sev,
+                    location="project",
+                    message=(
+                        f"Issue has {interior_captions} narrator captions across {interior_total} interior panels "
+                        f"({caption_ratio * 100:.0f}%); cut redundant voiceover and let visual storytelling breathe."
+                    ),
+                    auto_cleaned=False,
+                    before=f"{interior_captions} captions",
+                    after="<=3 concise anchors",
+                )
+            )
+
+    # 4. Cross-character voice homogeneity check
+    active_speakers = {k: v for k, v in speaker_lines.items() if len(v) >= 3}
+    if len(active_speakers) >= 2:
+        avgs = {
+            spk: sum(len(line.split()) for line in lines) / float(len(lines))
+            for spk, lines in active_speakers.items()
+        }
+        q_rates = {
+            spk: sum(1 for line in lines if "?" in line) / float(len(lines))
+            for spk, lines in active_speakers.items()
+        }
+        spread_words = max(avgs.values()) - min(avgs.values())
+        spread_q = max(q_rates.values()) - min(q_rates.values())
+        # Flag only when every speaking character converges to nearly identical long-sentence rhythm
+        if spread_words < 1.2 and spread_q < 0.12 and min(avgs.values()) >= 8.5:
+            issues.append(
+                ScriptLintIssue(
+                    code="voice_homogeneity",
+                    severity="warning",
+                    location="project",
+                    message=(
+                        f"All {len(active_speakers)} main speakers converge to nearly identical sentence length "
+                        f"({min(avgs.values()):.1f}-{max(avgs.values()):.1f} words/balloon); differentiate cast cadences."
+                    ),
+                    auto_cleaned=False,
+                    before=str({k: round(v, 1) for k, v in avgs.items()}),
+                    after=None,
+                )
+            )
+
+
+def audit_dialogue_slop(project: ProjectState) -> dict[str, Any]:
+    """Run the Anti-Slop Dialogue Gate and return structured metrics + flagged issues."""
+    from panelpress.templates_meta import KOMA_TEMPLATES, resolve_template_id
+
+    issues: list[ScriptLintIssue] = []
+    _append_dialogue_slop_issues(project, issues, strict_slop_gate=False)
+
+    word_counts: list[int] = []
+    interior_slots = 0
+    silent_slots = 0
+    balloon_count = 0
+    caption_count = 0
+    for page in project.pages:
+        tpl_id = resolve_template_id(page.template_id)
+        is_cover = bool(KOMA_TEMPLATES.get(tpl_id, {}).get("is_cover", False))
+        for slot in page.slots.values():
+            if not is_cover:
+                interior_slots += 1
+                if not slot.balloons and not slot.captions:
+                    silent_slots += 1
+            for bal in slot.balloons:
+                words = [w for w in str(bal.text or "").split() if w.strip()]
+                if words:
+                    word_counts.append(len(words))
+                    balloon_count += 1
+            caption_count += len(slot.captions)
+
+    median_words = float(statistics.median(word_counts)) if word_counts else 0.0
+    mean_words = (sum(word_counts) / float(len(word_counts))) if word_counts else 0.0
+    silent_pct = (silent_slots * 100.0 / float(interior_slots)) if interior_slots else 0.0
+
+    return {
+        "passed": len(issues) == 0,
+        "slop_issue_count": len(issues),
+        "balloon_count": balloon_count,
+        "caption_count": caption_count,
+        "interior_slot_count": interior_slots,
+        "silent_slot_count": silent_slots,
+        "silent_panel_pct": round(silent_pct, 1),
+        "median_words_per_balloon": round(median_words, 1),
+        "mean_words_per_balloon": round(mean_words, 1),
+        "issues": [iss.model_dump(mode="json") for iss in issues],
+    }
+
+
+def lint_project_script(
+    project: ProjectState,
+    *,
+    auto_clean: bool = True,
+    strict_slop_gate: bool = False,
+) -> ScriptLintReport:
     """
     Run the 5 deterministic R4 pre-render script lint checks across `project`:
       1. Non-ASCII leaks in scene headers, chunks, balloons, captions, and SFX.
@@ -809,6 +1236,31 @@ def lint_project_script(project: ProjectState, *, auto_clean: bool = True) -> Sc
                     continue
                 kept_advisories.append(adv)
             issues[advisory_start:] = kept_advisories
+
+    # 5. Anti-Slop Dialogue Gate across the full project
+    slop_start = len(issues)
+    _append_dialogue_slop_issues(
+        project,
+        issues,
+        strict_slop_gate=strict_slop_gate,
+        include_extreme_length=strict_slop_gate,
+    )
+    if lint_waivers and len(issues) > slop_start:
+        kept_slop: list[ScriptLintIssue] = []
+        for s_iss in issues[slop_start:]:
+            s_panel = s_iss.location.split(".", 1)[0].split("[", 1)[0]
+            if _waive(
+                s_iss.code,
+                location=s_iss.location,
+                message=s_iss.message,
+                before=s_iss.before,
+                after=s_iss.after,
+                severity=s_iss.severity,
+                slot_ids=(s_panel,),
+            ):
+                continue
+            kept_slop.append(s_iss)
+        issues[slop_start:] = kept_slop
 
     auto_cleaned_count = sum(1 for item in issues if item.severity == "cleaned" or item.auto_cleaned)
     blocking_count = sum(1 for item in issues if item.severity == "blocking")

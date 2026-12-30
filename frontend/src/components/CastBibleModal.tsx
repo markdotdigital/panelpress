@@ -2063,14 +2063,24 @@ export function CastBibleModal({
                       <summary className="px-2.5 py-2 text-[11px] font-medium text-[#E6E8EC] cursor-pointer select-none flex items-center justify-between gap-2">
                         <span>Story Persona (Director Chat)</span>
                         <span className="text-[10px] font-normal text-[#8C93A3]">
-                          {(member.archetype || member.personality || member.speech_style || member.relationships)
+                          {(
+                            member.archetype ||
+                            member.personality ||
+                            member.speech_style ||
+                            member.cadence ||
+                            member.subtext_avoidance ||
+                            (member.verbal_habits?.length ?? 0) > 0 ||
+                            (member.never_says?.length ?? 0) > 0 ||
+                            (member.sample_lines?.length ?? 0) > 0 ||
+                            member.relationships
+                          )
                             ? "Configured"
                             : "Optional"}
                         </span>
                       </summary>
                       <div className="px-2.5 pb-2.5 pt-1.5 border-t border-white/[0.06] space-y-2">
                         <p className="text-[10px] text-[#8C93A3]">
-                          Used by Director Chat when writing dialogue &amp; beats — never sent to image generators.
+                          Used by Director Chat &amp; Writers&apos; Room when writing dialogue &amp; beats — never sent to image generators.
                         </p>
                         <div>
                           <label className="block text-[10px] text-[#8C93A3] mb-0.5">
@@ -2137,6 +2147,109 @@ export function CastBibleModal({
                             }
                             className="w-full p-2 rounded bg-[#0B0C0F] border border-white/[0.08] text-xs text-[#E6E8EC] resize-y"
                           />
+                        </div>
+                        <div className="pt-2 border-t border-white/[0.06] space-y-2">
+                          <div className="text-[10px] font-semibold uppercase tracking-wider text-[#00CEC9]">
+                            Voice Fingerprints (Anti-Slop Subtext)
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <div>
+                              <label className="block text-[10px] text-[#8C93A3] mb-0.5">
+                                Cadence
+                              </label>
+                              <input
+                                type="text"
+                                data-testid={`cast-cadence-${member.id}`}
+                                maxLength={400}
+                                placeholder="e.g. clipped 4-word fragments, dry pauses"
+                                value={member.cadence ?? ""}
+                                onChange={(e) =>
+                                  updateMemberField(member.id, { cadence: e.target.value })
+                                }
+                                className="w-full min-h-[36px] px-2 rounded bg-[#0B0C0F] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] text-[#8C93A3] mb-0.5">
+                                Subtext Avoidance (Talks Around)
+                              </label>
+                              <input
+                                type="text"
+                                data-testid={`cast-subtext-avoidance-${member.id}`}
+                                maxLength={400}
+                                placeholder="e.g. never admits fear; deflects to tool specs"
+                                value={member.subtext_avoidance ?? ""}
+                                onChange={(e) =>
+                                  updateMemberField(member.id, {
+                                    subtext_avoidance: e.target.value,
+                                  })
+                                }
+                                className="w-full min-h-[36px] px-2 rounded bg-[#0B0C0F] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                              />
+                            </div>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <div>
+                              <label className="block text-[10px] text-[#8C93A3] mb-0.5">
+                                Verbal Habits (comma-separated)
+                              </label>
+                              <input
+                                type="text"
+                                data-testid={`cast-verbal-habits-${member.id}`}
+                                placeholder="Look., Two minutes., Keep moving."
+                                value={(member.verbal_habits ?? []).join(", ")}
+                                onChange={(e) =>
+                                  updateMemberField(member.id, {
+                                    verbal_habits: e.target.value
+                                      .split(",")
+                                      .map((s) => s.trim())
+                                      .filter(Boolean),
+                                  })
+                                }
+                                className="w-full min-h-[36px] px-2 rounded bg-[#0B0C0F] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] text-[#8C93A3] mb-0.5">
+                                Never Says (comma-separated)
+                              </label>
+                              <input
+                                type="text"
+                                data-testid={`cast-never-says-${member.id}`}
+                                placeholder="You dare, Too late, Enjoy the dark"
+                                value={(member.never_says ?? []).join(", ")}
+                                onChange={(e) =>
+                                  updateMemberField(member.id, {
+                                    never_says: e.target.value
+                                      .split(",")
+                                      .map((s) => s.trim())
+                                      .filter(Boolean),
+                                  })
+                                }
+                                className="w-full min-h-[36px] px-2 rounded bg-[#0B0C0F] border border-white/[0.08] text-xs text-[#E6E8EC]"
+                              />
+                            </div>
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-[#8C93A3] mb-0.5">
+                              Sample Lines (one per line)
+                            </label>
+                            <textarea
+                              rows={2}
+                              data-testid={`cast-sample-lines-${member.id}`}
+                              placeholder={"Check the seal. Again.\nLeave the lantern."}
+                              value={(member.sample_lines ?? []).join("\n")}
+                              onChange={(e) =>
+                                updateMemberField(member.id, {
+                                  sample_lines: e.target.value
+                                    .split(/\r?\n/)
+                                    .map((s) => s.trim())
+                                    .filter(Boolean),
+                                })
+                              }
+                              className="w-full p-2 rounded bg-[#0B0C0F] border border-white/[0.08] text-xs text-[#E6E8EC] resize-y"
+                            />
+                          </div>
                         </div>
                       </div>
                     </details>

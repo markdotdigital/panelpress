@@ -72,6 +72,9 @@ import type {
   SynthesizeBeatResult,
   TelemetryRecentResponse,
   WritingPacingMode,
+  WritersRoomRewriteRequest,
+  WritersRoomRewriteResponse,
+  WritersRoomSlopAuditResponse,
 } from "../types/api";
 
 export class ApiError extends Error {
@@ -419,6 +422,7 @@ export async function patchPage(
     template_id?: KomaTemplateId;
     scene_header?: string;
     cover_meta?: Partial<CoverMeta>;
+    dynamic_gutter_crossing?: boolean;
     new_order?: number[];
     move_to?: number;
     slots?: Record<string, Partial<Slot>>;
@@ -1933,4 +1937,25 @@ export async function loadSampleProject(): Promise<{ project: ProjectState; crea
     }
   );
   return { project: data.project, created: Boolean(data.created) };
+}
+
+export async function fetchSlopAudit(slug: string): Promise<WritersRoomSlopAuditResponse> {
+  const { data } = await requestJson<WritersRoomSlopAuditResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/writers-room/slop-audit`
+  );
+  return data;
+}
+
+export async function rewriteDialogueWritersRoom(
+  slug: string,
+  payload: WritersRoomRewriteRequest = {}
+): Promise<WritersRoomRewriteResponse> {
+  const { data } = await requestJson<WritersRoomRewriteResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/writers-room/rewrite`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+  return data;
 }

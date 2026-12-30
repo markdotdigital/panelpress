@@ -7,6 +7,7 @@ import { B5Canvas } from "./B5Canvas";
 import { CastBibleModal } from "./CastBibleModal";
 import { ComicPlayerModal } from "./ComicPlayerModal";
 import { DirectorChatPane } from "./DirectorChatPane";
+import { PageStrip } from "./PageStrip";
 import { PanelQuickDrawer } from "./PanelQuickDrawer";
 import { ProjectModal } from "./ProjectModal";
 import { SlotSheet } from "./SlotSheet";
@@ -14,6 +15,7 @@ import { TelemetryDrawer } from "./TelemetryDrawer";
 import type {
   ActionPlan,
   EngineEntry,
+  KomaTemplateId,
   KomaTemplateMeta,
   Page,
   ProjectState,
@@ -5098,5 +5100,404 @@ describe("Slice 3 stateful regression tests", () => {
     });
     // Must NOT overwrite projB with stale projA!
     expect(onProjectUpdated).not.toHaveBeenCalled();
+  });
+
+  it("wires interactive Writers' Room, Mix Telemetry, Breakouts, Cross-Gutter & Voice Fingerprints statefully", async () => {
+    const h = await setupDom();
+    harness = h;
+
+    const s1 = makeSlot({
+      slot_id: "s1",
+      balloons: [
+        {
+          id: "b1",
+          speaker: "Hero",
+          text: "Hold steady.",
+          style: "speech",
+          position: "auto",
+          coords: null,
+          lock_coords: false,
+          tail_target: null,
+          cross_gutter: false,
+        },
+      ],
+      captions: [
+        {
+          id: "c1",
+          text: "02:14 AM.",
+          position: "auto",
+          coords: null,
+          lock_coords: false,
+          cross_gutter: false,
+        },
+      ],
+      sfx: [
+        {
+          id: "x1",
+          text: "KRAK!",
+          position: "auto",
+          coords: null,
+          color: "#E5484D",
+          outline_color: "#10131A",
+          cross_gutter: false,
+        },
+      ],
+    });
+    const baseProj = makeProject();
+    const proj: ProjectState = {
+      ...baseProj,
+      slug: "m3-interactive",
+      cast: {
+        hero: {
+          id: "hero",
+          name: "Hero",
+          canonical_hair_lock: "short dark hair",
+          negative_hair_bans: [],
+          default_wardrobe: "slate coat",
+          accessories: "",
+          lora_name: null,
+          lora_strength: 0.75,
+          sheet_paths: [],
+          variant_sheets: {},
+        },
+      },
+      pages: [
+        {
+          ...baseProj.pages[0],
+          page_number: 1,
+          template_id: "establishing_5panel",
+          slots: { s1 },
+        },
+      ],
+    };
+
+    // 1. TelemetryDrawer: Slop Audit + Rewrite Dialogue
+    vi.spyOn(api, "fetchRecentTelemetry").mockResolvedValue({ ok: true, events: [], count: 0 });
+    vi.spyOn(api, "fetchProjectDiagnostics").mockResolvedValue({
+      ok: true,
+      slug: proj.slug,
+      title: proj.title,
+      subtitle: "",
+      render_mode: "color",
+      reading_direction: "ltr",
+      style_preset: null,
+      autonomy_level: 2,
+      telemetry_enabled: true,
+      readiness_score: 92,
+      status: "ready",
+      cast_sheets: "0/1",
+      location_sheets: "0/0",
+      slots_rendered: "1/1",
+      slots_qa_passed: "1/1",
+      ocr_warning_count: 0,
+      cast: { total: 1, with_sheets: 0, missing_sheet_ids: ["hero"], items: [] },
+      locations: { total: 0, with_sheets: 0, missing_sheet_ids: [], items: [] },
+      pages: [],
+      continuity: {
+        current_time_of_day: "",
+        weather: "",
+        active_location_id: null,
+        character_states: {},
+        plot_facts: [],
+        plot_facts_count: 0,
+        last_updated_page: 1,
+        chapter_outline_count: 0,
+      },
+      audio: null,
+      active_jobs: [],
+      exports: {
+        pdf_path: null,
+        cbz_path: null,
+        webtoon_zip_path: null,
+        continuity_sheet_path: null,
+        video_exports: [],
+        video_exports_count: 0,
+      },
+      issues_total: 0,
+      issues: [],
+    });
+    const auditSpy = vi.spyOn(api, "fetchSlopAudit").mockResolvedValue({
+      ok: true,
+      slug: proj.slug,
+      audit: {
+        passed: false,
+        slop_issue_count: 2,
+        balloon_count: 10,
+        caption_count: 2,
+        interior_slot_count: 12,
+        silent_slot_count: 4,
+        silent_panel_pct: 33.3,
+        median_words_per_balloon: 6.5,
+        mean_words_per_balloon: 7.1,
+        issues: [],
+      },
+    });
+    const rewriteSpy = vi.spyOn(api, "rewriteDialogueWritersRoom").mockResolvedValue({
+      ok: true,
+      slug: proj.slug,
+      dry_run: false,
+      deterministic_only: false,
+      engine_id: "openrouter-cloud",
+      model: "google/gemini-2.5-flash",
+      editor_passes_run: 1,
+      updated_slots: 12,
+      merged_ellipsis_splits: 1,
+      converted_narrator_leaks: 0,
+      before: {
+        passed: false,
+        slop_issue_count: 2,
+        balloon_count: 10,
+        caption_count: 2,
+        interior_slot_count: 12,
+        silent_slot_count: 4,
+        silent_panel_pct: 33.3,
+        median_words_per_balloon: 6.5,
+        mean_words_per_balloon: 7.1,
+        issues: [],
+      },
+      after: {
+        passed: true,
+        slop_issue_count: 0,
+        balloon_count: 8,
+        caption_count: 1,
+        interior_slot_count: 12,
+        silent_slot_count: 5,
+        silent_panel_pct: 41.7,
+        median_words_per_balloon: 5.5,
+        mean_words_per_balloon: 5.6,
+        issues: [],
+      },
+      project: proj,
+    });
+    const onProjUpd = vi.fn();
+
+    await act(async () => {
+      h.root.render(
+        <TelemetryDrawer
+          open
+          onClose={() => {}}
+          activeProject={proj}
+          initialTab="diagnostics"
+          onProjectUpdated={onProjUpd}
+        />
+      );
+    });
+    await act(async () => {
+      h.container.querySelector('[data-testid="cockpit-slop-audit-btn"]')?.click();
+    });
+    expect(auditSpy).toHaveBeenCalledWith(proj.slug);
+    expect(
+      h.container.querySelector('[data-testid="cockpit-slop-audit-summary"]')?.textContent
+    ).toContain("33.3%");
+    await act(async () => {
+      h.container.querySelector('[data-testid="cockpit-writers-room-rewrite-btn"]')?.click();
+    });
+    expect(rewriteSpy).toHaveBeenCalledWith(
+      proj.slug,
+      expect.objectContaining({ deterministic_only: false, max_editor_passes: 2 })
+    );
+    expect(
+      h.container.querySelector('[data-testid="cockpit-slop-audit-summary"]')?.textContent
+    ).toContain("41.7%");
+
+    // 2. ComicPlayerModal: Mix Telemetry after Audio Drama WAV export
+    vi.spyOn(api, "getPlaybackScript").mockResolvedValue({
+      ok: true,
+      slug: proj.slug,
+      title: proj.title,
+      voice_mode: "cast",
+      reading_direction: "ltr",
+      tts_model: "gemini-2.5-flash-preview-tts",
+      beat_count: 0,
+      spoken_count: 0,
+      cached_count: 0,
+      estimated_duration_sec: 0,
+      beats: [],
+    });
+    vi.spyOn(api, "exportAudioDrama").mockResolvedValue({
+      ok: true,
+      slug: proj.slug,
+      audio_path: "exports/m3_audio_drama.wav",
+      audio_url: "/api/projects/m3-interactive/files/exports/m3_audio_drama.wav",
+      sample_rate: 24000,
+      duration_sec: 12.4,
+      beat_count: 4,
+      spoken_count: 3,
+      sfx_count: 1,
+      channels: 2,
+      mix_analysis: {
+        integrated_lufs: -14.2,
+        overall_rms_dbfs: -16.1,
+        true_peak_dbfs: -0.9,
+        clipping_samples: 0,
+        dialogue_rms_dbfs: -15.0,
+        music_under_speech_dbfs: -28.0,
+        music_in_gaps_dbfs: -20.5,
+        music_to_dialogue_db: -13.0,
+        dynamic_range_db: 7.4,
+        music_auto_trim_db: 0.0,
+        quality_grade: "pass",
+        diagnostics: [],
+        ebur128_integrated_lufs: -14.1,
+        ebur128_true_peak_dbtp: -0.8,
+      },
+    });
+    await act(async () => {
+      h.root.render(
+        <ComicPlayerModal
+          open
+          onClose={() => {}}
+          project={proj}
+          cacheBust={1}
+          pdfUrl="/exports/out.pdf"
+        />
+      );
+    });
+    await act(async () => {
+      h.container.querySelector('[data-testid="export-audio-drama-btn"]')?.click();
+    });
+    const mixTele = h.container.querySelector('[data-testid="audio-mix-telemetry"]')?.textContent ?? "";
+    expect(mixTele).toContain("-14.1");
+    expect(mixTele).toContain("-0.8");
+    expect(mixTele).toContain("-13.0 dB");
+    expect(mixTele).toContain("PASS");
+
+    // 3. SlotSheet: Cross Gutter + Breakout edges save
+    const onSaveSlot = vi.fn().mockResolvedValue(undefined);
+    await act(async () => {
+      h.root.render(
+        <SlotSheet
+          slug={proj.slug}
+          pageNumber={1}
+          slot={s1}
+          slotRole="Anchor"
+          engines={[]}
+          defaultImageEngineId="blueprint-local"
+          progress={undefined}
+          cacheBust={1}
+          isDesktop={true}
+          project={proj}
+          onClose={() => {}}
+          onSaveSlot={onSaveSlot}
+          onToggleLock={vi.fn()}
+          onRenderSlot={vi.fn()}
+          onRecenterCrop={vi.fn()}
+        />
+      );
+    });
+    await act(async () => {
+      h.container.querySelector('[data-testid="slot-breakout-edge-top"]')?.click();
+      setCheckboxChecked(
+        h.container.querySelector('[data-testid="balloon-cross-gutter-0"]')!,
+        true
+      );
+      setCheckboxChecked(
+        h.container.querySelector('[data-testid="caption-cross-gutter-0"]')!,
+        true
+      );
+      setCheckboxChecked(
+        h.container.querySelector('[data-testid="sfx-cross-gutter-0"]')!,
+        true
+      );
+    });
+    await act(async () => {
+      h.container.querySelector('[data-testid="slot-save-btn"]')?.click();
+    });
+    expect(onSaveSlot).toHaveBeenCalledWith(
+      1,
+      "s1",
+      expect.objectContaining({
+        breakout_edges: ["top"],
+        breakout_strength: 0.72,
+        balloons: [expect.objectContaining({ cross_gutter: true })],
+        captions: [expect.objectContaining({ cross_gutter: true })],
+        sfx: [expect.objectContaining({ cross_gutter: true })],
+      })
+    );
+
+    // 4. PageStrip: Dynamic Gutter Crossing toggle
+    const onToggleDynamic = vi.fn().mockResolvedValue(undefined);
+    const tplMap = {
+      establishing_5panel: {
+        description: "5 panels",
+        is_cover: false,
+        cover_role: null,
+        slot_count: 1,
+        inset_slots: [],
+        slots: [],
+      },
+    } as unknown as Record<KomaTemplateId, KomaTemplateMeta>;
+    await act(async () => {
+      h.root.render(
+        <PageStrip
+          slug={proj.slug}
+          pages={proj.pages}
+          activePageNumber={1}
+          templates={tplMap}
+          cacheBust={1}
+          onSelectPage={vi.fn()}
+          onAddPage={vi.fn()}
+          onClonePage={vi.fn()}
+          onDeletePage={vi.fn()}
+          onMovePage={vi.fn()}
+          onSwitchTemplate={vi.fn()}
+          onToggleDynamicGutter={onToggleDynamic}
+        />
+      );
+    });
+    await act(async () => {
+      h.container.querySelector('[data-testid="page-options-btn"]')?.click();
+    });
+    await act(async () => {
+      setCheckboxChecked(
+        h.container.querySelector('[data-testid="page-dynamic-gutter-toggle"]')!,
+        true
+      );
+    });
+    expect(onToggleDynamic).toHaveBeenCalledWith(1, true);
+
+    // 5. CastBibleModal: Voice Fingerprints update & save
+    const onSaveCast = vi.fn().mockResolvedValue(undefined);
+    await act(async () => {
+      h.root.render(
+        <CastBibleModal
+          open
+          onClose={() => {}}
+          project={proj}
+          cacheBust={1}
+          onSaveCast={onSaveCast}
+          onGenerateCastSheet={vi.fn()}
+          onRemoveCastSheet={vi.fn()}
+        />
+      );
+    });
+    await act(async () => {
+      setInputValue(h.container.querySelector('[data-testid="cast-cadence-hero"]')!, "terse clipped");
+      setInputValue(
+        h.container.querySelector('[data-testid="cast-subtext-avoidance-hero"]')!,
+        "deflects fear onto clockwork"
+      );
+      setInputValue(
+        h.container.querySelector('[data-testid="cast-verbal-habits-hero"]')!,
+        "Look., Two minutes."
+      );
+      setInputValue(
+        h.container.querySelector('[data-testid="cast-never-says-hero"]')!,
+        "You dare"
+      );
+    });
+    await act(async () => {
+      h.container.querySelector('[data-testid="cast-modal-save-btn"]')?.click();
+    });
+    expect(onSaveCast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        hero: expect.objectContaining({
+          cadence: "terse clipped",
+          subtext_avoidance: "deflects fear onto clockwork",
+          verbal_habits: ["Look.", "Two minutes."],
+          never_says: ["You dare"],
+        }),
+      })
+    );
   });
 });
