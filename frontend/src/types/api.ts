@@ -300,6 +300,7 @@ export interface Page {
   page_number: number;
   template_id: KomaTemplateId;
   scene_header: string;
+  music_theme?: string | null;
   cover_meta: CoverMeta | null;
   composite_path: string | null;
   critic_report?: PageCriticReport | null;

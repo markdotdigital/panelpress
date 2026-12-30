@@ -221,34 +221,48 @@ def _format_messages_as_prompt(
     tokenizer: Any = None,
     *,
     tools: Sequence[dict[str, Any]] | None = None,
+    enable_thinking: bool | None = None,
 ) -> str:
     """Apply tokenizer chat template (with optional tools), else synthesize a clean transcript."""
     norm_msgs = _normalize_chat_messages(messages)
+    thinking_kwargs = (
+        {"enable_thinking": bool(enable_thinking)} if enable_thinking is not None else {}
+    )
 
     apply_fn = getattr(tokenizer, "apply_chat_template", None) if tokenizer is not None else None
     if callable(apply_fn):
         if tools:
+            for extra_kw in ([thinking_kwargs, {}] if thinking_kwargs else [{}]):
+                try:
+                    rendered = apply_fn(
+                        norm_msgs,
+                        tools=list(tools),
+                        tokenize=False,
+                        add_generation_prompt=True,
+                        **extra_kw,
+                    )
+                    if isinstance(rendered, str) and rendered.strip():
+                        return rendered
+                except TypeError:
+                    continue
+                except Exception:
+                    break
+
+        msgs_for_tpl = _inject_tools_into_messages(norm_msgs, tools)
+        for extra_kw in ([thinking_kwargs, {}] if thinking_kwargs else [{}]):
             try:
                 rendered = apply_fn(
-                    norm_msgs,
-                    tools=list(tools),
+                    msgs_for_tpl,
                     tokenize=False,
                     add_generation_prompt=True,
+                    **extra_kw,
                 )
                 if isinstance(rendered, str) and rendered.strip():
                     return rendered
             except TypeError:
-                pass
+                continue
             except Exception:
-                pass
-
-        msgs_for_tpl = _inject_tools_into_messages(norm_msgs, tools)
-        try:
-            rendered = apply_fn(msgs_for_tpl, tokenize=False, add_generation_prompt=True)
-            if isinstance(rendered, str) and rendered.strip():
-                return rendered
-        except Exception:
-            pass
+                break
     else:
         msgs_for_tpl = _inject_tools_into_messages(norm_msgs, tools)
 
@@ -677,7 +691,12 @@ class MLXLocalAdapter:
         target_model = candidate_model or MLX_DEFAULT_BRAIN_MODEL
         lm_model, tokenizer = self._load_lm(target_model, max_cached_models=max_cached)
         mlx_lm = importlib.import_module("mlx_lm")
-        prompt_text = _format_messages_as_prompt(messages, tokenizer, tools=tools)
+        prompt_text = _format_messages_as_prompt(
+            messages,
+            tokenizer,
+            tools=tools,
+            enable_thinking=kwargs.get("enable_thinking"),
+        )
         gen_kwargs: dict[str, Any] = {
             "prompt": prompt_text,
             "max_tokens": int(max_tokens),

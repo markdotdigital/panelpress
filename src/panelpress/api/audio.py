@@ -68,6 +68,7 @@ class SynthesizeRequest(BaseModel):
     start_page: int = Field(default=1, ge=1)
     engine_id: str | None = None
     music_theme: str | None = None
+    dynamic_page_scores: bool = True
     force: bool = False
 
 
@@ -99,6 +100,7 @@ class ExportAudioDramaRequest(BaseModel):
     music_gain: float = Field(default=0.46, ge=0.0, le=1.0)
     auto_balance_music: bool = True
     music_theme: str | None = None
+    dynamic_page_scores: bool = True
     beat_gap_sec: float = Field(default=0.34, ge=0.05, le=2.0)
     synthesize_missing: bool = True
     engine_id: str | None = None
@@ -157,6 +159,7 @@ def get_playback_script(
     start_page: int = Query(default=1, ge=1),
     engine_id: str | None = Query(default=None),
     music_theme: str | None = Query(default=None),
+    dynamic_page_scores: bool = Query(default=True),
 ) -> dict[str, Any]:
     store = request.app.state.project_store
     config_manager = request.app.state.config_manager
@@ -182,6 +185,7 @@ def get_playback_script(
         engine_registry=engine_registry,
         requested_engine_id=eff_engine_id,
         music_theme=music_theme,
+        dynamic_page_scores=dynamic_page_scores,
     )
 
 
@@ -230,6 +234,7 @@ def synthesize_playback_beats(
         engine_registry=engine_registry,
         requested_engine_id=eff_engine_id,
         music_theme=body.music_theme,
+        dynamic_page_scores=body.dynamic_page_scores,
     )
     beat_map = {b["beat_id"]: b for b in script["beats"]}
 
@@ -501,6 +506,7 @@ def export_audio_drama_endpoint(
             music_gain=req.music_gain,
             auto_balance_music=req.auto_balance_music,
             music_theme=req.music_theme,
+            dynamic_page_scores=req.dynamic_page_scores,
             beat_gap_sec=req.beat_gap_sec,
             synthesize_missing=req.synthesize_missing,
             requested_engine_id=req.engine_id,

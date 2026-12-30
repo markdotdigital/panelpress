@@ -422,6 +422,7 @@ export async function patchPage(
   payload: {
     template_id?: KomaTemplateId;
     scene_header?: string;
+    music_theme?: string | null;
     cover_meta?: Partial<CoverMeta>;
     dynamic_gutter_crossing?: boolean;
     new_order?: number[];

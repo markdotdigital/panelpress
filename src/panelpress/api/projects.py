@@ -124,7 +124,9 @@ from panelpress.waivers import validate_waiver
 from panelpress.writers_room import (
     PageCausalBeat,
     WritersRoomSpine,
+    call_writers_room_adapter_chat,
     deterministic_line_editor,
+    is_local_writer_engine,
     plan_story_spine_and_beats_with_llm,
     rewrite_project_dialogue_with_llm,
     run_cold_reader_audit,
@@ -830,6 +832,7 @@ def add_or_clone_page(
                 slug,
                 template_id=req.template_id,
                 scene_header=req.scene_header,
+                music_theme=req.music_theme,
                 insert_at=target_insert,
                 cover_meta=req.cover_meta,
             )
@@ -2402,6 +2405,7 @@ class WritersRoomRewriteRequest(BaseModel):
     dry_run: bool = False
     pipeline_mode: Literal["auto", "standard", "full_4pass"] = "auto"
     run_cold_reader: bool = False
+    fast_local: bool | None = None
     async_mode: bool = False
 
 
@@ -2409,6 +2413,7 @@ class WritersRoomStoryAuditRequest(BaseModel):
     use_llm: bool = True
     engine_id: str | None = None
     model: str | None = None
+    fast_local: bool | None = None
     save: bool = True
 
 
@@ -2418,6 +2423,7 @@ class WritersRoomSpineRequest(BaseModel):
     spine: WritersRoomSpine | None = None
     page_beats: list[PageCausalBeat] | None = None
     generate_with_llm: bool = True
+    fast_local: bool | None = None
     dry_run: bool = False
 
 
@@ -2542,10 +2548,16 @@ def writers_room_story_audit_post_endpoint(
             used_llm = True
             used_engine_id = selected_engine.id
             used_model = req.model or selected_engine.default_model
+            cr_fast_local = (
+                bool(req.fast_local)
+                if req.fast_local is not None
+                else is_local_writer_engine(selected_engine)
+            )
 
             def _cr_llm_call(system_prompt: str, user_prompt: str) -> str:
                 nonlocal used_model
-                reply = writer_adapter.chat(
+                clean_txt, model_out = call_writers_room_adapter_chat(
+                    writer_adapter,
                     selected_engine,
                     [
                         {"role": "system", "content": system_prompt},
@@ -2553,11 +2565,11 @@ def writers_room_story_audit_post_endpoint(
                     ],
                     model=req.model,
                     temperature=0.25,
-                    max_tokens=4096,
+                    fast_local=cr_fast_local,
+                    pass_kind="cold_reader",
                 )
-                if reply.get("model"):
-                    used_model = str(reply["model"])
-                clean_txt, _ = strip_llm_thinking(str(reply.get("content") or ""))
+                if model_out:
+                    used_model = model_out
                 return clean_txt
 
             llm_call = _cr_llm_call
@@ -2655,10 +2667,16 @@ def writers_room_spine_endpoint(
             generated_by_llm = True
             used_engine_id = selected_engine.id
             used_model = req.model or selected_engine.default_model
+            spine_fast_local = (
+                bool(req.fast_local)
+                if req.fast_local is not None
+                else is_local_writer_engine(selected_engine)
+            )
 
             def _spine_llm_call(system_prompt: str, user_prompt: str) -> str:
                 nonlocal used_model
-                reply = writer_adapter.chat(
+                clean_txt, model_out = call_writers_room_adapter_chat(
+                    writer_adapter,
                     selected_engine,
                     [
                         {"role": "system", "content": system_prompt},
@@ -2666,11 +2684,11 @@ def writers_room_spine_endpoint(
                     ],
                     model=req.model,
                     temperature=0.35,
-                    max_tokens=6144,
+                    fast_local=spine_fast_local,
+                    pass_kind="spine",
                 )
-                if reply.get("model"):
-                    used_model = str(reply["model"])
-                clean_txt, _ = strip_llm_thinking(str(reply.get("content") or ""))
+                if model_out:
+                    used_model = model_out
                 return clean_txt
 
             try:
@@ -2846,31 +2864,51 @@ def writers_room_rewrite_endpoint(
         else:
             used_engine_id = selected_engine.id
             used_model = req.model or selected_engine.default_model
+            rw_fast_local = (
+                bool(req.fast_local)
+                if req.fast_local is not None
+                else (selected_engine.adapter == "tiiny_ai")
+            )
+            eff_max_editor_passes = req.max_editor_passes
+            if (
+                req.fast_local is None
+                and rw_fast_local
+                and "max_editor_passes" not in req.model_fields_set
+            ):
+                eff_max_editor_passes = 1
 
             def _llm_call(system_prompt: str, user_prompt: str) -> str:
                 nonlocal used_model
-                reply = writer_adapter.chat(
+                pkind: Literal["spine", "dialogue", "cold_reader"] = "dialogue"
+                sys_head = system_prompt[:120].upper()
+                if "COLD-READER" in sys_head:
+                    pkind = "cold_reader"
+                elif "PASS 1" in sys_head or "PASS 2" in sys_head:
+                    pkind = "spine"
+                clean_txt, model_out = call_writers_room_adapter_chat(
+                    writer_adapter,
                     selected_engine,
                     [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
                     ],
                     model=req.model,
-                    temperature=0.45,
-                    max_tokens=6144,
+                    temperature=0.25 if pkind == "cold_reader" else 0.45,
+                    fast_local=rw_fast_local,
+                    pass_kind=pkind,
                 )
-                if reply.get("model"):
-                    used_model = str(reply["model"])
-                clean_txt, _ = strip_llm_thinking(str(reply.get("content") or ""))
+                if model_out:
+                    used_model = model_out
                 return clean_txt
 
             rw_res = rewrite_project_dialogue_with_llm(
                 working,
                 llm_call=_llm_call,
                 spine=req.spine,
-                max_editor_passes=req.max_editor_passes,
+                max_editor_passes=eff_max_editor_passes,
                 pipeline_mode=req.pipeline_mode,
                 run_cold_reader=req.run_cold_reader,
+                fast_local=bool(req.fast_local) if req.fast_local is not None else rw_fast_local,
                 progress_cb=progress_cb,
                 cancel_event=cancel_event,
             )
@@ -2925,6 +2963,11 @@ def writers_room_rewrite_endpoint(
             "dry_run": req.dry_run,
             "deterministic_only": req.deterministic_only,
             "pipeline_mode": pipeline_mode_used,
+            "fast_local": bool(
+                req.fast_local
+                if req.fast_local is not None
+                else (selected_engine is not None and selected_engine.adapter == "tiiny_ai")
+            ),
             "passes_executed": passes_executed,
             "engine_id": used_engine_id,
             "model": used_model,

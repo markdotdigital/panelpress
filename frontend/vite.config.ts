@@ -9,6 +9,19 @@ export default defineConfig({
     outDir: "../src/panelpress/static",
     emptyOutDir: true,
     sourcemap: false,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes("node_modules/react-dom") || id.includes("node_modules/react/")) {
+            return "react-vendor";
+          }
+          if (id.includes("node_modules/lucide-react")) {
+            return "icons";
+          }
+          return undefined;
+        },
+      },
+    },
   },
   server: {
     port: 5173,

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Plug, Plus, ShieldAlert, Sparkles, X } from "lucide-react";
 import * as api from "./api/client";
 import { ApiError, isApprovalRequiredResponse, projectFileUrl } from "./api/client";
@@ -47,28 +47,54 @@ import {
   type SlotSheetTab,
 } from "./utils/urlState";
 import { TopBar } from "./components/TopBar";
-import { ProjectModal } from "./components/ProjectModal";
 import { PageStrip } from "./components/PageStrip";
 import { CanvasToolbar } from "./components/CanvasToolbar";
 import { RenderStatusBanner } from "./components/RenderStatusBanner";
 import { B5Canvas } from "./components/B5Canvas";
 import { ModePill } from "./components/ModePill";
 import { SlotSheet } from "./components/SlotSheet";
-import { EnginesDrawer } from "./components/EnginesDrawer";
 import { DirectorChatPane, type DirectorChatPaneProps, type PlanNotice } from "./components/DirectorChatPane";
-import { CoverMetaModal } from "./components/CoverMetaModal";
-import { CastBibleModal } from "./components/CastBibleModal";
-import { WorldbookModal } from "./components/WorldbookModal";
-import { ChapterStudioModal } from "./components/ChapterStudioModal";
-import { OnboardingWizardModal } from "./components/OnboardingWizardModal";
-import { PanelQuickDrawer } from "./components/PanelQuickDrawer";
-import { TelemetryDrawer } from "./components/TelemetryDrawer";
-import { ComicPlayerModal, type CinemaViewMode } from "./components/ComicPlayerModal";
-import { StoryboardWizardModal } from "./components/StoryboardWizardModal";
-import { McpConnectModal } from "./components/McpConnectModal";
+import type { CinemaViewMode } from "./components/ComicPlayerModal";
 import { KeyboardShortcutsModal } from "./components/KeyboardShortcutsModal";
 import { DEFAULT_BUNDLED_FONTS, cssFontFamilyFor, ensureFontFacesLoaded } from "./utils/fonts";
 import { countMissingCastSheets, getMissingCastMembersForSlots } from "./utils/castRefs";
+
+const ProjectModal = lazy(() =>
+  import("./components/ProjectModal").then((m) => ({ default: m.ProjectModal }))
+);
+const ChapterStudioModal = lazy(() =>
+  import("./components/ChapterStudioModal").then((m) => ({ default: m.ChapterStudioModal }))
+);
+const TelemetryDrawer = lazy(() =>
+  import("./components/TelemetryDrawer").then((m) => ({ default: m.TelemetryDrawer }))
+);
+const ComicPlayerModal = lazy(() =>
+  import("./components/ComicPlayerModal").then((m) => ({ default: m.ComicPlayerModal }))
+);
+const StoryboardWizardModal = lazy(() =>
+  import("./components/StoryboardWizardModal").then((m) => ({ default: m.StoryboardWizardModal }))
+);
+const CastBibleModal = lazy(() =>
+  import("./components/CastBibleModal").then((m) => ({ default: m.CastBibleModal }))
+);
+const EnginesDrawer = lazy(() =>
+  import("./components/EnginesDrawer").then((m) => ({ default: m.EnginesDrawer }))
+);
+const OnboardingWizardModal = lazy(() =>
+  import("./components/OnboardingWizardModal").then((m) => ({ default: m.OnboardingWizardModal }))
+);
+const WorldbookModal = lazy(() =>
+  import("./components/WorldbookModal").then((m) => ({ default: m.WorldbookModal }))
+);
+const McpConnectModal = lazy(() =>
+  import("./components/McpConnectModal").then((m) => ({ default: m.McpConnectModal }))
+);
+const CoverMetaModal = lazy(() =>
+  import("./components/CoverMetaModal").then((m) => ({ default: m.CoverMetaModal }))
+);
+const PanelQuickDrawer = lazy(() =>
+  import("./components/PanelQuickDrawer").then((m) => ({ default: m.PanelQuickDrawer }))
+);
 
 const ACTIVE_SLUG_KEY = "panelpress.activeSlug";
 
@@ -3203,6 +3229,7 @@ export function App() {
       )}
 
       {/* Modals & Drawers */}
+      <Suspense fallback={null}>
       {castModalOpen && project && (
         <CastBibleModal
           open={castModalOpen}
@@ -3221,290 +3248,298 @@ export function App() {
           onProjectUpdated={setProject}
         />
       )}
-      {playerModalOpen && project && (
-        <ComicPlayerModal
-          open={playerModalOpen}
-          onClose={() => setPlayerModalOpen(false)}
-          project={project}
-          projects={projects}
-          engines={engines}
-          cacheBust={cacheBust}
-          initialPageNumber={activePageNumber}
-          initialViewMode={playerInitialViewMode}
-          pdfUrl={pdfUrl}
-          onProjectUpdated={setProject}
-        />
-      )}
-      {storyboardModalOpen && project && (
-        <StoryboardWizardModal
-          open={storyboardModalOpen}
-          onClose={() => setStoryboardModalOpen(false)}
-          project={project}
-          templates={templates}
-          onProjectUpdated={(updated) => {
-            setProject(updated);
-            setActivePageNumber(updated.pages[0]?.page_number ?? 1);
-            bumpCacheBust();
-            pushToast("success", `Scaffolded storyboard (${updated.pages.length} page${updated.pages.length === 1 ? "" : "s"})`);
-          }}
-        />
-      )}
-      {chapterModalOpen && project && (
-        <ChapterStudioModal
-          open={chapterModalOpen}
-          onClose={() => setChapterModalOpen(false)}
-          project={project}
-          engines={engines}
-          chapterJob={chapterJob}
-          cacheBust={cacheBust}
-          onChapterJobChange={setChapterJob}
-          onProjectUpdated={setProject}
-          onOpenEngineApproval={() => {
-            setChapterModalOpen(false);
-            setEnginesDrawerOpen(true);
-          }}
-          onToast={pushToast}
-          {...({
-            onProjectCloned: (cloned: ProjectState) => void handleProjectCloned(cloned),
-          } as Record<string, unknown>)}
-        />
-      )}
-      {projectsModalOpen && (
-        <ProjectModal
-          open={projectsModalOpen}
-          onClose={() => setProjectsModalOpen(false)}
-          projects={projects}
-          activeProject={project}
-          templates={templates}
-          engines={engines}
-          fonts={bundledFonts}
-          onSelectProject={(slug) => void handleSelectProject(slug)}
-          onCreateProject={handleCreateProject}
-          onPatchProject={handlePatchProject}
-          onProjectCloned={(cloned) => void handleProjectCloned(cloned)}
-        />
-      )}
+        {playerModalOpen && project && (
+          <ComicPlayerModal
+            open={playerModalOpen}
+            onClose={() => setPlayerModalOpen(false)}
+            project={project}
+            projects={projects}
+            engines={engines}
+            cacheBust={cacheBust}
+            initialPageNumber={activePageNumber}
+            initialViewMode={playerInitialViewMode}
+            pdfUrl={pdfUrl}
+            onProjectUpdated={setProject}
+          />
+        )}
+        {storyboardModalOpen && project && (
+          <StoryboardWizardModal
+            open={storyboardModalOpen}
+            onClose={() => setStoryboardModalOpen(false)}
+            project={project}
+            templates={templates}
+            onProjectUpdated={(updated) => {
+              setProject(updated);
+              setActivePageNumber(updated.pages[0]?.page_number ?? 1);
+              bumpCacheBust();
+              pushToast("success", `Scaffolded storyboard (${updated.pages.length} page${updated.pages.length === 1 ? "" : "s"})`);
+            }}
+          />
+        )}
+        {chapterModalOpen && project && (
+          <ChapterStudioModal
+            open={chapterModalOpen}
+            onClose={() => setChapterModalOpen(false)}
+            project={project}
+            engines={engines}
+            chapterJob={chapterJob}
+            cacheBust={cacheBust}
+            onChapterJobChange={setChapterJob}
+            onProjectUpdated={setProject}
+            onOpenEngineApproval={() => {
+              setChapterModalOpen(false);
+              setEnginesDrawerOpen(true);
+            }}
+            onToast={pushToast}
+            {...({
+              onProjectCloned: (cloned: ProjectState) => void handleProjectCloned(cloned),
+            } as Record<string, unknown>)}
+          />
+        )}
+        {projectsModalOpen && (
+          <ProjectModal
+            open={projectsModalOpen}
+            onClose={() => setProjectsModalOpen(false)}
+            projects={projects}
+            activeProject={project}
+            templates={templates}
+            engines={engines}
+            fonts={bundledFonts}
+            onSelectProject={(slug) => void handleSelectProject(slug)}
+            onCreateProject={handleCreateProject}
+            onPatchProject={handlePatchProject}
+            onProjectCloned={(cloned) => void handleProjectCloned(cloned)}
+          />
+        )}
+        {activityDrawerOpen && (
+          <TelemetryDrawer
+            open={activityDrawerOpen}
+            onClose={() => setActivityDrawerOpen(false)}
+            activeProject={project}
+            sseConnected={sseConnected}
+            liveEvents={liveEvents}
+            onClearLiveEvents={clearLiveEvents}
+            onJumpToPage={(pageNumber, slotId) => {
+              setStudioView("canvas");
+              setActivePageNumber(pageNumber);
+              if (slotId) {
+                setActiveSlotId(slotId);
+                setSlotSheetOpen(true);
+              }
+              setActivityDrawerOpen(false);
+            }}
+            onIssueAction={(hint) => {
+              setActivityDrawerOpen(false);
+              if (hint === "cast_bible" || hint === "location_bible") {
+                setCastModalOpen(true);
+              } else if (hint === "watch_mode") {
+                setPlayerModalOpen(true);
+              }
+            }}
+            onAutoPolishPage={(pageNumber) => {
+              setStudioView("canvas");
+              setActivePageNumber(pageNumber);
+              setActivityDrawerOpen(false);
+              void handleAutoPolishPage(pageNumber);
+            }}
+            onProjectUpdated={(updated) => {
+              setProject(updated);
+              bumpCacheBust();
+            }}
+            onToast={pushToast}
+            onToggleProjectTelemetry={async (slug, enabled) => {
+              await handlePatchProject(slug, { telemetry_enabled: enabled });
+              pushToast("info", `Activity logs ${enabled ? "enabled" : "disabled"} for ${slug}`);
+            }}
+          />
+        )}
+        {enginesDrawerOpen && (
+          <EnginesDrawer
+            open={enginesDrawerOpen}
+            onClose={() => setEnginesDrawerOpen(false)}
+            engines={engines}
+            modelDownloads={modelDownloads}
+            onProbeEngine={async (id) => {
+              await api.probeEngine(id);
+              await refreshEnginesAndHealth();
+            }}
+            onResetWedged={async (id) => {
+              const probe = await api.resetEngineWedged(id);
+              await refreshEnginesAndHealth();
+              pushToast(
+                probe.status === "online" ? "success" : "info",
+                `${id} wedged state cleared (${probe.status})`
+              );
+            }}
+            onToggleEnabled={async (id, enabled) => {
+              await api.patchEngine(id, { enabled });
+              await refreshEnginesAndHealth();
+            }}
+            onDeleteEngine={async (id) => {
+              await api.deleteEngine(id);
+              await refreshEnginesAndHealth();
+              pushToast("info", `Deleted engine ${id}`);
+            }}
+            onCreateEngine={async (input) => {
+              const created = await api.createEngine(input);
+              try {
+                await api.probeEngine(created.id);
+              } catch {
+                // Probe failure shouldn't block creation feedback
+              }
+              await refreshEnginesAndHealth();
+              pushToast("success", `Added engine '${created.name}'`);
+            }}
+            onApproveEngine={handleApproveEngine}
+            onRevokeApproval={handleRevokeApproval}
+            onLoadModel={async (engineId, model) => {
+              const res = await api.loadEngineModel(engineId, {
+                model,
+                persist_default: true,
+                prewarm: true,
+              });
+              if (isApprovalRequiredResponse(res.status, res.data)) {
+                setApprovalAlert(buildApprovalAlertFrom202(res.data, engineId));
+                pushToast("warning", `Approval required to load ${model}`);
+                return;
+              }
+              await refreshEnginesAndHealth();
+              pushToast("success", `Loaded model ${model}`);
+            }}
+            onUnloadModel={async (engineId, model) => {
+              const res = await api.unloadEngineModel(engineId, {
+                clear_default: false,
+                ...(model ? { model } : {}),
+              });
+              await refreshEnginesAndHealth();
+              const summary =
+                typeof res.note === "string" && res.note.trim()
+                  ? res.note.trim()
+                  : typeof res.unload_mode === "string"
+                  ? `Unloaded ${model || engineId} (${res.unload_mode})`
+                  : `Unloaded active model on ${engineId}`;
+              pushToast("info", summary);
+            }}
+            onOpenOnboardingWizard={() => {
+              setEnginesDrawerOpen(false);
+              setOnboardingOpen(true);
+            }}
+            onOpenMcpConnect={() => {
+              setEnginesDrawerOpen(false);
+              setMcpModalOpen(true);
+            }}
+            onDownloadModel={async (engineId, modelEntry) => {
+              const res = await api.downloadEngineModel(engineId, {
+                model: modelEntry.file,
+                download_url: modelEntry.download_url ?? undefined,
+                async_download: true,
+              });
+              if (isApprovalRequiredResponse(res.status, res.data)) {
+                setApprovalAlert(buildApprovalAlertFrom202(res.data, engineId));
+                pushToast("warning", `Approval required to download ${modelEntry.file}`);
+                return;
+              }
+              pushToast("info", `Queued download for ${modelEntry.file}`);
+            }}
+          />
+        )}
 
-      <TelemetryDrawer
-        open={activityDrawerOpen}
-        onClose={() => setActivityDrawerOpen(false)}
-        activeProject={project}
-        sseConnected={sseConnected}
-        liveEvents={liveEvents}
-        onClearLiveEvents={clearLiveEvents}
-        onJumpToPage={(pageNumber, slotId) => {
-          setStudioView("canvas");
-          setActivePageNumber(pageNumber);
-          if (slotId) {
-            setActiveSlotId(slotId);
-            setSlotSheetOpen(true);
-          }
-          setActivityDrawerOpen(false);
-        }}
-        onIssueAction={(hint) => {
-          setActivityDrawerOpen(false);
-          if (hint === "cast_bible" || hint === "location_bible") {
-            setCastModalOpen(true);
-          } else if (hint === "watch_mode") {
-            setPlayerModalOpen(true);
-          }
-        }}
-        onAutoPolishPage={(pageNumber) => {
-          setStudioView("canvas");
-          setActivePageNumber(pageNumber);
-          setActivityDrawerOpen(false);
-          void handleAutoPolishPage(pageNumber);
-        }}
-        onProjectUpdated={(updated) => {
-          setProject(updated);
-          bumpCacheBust();
-        }}
-        onToast={pushToast}
-        onToggleProjectTelemetry={async (slug, enabled) => {
-          await handlePatchProject(slug, { telemetry_enabled: enabled });
-          pushToast("info", `Activity logs ${enabled ? "enabled" : "disabled"} for ${slug}`);
-        }}
-      />
+        {onboardingOpen && (
+          <OnboardingWizardModal
+            open={onboardingOpen}
+            onClose={() => setOnboardingOpen(false)}
+            activeProjectSlug={project?.slug ?? null}
+            onCompleted={async (res) => {
+              await refreshEnginesAndHealth();
+              if (project && res.project_defaults_updated) {
+                await loadProjectBySlug(project.slug);
+              }
+              setOnboardingDismissed(true);
+              pushToast(
+                "success",
+                `Configured ${res.applied_engine_ids.length} engine(s) (${res.profile})`
+              );
+            }}
+          />
+        )}
 
-      <EnginesDrawer
-        open={enginesDrawerOpen}
-        onClose={() => setEnginesDrawerOpen(false)}
-        engines={engines}
-        modelDownloads={modelDownloads}
-        onProbeEngine={async (id) => {
-          await api.probeEngine(id);
-          await refreshEnginesAndHealth();
-        }}
-        onResetWedged={async (id) => {
-          const probe = await api.resetEngineWedged(id);
-          await refreshEnginesAndHealth();
-          pushToast(
-            probe.status === "online" ? "success" : "info",
-            `${id} wedged state cleared (${probe.status})`
-          );
-        }}
-        onToggleEnabled={async (id, enabled) => {
-          await api.patchEngine(id, { enabled });
-          await refreshEnginesAndHealth();
-        }}
-        onDeleteEngine={async (id) => {
-          await api.deleteEngine(id);
-          await refreshEnginesAndHealth();
-          pushToast("info", `Deleted engine ${id}`);
-        }}
-        onCreateEngine={async (input) => {
-          const created = await api.createEngine(input);
-          try {
-            await api.probeEngine(created.id);
-          } catch {
-            // Probe failure shouldn't block creation feedback
-          }
-          await refreshEnginesAndHealth();
-          pushToast("success", `Added engine '${created.name}'`);
-        }}
-        onApproveEngine={handleApproveEngine}
-        onRevokeApproval={handleRevokeApproval}
-        onLoadModel={async (engineId, model) => {
-          const res = await api.loadEngineModel(engineId, {
-            model,
-            persist_default: true,
-            prewarm: true,
-          });
-          if (isApprovalRequiredResponse(res.status, res.data)) {
-            setApprovalAlert(buildApprovalAlertFrom202(res.data, engineId));
-            pushToast("warning", `Approval required to load ${model}`);
-            return;
-          }
-          await refreshEnginesAndHealth();
-          pushToast("success", `Loaded model ${model}`);
-        }}
-        onUnloadModel={async (engineId, model) => {
-          const res = await api.unloadEngineModel(engineId, {
-            clear_default: false,
-            ...(model ? { model } : {}),
-          });
-          await refreshEnginesAndHealth();
-          const summary =
-            typeof res.note === "string" && res.note.trim()
-              ? res.note.trim()
-              : typeof res.unload_mode === "string"
-              ? `Unloaded ${model || engineId} (${res.unload_mode})`
-              : `Unloaded active model on ${engineId}`;
-          pushToast("info", summary);
-        }}
-        onOpenOnboardingWizard={() => {
-          setEnginesDrawerOpen(false);
-          setOnboardingOpen(true);
-        }}
-        onOpenMcpConnect={() => {
-          setEnginesDrawerOpen(false);
-          setMcpModalOpen(true);
-        }}
-        onDownloadModel={async (engineId, modelEntry) => {
-          const res = await api.downloadEngineModel(engineId, {
-            model: modelEntry.file,
-            download_url: modelEntry.download_url ?? undefined,
-            async_download: true,
-          });
-          if (isApprovalRequiredResponse(res.status, res.data)) {
-            setApprovalAlert(buildApprovalAlertFrom202(res.data, engineId));
-            pushToast("warning", `Approval required to download ${modelEntry.file}`);
-            return;
-          }
-          pushToast("info", `Queued download for ${modelEntry.file}`);
-        }}
-      />
+        {mcpModalOpen && (
+          <McpConnectModal open={mcpModalOpen} onClose={() => setMcpModalOpen(false)} />
+        )}
 
-      <OnboardingWizardModal
-        open={onboardingOpen}
-        onClose={() => setOnboardingOpen(false)}
-        activeProjectSlug={project?.slug ?? null}
-        onCompleted={async (res) => {
-          await refreshEnginesAndHealth();
-          if (project && res.project_defaults_updated) {
-            await loadProjectBySlug(project.slug);
-          }
-          setOnboardingDismissed(true);
-          pushToast(
-            "success",
-            `Configured ${res.applied_engine_ids.length} engine(s) (${res.profile})`
-          );
-        }}
-      />
+        {worldbookModalOpen && project && (
+          <WorldbookModal
+            open={worldbookModalOpen}
+            onClose={() => setWorldbookModalOpen(false)}
+            project={project}
+            activePageNumber={activePage?.page_number ?? 1}
+            onSaveWorldbook={async (entries, maxChars) => {
+              const nextProj = await api.patchProject(project.slug, {
+                worldbook: entries,
+                worldbook_max_chars: maxChars,
+              });
+              setProject(nextProj);
+              pushToast("success", `Saved Worldbook (${entries.length})`);
+            }}
+          />
+        )}
 
-      <McpConnectModal open={mcpModalOpen} onClose={() => setMcpModalOpen(false)} />
+        {quickDrawerOpen && project && activePage && (
+          <PanelQuickDrawer
+            open={quickDrawerOpen}
+            slug={project.slug}
+            pageNumber={activePage.page_number}
+            slot={activeSlot}
+            project={project}
+            engines={engines}
+            defaultImageEngineId={project.default_image_engine_id}
+            installedModels={activeEngineModels}
+            progress={
+              activeSlot
+                ? getSlotRenderProgress(renderProgress, activePage.page_number, activeSlot.slot_id)
+                : undefined
+            }
+            cacheBust={cacheBust}
+            onClose={() => setQuickDrawerOpen(false)}
+            onSaveSlot={handleSaveSlot}
+            onRenderSlot={handleRenderSlot}
+            onSelectTake={handleSelectSlotTake}
+            onSwitchMode={(nextMode) => {
+              if (nextMode !== "view") setSlotSheetOpen(false);
+              setCanvasMode(nextMode);
+            }}
+            onOpenFullInspector={() => {
+              setSlotSheetTab("inspect");
+              setSlotSheetOpen(true);
+            }}
+          />
+        )}
+
+        {coverModalOpen && project && activePage && activeTemplateMeta?.is_cover && (
+          <CoverMetaModal
+            open={coverModalOpen}
+            coverRole={activeTemplateMeta.cover_role}
+            coverMeta={activePage.cover_meta}
+            projectTitle={project.title}
+            projectIssue={project.issue_badge}
+            onClose={() => setCoverModalOpen(false)}
+            onSave={async (meta: Partial<CoverMeta>) => {
+              const { project: nextProj } = await api.patchPage(
+                project.slug,
+                activePage.page_number,
+                { cover_meta: meta }
+              );
+              setProject(nextProj);
+              pushToast("success", "Saved cover metadata");
+            }}
+          />
+        )}
+      </Suspense>
+
       <KeyboardShortcutsModal
         open={shortcutsModalOpen}
         onClose={() => setShortcutsModalOpen(false)}
       />
-
-      {project && (
-        <WorldbookModal
-          open={worldbookModalOpen}
-          onClose={() => setWorldbookModalOpen(false)}
-          project={project}
-          activePageNumber={activePage?.page_number ?? 1}
-          onSaveWorldbook={async (entries, maxChars) => {
-            const nextProj = await api.patchProject(project.slug, {
-              worldbook: entries,
-              worldbook_max_chars: maxChars,
-            });
-            setProject(nextProj);
-            pushToast("success", `Saved Worldbook (${entries.length})`);
-          }}
-        />
-      )}
-
-      {project && activePage && (
-        <PanelQuickDrawer
-          open={quickDrawerOpen}
-          slug={project.slug}
-          pageNumber={activePage.page_number}
-          slot={activeSlot}
-          project={project}
-          engines={engines}
-          defaultImageEngineId={project.default_image_engine_id}
-          installedModels={activeEngineModels}
-          progress={
-            activeSlot
-              ? getSlotRenderProgress(renderProgress, activePage.page_number, activeSlot.slot_id)
-              : undefined
-          }
-          cacheBust={cacheBust}
-          onClose={() => setQuickDrawerOpen(false)}
-          onSaveSlot={handleSaveSlot}
-          onRenderSlot={handleRenderSlot}
-          onSelectTake={handleSelectSlotTake}
-          onSwitchMode={(nextMode) => {
-            if (nextMode !== "view") setSlotSheetOpen(false);
-            setCanvasMode(nextMode);
-          }}
-          onOpenFullInspector={() => {
-            setSlotSheetTab("inspect");
-            setSlotSheetOpen(true);
-          }}
-        />
-      )}
-
-      {project && activePage && activeTemplateMeta?.is_cover && (
-        <CoverMetaModal
-          open={coverModalOpen}
-          coverRole={activeTemplateMeta.cover_role}
-          coverMeta={activePage.cover_meta}
-          projectTitle={project.title}
-          projectIssue={project.issue_badge}
-          onClose={() => setCoverModalOpen(false)}
-          onSave={async (meta: Partial<CoverMeta>) => {
-            const { project: nextProj } = await api.patchPage(
-              project.slug,
-              activePage.page_number,
-              { cover_meta: meta }
-            );
-            setProject(nextProj);
-            pushToast("success", "Saved cover metadata");
-          }}
-        />
-      )}
 
       {/* Toast Notifications */}
       {toasts.length > 0 && (

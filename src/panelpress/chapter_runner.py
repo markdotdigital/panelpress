@@ -13,7 +13,6 @@ from typing import Any, Literal
 from PIL import UnidentifiedImageError
 
 from panelpress.adapters.registry import EngineRegistry
-from panelpress.adapters.writer import strip_llm_thinking
 from panelpress.approval_gate import ApprovalRequiredError, HeadroomIneligibleError
 from panelpress.audio_service import (
     auto_cast_project_voices,
@@ -49,7 +48,12 @@ from panelpress.render_service import (
 from panelpress.script_lint import ScriptLintError, lint_project_script
 from panelpress.sse import SSEBus
 from panelpress.templates_meta import is_hidden_cover_inset_slot
-from panelpress.writers_room import deterministic_line_editor, rewrite_project_dialogue_with_llm
+from panelpress.writers_room import (
+    call_writers_room_adapter_chat,
+    deterministic_line_editor,
+    is_local_writer_engine,
+    rewrite_project_dialogue_with_llm,
+)
 
 
 class ChapterJobConflictError(RuntimeError):
@@ -753,17 +757,26 @@ class ChapterProductionManager:
                         working, job.writers_room_engine_id
                     )
                     if writer_eng is not None and writer_adapter is not None:
+                        ch_fast_local = is_local_writer_engine(writer_eng)
+
                         def _ch_wr_call(system_prompt: str, user_prompt: str) -> str:
-                            reply = writer_adapter.chat(
+                            pkind: Literal["spine", "dialogue", "cold_reader"] = "dialogue"
+                            sys_head = system_prompt[:120].upper()
+                            if "COLD-READER" in sys_head:
+                                pkind = "cold_reader"
+                            elif "PASS 1" in sys_head or "PASS 2" in sys_head:
+                                pkind = "spine"
+                            clean_txt, _ = call_writers_room_adapter_chat(
+                                writer_adapter,
                                 writer_eng,
                                 [
                                     {"role": "system", "content": system_prompt},
                                     {"role": "user", "content": user_prompt},
                                 ],
-                                temperature=0.45,
-                                max_tokens=6144,
+                                temperature=0.25 if pkind == "cold_reader" else 0.45,
+                                fast_local=ch_fast_local,
+                                pass_kind=pkind,
                             )
-                            clean_txt, _ = strip_llm_thinking(str(reply.get("content") or ""))
                             return clean_txt
 
                         def _ch_wr_progress(_pct: float, detail: str) -> None:
@@ -780,9 +793,10 @@ class ChapterProductionManager:
                         rewrite_project_dialogue_with_llm(
                             working,
                             llm_call=_ch_wr_call,
-                            max_editor_passes=2,
+                            max_editor_passes=1 if ch_fast_local else 2,
                             pipeline_mode="full_4pass",
                             run_cold_reader=True,
+                            fast_local=ch_fast_local,
                             progress_cb=_ch_wr_progress,
                             cancel_event=_WritersRoomInterruptSignal(),
                         )

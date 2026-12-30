@@ -212,6 +212,88 @@ def infer_music_theme(
     return "noir_detective" if str(render_mode or "").strip().lower() == "bw_manga" else "quiet_melancholy"
 
 
+# Dramatic-arc 4-act score progression per base theme:
+# (act1_setup, act2_tension, act3_climax, act4_resolution)
+_DYNAMIC_ARC_PROGRESSION: dict[str, tuple[str, str, str, str]] = {
+    "noir_detective": ("noir_detective", "tense_thriller", "shonen_heroic", "quiet_melancholy"),
+    "art_deco_jazz": ("art_deco_jazz", "tense_thriller", "noir_detective", "quiet_melancholy"),
+    "shonen_heroic": ("quiet_melancholy", "tense_thriller", "shonen_heroic", "whimsical_storybook"),
+    "cyber_synthwave": ("cyber_synthwave", "tense_thriller", "shonen_heroic", "quiet_melancholy"),
+    "edo_shamisen": ("edo_shamisen", "tense_thriller", "shonen_heroic", "quiet_melancholy"),
+    "whimsical_storybook": ("whimsical_storybook", "tense_thriller", "shonen_heroic", "quiet_melancholy"),
+    "gothic_cathedral": ("gothic_cathedral", "tense_thriller", "shonen_heroic", "quiet_melancholy"),
+    "chiptune_16bit": ("chiptune_16bit", "tense_thriller", "shonen_heroic", "whimsical_storybook"),
+    "quiet_melancholy": ("quiet_melancholy", "noir_detective", "tense_thriller", "quiet_melancholy"),
+    "tense_thriller": ("noir_detective", "tense_thriller", "shonen_heroic", "quiet_melancholy"),
+}
+
+
+def resolve_page_music_theme(
+    *,
+    base_theme: str,
+    page_music_theme: str | None = None,
+    explicit_theme: str | None = None,
+    dynamic_page_scores: bool = True,
+    is_cover: bool = False,
+    cover_role: str | None = None,
+    interior_index: int = 0,
+    total_interior_pages: int = 1,
+    high_action: bool = False,
+) -> str:
+    """Resolve the musical score motif for a specific comic page.
+
+    Precedence:
+    1. Explicit per-page `page.music_theme` always wins.
+    2. Explicit request-level `explicit_theme` locks non-overridden pages.
+    3. When `dynamic_page_scores=True` and the issue has >= 2 interior pages,
+       progresses smoothly along a dramatic 4-act arc anchored to `base_theme`
+       (atmospheric setup -> percussive tension -> dramatic climax -> warm resolution).
+    4. Otherwise returns `base_theme`.
+    """
+    norm_page = normalize_music_theme(page_music_theme)
+    if norm_page is not None:
+        return norm_page
+
+    norm_explicit = normalize_music_theme(explicit_theme)
+    if norm_explicit is not None:
+        return norm_explicit
+
+    base_norm = normalize_music_theme(base_theme) or "noir_detective"
+    if not dynamic_page_scores or int(total_interior_pages) <= 1:
+        return base_norm
+
+    setup, tension, climax, resolution = _DYNAMIC_ARC_PROGRESSION.get(
+        base_norm,
+        (base_norm, "tense_thriller", "shonen_heroic", "quiet_melancholy"),
+    )
+    if is_cover:
+        return resolution if str(cover_role or "").strip().lower() == "back" else setup
+
+    n = max(1, int(total_interior_pages))
+    idx = max(0, min(n - 1, int(interior_index)))
+    if n == 2:
+        if idx == 0:
+            return setup
+        return climax if high_action else tension
+    if n == 3:
+        if idx == 0:
+            return setup
+        if idx == 1:
+            return climax if high_action else tension
+        return resolution
+    if n == 4:
+        return (setup, tension, climax, resolution)[idx]
+
+    pos = idx / float(n - 1)
+    if pos < 0.25:
+        return setup
+    if pos < 0.60:
+        return climax if (high_action and pos >= 0.45) else tension
+    if pos < 0.90:
+        return climax
+    return resolution
+
+
 def music_cache_key(
     theme: str,
     *,

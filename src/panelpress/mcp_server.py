@@ -939,6 +939,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "page_number": {"type": "integer", "description": "Target 1-based page number."},
             "template_id": {"type": "string", "description": "Optional new Koma-Wari template ID (see list_templates)."},
             "scene_header": {"type": "string", "description": "Optional running folio header."},
+            "music_theme": {"type": "string", "description": "Optional per-page musical underscore theme override (see list_audio_catalog; pass 'auto' to clear)."},
             "dynamic_gutter_crossing": {"type": "boolean", "description": "Allow compositor to cross interior panel gutters cleanly with cross_gutter lettering."},
             "cover_meta": {"type": "object", "description": "Optional cover/back-cover metadata fields."},
             "slots": {
@@ -1814,6 +1815,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "start_page": {"type": "integer", "description": "1-based starting page (default 1)."},
             "engine_id": {"type": "string", "description": "Optional TTS engine override."},
             "music_theme": {"type": "string", "description": "Optional musical underscore theme override (see list_audio_catalog)."},
+            "dynamic_page_scores": {"type": "boolean", "description": "Automatically crossfade between dramatic-arc or per-page musical score motifs as pages turn (default true)."},
         },
         required=["slug"],
         read_only=True,
@@ -1987,6 +1989,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "include_music": {"type": "boolean", "description": "Include adaptive procedural musical score sidechain-ducked beneath speech (default true)."},
             "music_gain": {"type": "number", "description": "Musical score gain 0.0-1.0 (default 0.22)."},
             "music_theme": {"type": "string", "description": "Optional musical underscore theme override (see list_audio_catalog)."},
+            "dynamic_page_scores": {"type": "boolean", "description": "Automatically crossfade between dramatic-arc or per-page musical score motifs as pages turn (default true)."},
             "stereo": {"type": "boolean", "description": "Render spatial stereo audio track (default true)."},
             "reverb_amount": {"type": "number", "description": "Room acoustics reverb 0.0-0.6 (default 0.18)."},
             "page_numbers": {
@@ -2211,6 +2214,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "spine": {"type": "object", "description": "Optional explicit StorySpine object to save directly."},
             "page_beats": {"type": "array", "description": "Optional explicit list of PageCausalBeat objects."},
             "generate_with_llm": {"type": "boolean", "description": "Synthesize missing spine/page_beats via writer LLM (default true)."},
+            "fast_local": {"type": "boolean", "description": "Cap thinking tokens & token budget for fast local/NPU writers (auto-enabled on local adapters)."},
             "dry_run": {"type": "boolean", "description": "Preview without saving (default false)."},
         },
         required=["slug"],
@@ -2227,6 +2231,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "use_llm": {"type": "boolean", "description": "Run LLM Cold-Reader Blind Table Read in addition to deterministic checks (default false)."},
             "engine_id": {"type": "string", "description": "Optional writer LLM engine ID override for Cold-Reader audit."},
             "model": {"type": "string", "description": "Optional writer model override for Cold-Reader audit."},
+            "fast_local": {"type": "boolean", "description": "Cap thinking tokens & token budget for fast local/NPU Cold-Reader audits."},
         },
         required=["slug"],
         read_only=True,
@@ -2243,9 +2248,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "model": {"type": "string", "description": "Optional writer model override."},
             "deterministic_only": {"type": "boolean", "description": "Run deterministic line editor (merge ellipsis-split balloons, convert narrator leaks) without calling an LLM (default false)."},
             "dry_run": {"type": "boolean", "description": "Preview before/after audit and proposed dialogue without saving changes (default false)."},
-            "max_editor_passes": {"type": "integer", "description": "Max Pass 4 story/line-editor passes (0..4, default 2)."},
+            "max_editor_passes": {"type": "integer", "description": "Max Pass 4 story/line-editor passes (0..4, default 2; capped to 1 when fast_local=true)."},
             "pipeline_mode": {"type": "string", "enum": ["auto", "standard", "full_4pass"], "description": "Writers' Room pipeline mode: 'full_4pass' runs Story Spine -> Causal Beats -> Page-by-Page Dialogue -> Editor; 'standard' runs whole-issue Pass 3+4; 'auto' picks best mode."},
             "run_cold_reader": {"type": "boolean", "description": "Run LLM Cold-Reader Blind Table Read during Pass 4 to catch and repair story confusions automatically (default false)."},
+            "fast_local": {"type": "boolean", "description": "Fast local/NPU Writers' Room mode: caps thinking tokens, tightens per-pass max_tokens, and caps Pass 4 to 1 surgical edit pass for predictable local/NPU latency."},
             "async_mode": {"type": "boolean", "description": "Run rewrite in the background and return job_id + poll_url immediately (recommended for slow local NPU/GPU models; poll get_job_status)."},
             "spine": {"type": "object", "description": "Optional StorySpine ({premise, concrete_stakes, human_conflict, protagonist_goal, protagonist_flaw, antagonist_logic, antagonist_plan, irreversible_turn, climax_mechanism, ending_resonance, setup_payoff_chain})."},
         },
@@ -3885,6 +3891,8 @@ class PanelPressMCPServer:
                 payload["page_numbers"] = [int(p) for p in raw_pages]
             if args.get("music_theme"):
                 payload["music_theme"] = str(args["music_theme"])
+            if args.get("dynamic_page_scores") is not None:
+                payload["dynamic_page_scores"] = bool(args["dynamic_page_scores"])
             if args.get("tts_engine_id"):
                 payload["tts_engine_id"] = str(args["tts_engine_id"])
             _, e_data, e_err = await self._request_json(
@@ -3926,6 +3934,8 @@ class PanelPressMCPServer:
                 payload["engine_id"] = str(args["engine_id"])
             if args.get("model"):
                 payload["model"] = str(args["model"])
+            if args.get("fast_local") is not None:
+                payload["fast_local"] = bool(args["fast_local"])
             _, c_data, c_err = await self._request_json(
                 client, "POST", f"/api/projects/{slug}/writers-room/story-audit", json_body=payload
             )
