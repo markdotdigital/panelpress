@@ -934,7 +934,7 @@ def audit_story_coherence(project: ProjectState) -> dict[str, Any]:
                     m_first = m_name.split(" ", 1)[0] if m_name else ""
                     bound_ids = {str(x).strip().lower() for x in (slot.character_profile_ids or []) if str(x).strip()}
                     named_in_chunks = bool(
-                        (m_name and m_name in chunks_low)
+                        (m_name and re.search(rf"\b{re.escape(m_name)}\b", chunks_low))
                         or (m_first and len(m_first) >= 3 and re.search(rf"\b{re.escape(m_first)}\b", chunks_low))
                         or (cid and len(cid) >= 3 and re.search(rf"\b{re.escape(cid)}\b", chunks_low))
                     )

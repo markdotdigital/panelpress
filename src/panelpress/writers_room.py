@@ -125,7 +125,7 @@ def _resolve_visible_speakers_for_slot(project: ProjectState, slot: Any) -> list
         m_low = (member.name or "").strip().lower()
         first = m_low.split(" ", 1)[0] if m_low else ""
         if (
-            (m_low and m_low in chunks_low)
+            (m_low and re.search(rf"\b{re.escape(m_low)}\b", chunks_low))
             or (first and len(first) >= 3 and re.search(rf"\b{re.escape(first)}\b", chunks_low))
             or (cid and len(cid) >= 3 and re.search(rf"\b{re.escape(cid.lower())}\b", chunks_low))
         ):
@@ -583,6 +583,34 @@ def deterministic_line_editor(project: ProjectState) -> dict[str, Any]:
     }
 
 
+def _parse_page_number(raw: Any, *, default: int = 0) -> int:
+    """Safely parse integer page numbers even when small LLMs emit 'Page 2' or '2'."""
+    if isinstance(raw, bool) or raw is None:
+        return default
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float):
+        return int(raw)
+    s = str(raw).strip()
+    if not s:
+        return default
+    try:
+        return int(s)
+    except ValueError:
+        m = re.search(r"(\d+)", s)
+        return int(m.group(1)) if m else default
+
+
+def _parse_breakout_strength(raw: Any, *, default: float = 0.72) -> float:
+    if isinstance(raw, bool) or raw is None or raw == "":
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(0.0, min(1.0, val))
+
+
 def apply_dialogue_rewrite_payload(
     project: ProjectState,
     payload: dict[str, Any],
@@ -592,7 +620,7 @@ def apply_dialogue_rewrite_payload(
     """Apply a Writers' Room JSON dialogue/layout payload onto `project` without touching art renders."""
     pages_in = payload.get("pages")
     if not isinstance(pages_in, list):
-        if isinstance(payload.get("page_number"), int) and isinstance(payload.get("slots"), dict):
+        if _parse_page_number(payload.get("page_number")) > 0 and isinstance(payload.get("slots"), dict):
             pages_in = [payload]
         else:
             raise ValueError("Writers' Room payload must contain a 'pages' list")
@@ -602,7 +630,7 @@ def apply_dialogue_rewrite_payload(
     for pg_spec in pages_in:
         if not isinstance(pg_spec, dict):
             continue
-        pnum = int(pg_spec.get("page_number") or 0)
+        pnum = _parse_page_number(pg_spec.get("page_number"))
         page = pages_by_num.get(pnum)
         if page is None:
             continue
@@ -617,8 +645,10 @@ def apply_dialogue_rewrite_payload(
         slots_in = pg_spec.get("slots")
         if not isinstance(slots_in, dict):
             continue
-        for sid, sl_spec in slots_in.items():
-            if sid not in page.slots or not isinstance(sl_spec, dict):
+        slot_lookup = {k.lower(): k for k in page.slots.keys()}
+        for raw_sid, sl_spec in slots_in.items():
+            sid = slot_lookup.get(str(raw_sid or "").strip().lower())
+            if sid is None or not isinstance(sl_spec, dict):
                 continue
             slot = page.slots[sid]
             if "balloons" in sl_spec and isinstance(sl_spec["balloons"], list):
@@ -645,6 +675,11 @@ def apply_dialogue_rewrite_payload(
             if "captions" in sl_spec and isinstance(sl_spec["captions"], list):
                 new_cs: list[Caption] = []
                 for rc in sl_spec["captions"]:
+                    if isinstance(rc, str):
+                        clean_cap = rc.strip()
+                        if clean_cap:
+                            new_cs.append(Caption(text=clean_cap))
+                        continue
                     if not isinstance(rc, dict) or not str(rc.get("text") or "").strip():
                         continue
                     new_cs.append(
@@ -664,7 +699,7 @@ def apply_dialogue_rewrite_payload(
                 ]
                 slot.breakout_edges = clean_edges
                 if clean_edges:
-                    slot.breakout_strength = float(sl_spec.get("breakout_strength") or 0.72)
+                    slot.breakout_strength = _parse_breakout_strength(sl_spec.get("breakout_strength"))
                 else:
                     slot.breakout_strength = 0.0
             updated_slots += 1
@@ -749,28 +784,45 @@ def _safe_extract_json(raw_text: Any) -> dict[str, Any] | None:
         return None
 
 
-def _coerce_page_payload(parsed: Any, *, default_page_number: int) -> dict[str, Any] | None:
+def _coerce_page_payload(
+    parsed: Any,
+    *,
+    default_page_number: int,
+    force_page_number: bool = False,
+) -> dict[str, Any] | None:
     """Normalize small-LLM single-page JSON variants into `{pages: [...]}` or `{page_number, slots}`."""
     if not isinstance(parsed, dict):
         return None
     if isinstance(parsed.get("pages"), list):
-        return parsed
+        pages_list = [p for p in parsed["pages"] if isinstance(p, dict)]
+        if not pages_list:
+            return None
+        if force_page_number and len(pages_list) == 1:
+            single = dict(pages_list[0])
+            single["page_number"] = default_page_number
+            return {"pages": [single]}
+        return {"pages": pages_list}
     if isinstance(parsed.get("page"), dict) and isinstance(parsed["page"].get("slots"), dict):
         out = dict(parsed["page"])
-        out.setdefault("page_number", default_page_number)
+        if force_page_number or _parse_page_number(out.get("page_number")) <= 0:
+            out["page_number"] = default_page_number
         return out
     if isinstance(parsed.get("slots"), dict):
         out = dict(parsed)
-        out.setdefault("page_number", default_page_number)
+        if force_page_number or _parse_page_number(out.get("page_number")) <= 0:
+            out["page_number"] = default_page_number
         return out
     bare_slots = {
         str(k): v
         for k, v in parsed.items()
-        if re.fullmatch(r"s[1-9]", str(k)) and isinstance(v, dict)
+        if re.fullmatch(r"s[1-9]", str(k), flags=re.IGNORECASE) and isinstance(v, dict)
     }
     if bare_slots:
+        pnum = default_page_number if force_page_number else _parse_page_number(
+            parsed.get("page_number"), default=default_page_number
+        )
         return {
-            "page_number": int(parsed.get("page_number") or default_page_number),
+            "page_number": pnum,
             "dynamic_gutter_crossing": bool(parsed.get("dynamic_gutter_crossing", True)),
             "slots": bare_slots,
         }
@@ -821,7 +873,7 @@ def _parse_page_beats_from_dict(raw: Any, project: ProjectState) -> list[PageCau
     for item in pages_in:
         if not isinstance(item, dict):
             continue
-        pnum = int(item.get("page_number") or 0)
+        pnum = _parse_page_number(item.get("page_number"))
         if pnum not in valid_pnums:
             continue
         has_causal = any(
@@ -871,6 +923,7 @@ def plan_story_spine_and_beats_with_llm(
     *,
     llm_call: Any,
     seed_spine: StorySpine | None = None,
+    seed_page_beats: list[PageCausalBeat] | None = None,
 ) -> dict[str, Any]:
     """Run Pass 1 (Story Spine) + Pass 2 (Causal Beat Sheet) via `llm_call(system, user) -> str`."""
     snapshot = _serialize_project_for_writers_room(project)
@@ -888,14 +941,17 @@ def plan_story_spine_and_beats_with_llm(
         parsed_p1 = _safe_extract_json(raw_p1)
         spine = _parse_spine_from_dict(parsed_p1, fallback=project.story_spine)
 
-    # Pass 2: Causal Page Beat Sheet
-    p2_prompts = build_writers_room_prompts(project, spine=spine)
-    raw_p2 = llm_call(
-        p2_prompts["pass2_visual_beats"],
-        f"Map each interior page's causal bridge and per-slot beats for these drawn panels:\n{snapshot}",
-    )
-    parsed_p2 = _safe_extract_json(raw_p2)
-    page_beats = _parse_page_beats_from_dict(parsed_p2, project)
+    # Pass 2: Causal Page Beat Sheet (preserve explicit seed_page_beats if supplied)
+    if seed_page_beats is not None:
+        page_beats = list(seed_page_beats)
+    else:
+        p2_prompts = build_writers_room_prompts(project, spine=spine)
+        raw_p2 = llm_call(
+            p2_prompts["pass2_visual_beats"],
+            f"Map each interior page's causal bridge and per-slot beats for these drawn panels:\n{snapshot}",
+        )
+        parsed_p2 = _safe_extract_json(raw_p2)
+        page_beats = _parse_page_beats_from_dict(parsed_p2, project)
 
     if spine is not None:
         project.story_spine = spine
@@ -995,6 +1051,33 @@ def _summarize_previous_page_for_carryover(page: Any, page_beat: PageCausalBeat 
     return "\n".join(lines)
 
 
+def _payload_has_any_text_for_page(payload: dict[str, Any], page_number: int) -> bool:
+    """Return True if a single-page or multi-page payload writes at least one balloon or caption."""
+    pages_list = payload.get("pages")
+    if isinstance(pages_list, list):
+        target_specs = [
+            p for p in pages_list if isinstance(p, dict) and _parse_page_number(p.get("page_number")) == page_number
+        ] or [p for p in pages_list if isinstance(p, dict)]
+    else:
+        target_specs = [payload]
+    for pg_spec in target_specs:
+        slots = pg_spec.get("slots")
+        if not isinstance(slots, dict):
+            continue
+        for sl_spec in slots.values():
+            if not isinstance(sl_spec, dict):
+                continue
+            for rb in sl_spec.get("balloons") or []:
+                if isinstance(rb, dict) and str(rb.get("text") or "").strip():
+                    return True
+            for rc in sl_spec.get("captions") or []:
+                if isinstance(rc, str) and rc.strip():
+                    return True
+                if isinstance(rc, dict) and str(rc.get("text") or "").strip():
+                    return True
+    return False
+
+
 def rewrite_project_dialogue_with_llm(
     project: ProjectState,
     *,
@@ -1003,6 +1086,8 @@ def rewrite_project_dialogue_with_llm(
     max_editor_passes: int = 2,
     pipeline_mode: Literal["auto", "standard", "full_4pass"] = "auto",
     run_cold_reader: bool = False,
+    progress_cb: Any | None = None,
+    cancel_event: Any | None = None,
 ) -> dict[str, Any]:
     """Run decoupled Writers' Room passes via `llm_call(system, user) -> str`.
 
@@ -1018,6 +1103,18 @@ def rewrite_project_dialogue_with_llm(
       when no spine is pre-supplied, gracefully falling back to whole-issue application if
       a lightweight caller/mock returns a full `{"pages": [...]}` payload directly.
     """
+    def _check_cancel() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Writers' Room rewrite cancelled")
+
+    def _report(pct: float, detail: str) -> None:
+        if callable(progress_cb):
+            try:
+                progress_cb(pct, detail)
+            except Exception:
+                pass
+
+    _check_cancel()
     before_audit = audit_dialogue_slop(project)
     coherence_before = audit_story_coherence(project)
     working = copy.deepcopy(project)
@@ -1045,6 +1142,8 @@ def rewrite_project_dialogue_with_llm(
         snapshot = _serialize_project_for_writers_room(working)
         prompts_p1 = build_writers_room_prompts(working, spine=active_spine)
         if active_spine is None:
+            _check_cancel()
+            _report(8.0, "Pass 1/4: Locking Story Spine...")
             raw_p1 = llm_call(
                 prompts_p1["pass1_spine"],
                 f"Analyze this issue's visual panels and synopsis, then lock its concrete Story Spine:\n{snapshot}",
@@ -1060,6 +1159,8 @@ def rewrite_project_dialogue_with_llm(
                 pre_captured_pages_payload = parsed_p1
 
         if pre_captured_pages_payload is None and not page_beats:
+            _check_cancel()
+            _report(18.0, "Pass 2/4: Planning Causal Page Beat Sheet...")
             prompts_p2 = build_writers_room_prompts(working, spine=active_spine)
             raw_p2 = llm_call(
                 prompts_p2["pass2_visual_beats"],
@@ -1083,6 +1184,7 @@ def rewrite_project_dialogue_with_llm(
     converted_leaks = 0
 
     if pre_captured_pages_payload is not None:
+        _report(45.0, "Pass 3/4: Applying dialogue draft...")
         p3_res = apply_dialogue_rewrite_payload(working, pre_captured_pages_payload, enable_dynamic_layout=True)
         updated_slots = int(p3_res.get("updated_slots") or 0)
         merged_splits = int(p3_res.get("merged_ellipsis_splits") or 0)
@@ -1092,38 +1194,58 @@ def rewrite_project_dialogue_with_llm(
         beats_by_pnum = {pb.page_number: pb for pb in page_beats}
         prev_recap = ""
         all_pnums = {p.page_number for p in interior_pages}
+        total_int = len(interior_pages)
         for idx, pg in enumerate(interior_pages):
+            _check_cancel()
+            pct = 25.0 + (40.0 * idx / float(max(1, total_int)))
+            _report(pct, f"Pass 3/4: Writing dialogue for page {pg.page_number} ({idx + 1}/{total_int})...")
             pb = beats_by_pnum.get(pg.page_number)
+            orig_had_text = any(bool(sl.balloons or sl.captions) for sl in pg.slots.values())
             sys_p, usr_p = _build_single_page_dialogue_prompt(
                 working,
                 pg,
                 spine=active_spine,
                 page_beat=pb,
                 prev_page_recap=prev_recap,
-                total_interior_pages=len(interior_pages),
+                total_interior_pages=total_int,
                 interior_index=idx,
             )
             raw_pg = llm_call(sys_p, usr_p)
             coerced_pg = _coerce_page_payload(
-                _safe_extract_json(raw_pg), default_page_number=pg.page_number
+                _safe_extract_json(raw_pg),
+                default_page_number=pg.page_number,
+                force_page_number=True,
             )
-            if coerced_pg is None:
-                # One focused retry for small brains that slipped JSON schema on a single page
-                raw_retry = llm_call(
-                    sys_p,
-                    usr_p
-                    + f'\n\nREMINDER: Return ONLY a single valid JSON object: {{"page_number": {pg.page_number}, "dynamic_gutter_crossing": true, "slots": {{"s1": {{"balloons": [...], "captions": []}}}}}}.',
+            silent_wipe = bool(
+                coerced_pg is not None
+                and orig_had_text
+                and len(pg.slots) >= 2
+                and not _payload_has_any_text_for_page(coerced_pg, pg.page_number)
+            )
+            if coerced_pg is None or silent_wipe:
+                # One focused retry for small brains that slipped JSON schema or wiped a speaking page
+                reminder = (
+                    f'\n\nREMINDER: Write spoken dialogue for non-locked speaking slots on page {pg.page_number} '
+                    f'and return ONLY a single valid JSON object: {{"page_number": {pg.page_number}, '
+                    f'"dynamic_gutter_crossing": true, "slots": {{"s1": {{"balloons": [...], "captions": []}}}}}}.'
                 )
-                coerced_pg = _coerce_page_payload(
-                    _safe_extract_json(raw_retry), default_page_number=pg.page_number
+                raw_retry = llm_call(sys_p, usr_p + reminder)
+                retry_coerced = _coerce_page_payload(
+                    _safe_extract_json(raw_retry),
+                    default_page_number=pg.page_number,
+                    force_page_number=True,
                 )
+                if retry_coerced is not None:
+                    coerced_pg = retry_coerced
             if coerced_pg is None:
                 raise ValueError(
                     f"Writers' Room Pass 3 (page {pg.page_number}) returned JSON missing 'slots' or 'pages'"
                 )
             if isinstance(coerced_pg.get("pages"), list):
                 returned_pnums = {
-                    int(x.get("page_number") or 0) for x in coerced_pg["pages"] if isinstance(x, dict)
+                    _parse_page_number(x.get("page_number"))
+                    for x in coerced_pg["pages"]
+                    if isinstance(x, dict)
                 }
                 p_res = apply_dialogue_rewrite_payload(working, coerced_pg, enable_dynamic_layout=True)
                 updated_slots += int(p_res.get("updated_slots") or 0)
@@ -1141,6 +1263,8 @@ def rewrite_project_dialogue_with_llm(
         else:
             passes_executed.append("pass3_dialogue_page_by_page")
     else:
+        _check_cancel()
+        _report(35.0, "Pass 3: Writing issue dialogue...")
         prompts = build_writers_room_prompts(working, spine=active_spine, page_beats=page_beats)
         script_snapshot = _serialize_project_for_writers_room(working)
         raw_p3 = llm_call(
@@ -1159,12 +1283,15 @@ def rewrite_project_dialogue_with_llm(
     # Pass 4: Cold-Reader + Anti-Slop + Coherence Line Editor loop
     editor_passes_run = 0
     latest_cr: dict[str, Any] | None = None
+    rolled_back_any_p4 = False
 
-    for _ in range(max(0, int(max_editor_passes))):
+    for ed_idx in range(max(0, int(max_editor_passes))):
+        _check_cancel()
         cur_slop = audit_dialogue_slop(working)
         cur_coh = audit_story_coherence(working)
         cr_payload: dict[str, Any] | None = None
         if run_cold_reader:
+            _report(70.0 + ed_idx * 10.0, f"Pass 4/4: Running Cold-Reader Blind Table Read (round {ed_idx + 1})...")
             cr_full = run_cold_reader_audit(working, llm_call=llm_call)
             latest_cr = cr_full
             cr_payload = cr_full.get("cold_reader") if isinstance(cr_full.get("cold_reader"), dict) else None
@@ -1179,6 +1306,15 @@ def rewrite_project_dialogue_with_llm(
             break
 
         editor_passes_run += 1
+        _report(75.0 + ed_idx * 10.0, f"Pass 4/4: Running surgical line editor (pass {editor_passes_run})...")
+        pre_edit_pages = copy.deepcopy(working.pages)
+        pre_edit_key = (
+            int(cur_coh["coherence_score"]),
+            -int(cur_slop["slop_issue_count"]),
+            -int(cur_coh["issue_count"]),
+        )
+        pre_edit_balloons = int(cur_slop["balloon_count"])
+
         p4_prompts = build_writers_room_prompts(
             working,
             spine=active_spine,
@@ -1187,6 +1323,7 @@ def rewrite_project_dialogue_with_llm(
             coherence_audit=cur_coh,
             cold_reader=cr_payload,
         )
+        applied_any_p4 = False
         if use_full_4pass and len(interior_pages) >= 2:
             # Surgical per-page Pass 4 so small local brains never truncate a whole-issue JSON blob!
             flagged_pnums: set[int] = set()
@@ -1198,10 +1335,9 @@ def rewrite_project_dialogue_with_llm(
             if isinstance(cr_payload, dict):
                 for pd in cr_payload.get("panel_defects") or []:
                     if isinstance(pd, dict) and pd.get("page_number"):
-                        try:
-                            flagged_pnums.add(int(pd["page_number"]))
-                        except (TypeError, ValueError):
-                            pass
+                        pnum_pd = _parse_page_number(pd.get("page_number"))
+                        if pnum_pd > 0:
+                            flagged_pnums.add(pnum_pd)
             need_global_silence = any(
                 iss.get("code") in {"low_silent_panel_ratio", "cryptic_telegram_dialogue", "thin_issue_narrative"}
                 for iss in (cur_slop.get("issues") or []) + (cur_coh.get("issues") or [])
@@ -1211,14 +1347,18 @@ def rewrite_project_dialogue_with_llm(
                 if (need_global_silence or not flagged_pnums)
                 else [p for p in interior_pages if p.page_number in flagged_pnums]
             )
+            target_pnums = {p.page_number for p in target_pages}
+            covered_pnums: set[int] = set()
             p4_sys = (
                 p4_prompts["pass4_line_editor"]
                 + "\n\nSURGICAL SINGLE-PAGE EDIT: Return ONLY valid JSON for the single requested page: "
                 "{\"page_number\": int, \"dynamic_gutter_crossing\": true, \"slots\": {...}} "
                 "(or {\"pages\": [{...}]})."
             )
-            applied_any_p4 = False
             for pg in target_pages:
+                if pg.page_number in covered_pnums:
+                    continue
+                _check_cancel()
                 pg_snap = {
                     "page_number": pg.page_number,
                     "scene_header": pg.scene_header,
@@ -1242,7 +1382,9 @@ def rewrite_project_dialogue_with_llm(
                     + json.dumps(pg_snap, indent=2),
                 )
                 parsed_p4 = _coerce_page_payload(
-                    _safe_extract_json(raw_p4), default_page_number=pg.page_number
+                    _safe_extract_json(raw_p4),
+                    default_page_number=pg.page_number,
+                    force_page_number=True,
                 )
                 if parsed_p4 is not None:
                     p4_res = apply_dialogue_rewrite_payload(working, parsed_p4, enable_dynamic_layout=True)
@@ -1250,11 +1392,14 @@ def rewrite_project_dialogue_with_llm(
                     merged_splits += int(p4_res.get("merged_ellipsis_splits") or 0)
                     converted_leaks += int(p4_res.get("converted_narrator_leaks") or 0)
                     applied_any_p4 = True
-                    # If a mock returned a multi-page payload covering all target pages, don't loop redundantly
-                    if isinstance(parsed_p4.get("pages"), list) and len(parsed_p4["pages"]) >= len(target_pages):
+                    if isinstance(parsed_p4.get("pages"), list):
+                        for p_item in parsed_p4["pages"]:
+                            if isinstance(p_item, dict):
+                                covered_pnums.add(_parse_page_number(p_item.get("page_number")))
+                    else:
+                        covered_pnums.add(pg.page_number)
+                    if target_pnums.issubset(covered_pnums):
                         break
-            if applied_any_p4:
-                passes_executed.append(f"pass4_editor_{editor_passes_run}")
         else:
             cur_snapshot = _serialize_project_for_writers_room(working)
             raw_p4 = llm_call(
@@ -1264,21 +1409,44 @@ def rewrite_project_dialogue_with_llm(
             parsed_p4 = _safe_extract_json(raw_p4)
             if isinstance(parsed_p4, dict) and (
                 isinstance(parsed_p4.get("pages"), list)
-                or (isinstance(parsed_p4.get("page_number"), int) and isinstance(parsed_p4.get("slots"), dict))
+                or (_parse_page_number(parsed_p4.get("page_number")) > 0 and isinstance(parsed_p4.get("slots"), dict))
             ):
                 p4_res = apply_dialogue_rewrite_payload(working, parsed_p4, enable_dynamic_layout=True)
                 updated_slots = max(updated_slots, int(p4_res.get("updated_slots") or 0))
                 merged_splits += int(p4_res.get("merged_ellipsis_splits") or 0)
                 converted_leaks += int(p4_res.get("converted_narrator_leaks") or 0)
-                passes_executed.append(f"pass4_editor_{editor_passes_run}")
+                applied_any_p4 = True
 
-    if run_cold_reader and (latest_cr is None or editor_passes_run > 0):
+        if applied_any_p4:
+            post_slop = audit_dialogue_slop(working)
+            post_coh = audit_story_coherence(working)
+            post_edit_key = (
+                int(post_coh["coherence_score"]),
+                -int(post_slop["slop_issue_count"]),
+                -int(post_coh["issue_count"]),
+            )
+            wiped_dialogue = pre_edit_balloons > 0 and int(post_slop["balloon_count"]) == 0
+            if wiped_dialogue or post_edit_key < pre_edit_key:
+                # Regression rollback guard: never let a small-brain Pass 4 edit degrade the script
+                working.pages = pre_edit_pages
+                interior_pages = _ordered_interior_pages(working)
+                rolled_back_any_p4 = True
+                passes_executed.append(f"pass4_editor_{editor_passes_run}_rolled_back")
+                break
+            passes_executed.append(f"pass4_editor_{editor_passes_run}")
+
+    if run_cold_reader and (latest_cr is None or (editor_passes_run > 0 and not rolled_back_any_p4)):
+        _check_cancel()
+        _report(95.0, "Running final Cold-Reader verification...")
         latest_cr = run_cold_reader_audit(working, llm_call=llm_call)
-        working.latest_story_audit = latest_cr
         passes_executed.append("cold_reader_final")
+
+    if latest_cr is not None:
+        working.latest_story_audit = latest_cr
 
     after_audit = audit_dialogue_slop(working)
     coherence_after = audit_story_coherence(working)
+    _report(100.0, "Writers' Room rewrite complete.")
 
     # Commit updated pages & durable Writers' Room state back into `project` in place
     project.pages = working.pages

@@ -2009,6 +2009,7 @@ export interface WritersRoomRewriteRequest {
   dry_run?: boolean;
   pipeline_mode?: "auto" | "standard" | "full_4pass";
   run_cold_reader?: boolean;
+  async_mode?: boolean;
 }
 
 export interface WritersRoomRewriteResponse {

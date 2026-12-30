@@ -705,3 +705,479 @@ def test_rest_and_mcp_plan_story_spine_and_audit_story_coherence(tmp_path: Path)
     assert direct_res["story_spine"]["premise"] == "Seeded premise"
     assert len(direct_res["page_beats"]) == 1
     assert isinstance(proj_direct.page_beats[0], PageCausalBeat)
+
+
+def test_get_story_audit_combines_persisted_cold_reader_score_consistently(tmp_path: Path) -> None:
+    app = create_app(
+        projects_dir=tmp_path / "projects",
+        config_path=tmp_path / "studio.yaml",
+        local_config_path=tmp_path / "studio.local.yaml",
+    )
+    client = TestClient(app)
+    assert client.post("/api/projects", json={"slug": "cr-sync", "title": "CR Sync", "page_count": 1}).status_code == 201
+
+    # Persist a failing Cold-Reader audit (llm_score=72 < 75) on a project whose deterministic score is 100
+    proj = app.state.project_store.get_project("cr-sync")
+    proj.latest_story_audit = {
+        "cold_reader": {
+            "cold_reader_summary": "Motivation is unclear.",
+            "llm_score": 72,
+            "passed": False,
+            "confusions": ["Villain motive unclear."],
+        }
+    }
+    app.state.project_store.save_project(proj)
+
+    resp = client.get("/api/projects/cr-sync/writers-room/story-audit")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["deterministic"]["coherence_score"] == 100
+    assert data["cold_reader"]["llm_score"] == 72
+    # 0.45 * 100 + 0.55 * 72 = 84.6 -> 85, and passed MUST be False since llm_score < 75
+    assert data["combined_score"] == 85
+    assert data["passed"] is False
+
+
+def test_writers_room_persists_cold_reader_when_pass3_clean_and_zero_editor_passes() -> None:
+    proj = _make_flawed_multi_page_project()
+    proj.story_spine = StorySpine(
+        premise="Clockmaker breaks rigged eclipse",
+        concrete_stakes="Ships wreck in harbor darkness if eclipse persists.",
+    )
+    proj.page_beats = [
+        PageCausalBeat(page_number=1, scene_location="Observatory", entering_from="Start", page_goal="Show jam"),
+        PageCausalBeat(page_number=2, scene_location="Vault", entering_from="Shaft", page_goal="Shear pin"),
+        PageCausalBeat(page_number=3, scene_location="Balcony", entering_from="Stairs", page_goal="Dawn hook"),
+    ]
+
+    def _clean_brain(sys_prompt: str, user_prompt: str) -> str:
+        if "COLD-READER BLIND TABLE READ" in sys_prompt:
+            return json.dumps(
+                {
+                    "cold_reader_summary": "Clear story from start to finish.",
+                    "scores": {
+                        "clarity_and_stakes": 18,
+                        "causal_continuity": 18,
+                        "character_motivation": 18,
+                        "dialogue_naturalness": 18,
+                        "setup_and_payoff": 18,
+                    },
+                    "confusions": [],
+                    "panel_defects": [],
+                    "verdict": "Passes on first try.",
+                }
+            )
+        if '"page_number": 1' in user_prompt:
+            return json.dumps(
+                {
+                    "page_number": 1,
+                    "slots": {
+                        "s1": {"balloons": [], "captions": [{"text": "Midnight at the stalled observatory dome."}]},
+                        "s2": {"balloons": [{"speaker": "Lyra Vance", "text": "Why jam the main gear while ships sail blind?"}], "captions": []},
+                        "s3": {"balloons": [{"speaker": "Archon Hale", "text": "Your override pin keeps customs blind until my barges pass."}], "captions": []},
+                        "s4": {"balloons": [], "captions": []},
+                        "s5": {"balloons": [{"speaker": "Archon Hale", "text": "Follow me down to the vault before the tide locks fail."}], "captions": []},
+                    },
+                }
+            )
+        if '"page_number": 2' in user_prompt:
+            return json.dumps(
+                {
+                    "page_number": 2,
+                    "slots": {
+                        "s1": {"balloons": [{"speaker": "Lyra Vance", "text": "I followed you down the vault shaft, Hale. Drop it."}], "captions": [{"text": "Below the dome -- Pendulum Vault."}]},
+                        "s2": {"balloons": [{"speaker": "Lyra Vance", "text": "Then I will shear my own master pin right now."}], "captions": []},
+                        "s3": {"balloons": [{"speaker": "Archon Hale", "text": "Breaking that housing will collapse the whole tower on us!"}], "captions": []},
+                        "s4": {"balloons": [], "captions": []},
+                    },
+                }
+            )
+        return json.dumps(
+            {
+                "page_number": 3,
+                "slots": {
+                    "s1": {"balloons": [], "captions": []},
+                    "s2": {"balloons": [{"speaker": "Lyra Vance", "text": "Out on the harbor balcony, dawn reached the ships."}], "captions": []},
+                    "s3": {"balloons": [], "captions": []},
+                },
+            }
+        )
+
+    res = rewrite_project_dialogue_with_llm(
+        proj,
+        llm_call=_clean_brain,
+        max_editor_passes=2,
+        pipeline_mode="full_4pass",
+        run_cold_reader=True,
+    )
+    assert res["editor_passes_run"] == 0
+    assert res["cold_reader_after"] is not None
+    assert proj.latest_story_audit is not None
+    assert proj.latest_story_audit["cold_reader"]["llm_score"] == 90
+
+
+def test_small_brain_adversarial_json_wrong_page_number_types_and_silent_wipe_retry() -> None:
+    cover = Page(
+        page_number=1,
+        template_id="front_cover_hero",
+        scene_header="COVER",
+        slots={
+            "s1": Slot(slot_id="s1", panel_type="environment", chunks=["Cover poster", "", "", ""]),
+            "s2": Slot(slot_id="s2", panel_type="environment", chunks=["Cover inset", "", "", ""]),
+        },
+    )
+    base = _make_flawed_multi_page_project()
+    p2 = base.pages[0].model_copy(deep=True)
+    p2.page_number = 2
+    p3 = base.pages[1].model_copy(deep=True)
+    p3.page_number = 3
+    proj = ProjectState(
+        slug="small-brain-chaos",
+        title="Chaos Test",
+        cast=base.cast,
+        pages=[cover, p2, p3],
+        story_spine=StorySpine(premise="Test", concrete_stakes="Ships wreck if gear stays jammed."),
+        page_beats=[
+            PageCausalBeat(page_number=2, scene_location="Observatory", entering_from="Open", page_goal="Jam"),
+            PageCausalBeat(page_number=3, scene_location="Vault", entering_from="Shaft", page_goal="Resolve"),
+        ],
+    )
+    p2_attempts = 0
+
+    def _messy_small_brain(sys_prompt: str, user_prompt: str) -> str:
+        nonlocal p2_attempts
+        if '"page_number": 2' in user_prompt:
+            p2_attempts += 1
+            if p2_attempts == 1:
+                # Attempt 1: silent wipe across all slots on a speaking page -> MUST retry!
+                return json.dumps({"page_number": 2, "slots": {"s1": {"balloons": [], "captions": []}, "s2": {"balloons": [], "captions": []}}})
+            # Attempt 2: wrong page_number (1 = cover!), uppercase S1/S2, string captions, non-float breakout_strength, invalid style
+            return json.dumps(
+                {
+                    "page_number": 1,
+                    "slots": {
+                        "S1": {"balloons": [], "captions": ["Midnight inside the stalled dome."]},
+                        "S2": {
+                            "balloons": [{"speaker": "lyra", "style": "yell", "text": "The main gear is jammed and ships are sailing blind."}],
+                            "captions": [],
+                            "breakout_edges": ["top"],
+                            "breakout_strength": "high",
+                        },
+                        "S3": {"balloons": [{"speaker": "hale", "text": "Your override pin keeps the harbor dark for my barges."}], "captions": []},
+                        "S4": {"balloons": [], "captions": []},
+                        "S5": {"balloons": [], "captions": []},
+                    },
+                }
+            )
+        # Page 3: string "Page 3" page_number and bare slot map
+        return json.dumps(
+            {
+                "page_number": "Page 3",
+                "S1": {
+                    "balloons": [{"speaker": "Lyra Vance", "text": "I followed you down the vault shaft to break the pin."}],
+                    "captions": ["Below the dome -- Pendulum Vault."],
+                },
+                "S2": {"balloons": [{"speaker": "Lyra Vance", "text": "Shearing the master pin frees the meridian before dawn."}], "captions": []},
+                "S3": {"balloons": [{"speaker": "Archon Hale", "text": "That will bring the whole brass spire down around us!"}], "captions": []},
+                "S4": {"balloons": [], "captions": []},
+            }
+        )
+
+    res = rewrite_project_dialogue_with_llm(
+        proj,
+        llm_call=_messy_small_brain,
+        max_editor_passes=0,
+        pipeline_mode="full_4pass",
+        run_cold_reader=False,
+    )
+    assert p2_attempts == 2  # silent-wipe retry fired!
+    # Cover Page 1 MUST remain untouched (never corrupted by small brain's wrong page_number=1)
+    assert proj.pages[0].slots["s1"].balloons == []
+    assert proj.pages[0].slots["s1"].captions == []
+    # Page 2 got retried content with normalized types & canonical speaker names
+    assert proj.pages[1].slots["s1"].captions[0].text == "Midnight inside the stalled dome."
+    assert proj.pages[1].slots["s2"].balloons[0].speaker == "Lyra Vance"
+    assert proj.pages[1].slots["s2"].balloons[0].style == "speech"
+    assert proj.pages[1].slots["s2"].breakout_strength == 0.72
+    # Page 3 parsed "Page 3" cleanly
+    assert proj.pages[2].slots["s1"].captions[0].text == "Below the dome -- Pendulum Vault."
+    assert res["updated_slots"] >= 6
+
+
+def test_pass4_regression_guard_rolls_back_degraded_small_brain_edit() -> None:
+    proj = _make_flawed_multi_page_project()
+    proj.story_spine = StorySpine(premise="Test", concrete_stakes="Harbor ships wreck in darkness.")
+    proj.page_beats = [
+        PageCausalBeat(page_number=1, scene_location="Observatory", entering_from="Open", page_goal="Jam"),
+        PageCausalBeat(page_number=2, scene_location="Vault", entering_from="Shaft", page_goal="Resolve"),
+        PageCausalBeat(page_number=3, scene_location="Balcony", entering_from="Stairs", page_goal="Hook"),
+    ]
+
+    def _pass4_saboteur(sys_prompt: str, user_prompt: str) -> str:
+        if "PASS 4" in sys_prompt:
+            # Small brain sabotages Pass 4 by wiping every slot to empty
+            return json.dumps(
+                {
+                    "pages": [
+                        {"page_number": 1, "slots": {f"s{i}": {"balloons": [], "captions": []} for i in range(1, 6)}},
+                        {"page_number": 2, "slots": {f"s{i}": {"balloons": [], "captions": []} for i in range(1, 5)}},
+                        {"page_number": 3, "slots": {f"s{i}": {"balloons": [], "captions": []} for i in range(1, 4)}},
+                    ]
+                }
+            )
+        # Pass 3 writes a solid draft with one intentional slight overlong line (15 words) to trigger Pass 4
+        if '"page_number": 1' in user_prompt:
+            return json.dumps(
+                {
+                    "page_number": 1,
+                    "slots": {
+                        "s1": {"balloons": [], "captions": [{"text": "Midnight over the stalled dome."}]},
+                        "s2": {"balloons": [{"speaker": "Lyra Vance", "text": "The main gear is completely jammed solid and all the inbound harbor ships are sailing totally blind right now."}], "captions": []},
+                        "s3": {"balloons": [{"speaker": "Archon Hale", "text": "Your override pin keeps customs blind while my barges pass."}], "captions": []},
+                        "s4": {"balloons": [], "captions": []},
+                        "s5": {"balloons": [], "captions": []},
+                    },
+                }
+            )
+        if '"page_number": 2' in user_prompt:
+            return json.dumps(
+                {
+                    "page_number": 2,
+                    "slots": {
+                        "s1": {"balloons": [{"speaker": "Lyra Vance", "text": "I followed you down the vault shaft to unlock it."}], "captions": [{"text": "Pendulum Vault below."}]},
+                        "s2": {"balloons": [{"speaker": "Lyra Vance", "text": "I will shear my own master pin to free it."}], "captions": []},
+                        "s3": {"balloons": [{"speaker": "Archon Hale", "text": "Breaking that housing brings the spire down on us!"}], "captions": []},
+                        "s4": {"balloons": [], "captions": []},
+                    },
+                }
+            )
+        return json.dumps(
+            {
+                "page_number": 3,
+                "slots": {
+                    "s1": {"balloons": [], "captions": []},
+                    "s2": {"balloons": [{"speaker": "Lyra Vance", "text": "Out on the harbor balcony, dawn reached the ships."}], "captions": []},
+                    "s3": {"balloons": [], "captions": []},
+                },
+            }
+        )
+
+    res = rewrite_project_dialogue_with_llm(
+        proj,
+        llm_call=_pass4_saboteur,
+        max_editor_passes=2,
+        pipeline_mode="full_4pass",
+        run_cold_reader=False,
+    )
+    assert "pass4_editor_1_rolled_back" in res["passes_executed"]
+    # Good Pass 3 dialogue was preserved instead of wiped!
+    assert res["after"]["balloon_count"] >= 5
+    assert "override pin" in proj.pages[0].slots["s3"].balloons[0].text.lower()
+
+
+def test_coherence_edge_cases_short_name_boundary_empty_cover_and_wordless_mime() -> None:
+    # 1. Short cast name "Ed" must NOT false-match substring "red" in visual chunks
+    short_proj = ProjectState(
+        slug="short-name",
+        title="Short Name Test",
+        cast={
+            "ed": CastMember(id="ed", name="Ed", canonical_hair_lock="brown crew cut"),
+            "lyra": CastMember(id="lyra", name="Lyra Vance", canonical_hair_lock="silver bob"),
+        },
+        pages=[
+            Page(
+                page_number=1,
+                template_id="full_bleed_splash_1panel",
+                slots={
+                    "s1": Slot(
+                        slot_id="s1",
+                        panel_type="character",
+                        character_profile_ids=["lyra"],
+                        chunks=["Lyra standing beside a red brick wall at dusk", "", "", ""],
+                        balloons=[Balloon(speaker="Ed", text="Watch the red door behind you right now.")],
+                    ),
+                },
+            )
+        ],
+    )
+    short_rep = audit_story_coherence(short_proj)
+    assert any(iss["code"] == "speaker_not_in_panel" for iss in short_rep["issues"])
+
+    # 2. Defensive 0-page (model_construct) & cover-only project do not crash
+    empty_rep = audit_story_coherence(ProjectState.model_construct(slug="empty", title="Empty", cast={}, pages=[]))
+    assert empty_rep["passed"] is True
+    assert empty_rep["coherence_score"] == 100
+
+    cover_only = ProjectState(
+        slug="cover-only",
+        title="Cover Only",
+        pages=[
+            Page(
+                page_number=1,
+                template_id="front_cover_hero",
+                slots={
+                    "s1": Slot(slot_id="s1", chunks=["Hero", "", "", ""]),
+                    "s2": Slot(slot_id="s2", chunks=["Inset", "", "", ""]),
+                },
+            )
+        ],
+    )
+    assert audit_story_coherence(cover_only)["passed"] is True
+
+    # 3. 3-page wordless mime comic with locked spine does NOT trigger cryptic_telegram or thin_issue_narrative
+    mime_proj = ProjectState(
+        slug="mime-comic",
+        title="Silent Journey",
+        story_spine=StorySpine(premise="A silent walk home.", concrete_stakes="Reach shelter before storm."),
+        pages=[
+            Page(page_number=i, template_id="full_bleed_splash_1panel", slots={"s1": Slot(slot_id="s1", chunks=["Rain falls", "", "", ""])})
+            for i in (1, 2, 3)
+        ],
+    )
+    mime_rep = audit_story_coherence(mime_proj)
+    mime_codes = {iss["code"] for iss in mime_rep["issues"]}
+    assert "cryptic_telegram_dialogue" not in mime_codes
+    assert "thin_issue_narrative" not in mime_codes
+    assert mime_rep["passed"] is True
+
+
+def test_spine_preserves_explicit_beats_and_rewrite_async_mode_completes(tmp_path: Path) -> None:
+    import time
+
+    studio_yaml = tmp_path / "studio.yaml"
+    studio_yaml.write_text(
+        "engines:\n"
+        "  - id: blueprint-local\n"
+        "    name: Blueprint\n"
+        "    role: image\n"
+        "    adapter: blueprint\n"
+        "    enabled: true\n"
+        "  - id: local-brain\n"
+        "    name: Local Brain\n"
+        "    role: writer\n"
+        "    adapter: lm_studio\n"
+        "    endpoint: http://127.0.0.1:1234\n"
+        "    default_model: qwen-small-mock\n"
+        "    enabled: true\n",
+        encoding="utf-8",
+    )
+    app = create_app(
+        projects_dir=tmp_path / "projects",
+        config_path=studio_yaml,
+        local_config_path=tmp_path / "studio.local.yaml",
+    )
+    pass2_calls = 0
+
+    class _AsyncBrain:
+        adapter_type = "lm_studio"
+
+        def chat(self, engine: Any, messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+            nonlocal pass2_calls
+            sys_m = messages[0]["content"]
+            if "PASS 1" in sys_m:
+                return {
+                    "mode": "lm_studio",
+                    "model": "qwen-small-mock",
+                    "content": json.dumps(
+                        {
+                            "premise": "Async spine premise",
+                            "concrete_stakes": "Harbor ships wreck without the beacon.",
+                        }
+                    ),
+                }
+            if "PASS 2" in sys_m:
+                pass2_calls += 1
+                return {"mode": "lm_studio", "model": "qwen-small-mock", "content": json.dumps({"pages": []})}
+            if "COLD-READER BLIND TABLE READ" in sys_m:
+                return {
+                    "mode": "lm_studio",
+                    "model": "qwen-small-mock",
+                    "content": json.dumps(
+                        {
+                            "cold_reader_summary": "Clear single-page test.",
+                            "scores": {
+                                "clarity_and_stakes": 18,
+                                "causal_continuity": 18,
+                                "character_motivation": 18,
+                                "dialogue_naturalness": 18,
+                                "setup_and_payoff": 18,
+                            },
+                            "confusions": [],
+                            "panel_defects": [],
+                            "verdict": "Great.",
+                        }
+                    ),
+                }
+            return {
+                "mode": "lm_studio",
+                "model": "qwen-small-mock",
+                "content": json.dumps(
+                    {
+                        "pages": [
+                            {
+                                "page_number": 1,
+                                "dynamic_gutter_crossing": True,
+                                "slots": {
+                                    "s1": {
+                                        "balloons": [{"speaker": "Hero", "text": "Light the harbor beacon before the incoming ships hit the rocks."}],
+                                        "captions": [],
+                                    }
+                                },
+                            }
+                        ]
+                    }
+                ),
+            }
+
+    app.state.engine_registry.register_writer_adapter("lm_studio", _AsyncBrain())
+    client = TestClient(app)
+    assert (
+        client.post(
+            "/api/projects",
+            json={"slug": "async-wr", "title": "Async WR", "page_count": 1, "default_writer_engine_id": "local-brain"},
+        ).status_code
+        == 201
+    )
+
+    # 1. Explicit page_beats preserved when spine=None + generate_with_llm=True
+    sp_resp = client.post(
+        "/api/projects/async-wr/writers-room/spine",
+        json={
+            "generate_with_llm": True,
+            "page_beats": [
+                {"page_number": 1, "scene_location": "Custom Tower", "entering_from": "Custom", "page_goal": "Keep me"}
+            ],
+        },
+    )
+    assert sp_resp.status_code == 200
+    assert pass2_calls == 0
+    assert sp_resp.json()["page_beats"][0]["scene_location"] == "Custom Tower"
+
+    # 2. POST /writers-room/rewrite with async_mode=True returns HTTP 202 and completes job
+    rw_init = client.post(
+        "/api/projects/async-wr/writers-room/rewrite",
+        json={"pipeline_mode": "standard", "run_cold_reader": True, "async_mode": True},
+    )
+    assert rw_init.status_code == 202
+    init_data = rw_init.json()
+    assert init_data["status"] == "running"
+    job_id = init_data["job_id"]
+    assert init_data["poll_url"] == f"/api/jobs/{job_id}"
+
+    deadline = time.monotonic() + 5.0
+    final_job: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        st_resp = client.get(f"/api/jobs/{job_id}")
+        assert st_resp.status_code == 200
+        final_job = st_resp.json()
+        if final_job.get("status") in {"completed", "failed", "cancelled"}:
+            break
+        time.sleep(0.02)
+    assert final_job.get("status") == "completed", final_job
+    res = final_job["result"]
+    assert res["ok"] is True
+    assert res["cold_reader_after"]["cold_reader"]["llm_score"] == 90
+    # Verify persisted via GET /story-audit
+    get_audit = client.get("/api/projects/async-wr/writers-room/story-audit").json()
+    assert get_audit["cold_reader"]["llm_score"] == 90
+    assert get_audit["passed"] is True

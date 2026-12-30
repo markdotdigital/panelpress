@@ -936,18 +936,68 @@ export function TelemetryDrawer({
                           const seq = ++issueActionSeqRef.current;
                           setWritersRoomBusy(true);
                           setDiagError(null);
-                          setIssueActionStatus("Running 4-Pass Writers' Room (Spine → Beats → Scenes → Cold-Reader)...");
+                          setIssueActionStatus("Starting 4-Pass Writers' Room (Spine → Beats → Scenes → Cold-Reader)...");
                           try {
-                            const res = await rewriteDialogueWritersRoom(reqSlug, {
+                            const init = await rewriteDialogueWritersRoom(reqSlug, {
                               deterministic_only: false,
                               max_editor_passes: 2,
                               pipeline_mode: "full_4pass",
                               run_cold_reader: true,
+                              async_mode: true,
                             });
                             if (issueActionSeqRef.current !== seq || activeSlugRef.current !== reqSlug) {
                               return;
                             }
+                            const res = init.job_id
+                              ? await pollIssueJob<typeof init>(
+                                  init.job_id,
+                                  reqSlug,
+                                  seq,
+                                  "4-Pass Writers' Room"
+                                )
+                              : init;
+                            if (
+                              !res ||
+                              issueActionSeqRef.current !== seq ||
+                              activeSlugRef.current !== reqSlug
+                            ) {
+                              return;
+                            }
                             setSlopAudit(res.after);
+                            if (res.coherence_after) {
+                              const crObj =
+                                res.cold_reader_after &&
+                                typeof res.cold_reader_after === "object"
+                                  ? (res.cold_reader_after as Record<string, unknown>)
+                                  : null;
+                              const crInner =
+                                crObj &&
+                                crObj.cold_reader &&
+                                typeof crObj.cold_reader === "object"
+                                  ? (crObj.cold_reader as WritersRoomStoryAuditResponse["cold_reader"])
+                                  : null;
+                              const combined =
+                                crObj && typeof crObj.combined_score === "number"
+                                  ? crObj.combined_score
+                                  : res.coherence_after.coherence_score;
+                              const passed =
+                                crObj && typeof crObj.passed === "boolean"
+                                  ? crObj.passed
+                                  : res.coherence_after.passed;
+                              setStoryAudit({
+                                ok: true,
+                                slug: reqSlug,
+                                used_llm: Boolean(crInner),
+                                engine_id: res.engine_id,
+                                model: res.model,
+                                combined_score: combined,
+                                passed,
+                                deterministic: res.coherence_after,
+                                cold_reader: crInner,
+                                story_spine: res.story_spine ?? null,
+                                page_beats: res.page_beats ?? [],
+                              });
+                            }
                             if (res.project) onProjectUpdated?.(res.project);
                             const msg = `Writers' Room Rewrite: ${res.before.slop_issue_count} → ${res.after.slop_issue_count} slop issues · ${res.after.silent_panel_pct}% silent · ${res.after.median_words_per_balloon}w median`;
                             setIssueActionStatus(msg);

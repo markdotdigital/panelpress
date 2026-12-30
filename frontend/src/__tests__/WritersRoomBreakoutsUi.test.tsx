@@ -426,12 +426,16 @@ describe("Milestone 3: Writers' Room, Breakouts, Cross-Gutter & Gemini TTS UI", 
       const rwRes = await api.rewriteDialogueWritersRoom("demo-issue", {
         deterministic_only: true,
         dry_run: true,
+        async_mode: true,
       });
       expect(rwRes.merged_ellipsis_splits).toBe(1);
       expect(rwRes.after.passed).toBe(true);
       expect(fetchMock).toHaveBeenCalledWith(
         "/api/projects/demo-issue/writers-room/rewrite",
-        expect.objectContaining({ method: "POST" })
+        expect.objectContaining({
+          method: "POST",
+          body: expect.stringContaining('"async_mode":true'),
+        })
       );
     } finally {
       globalThis.fetch = prevFetch;

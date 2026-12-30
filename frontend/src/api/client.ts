@@ -1964,8 +1964,8 @@ export async function runStoryCoherenceAudit(
 export async function rewriteDialogueWritersRoom(
   slug: string,
   payload: WritersRoomRewriteRequest = {}
-): Promise<WritersRoomRewriteResponse> {
-  const { data } = await requestJson<WritersRoomRewriteResponse>(
+): Promise<WritersRoomRewriteResponse & Partial<AsyncJobQueuedResponse>> {
+  const { data } = await requestJson<WritersRoomRewriteResponse & Partial<AsyncJobQueuedResponse>>(
     `/api/projects/${encodeURIComponent(slug)}/writers-room/rewrite`,
     {
       method: "POST",

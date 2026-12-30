@@ -2246,6 +2246,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "max_editor_passes": {"type": "integer", "description": "Max Pass 4 story/line-editor passes (0..4, default 2)."},
             "pipeline_mode": {"type": "string", "enum": ["auto", "standard", "full_4pass"], "description": "Writers' Room pipeline mode: 'full_4pass' runs Story Spine -> Causal Beats -> Page-by-Page Dialogue -> Editor; 'standard' runs whole-issue Pass 3+4; 'auto' picks best mode."},
             "run_cold_reader": {"type": "boolean", "description": "Run LLM Cold-Reader Blind Table Read during Pass 4 to catch and repair story confusions automatically (default false)."},
+            "async_mode": {"type": "boolean", "description": "Run rewrite in the background and return job_id + poll_url immediately (recommended for slow local NPU/GPU models; poll get_job_status)."},
             "spine": {"type": "object", "description": "Optional StorySpine ({premise, concrete_stakes, human_conflict, protagonist_goal, protagonist_flaw, antagonist_logic, antagonist_plan, irreversible_turn, climax_mechanism, ending_resonance, setup_payoff_chain})."},
         },
         required=["slug"],
