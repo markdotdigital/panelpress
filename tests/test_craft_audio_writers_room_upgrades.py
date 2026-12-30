@@ -1674,7 +1674,7 @@ def test_writers_room_rest_and_mcp_integration(
     # 5. MCP discovery & tools/call for audit_dialogue_slop and rewrite_dialogue_writers_room
     disc = client.get("/mcp")
     assert disc.status_code == 200
-    assert disc.json()["tools_count"] == 78
+    assert disc.json()["tools_count"] == 80
     assert {"audit_dialogue_slop", "rewrite_dialogue_writers_room"}.issubset(set(disc.json()["tools"]))
 
     mcp_audit = client.post(

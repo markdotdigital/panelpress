@@ -59,6 +59,14 @@ Separating narrative craft from image-prompt engineering prevents plot expositio
   - `narrator_dialogue_leak` & `redundant_narrator_caption`: Converts `"SPEAKER: ..."` caption leaks into speech balloons and flags captions exceeding `18` words or repeating `>= 60%` of the panel's spoken content words.
 - **Natural-Case Storage for TTS Safety:** Store captions and balloons in natural Sentence/Title case (the B5 compositor uppercases lettering visually on render) so TTS engines never spell proper nouns letter-by-letter as acronyms.
 
+### 3.3 Cold-Reader Clarity & Any-Brain Director Scaffold
+- **Empirical Failure Mode (Cryptic Telegram Over-Compression & Sample-Line Parroting):** Gating strictly on shortness (`audit_dialogue_slop`) without gating on narrative comprehension causes LLMs — especially small local models — to collapse dialogue into unexplained 3–5 word fragments and copy-paste Cast Bible `sample_lines` verbatim out of context, leaving a first-time reader confused about concrete stakes, villain motives, and page-to-page movement.
+- **Any-Brain Director Architecture (`plan_story_spine`, `audit_story_coherence`, `rewrite_dialogue_writers_room` `pipeline_mode="full_4pass"`):**
+  1. **Durable Story Spine (`ProjectState.story_spine`)**: Locks plain-English `concrete_stakes`, `protagonist_goal`, `antagonist_plan`, `climax_mechanism`, and `setup_payoff_chain` before dialogue is drafted.
+  2. **Causal Beat Sheet (`ProjectState.page_beats`)**: Explicitly records `entering_from -> page_goal -> conflict_turn -> exiting_to` per interior page so no scene teleports across locations without a 3–7 word bridge caption or orienting opening line.
+  3. **Scene-by-Scene Writing**: Pass 3 writes one interior page at a time with previous-page carry-over and `visible_characters` per slot, keeping small 7B–35B brains focused on local conversational cause-and-effect (6–12 words/balloon alongside 25–35% silent beats).
+  4. **Deterministic Coherence + Cold-Reader Blind Table Read (`audit_story_coherence`)**: Flags `sample_line_parroting`, `speaker_not_in_panel`, `cryptic_telegram_dialogue`, `thin_issue_narrative`, `unbridged_scene_jump`, `repeated_line_across_issue`, and `missing_story_spine`, then runs an optional blind LLM Cold-Reader audit (deliberately hiding `synopsis` and `story_spine`) scoring 5 axes (`clarity_and_stakes`, `causal_continuity`, `character_motivation`, `dialogue_naturalness`, `setup_and_payoff`) and feeding exact confusions back into Pass 4 line edits.
+
 ---
 
 ## 4. Audio Drama & Motion Comic Mastering

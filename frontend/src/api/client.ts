@@ -75,6 +75,7 @@ import type {
   WritersRoomRewriteRequest,
   WritersRoomRewriteResponse,
   WritersRoomSlopAuditResponse,
+  WritersRoomStoryAuditResponse,
 } from "../types/api";
 
 export class ApiError extends Error {
@@ -1942,6 +1943,20 @@ export async function loadSampleProject(): Promise<{ project: ProjectState; crea
 export async function fetchSlopAudit(slug: string): Promise<WritersRoomSlopAuditResponse> {
   const { data } = await requestJson<WritersRoomSlopAuditResponse>(
     `/api/projects/${encodeURIComponent(slug)}/writers-room/slop-audit`
+  );
+  return data;
+}
+
+export async function runStoryCoherenceAudit(
+  slug: string,
+  payload: { use_llm?: boolean; engine_id?: string | null; model?: string | null; save?: boolean } = {}
+): Promise<WritersRoomStoryAuditResponse> {
+  const { data } = await requestJson<WritersRoomStoryAuditResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/writers-room/story-audit`,
+    {
+      method: "POST",
+      body: JSON.stringify({ use_llm: true, save: true, ...payload }),
+    }
   );
   return data;
 }

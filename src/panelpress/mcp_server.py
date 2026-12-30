@@ -53,9 +53,16 @@ def _build_client_headers() -> dict[str, str]:
 SERVER_INSTRUCTIONS = (
     "PanelPress Studio MCP server. You can either delegate to the built-in Director "
     "(director_chat / director_turn / manage_plan) or drive studio production directly "
-    "(create_project -> upsert_cast -> render_cast_sheet -> update_page_slots -> "
-    "render_slot / inpaint_slot -> composite_page -> run_page_critic -> inspect_image -> "
-    "export_issue). Always inspect rendered images visually with inspect_image (or eyeball a "
+    "(create_project -> plan_story_spine -> upsert_cast -> render_cast_sheet -> update_page_slots -> "
+    "audit_story_coherence -> rewrite_dialogue_writers_room -> render_slot / inpaint_slot -> "
+    "composite_page -> run_page_critic -> inspect_image -> export_issue). "
+    "STORY & DIALOGUE DISCIPLINE (works for ANY director model size): ALWAYS lock a concrete Story Spine "
+    "and page-to-page Causal Beat Sheet via plan_story_spine before writing or polishing dialogue, then run "
+    "audit_story_coherence(use_llm=true) (Cold-Reader Blind Table Read) and audit_dialogue_slop to verify a "
+    "first-time reader clearly grasps the stakes, antagonist motive, physical scene transitions, and climax "
+    "WITHOUT seeing the synopsis. Never compress dialogue into cryptic 3-word telegram jargon and never copy "
+    "Cast Bible sample_lines verbatim; aim for natural 6-12 word conversational exchanges alongside 25-35% silent panels. "
+    "Always inspect rendered images visually with inspect_image (or eyeball a "
     "whole page's panels in one call with inspect_page_panels) and check "
     "Page Critic reports before considering a comic publication-ready. Fix lettering surgically "
     "with nudge_lettering (move/resize one balloon/caption/sfx or set a tail; coords are "
@@ -2195,16 +2202,51 @@ MCP_TOOLS: list[dict[str, Any]] = [
         open_world=False,
     ),
     _tool_spec(
+        "plan_story_spine",
+        "Pass 1 + Pass 2 Writers' Room scaffold: lock or LLM-synthesize a project's concrete Story Spine (plain-English stakes, protagonist goal/flaw, antagonist plan, climax mechanism, setup/payoff chain) and page-to-page Causal Beat Sheet so any director brain stays coherent.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "engine_id": {"type": "string", "description": "Optional writer LLM engine ID override."},
+            "model": {"type": "string", "description": "Optional writer model override."},
+            "spine": {"type": "object", "description": "Optional explicit StorySpine object to save directly."},
+            "page_beats": {"type": "array", "description": "Optional explicit list of PageCausalBeat objects."},
+            "generate_with_llm": {"type": "boolean", "description": "Synthesize missing spine/page_beats via writer LLM (default true)."},
+            "dry_run": {"type": "boolean", "description": "Preview without saving (default false)."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=True,
+    ),
+    _tool_spec(
+        "audit_story_coherence",
+        "Run deterministic Story Coherence checks (sample-line parroting, cryptic telegram fragmentation, speaker-not-in-panel, unbridged scene jumps, missing story spine) plus an optional Cold-Reader Blind Table Read (hiding the synopsis) to test if a first-time reader actually understands the story.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "use_llm": {"type": "boolean", "description": "Run LLM Cold-Reader Blind Table Read in addition to deterministic checks (default false)."},
+            "engine_id": {"type": "string", "description": "Optional writer LLM engine ID override for Cold-Reader audit."},
+            "model": {"type": "string", "description": "Optional writer model override for Cold-Reader audit."},
+        },
+        required=["slug"],
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=True,
+    ),
+    _tool_spec(
         "rewrite_dialogue_writers_room",
-        "Rewrite an issue's dialogue, captions, and dynamic cross-gutter/breakout cues through the 4-Pass Writers' Room + Line Editor while preserving 100% of existing rendered panel artwork.",
+        "Rewrite an issue's dialogue, captions, and dynamic cross-gutter/breakout cues through the 4-Pass Writers' Room (Story Spine -> Causal Beat Sheet -> Scene-by-Scene Dialogue -> Cold-Reader & Line Editor) while preserving 100% of existing rendered panel artwork.",
         {
             "slug": {"type": "string", "description": "Target project slug."},
             "engine_id": {"type": "string", "description": "Optional writer LLM engine ID override."},
             "model": {"type": "string", "description": "Optional writer model override."},
             "deterministic_only": {"type": "boolean", "description": "Run deterministic line editor (merge ellipsis-split balloons, convert narrator leaks) without calling an LLM (default false)."},
             "dry_run": {"type": "boolean", "description": "Preview before/after audit and proposed dialogue without saving changes (default false)."},
-            "max_editor_passes": {"type": "integer", "description": "Max Pass 4 ruthless line-editor passes (0..4, default 2)."},
-            "spine": {"type": "object", "description": "Optional WritersRoomSpine ({premise, human_conflict, protagonist_flaw, antagonist_logic, irreversible_turn, ending_resonance})."},
+            "max_editor_passes": {"type": "integer", "description": "Max Pass 4 story/line-editor passes (0..4, default 2)."},
+            "pipeline_mode": {"type": "string", "enum": ["auto", "standard", "full_4pass"], "description": "Writers' Room pipeline mode: 'full_4pass' runs Story Spine -> Causal Beats -> Page-by-Page Dialogue -> Editor; 'standard' runs whole-issue Pass 3+4; 'auto' picks best mode."},
+            "run_cold_reader": {"type": "boolean", "description": "Run LLM Cold-Reader Blind Table Read during Pass 4 to catch and repair story confusions automatically (default false)."},
+            "spine": {"type": "object", "description": "Optional StorySpine ({premise, concrete_stakes, human_conflict, protagonist_goal, protagonist_flaw, antagonist_logic, antagonist_plan, irreversible_turn, climax_mechanism, ending_resonance, setup_payoff_chain})."},
         },
         required=["slug"],
         read_only=False,
@@ -3857,6 +3899,37 @@ class PanelPressMCPServer:
             )
             return _text_result(s_data, is_error=s_err)
 
+        if name == "plan_story_spine":
+            payload: dict[str, Any] = {
+                k: v for k, v in args.items() if k != "slug" and v is not None
+            }
+            _, sp_data, sp_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/writers-room/spine", json_body=payload
+            )
+            if not sp_err and isinstance(sp_data, dict):
+                return _text_result(_strip_project_blob(sp_data))
+            return _text_result(sp_data, is_error=sp_err)
+
+        if name == "audit_story_coherence":
+            use_llm = bool(args.get("use_llm", False))
+            if not use_llm:
+                _, c_data, c_err = await self._request_json(
+                    client, "GET", f"/api/projects/{slug}/writers-room/story-audit"
+                )
+                return _text_result(c_data, is_error=c_err)
+            payload = {
+                "use_llm": True,
+                "save": False,
+            }
+            if args.get("engine_id"):
+                payload["engine_id"] = str(args["engine_id"])
+            if args.get("model"):
+                payload["model"] = str(args["model"])
+            _, c_data, c_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/writers-room/story-audit", json_body=payload
+            )
+            return _text_result(c_data, is_error=c_err)
+
         if name == "rewrite_dialogue_writers_room":
             payload: dict[str, Any] = {
                 k: v for k, v in args.items() if k != "slug" and v is not None
@@ -3917,10 +3990,12 @@ class PanelPressMCPServer:
                                 f"Create a polished {pages}-page comic issue for: {concept}.\n"
                                 f"1. Call list_engines(probe=true), list_styles, and list_templates.\n"
                                 f"2. Create project and apply style_preset='{style}'.\n"
-                                "3. Upsert Cast Bible entries and render QA-verified turnaround sheets first.\n"
-                                "4. Populate layouts via update_page_slots (using dynamic SFX sfx_style & concise 4-13 word balloons).\n"
-                                "5. Run lint_script -> render_page -> composite_page -> run_page_critic -> inspect_image on every page.\n"
-                                "6. Export 300 DPI PDF, auto_cast_voices, and export_audio_drama."
+                                "3. Upsert Cast Bible entries (with Voice Fingerprints) and render QA-verified turnaround sheets first.\n"
+                                "4. Call plan_story_spine to lock concrete stakes, clear villain motive, setup/payoff, and page-to-page causal bridges.\n"
+                                "5. Populate layouts via update_page_slots (clear 6-12 word conversational exchanges, explicit scene bridges, 25-35% silent panels, dynamic SFX).\n"
+                                "6. Run audit_story_coherence(use_llm=true) + audit_dialogue_slop; if score < 80 or confusions exist, call rewrite_dialogue_writers_room(pipeline_mode='full_4pass', run_cold_reader=true).\n"
+                                "7. Run lint_script -> render_page -> composite_page -> run_page_critic -> inspect_image on every page.\n"
+                                "8. Export 300 DPI PDF, auto_cast_voices, and export_audio_drama."
                             ),
                         },
                     }
@@ -3955,7 +4030,10 @@ class PanelPressMCPServer:
                         "content": {
                             "type": "text",
                             "text": (
-                                f"Call get_project_diagnostics(slug='{slug}') and lint_script(slug='{slug}', auto_clean=true). "
+                                f"Call get_project_diagnostics(slug='{slug}'), lint_script(slug='{slug}', auto_clean=true), "
+                                f"audit_dialogue_slop(slug='{slug}'), and audit_story_coherence(slug='{slug}', use_llm=true). "
+                                "If story coherence < 80 or Cold-Reader reports confusions/sample-line parroting, run "
+                                f"rewrite_dialogue_writers_room(slug='{slug}', pipeline_mode='full_4pass', run_cold_reader=true). "
                                 "Inspect every composited page with inspect_image, fix weak panels/balloons/SFX, re-composite, and re-verify Page Critic >= 90."
                             ),
                         },

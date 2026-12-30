@@ -1300,6 +1300,36 @@ class WritersRoomSlopAuditResponse(BaseModel):
     audit: WritersRoomSlopAuditData
 
 
+class WritersRoomStoryAuditResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    slug: str
+    used_llm: bool = False
+    engine_id: str | None = None
+    model: str | None = None
+    combined_score: int = 0
+    passed: bool = False
+    deterministic: FlexibleModel
+    cold_reader: FlexibleModel | None = None
+    story_spine: FlexibleModel | None = None
+    page_beats: list[FlexibleModel] = Field(default_factory=list)
+
+
+class WritersRoomSpineResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    slug: str
+    generated_by_llm: bool = False
+    dry_run: bool = False
+    engine_id: str | None = None
+    model: str | None = None
+    story_spine: FlexibleModel | None = None
+    page_beats: list[FlexibleModel] = Field(default_factory=list)
+    project: ProjectState | None = None
+
+
 class WritersRoomRewriteResponse(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -1307,6 +1337,8 @@ class WritersRoomRewriteResponse(BaseModel):
     slug: str
     dry_run: bool = False
     deterministic_only: bool = False
+    pipeline_mode: str = "standard"
+    passes_executed: list[str] = Field(default_factory=list)
     engine_id: str | None = None
     model: str | None = None
     editor_passes_run: int = 0
@@ -1315,6 +1347,11 @@ class WritersRoomRewriteResponse(BaseModel):
     converted_narrator_leaks: int = 0
     before: WritersRoomSlopAuditData
     after: WritersRoomSlopAuditData
+    coherence_before: FlexibleModel | None = None
+    coherence_after: FlexibleModel | None = None
+    cold_reader_after: FlexibleModel | None = None
+    story_spine: FlexibleModel | None = None
+    page_beats: list[FlexibleModel] | None = None
     proposed_pages: list[FlexibleModel] | None = None
     project: ProjectState | None = None
 

@@ -8086,7 +8086,7 @@ def _build_story_context_block(
                     persona_bits.append("never_says=[" + ", ".join(m.never_says[:4]) + "]")
                 if getattr(m, "sample_lines", None):
                     persona_bits.append(
-                        "sample_lines=[" + " | ".join(repr(s) for s in m.sample_lines[:3]) + "]"
+                        "tone_examples_DO_NOT_COPY=[" + " | ".join(repr(s) for s in m.sample_lines[:3]) + "]"
                     )
                 if (getattr(m, "relationships", "") or "").strip():
                     persona_bits.append(f"dynamics={m.relationships.strip()}")
@@ -8112,6 +8112,30 @@ def _build_story_context_block(
                 mood = mood[:57].rstrip() + "..."
             lines.append(
                 f"- {lid} ({loc.name}, sheets={len(loc.sheet_paths or [])}): {vis} | mood={mood}"
+            )
+
+    if project.story_spine is not None:
+        sp = project.story_spine
+        spine_bits: list[str] = []
+        if sp.concrete_stakes:
+            spine_bits.append(f"stakes={sp.concrete_stakes}")
+        if sp.human_conflict:
+            spine_bits.append(f"conflict={sp.human_conflict}")
+        if sp.protagonist_goal:
+            spine_bits.append(f"hero_goal={sp.protagonist_goal}")
+        if sp.antagonist_plan or sp.antagonist_logic:
+            spine_bits.append(f"antagonist={sp.antagonist_plan or sp.antagonist_logic}")
+        if sp.climax_mechanism:
+            spine_bits.append(f"climax={sp.climax_mechanism}")
+        if spine_bits:
+            lines.append("Locked Story Spine: " + " | ".join(spine_bits))
+
+    if project.page_beats:
+        lines.append("Causal Page Beats:")
+        for pb in project.page_beats[:12]:
+            lines.append(
+                f"- p{pb.page_number} ({pb.scene_location or 'scene'}): "
+                f"from={pb.entering_from or '-'} -> goal={pb.page_goal or '-'} -> next={pb.exiting_to or '-'}"
             )
 
     if project.chapter_outline:
@@ -8604,11 +8628,11 @@ def _build_system_prompt(
         "recurring sets via `manage_location_bible(action='upsert', ...)`, establish all pages via `plan_issue_pages`, "
         "script 1 scene (2–3 pages in `full_issue` mode, or at most 1 page per turn in `co_write` mode unless explicitly asked for multiple pages) via `write_page_panels` (binding `location_id` on environment and anchored panels), "
         "and call `update_continuity_ledger` after each scene so injuries, props, time-of-day, and plot facts stay locked across pages.\n"
-        "11. Writers' Room Anti-Slop & Dynamic Page Discipline: Write dialogue like an acclaimed prestige graphic novel, NEVER AI slop. "
-        "(a) Give every cast member a distinct Voice Fingerprint (`cadence`, `subtext_avoidance`, `verbal_habits`, `never_says`, `sample_lines`). "
-        "(b) Aim for 30-40% silent/wordless interior panels so posture, eyes, and objects carry tension without over-explaining. "
-        "(c) Keep speech balloons crisp (target 4-10 words, hard ceiling 13 words); NEVER use 'Not X, [Name] -- Y' antithesis crutches, "
-        "NEVER split one sentence across two '...' balloons in the same panel, NEVER put 'SPEAKER: ...' lines inside narrator captions, "
+        "11. Writers' Room Story Clarity, Subtext & Dynamic Page Discipline: Write dialogue like an acclaimed prestige graphic novel — CLEAR, emotionally reactive, and grounded, NEVER AI slop AND NEVER cryptic 3-word telegram jargon. "
+        "(a) Give every cast member a distinct Voice Fingerprint (`cadence`, `subtext_avoidance`, `verbal_habits`, `never_says`, `sample_lines`) — NEVER copy `sample_lines` verbatim into the comic! "
+        "(b) Cold-Reader Clarity: A reader who has NEVER read the synopsis must understand in plain English what is going wrong, what happens if the hero fails, what the villain wants and why, how characters move between rooms/pages (include a crisp 3-7 word place/time caption or orienting opening line on location jumps), and how the climax solves the problem. "
+        "(c) Conversational Turn-Taking & Length: Target 6-12 words per speech balloon (hard ceiling 14 words), where every line directly answers, challenges, or reacts to the previous speaker or panel action — only visibly drawn characters speak in a panel. Keep 25-35% of interior panels wordless (impacts, object close-ups, silent reactions). "
+        "NEVER use 'Not X, [Name] -- Y' antithesis crutches, NEVER split one sentence across two '...' balloons in the same panel, NEVER put 'SPEAKER: ...' lines inside narrator captions, "
         "and NEVER write cartoon villain exposition ('You dare...', 'Too late...', 'Enjoy the dark', 'Time's up!'). "
         "(d) Enable dynamic page storytelling (`dynamic_gutter_crossing`, selective `cross_gutter` balloons, and `breakout_edges` on hero action panels) so pages lead the eye across frames.\n"
         "12. Expressive Facial Acting & Dynamic Gaze: NEVER let characters repeat a neutral 'thousand-yard stare' across panels. "

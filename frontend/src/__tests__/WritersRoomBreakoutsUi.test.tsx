@@ -253,6 +253,7 @@ describe("Milestone 3: Writers' Room, Breakouts, Cross-Gutter & Gemini TTS UI", 
       />
     );
     expect(html).toContain('data-testid="cockpit-slop-audit-btn"');
+    expect(html).toContain('data-testid="cockpit-story-audit-btn"');
     expect(html).toContain('data-testid="cockpit-writers-room-rewrite-btn"');
   });
 
@@ -300,6 +301,49 @@ describe("Milestone 3: Writers' Room, Breakouts, Cross-Gutter & Gemini TTS UI", 
 
   it("calls Writers' Room slop-audit and rewrite REST endpoints from api/client", async () => {
     const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      if (url.endsWith("/writers-room/story-audit")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            slug: "demo-issue",
+            used_llm: true,
+            engine_id: "local-brain",
+            model: "qwen-small",
+            combined_score: 88,
+            passed: true,
+            deterministic: {
+              passed: true,
+              coherence_score: 90,
+              issue_count: 0,
+              slop_issue_count: 0,
+              issues: [],
+              metrics: {
+                interior_page_count: 5,
+                balloon_count: 14,
+                total_spoken_words: 120,
+                avg_words_per_page: 24.0,
+                median_words_per_balloon: 8.5,
+                mean_words_per_balloon: 8.6,
+                short_fragment_pct: 14.3,
+                silent_panel_pct: 33.3,
+                has_story_spine: true,
+                has_page_beats: true,
+                sample_line_parrots: 0,
+                speaker_mismatches: 0,
+                unbridged_jumps: 0,
+              },
+            },
+            cold_reader: {
+              cold_reader_summary: "Clear stakes and natural exchanges.",
+              llm_score: 86,
+              passed: true,
+              confusions: [],
+              panel_defects: [],
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
       if (url.endsWith("/writers-room/slop-audit")) {
         return new Response(
           JSON.stringify({
@@ -369,6 +413,14 @@ describe("Milestone 3: Writers' Room, Breakouts, Cross-Gutter & Gemini TTS UI", 
       expect(fetchMock).toHaveBeenCalledWith(
         "/api/projects/demo-issue/writers-room/slop-audit",
         expect.anything()
+      );
+
+      const storyRes = await api.runStoryCoherenceAudit("demo-issue", { use_llm: true });
+      expect(storyRes.combined_score).toBe(88);
+      expect(storyRes.passed).toBe(true);
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/projects/demo-issue/writers-room/story-audit",
+        expect.objectContaining({ method: "POST" })
       );
 
       const rwRes = await api.rewriteDialogueWritersRoom("demo-issue", {

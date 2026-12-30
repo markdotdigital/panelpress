@@ -25,6 +25,7 @@ import {
   fetchSlopAudit,
   projectFileUrl,
   rewriteDialogueWritersRoom,
+  runStoryCoherenceAudit,
 } from "../api/client";
 import type {
   LiveStreamEvent,
@@ -32,6 +33,7 @@ import type {
   ProjectState,
   TelemetryEvent,
   WritersRoomSlopAudit,
+  WritersRoomStoryAuditResponse,
 } from "../types/api";
 
 export type CockpitTab = "activity" | "diagnostics" | "live";
@@ -139,8 +141,10 @@ export function TelemetryDrawer({
   const [issuePolishBusy, setIssuePolishBusy] = useState(false);
   const [exportAllBusy, setExportAllBusy] = useState(false);
   const [slopAuditBusy, setSlopAuditBusy] = useState(false);
+  const [storyAuditBusy, setStoryAuditBusy] = useState(false);
   const [writersRoomBusy, setWritersRoomBusy] = useState(false);
   const [slopAudit, setSlopAudit] = useState<WritersRoomSlopAudit | null>(null);
+  const [storyAudit, setStoryAudit] = useState<WritersRoomStoryAuditResponse | null>(null);
   const [exportIncludeMedia, setExportIncludeMedia] = useState(false);
   const [issueActionStatus, setIssueActionStatus] = useState<string | null>(null);
   const [cancellingJobId, setCancellingJobId] = useState<string | null>(null);
@@ -167,8 +171,10 @@ export function TelemetryDrawer({
     setIssuePolishBusy(false);
     setExportAllBusy(false);
     setSlopAuditBusy(false);
+    setStoryAuditBusy(false);
     setWritersRoomBusy(false);
     setSlopAudit(null);
+    setStoryAudit(null);
   }, [activeSlug]);
 
   useEffect(() => {
@@ -851,7 +857,7 @@ export function TelemetryDrawer({
                       <button
                         type="button"
                         data-testid="cockpit-slop-audit-btn"
-                        disabled={slopAuditBusy || writersRoomBusy}
+                        disabled={slopAuditBusy || storyAuditBusy || writersRoomBusy}
                         onClick={async () => {
                           const reqSlug = activeSlug;
                           const seq = ++issueActionSeqRef.current;
@@ -886,18 +892,57 @@ export function TelemetryDrawer({
                       </button>
                       <button
                         type="button"
+                        data-testid="cockpit-story-audit-btn"
+                        disabled={storyAuditBusy || slopAuditBusy || writersRoomBusy}
+                        onClick={async () => {
+                          const reqSlug = activeSlug;
+                          const seq = ++issueActionSeqRef.current;
+                          setStoryAuditBusy(true);
+                          setDiagError(null);
+                          setIssueActionStatus("Running Cold-Reader story coherence table read...");
+                          try {
+                            const res = await runStoryCoherenceAudit(reqSlug, { use_llm: true, save: true });
+                            if (issueActionSeqRef.current !== seq || activeSlugRef.current !== reqSlug) {
+                              return;
+                            }
+                            setStoryAudit(res);
+                            const msg = `Story Coherence: ${res.combined_score}/100 · ${res.deterministic.issue_count} coherence issue(s)`;
+                            setIssueActionStatus(msg);
+                            onToast?.(res.passed ? "success" : "info", msg);
+                          } catch (err) {
+                            if (issueActionSeqRef.current !== seq || activeSlugRef.current !== reqSlug) {
+                              return;
+                            }
+                            const msg = err instanceof Error ? err.message : "Story coherence audit failed";
+                            setDiagError(msg);
+                            onToast?.("error", msg);
+                          } finally {
+                            if (issueActionSeqRef.current === seq && activeSlugRef.current === reqSlug) {
+                              setStoryAuditBusy(false);
+                            }
+                          }
+                        }}
+                        className="flex-1 min-h-[36px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.12] text-xs font-medium text-[#E6E8EC] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <Info className="w-3.5 h-3.5 text-[#F4C542] shrink-0" aria-hidden="true" />
+                        <span>{storyAuditBusy ? "Reading Cold..." : "Story Audit"}</span>
+                      </button>
+                      <button
+                        type="button"
                         data-testid="cockpit-writers-room-rewrite-btn"
-                        disabled={writersRoomBusy || slopAuditBusy}
+                        disabled={writersRoomBusy || slopAuditBusy || storyAuditBusy}
                         onClick={async () => {
                           const reqSlug = activeSlug;
                           const seq = ++issueActionSeqRef.current;
                           setWritersRoomBusy(true);
                           setDiagError(null);
-                          setIssueActionStatus("Running 4-Pass Writers' Room dialogue rewrite...");
+                          setIssueActionStatus("Running 4-Pass Writers' Room (Spine → Beats → Scenes → Cold-Reader)...");
                           try {
                             const res = await rewriteDialogueWritersRoom(reqSlug, {
                               deterministic_only: false,
                               max_editor_passes: 2,
+                              pipeline_mode: "full_4pass",
+                              run_cold_reader: true,
                             });
                             if (issueActionSeqRef.current !== seq || activeSlugRef.current !== reqSlug) {
                               return;
@@ -928,6 +973,38 @@ export function TelemetryDrawer({
                         <span>{writersRoomBusy ? "Rewriting Dialogue..." : "Rewrite Dialogue"}</span>
                       </button>
                     </div>
+                    {storyAudit && (
+                      <div
+                        data-testid="cockpit-story-audit-summary"
+                        className="p-2 rounded-lg bg-[#181B22] border border-white/[0.08] space-y-1 text-[11px]"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-[#E6E8EC]">
+                            Cold-Reader Story Coherence
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded border font-mono text-[10px] font-bold ${
+                              storyAudit.passed
+                                ? "bg-emerald-500/15 border-emerald-400/40 text-emerald-300"
+                                : "bg-amber-500/15 border-amber-400/40 text-amber-200"
+                            }`}
+                          >
+                            {storyAudit.combined_score}/100
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-2 font-mono text-[10px] text-[#A6ADBC]">
+                          <span>Parrots: {storyAudit.deterministic.metrics.sample_line_parrots}</span>
+                          <span>Jumps: {storyAudit.deterministic.metrics.unbridged_jumps}</span>
+                          <span>Avg: {storyAudit.deterministic.metrics.avg_words_per_page}w/pg</span>
+                          <span>Spine: {storyAudit.deterministic.metrics.has_story_spine ? "Locked" : "Missing"}</span>
+                        </div>
+                        {storyAudit.cold_reader?.cold_reader_summary && (
+                          <p className="text-[10px] text-[#C8CDD8] leading-snug">
+                            {storyAudit.cold_reader.cold_reader_summary}
+                          </p>
+                        )}
+                      </div>
+                    )}
                     {slopAudit && (
                       <div
                         data-testid="cockpit-slop-audit-summary"

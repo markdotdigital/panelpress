@@ -1382,6 +1382,84 @@ class ActionPlan(BaseModel):
     created_at: str = Field(default_factory=utc_now_iso)
 
 
+class SetupPayoffBeat(BaseModel):
+    element: str = ""
+    setup_page: int = Field(default=1, ge=1)
+    payoff_page: int = Field(default=1, ge=1)
+    how: str = ""
+
+    @field_validator("setup_page", "payoff_page", mode="before")
+    @classmethod
+    def _coerce_page_int(cls, v: Any) -> int:
+        if isinstance(v, int) and not isinstance(v, bool):
+            return max(1, v)
+        m = re.search(r"\d+", str(v or ""))
+        return max(1, int(m.group(0))) if m else 1
+
+
+class StorySpine(BaseModel):
+    """Durable Pass-1 narrative spine grounding stakes, motives, and setup/payoff."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    premise: str = ""
+    concrete_stakes: str = ""
+    human_conflict: str = ""
+    protagonist_goal: str = ""
+    protagonist_flaw: str = ""
+    antagonist_logic: str = ""
+    antagonist_plan: str = ""
+    irreversible_turn: str = ""
+    climax_mechanism: str = ""
+    ending_resonance: str = ""
+    setup_payoff_chain: list[SetupPayoffBeat] = Field(default_factory=list)
+    banned_cliches: list[str] = Field(default_factory=list)
+
+    @field_validator("setup_payoff_chain", mode="before")
+    @classmethod
+    def _coerce_setup_payoff(cls, v: Any) -> list[Any]:
+        if not isinstance(v, list):
+            return []
+        out: list[Any] = []
+        for item in v[:12]:
+            if isinstance(item, (SetupPayoffBeat, dict)):
+                out.append(item)
+            elif isinstance(item, str) and item.strip():
+                out.append({"element": item.strip(), "setup_page": 1, "payoff_page": 1, "how": ""})
+        return out
+
+
+class SlotBeatSpec(BaseModel):
+    """Durable Pass-2 per-slot dramatic function and silent-first layout plan."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    page_number: int = Field(default=1, ge=1)
+    slot_id: str = ""
+    silent: bool = False
+    dramatic_function: str = ""
+    visual_story_beat: str = ""
+    must_convey: str = ""
+    emotional_subtext: str = ""
+    visible_speakers: list[str] = Field(default_factory=list)
+    cross_gutter_lettering: bool = False
+    breakout_edges: list[str] = Field(default_factory=list)
+
+
+class PageCausalBeat(BaseModel):
+    """Durable Pass-2 per-page causal bridge preventing unexplained scene teleports."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    page_number: int = Field(ge=1)
+    scene_location: str = ""
+    entering_from: str = ""
+    page_goal: str = ""
+    conflict_turn: str = ""
+    exiting_to: str = ""
+    slot_beats: dict[str, SlotBeatSpec] = Field(default_factory=dict)
+
+
 class ProjectState(BaseModel):
     schema_version: Literal[1] = 1
     slug: str
@@ -1400,6 +1478,9 @@ class ProjectState(BaseModel):
     cast: dict[str, CastMember] = Field(default_factory=dict)
     locations: dict[str, LocationProfile] = Field(default_factory=dict)
     chapter_outline: list[ChapterSceneBeat] = Field(default_factory=list)
+    story_spine: StorySpine | None = None
+    page_beats: list[PageCausalBeat] = Field(default_factory=list)
+    latest_story_audit: dict[str, Any] | None = None
     continuity: ContinuityState = Field(default_factory=ContinuityState)
     pages: list[Page] = Field(min_length=1)
     director_notes: str = ""
@@ -1417,7 +1498,6 @@ class ProjectState(BaseModel):
     style_preset: str | None = None
     page_chrome: PageChromeConfig = Field(default_factory=PageChromeConfig)
     tone_harmonization: bool = True
-    default_music_theme: str | None = None
     parent_project_slug: str | None = None
     series_chapter_number: int = Field(default=1, ge=1)
     chat_history: list[ChatTurn] = Field(default_factory=list)

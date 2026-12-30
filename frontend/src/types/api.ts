@@ -1921,12 +1921,83 @@ export interface WritersRoomSlopAuditResponse {
 
 export interface WritersRoomSpine {
   premise?: string;
+  concrete_stakes?: string;
   human_conflict?: string;
+  protagonist_goal?: string;
   protagonist_flaw?: string;
   antagonist_logic?: string;
+  antagonist_plan?: string;
   irreversible_turn?: string;
+  climax_mechanism?: string;
   ending_resonance?: string;
+  setup_payoff_chain?: Array<{
+    element: string;
+    setup_page: number;
+    payoff_page: number;
+    how: string;
+  }>;
   banned_cliches?: string[];
+}
+
+export interface WritersRoomStoryCoherenceDeterministic {
+  passed: boolean;
+  coherence_score: number;
+  issue_count: number;
+  slop_issue_count: number;
+  issues: WritersRoomSlopIssue[];
+  slop_issues?: WritersRoomSlopIssue[];
+  metrics: {
+    interior_page_count: number;
+    balloon_count: number;
+    total_spoken_words: number;
+    avg_words_per_page: number;
+    median_words_per_balloon: number;
+    mean_words_per_balloon: number;
+    short_fragment_pct: number;
+    silent_panel_pct: number;
+    has_story_spine: boolean;
+    has_page_beats: boolean;
+    sample_line_parrots: number;
+    speaker_mismatches: number;
+    unbridged_jumps: number;
+  };
+}
+
+export interface WritersRoomColdReaderAudit {
+  cold_reader_summary?: string;
+  scores?: {
+    clarity_and_stakes: number;
+    causal_continuity: number;
+    character_motivation: number;
+    dialogue_naturalness: number;
+    setup_and_payoff: number;
+  };
+  llm_score?: number;
+  confusions?: string[];
+  panel_defects?: Array<{
+    page_number?: number;
+    slot_id?: string;
+    category?: string;
+    issue?: string;
+    concrete_fix?: string;
+  }>;
+  verdict?: string;
+  passed?: boolean;
+  error?: string;
+}
+
+export interface WritersRoomStoryAuditResponse {
+  ok: boolean;
+  slug: string;
+  used_llm: boolean;
+  engine_id: string | null;
+  model: string | null;
+  combined_score: number;
+  passed: boolean;
+  deterministic: WritersRoomStoryCoherenceDeterministic;
+  cold_reader?: WritersRoomColdReaderAudit | null;
+  story_spine?: WritersRoomSpine | null;
+  page_beats?: Array<Record<string, unknown>>;
 }
 
 export interface WritersRoomRewriteRequest {
@@ -1936,6 +2007,8 @@ export interface WritersRoomRewriteRequest {
   max_editor_passes?: number;
   deterministic_only?: boolean;
   dry_run?: boolean;
+  pipeline_mode?: "auto" | "standard" | "full_4pass";
+  run_cold_reader?: boolean;
 }
 
 export interface WritersRoomRewriteResponse {
@@ -1943,6 +2016,8 @@ export interface WritersRoomRewriteResponse {
   slug: string;
   dry_run: boolean;
   deterministic_only: boolean;
+  pipeline_mode?: string;
+  passes_executed?: string[];
   engine_id: string | null;
   model: string | null;
   editor_passes_run: number;
@@ -1951,6 +2026,11 @@ export interface WritersRoomRewriteResponse {
   converted_narrator_leaks: number;
   before: WritersRoomSlopAudit;
   after: WritersRoomSlopAudit;
+  coherence_before?: WritersRoomStoryCoherenceDeterministic | null;
+  coherence_after?: WritersRoomStoryCoherenceDeterministic | null;
+  cold_reader_after?: Record<string, unknown> | null;
+  story_spine?: WritersRoomSpine | null;
+  page_beats?: Array<Record<string, unknown>> | null;
   proposed_pages?: Array<Record<string, unknown>> | null;
   project?: ProjectState | null;
 }

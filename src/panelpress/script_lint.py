@@ -26,11 +26,13 @@ from panelpress.waivers import NON_WAIVABLE_LINT_CODES, find_waiver
 
 __all__ = [
     "CANONICAL_SFX_LEXICON",
+    "COHERENCE_LINT_CODES",
     "SFX_MOOD_BLACKLIST",
     "SFX_SPELLFIX_MAP",
     "SLOP_LINT_CODES",
     "ScriptLintError",
     "audit_dialogue_slop",
+    "audit_story_coherence",
     "is_canonical_sfx",
     "lint_project_script",
     "normalize_sfx_text",
@@ -768,6 +770,360 @@ def audit_dialogue_slop(project: ProjectState) -> dict[str, Any]:
         "median_words_per_balloon": round(median_words, 1),
         "mean_words_per_balloon": round(mean_words, 1),
         "issues": [iss.model_dump(mode="json") for iss in issues],
+    }
+
+
+COHERENCE_LINT_CODES: frozenset[str] = frozenset(
+    {
+        "sample_line_parroting",
+        "speaker_not_in_panel",
+        "cryptic_telegram_dialogue",
+        "thin_issue_narrative",
+        "unbridged_scene_jump",
+        "missing_story_spine",
+        "repeated_line_across_issue",
+    }
+)
+
+_NORM_ALNUM_RE = re.compile(r"[^a-z0-9']+")
+_SCENE_HEADER_ACT_PREFIX_RE = re.compile(r"^\s*act\s+[ivx0-9]+\s*(?:--|\u2014|-|:)\s*", re.IGNORECASE)
+_TRANSITION_ANCHOR_RE = re.compile(
+    r"\b(?:below|down(?:stairs)?|up(?:stairs)?|inside|outside|under(?:ground|vault)?|vault|stairs|staircase|"
+    r"belfry|lighthouse|harbor|bridge|deck|roof|balcony|tower|nave|cove|catwalk|shrine|forest|cafe|cockpit|pier|"
+    r"tunnel|cellar|chamber|hall|courtyard|made\s+it|followed|chased|dropped|fell|climbed|reached|escaped|"
+    r"moments?\s+later|minutes?\s+later|hours?\s+later|at\s+dawn|by\s+dawn|meanwhile)\b",
+    re.IGNORECASE,
+)
+
+
+def _norm_phrase(text: str) -> str:
+    return re.sub(r"\s+", " ", _NORM_ALNUM_RE.sub(" ", str(text or "").lower())).strip()
+
+
+def _extract_page_location_tokens(page: Any) -> tuple[set[str], set[str]]:
+    """Return (explicit_location_ids, header_place_tokens) for a page."""
+    loc_ids = {
+        str(sl.location_id).strip().lower()
+        for sl in page.slots.values()
+        if str(getattr(sl, "location_id", "") or "").strip()
+    }
+    hdr = _SCENE_HEADER_ACT_PREFIX_RE.sub("", str(getattr(page, "scene_header", "") or "")).strip()
+    hdr_tokens = {
+        w
+        for w in re.findall(r"[a-z]{4,}", hdr.lower())
+        if w not in _SLOP_STOPWORDS and w not in {"scene", "part", "issue", "page", "cover", "dossier"}
+    }
+    return loc_ids, hdr_tokens
+
+
+def audit_story_coherence(project: ProjectState) -> dict[str, Any]:
+    """Run deterministic Story Coherence & Anti-Cryptic Dialogue checks across an issue.
+
+    Designed so ANY director brain (including small local LLMs) gets concrete,
+    machine-verifiable feedback when a story becomes cryptic, disconnects speakers
+    from drawn characters, parrots sample lines, or teleports across locations.
+    """
+    from panelpress.templates_meta import KOMA_TEMPLATES, resolve_template_id
+
+    slop = audit_dialogue_slop(project)
+    issues: list[ScriptLintIssue] = []
+
+    interior_pages: list[Any] = []
+    word_counts: list[int] = []
+    short_fragment_count = 0
+    total_spoken_words = 0
+    seen_lines: dict[str, str] = {}
+    sample_line_parrots = 0
+    speaker_mismatches = 0
+    unbridged_jumps = 0
+
+    for page in project.pages:
+        tpl_id = resolve_template_id(page.template_id)
+        if KOMA_TEMPLATES.get(tpl_id, {}).get("is_cover", False):
+            continue
+        interior_pages.append(page)
+        ordered_slot_ids = [
+            sid for sid in KOMA_TEMPLATES.get(tpl_id, {}).get("slot_ids", []) if sid in page.slots
+        ] or sorted(page.slots.keys())
+
+        for sid in ordered_slot_ids:
+            slot = page.slots[sid]
+            panel_loc = slot.panel_id or f"p{page.page_number}_{sid}"
+            chunks_low = " ".join(c for c in (slot.chunks or []) if c).lower()
+
+            for cap in slot.captions:
+                total_spoken_words += len([w for w in str(cap.text or "").split() if w.strip()])
+
+            for b_idx, bal in enumerate(slot.balloons):
+                txt = str(bal.text or "").strip()
+                if not txt:
+                    continue
+                loc = f"{panel_loc}.balloons[{b_idx}]"
+                words = [w for w in txt.split() if w.strip()]
+                wlen = len(words)
+                word_counts.append(wlen)
+                total_spoken_words += wlen
+                if wlen <= 5:
+                    short_fragment_count += 1
+
+                norm_txt = _norm_phrase(txt)
+
+                # 1. Repeated identical line across the issue
+                if len(norm_txt) >= 8 and wlen >= 2:
+                    if norm_txt in seen_lines:
+                        issues.append(
+                            ScriptLintIssue(
+                                code="repeated_line_across_issue",
+                                severity="warning",
+                                location=loc,
+                                message=(
+                                    f"Balloon at {loc} repeats an earlier line from {seen_lines[norm_txt]}; "
+                                    "advance the scene instead of looping dialogue."
+                                ),
+                                auto_cleaned=False,
+                                before=txt,
+                                after=None,
+                            )
+                        )
+                    else:
+                        seen_lines[norm_txt] = loc
+
+                # 2. Sample-line parroting check
+                member = _match_cast_for_speaker(project, bal.speaker)
+                if member is not None and getattr(member, "sample_lines", None):
+                    bal_tokens = _content_word_set(txt)
+                    for sample in member.sample_lines:
+                        norm_s = _norm_phrase(sample)
+                        if not norm_s:
+                            continue
+                        sample_tokens = _content_word_set(sample)
+                        jacc = (
+                            len(bal_tokens & sample_tokens) / float(len(bal_tokens | sample_tokens))
+                            if (bal_tokens and sample_tokens)
+                            else 0.0
+                        )
+                        if (len(norm_s) >= 10 and norm_s in norm_txt) or (
+                            len(sample_tokens) >= 3 and jacc >= 0.75
+                        ):
+                            sample_line_parrots += 1
+                            issues.append(
+                                ScriptLintIssue(
+                                    code="sample_line_parroting",
+                                    severity="warning",
+                                    location=loc,
+                                    message=(
+                                        f"{member.name} parroted Cast Bible sample_line {sample!r} at {loc}; "
+                                        "write fresh dialogue reacting specifically to this panel's beat."
+                                    ),
+                                    auto_cleaned=False,
+                                    before=txt,
+                                    after=None,
+                                )
+                            )
+                            break
+
+                # 3. Speaker-presence mismatch (speaking cast member not drawn in panel)
+                if (
+                    member is not None
+                    and bal.style in {"speech", "shout"}
+                    and "(off" not in txt.lower()
+                    and "radio" not in txt.lower()
+                ):
+                    cid = str(getattr(member, "id", "") or "").strip().lower()
+                    m_name = str(getattr(member, "name", "") or "").strip().lower()
+                    m_first = m_name.split(" ", 1)[0] if m_name else ""
+                    bound_ids = {str(x).strip().lower() for x in (slot.character_profile_ids or []) if str(x).strip()}
+                    named_in_chunks = bool(
+                        (m_name and m_name in chunks_low)
+                        or (m_first and len(m_first) >= 3 and re.search(rf"\b{re.escape(m_first)}\b", chunks_low))
+                        or (cid and len(cid) >= 3 and re.search(rf"\b{re.escape(cid)}\b", chunks_low))
+                    )
+                    explicit_other_cast = bool(bound_ids and cid not in bound_ids and not named_in_chunks)
+                    explicit_no_humans_env = bool(
+                        slot.panel_type == "environment"
+                        and "no humans" in chunks_low
+                        and not named_in_chunks
+                        and not bound_ids
+                    )
+                    if explicit_other_cast or explicit_no_humans_env:
+                        speaker_mismatches += 1
+                        issues.append(
+                            ScriptLintIssue(
+                                code="speaker_not_in_panel",
+                                severity="warning",
+                                location=loc,
+                                message=(
+                                    f"Speaker {member.name!r} speaks at {loc}, but does not appear in that panel's "
+                                    "bound cast or visual description; move the line to a panel where they appear or mark as caption/offscreen."
+                                ),
+                                auto_cleaned=False,
+                                before=txt,
+                                after=None,
+                            )
+                        )
+
+    # 4. Unbridged scene location jumps across consecutive interior pages
+    for idx in range(1, len(interior_pages)):
+        prev_pg = interior_pages[idx - 1]
+        curr_pg = interior_pages[idx]
+        prev_locs, prev_hdr = _extract_page_location_tokens(prev_pg)
+        curr_locs, curr_hdr = _extract_page_location_tokens(curr_pg)
+        location_changed = False
+        if prev_locs and curr_locs and not (prev_locs & curr_locs):
+            location_changed = True
+        elif prev_hdr and curr_hdr and not (prev_hdr & curr_hdr):
+            # Only treat header changes as location jumps when concrete location nouns appear in visual chunks
+            curr_vis = " ".join(
+                " ".join(sl.chunks or []) for sl in list(curr_pg.slots.values())[:2]
+            ).lower()
+            prev_vis = " ".join(
+                " ".join(sl.chunks or []) for sl in list(prev_pg.slots.values())[-2:]
+            ).lower()
+            place_nouns = {
+                "vault", "observatory", "balcony", "bridge", "harbor", "lighthouse", "cove",
+                "belfry", "nave", "abbey", "stairs", "staircase", "roof", "alley", "office",
+                "catwalk", "shrine", "forest", "cafe", "cockpit", "pier", "tunnel", "cellar",
+            }
+            prev_places = {p for p in place_nouns if re.search(rf"\b{p}\b", prev_vis)}
+            curr_places = {p for p in place_nouns if re.search(rf"\b{p}\b", curr_vis)}
+            if prev_places and curr_places and not (prev_places & curr_places):
+                location_changed = True
+
+        if location_changed:
+            tpl_curr = resolve_template_id(curr_pg.template_id)
+            ordered_curr = [
+                sid for sid in KOMA_TEMPLATES.get(tpl_curr, {}).get("slot_ids", []) if sid in curr_pg.slots
+            ] or sorted(curr_pg.slots.keys())
+            opening_slots = [curr_pg.slots[sid] for sid in ordered_curr[:2]]
+            has_caption = any(bool(sl.captions) for sl in opening_slots)
+            opening_text = " ".join(
+                b.text for sl in opening_slots for b in sl.balloons
+            )
+            has_bridge_anchor = bool(_TRANSITION_ANCHOR_RE.search(opening_text))
+            if not has_caption and not has_bridge_anchor:
+                unbridged_jumps += 1
+                issues.append(
+                    ScriptLintIssue(
+                        code="unbridged_scene_jump",
+                        severity="warning",
+                        location=f"p{curr_pg.page_number}",
+                        message=(
+                            f"Page {curr_pg.page_number} jumps to a new location from Page {prev_pg.page_number} "
+                            "without a brief place/time caption or orienting opening dialogue line; add a 3-7 word bridge so readers do not feel teleported."
+                        ),
+                        auto_cleaned=False,
+                        before=f"p{prev_pg.page_number} -> p{curr_pg.page_number}",
+                        after=None,
+                    )
+                )
+
+    # 5. Cryptic telegram over-compression check (the inverse of overlong_balloon!)
+    balloon_count = len(word_counts)
+    median_words = float(statistics.median(word_counts)) if word_counts else 0.0
+    mean_words = (sum(word_counts) / float(balloon_count)) if balloon_count else 0.0
+    short_fragment_ratio = (short_fragment_count / float(balloon_count)) if balloon_count else 0.0
+
+    if len(interior_pages) >= 2 and balloon_count >= 8:
+        if (median_words < 4.8 and mean_words < 5.6) or short_fragment_ratio >= 0.65:
+            issues.append(
+                ScriptLintIssue(
+                    code="cryptic_telegram_dialogue",
+                    severity="warning",
+                    location="project",
+                    message=(
+                        f"Dialogue is over-compressed into cryptic short fragments "
+                        f"(median {median_words:.1f}w, mean {mean_words:.1f}w, {short_fragment_ratio * 100:.0f}% <= 5 words). "
+                        "Mix punchy reactions with clear 7-12 word spoken lines that state concrete stakes, character motives, and cause-and-effect."
+                    ),
+                    auto_cleaned=False,
+                    before=f"median={median_words:.1f}w, <=5w={short_fragment_ratio * 100:.0f}%",
+                    after="target median 6-9w, mean 7-10w",
+                )
+            )
+
+    # 6. Thin issue narrative (too few total spoken words per interior page to convey plot)
+    avg_words_per_page = (
+        total_spoken_words / float(len(interior_pages)) if interior_pages else 0.0
+    )
+    if len(interior_pages) >= 3 and balloon_count > 0 and avg_words_per_page < 14.0:
+        issues.append(
+            ScriptLintIssue(
+                code="thin_issue_narrative",
+                severity="warning",
+                location="project",
+                message=(
+                    f"Issue averages only {avg_words_per_page:.1f} dialogue/caption words per interior page "
+                    "(too sparse for a cold reader to follow stakes, motives, and turn). Aim for 20-45 words/page while keeping 25-35% silent panels."
+                ),
+                auto_cleaned=False,
+                before=f"{avg_words_per_page:.1f} words/page",
+                after="20-45 words/page",
+            )
+        )
+
+    # 7. Missing durable Story Spine on multi-page issue
+    spine = getattr(project, "story_spine", None)
+    has_story_spine = bool(
+        spine is not None
+        and (
+            str(getattr(spine, "concrete_stakes", "") or "").strip()
+            or str(getattr(spine, "human_conflict", "") or "").strip()
+        )
+    )
+    if len(interior_pages) >= 3 and not has_story_spine:
+        issues.append(
+            ScriptLintIssue(
+                code="missing_story_spine",
+                severity="warning",
+                location="project",
+                message=(
+                    "Multi-page issue has no locked Story Spine (concrete stakes, antagonist plan, climax mechanism, setup/payoff). "
+                    "Call plan_story_spine first so any director model stays causally coherent."
+                ),
+                auto_cleaned=False,
+                before="none",
+                after="locked StorySpine",
+            )
+        )
+
+    # Score calculation (0..100)
+    penalties = {
+        "sample_line_parroting": 8,
+        "speaker_not_in_panel": 10,
+        "cryptic_telegram_dialogue": 18,
+        "thin_issue_narrative": 15,
+        "unbridged_scene_jump": 8,
+        "missing_story_spine": 10,
+        "repeated_line_across_issue": 8,
+    }
+    score = 100
+    for iss in issues:
+        score -= penalties.get(iss.code, 6)
+    score -= min(30, int(slop.get("slop_issue_count") or 0) * 6)
+    score = max(0, min(100, score))
+
+    return {
+        "passed": score >= 78 and len(issues) == 0 and bool(slop.get("passed", True)),
+        "coherence_score": score,
+        "issue_count": len(issues),
+        "slop_issue_count": int(slop.get("slop_issue_count") or 0),
+        "issues": [iss.model_dump(mode="json") for iss in issues],
+        "slop_issues": slop.get("issues") or [],
+        "metrics": {
+            "interior_page_count": len(interior_pages),
+            "balloon_count": balloon_count,
+            "total_spoken_words": total_spoken_words,
+            "avg_words_per_page": round(avg_words_per_page, 1),
+            "median_words_per_balloon": round(median_words, 1),
+            "mean_words_per_balloon": round(mean_words, 1),
+            "short_fragment_pct": round(short_fragment_ratio * 100.0, 1),
+            "silent_panel_pct": slop.get("silent_panel_pct", 0.0),
+            "has_story_spine": has_story_spine,
+            "has_page_beats": bool(getattr(project, "page_beats", None)),
+            "sample_line_parrots": sample_line_parrots,
+            "speaker_mismatches": speaker_mismatches,
+            "unbridged_jumps": unbridged_jumps,
+        },
     }
 
 
