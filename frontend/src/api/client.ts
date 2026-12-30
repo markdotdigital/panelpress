@@ -40,6 +40,8 @@ import type {
   SlotShootoutPromoteRequest,
   SlotShootoutPromoteResponse,
   FontsResponse,
+  GenerateLyriaScoreRequest,
+  GenerateLyriaScoreResponse,
   GuardPolicy,
   HealthResponse,
   KomaTemplateId,
@@ -1402,6 +1404,20 @@ export async function fetchProjectDiagnostics(
 
 export async function fetchAudioCatalog(): Promise<AudioCatalogResponse> {
   const { data } = await requestJson<AudioCatalogResponse>("/api/audio/catalog");
+  return data;
+}
+
+export async function generateLyriaScore(
+  slug: string,
+  payload: GenerateLyriaScoreRequest = {}
+): Promise<GenerateLyriaScoreResponse> {
+  const { data } = await requestJson<GenerateLyriaScoreResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/audio/generate-score`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
   return data;
 }
 

@@ -95,7 +95,7 @@ def test_llms_txt_and_mcp_discovery_lifecycle(tmp_path: Path) -> None:
     djson = disc.json()
     assert djson["ok"] is True
     assert djson["transport"] == "streamable-http"
-    assert djson["tools_count"] == 80
+    assert djson["tools_count"] == 81
     assert "inspect_image" in djson["tools"]
     assert "manage_waivers" in djson["tools"]
     assert "inspect_page_panels" in djson["tools"]
@@ -715,7 +715,7 @@ def test_showrunner_turn_cancel_stops_active_turn_before_mutations(tmp_path: Pat
 def test_mcp_tool_annotations_and_protocol_version_negotiation(tmp_path: Path) -> None:
     assert PROTOCOL_VERSION == "2025-03-26"
     assert SUPPORTED_PROTOCOL_VERSIONS == ("2025-03-26", "2024-11-05")
-    assert len(MCP_TOOLS) == 80
+    assert len(MCP_TOOLS) == 81
 
     expected_annotations: dict[str, dict[str, bool]] = {
         "list_engines": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
@@ -782,6 +782,7 @@ def test_mcp_tool_annotations_and_protocol_version_negotiation(tmp_path: Path) -
         "apply_style_preset": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         "render_page": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
         "preview_voice": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+        "compose_lyria_score": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "export_audio_drama": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "export_motion_comic_video": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "run_slot_shootout": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
@@ -803,7 +804,7 @@ def test_mcp_tool_annotations_and_protocol_version_negotiation(tmp_path: Path) -
 
     client = _make_studio_client(tmp_path)
     listed = _rpc(client, "tools/list", req_id=101).json()["result"]["tools"]
-    assert len(listed) == 80
+    assert len(listed) == 81
     for tool in listed:
         ann = tool.get("annotations")
         assert isinstance(ann, dict), f"Missing annotations on {tool['name']}"

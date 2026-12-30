@@ -1401,7 +1401,7 @@ def test_score_synth_v3_loop_seams_peak_and_ebur128_mix_telemetry(
     from panelpress.compositor.video_export import export_motion_comic_video, resolve_ffmpeg_binary
     from panelpress.score_synth import SCORE_SYNTH_VERSION, SCORE_THEMES, synthesize_music_score_wav
 
-    assert SCORE_SYNTH_VERSION == "v3"
+    assert SCORE_SYNTH_VERSION == "v4"
     for theme in (SCORE_THEMES[0], SCORE_THEMES[3], SCORE_THEMES[8]):
         wav_bytes = synthesize_music_score_wav(theme, duration_sec=4.0, sample_rate=24000, stereo=True)
         with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
@@ -1674,7 +1674,7 @@ def test_writers_room_rest_and_mcp_integration(
     # 5. MCP discovery & tools/call for audit_dialogue_slop and rewrite_dialogue_writers_room
     disc = client.get("/mcp")
     assert disc.status_code == 200
-    assert disc.json()["tools_count"] == 80
+    assert disc.json()["tools_count"] == 81
     assert {"audit_dialogue_slop", "rewrite_dialogue_writers_room"}.issubset(set(disc.json()["tools"]))
 
     mcp_audit = client.post(

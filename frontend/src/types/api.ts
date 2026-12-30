@@ -1661,6 +1661,40 @@ export interface AudioCatalogResponse {
   sfx_categories: string[];
   ambient_beds: string[];
   music_themes: MusicThemeMeta[];
+  lyria_available?: boolean;
+  lyria_models?: string[];
+}
+
+export interface LyriaScoreTrackResult {
+  ok: boolean;
+  page_number: number | null;
+  theme: string;
+  rel_path: string;
+  audio_url: string;
+  duration_sec: number;
+  cached: boolean;
+  model: string;
+  source: string;
+  rms_dbfs?: number | null;
+  peak_dbfs?: number | null;
+}
+
+export interface GenerateLyriaScoreRequest {
+  model?: string;
+  page_numbers?: number[];
+  themes?: Record<number, string>;
+  dynamic_page_scores?: boolean;
+  force?: boolean;
+  custom_prompt?: string | null;
+}
+
+export interface GenerateLyriaScoreResponse {
+  ok: boolean;
+  slug: string;
+  model: string;
+  generated_count: number;
+  skipped_cached_count: number;
+  tracks: LyriaScoreTrackResult[];
 }
 
 export interface SynthesizeBeatResult {

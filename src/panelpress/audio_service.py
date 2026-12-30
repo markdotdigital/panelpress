@@ -65,6 +65,11 @@ from panelpress.compositor.lettering import (
 )
 from panelpress.config import ConfigManager
 from panelpress.models import CastMember, EngineConfig, Page, ProjectState, Slot
+from panelpress.music_gen import (
+    LYRIA_CATALOG_MODELS,
+    find_cached_lyria_score,
+    is_lyria_configured,
+)
 from panelpress.project_store import ProjectStore, resolve_safe_repo_path
 from panelpress.score_synth import (
     ensure_music_score_wav,
@@ -953,12 +958,14 @@ def list_ambient_categories() -> list[str]:
     return list(_CANONICAL_AMBIENT_CATEGORIES)
 
 
-def get_audio_catalog() -> dict[str, Any]:
+def get_audio_catalog(config_manager: Any = None) -> dict[str, Any]:
     """Return the complete PanelPress sound-design catalog (foley SFX, ambient beds, musical scores)."""
     return {
         "sfx_categories": list_sfx_categories(),
         "ambient_beds": list_ambient_categories(),
         "music_themes": list_music_themes(),
+        "lyria_available": is_lyria_configured(config_manager),
+        "lyria_models": list(LYRIA_CATALOG_MODELS),
     }
 
 
@@ -1665,6 +1672,7 @@ def build_playback_script(
         scene_hint: str = "",
         *,
         resolved_theme: str | None = None,
+        page_number: int | None = None,
     ) -> dict[str, Any]:
         eff_theme = resolved_theme or infer_music_theme(
             style_preset=getattr(project, "style_preset", None),
@@ -1673,6 +1681,14 @@ def build_playback_script(
             text_hint=f"{project.title} {scene_hint}",
             explicit_theme=music_theme,
         )
+        lyria_hit = find_cached_lyria_score(
+            project.slug,
+            project_dir,
+            eff_theme,
+            page_number=page_number,
+        )
+        if lyria_hit is not None:
+            return lyria_hit
         if eff_theme not in music_beds:
             if readonly:
                 from panelpress.score_synth import music_cache_key as _music_cache_key
@@ -1686,6 +1702,7 @@ def build_playback_script(
                     "audio_url": f"/api/projects/{project.slug}/files/audio/{key}.wav" if exists else None,
                     "duration_sec": wav_duration_sec(wav_p) if exists else 0.0,
                     "cached": exists,
+                    "source": "procedural",
                 }
             else:
                 score = ensure_music_score_wav(
@@ -1695,7 +1712,7 @@ def build_playback_script(
                     stereo=True,
                     music_engine=music_score_engine,
                 )
-                music_beds[eff_theme] = score
+                music_beds[eff_theme] = {**score, "source": "procedural"}
         return music_beds[eff_theme]
 
     pages = sorted(project.pages, key=lambda p: p.page_number)
@@ -2040,7 +2057,7 @@ def build_playback_script(
             cov_slot = page.slots.get("s1")
             cov_loc, cov_mood = _resolve_beat_location_and_mood(project, page, cov_slot)
             cov_amb = _get_ambient_meta(cov_loc, cov_mood)
-            cov_mus = _get_music_meta(cov_mood, page.scene_header or "", resolved_theme=page_resolved_theme)
+            cov_mus = _get_music_meta(cov_mood, page.scene_header or "", resolved_theme=page_resolved_theme, page_number=page.page_number)
             if parts:
                 _append_beat(
                     kind="cover_title",
@@ -2101,7 +2118,7 @@ def build_playback_script(
             cov_slot = page.slots.get("s1")
             cov_loc, cov_mood = _resolve_beat_location_and_mood(project, page, cov_slot)
             cov_amb = _get_ambient_meta(cov_loc, cov_mood)
-            cov_mus = _get_music_meta(cov_mood, page.scene_header or "", resolved_theme=page_resolved_theme)
+            cov_mus = _get_music_meta(cov_mood, page.scene_header or "", resolved_theme=page_resolved_theme, page_number=page.page_number)
             if syn_txt:
                 _append_beat(
                     kind="cover_synopsis",
@@ -2169,9 +2186,9 @@ def build_playback_script(
                 and (has_multi_loc_moods or not dynamic_page_scores or total_interior_pages <= 1)
             )
             slot_mus = (
-                _get_music_meta(slot_mood, page.scene_header or "")
+                _get_music_meta(slot_mood, page.scene_header or "", page_number=page.page_number)
                 if use_loc_mood_theme
-                else _get_music_meta(slot_mood, page.scene_header or "", resolved_theme=page_resolved_theme)
+                else _get_music_meta(slot_mood, page.scene_header or "", resolved_theme=page_resolved_theme, page_number=page.page_number)
             )
             if use_loc_mood_theme and not page_loc_override_recorded:
                 page_music_themes[str(page.page_number)] = str(slot_mus["theme"])
@@ -3536,7 +3553,6 @@ def export_audio_drama_mix(
         page_music_themes = {
             k: v for k, v in page_music_themes.items() if int(k) in allowed_set
         }
-    audio_dir = pdir / "audio"
     exports_dir = pdir / "exports"
     exports_dir.mkdir(parents=True, exist_ok=True)
     warnings: list[str] = []
@@ -3554,8 +3570,8 @@ def export_audio_drama_mix(
         if not url or "/files/audio/" not in url:
             return None
         fname = url.rsplit("/files/audio/", 1)[-1]
-        cand = audio_dir / fname
-        if cand.is_file() and cand.stat().st_size >= 44:
+        cand = resolve_safe_repo_path(f"audio/{fname}", pdir)
+        if cand is not None and cand.is_file() and cand.stat().st_size >= 44:
             try:
                 arr = _read_wav_mono_f64(cand, target_sr=sr)
                 return arr if arr.size > 0 else None
@@ -3567,8 +3583,8 @@ def export_audio_drama_mix(
         if not url or "/files/audio/" not in url:
             return None
         fname = url.rsplit("/files/audio/", 1)[-1]
-        cand = audio_dir / fname
-        if cand.is_file() and cand.stat().st_size >= 44:
+        cand = resolve_safe_repo_path(f"audio/{fname}", pdir)
+        if cand is not None and cand.is_file() and cand.stat().st_size >= 44:
             try:
                 wl, wr = _read_wav_stereo_f64(cand, target_sr=sr)
                 return (wl, wr) if wl.size > 0 else None

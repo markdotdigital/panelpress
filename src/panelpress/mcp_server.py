@@ -1942,6 +1942,38 @@ MCP_TOOLS: list[dict[str, Any]] = [
         open_world=True,
     ),
     _tool_spec(
+        "compose_lyria_score",
+        "Compose strictly-instrumental Google Lyria film-score WAV loops for interior comic pages (requires GEMINI_API_KEY). Cached scores are automatically preferred over procedural synthesis in the Cinema Player, Audio Drama WAV, Motion Comic MP4, and Episode Reel exports.",
+        {
+            "slug": {"type": "string", "description": "Target project slug."},
+            "model": {
+                "type": "string",
+                "enum": ["lyria-3-clip-preview", "lyria-3-pro-preview", "lyria-3.5", "lyria-4"],
+                "description": "Google Lyria model ID (default lyria-3-clip-preview).",
+            },
+            "page_numbers": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "Optional subset of 1-based page numbers to score (defaults to all interior pages).",
+            },
+            "themes": {
+                "type": "object",
+                "description": "Optional map of page number string -> music_theme override.",
+            },
+            "dynamic_page_scores": {
+                "type": "boolean",
+                "description": "Use dramatic-arc per-page score motifs when themes are not explicitly overridden (default true).",
+            },
+            "force": {"type": "boolean", "description": "Regenerate even if a cached Lyria WAV exists (default false)."},
+            "custom_prompt": {"type": "string", "description": "Optional instrumental mood/instrumentation direction (vocals automatically banned)."},
+        },
+        required=["slug"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=True,
+    ),
+    _tool_spec(
         "export_audio_drama",
         "Mix dialogue/captions, foley SFX, and sidechain-ducked ambient beds into a mastered full-issue WAV file under exports/.",
         {
@@ -3715,6 +3747,13 @@ class PanelPressMCPServer:
             payload = {k: v for k, v in args.items() if k != "slug" and v is not None}
             _, data, is_err = await self._request_json(
                 client, "POST", f"/api/projects/{slug}/playback/voice-preview", json_body=payload
+            )
+            return _text_result(data, is_error=is_err)
+
+        if name == "compose_lyria_score":
+            payload = {k: v for k, v in args.items() if k != "slug" and v is not None}
+            _, data, is_err = await self._request_json(
+                client, "POST", f"/api/projects/{slug}/audio/generate-score", json_body=payload
             )
             return _text_result(data, is_error=is_err)
 

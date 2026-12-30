@@ -376,7 +376,7 @@ SCENE 2: Vault Climax [pacing: radial]
 
 
 def test_wave12_episode_reel_stitcher_and_mcp_68_tools(tmp_path: Path, monkeypatch) -> None:
-    assert len(MCP_TOOLS) == 80
+    assert len(MCP_TOOLS) == 81
     tool_names = {t["name"] for t in MCP_TOOLS}
     assert "export_episode_reel" in tool_names
     assert "list_audio_catalog" in tool_names

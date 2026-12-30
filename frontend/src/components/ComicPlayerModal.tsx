@@ -52,6 +52,7 @@ import {
   exportMotionComicVideo,
   fetchJobStatus,
   fetchProjectDiagnostics,
+  generateLyriaScore,
   getPlaybackScript,
   projectFileUrl,
   synthesizePlaybackBeats,
@@ -182,7 +183,7 @@ interface ComicPlayerModalProps {
 }
 
 export const AMBIENT_BED_VOLUME = 0.1;
-export const MUSIC_SCORE_VOLUME = 0.16;
+export const MUSIC_SCORE_VOLUME = 0.55;
 export const BEAT_GAP_MS = 320;
 export const WATCH_HUD_IDLE_MS = 2500;
 
@@ -394,7 +395,7 @@ export function syncMusicAudio(
 ): void {
   const musicOn = opts.enabled !== false;
   const baseVol = typeof opts.volume === "number" ? Math.max(0, Math.min(1, opts.volume)) : MUSIC_SCORE_VOLUME;
-  const effVol = opts.ducking ? baseVol * 0.34 : baseVol;
+  const effVol = opts.ducking ? baseVol * 0.52 : baseVol;
   const targetVol = opts.muted || !musicOn ? 0 : effVol;
 
   const state = opts.crossfadeState ?? null;
@@ -786,6 +787,9 @@ export function ComicPlayerModal({
   const [sfxGain, setSfxGain] = useState(0.9);
   const [ambientGain, setAmbientGain] = useState(AMBIENT_BED_VOLUME);
   const [musicGain, setMusicGain] = useState(MUSIC_SCORE_VOLUME);
+  const [composingLyria, setComposingLyria] = useState(false);
+  const [lyriaStatus, setLyriaStatus] = useState<string | null>(null);
+  const [lyriaError, setLyriaError] = useState<string | null>(null);
   const [spatialStereo, setSpatialStereo] = useState(true);
   const [reverbAmount, setReverbAmount] = useState(0.18);
   const [reelChapters, setReelChapters] = useState<string[]>(() => [project.slug]);
@@ -2741,7 +2745,7 @@ export function ComicPlayerModal({
                 aria-label="Music score channel volume"
                 aria-valuetext={`${Math.round(musicGain * 100)}%`}
                 min={0}
-                max={0.6}
+                max={1.0}
                 step={0.02}
                 value={musicGain}
                 onChange={(e) => setMusicGain(Number(e.target.value))}
@@ -2751,6 +2755,49 @@ export function ComicPlayerModal({
                 {Math.round(musicGain * 100)}%
               </span>
             </label>
+            <div className="flex flex-col gap-1">
+              <button
+                type="button"
+                data-testid="compose-lyria-score-btn"
+                disabled={composingLyria}
+                onClick={async () => {
+                  setComposingLyria(true);
+                  setLyriaError(null);
+                  setLyriaStatus("Composing Lyria score...");
+                  try {
+                    const res = await generateLyriaScore(project.slug, {
+                      dynamic_page_scores: true,
+                    });
+                    setLyriaStatus(
+                      res.generated_count > 0
+                        ? `Lyria composed ${res.generated_count} track${res.generated_count === 1 ? "" : "s"}`
+                        : `Using ${res.skipped_cached_count} cached Lyria track${res.skipped_cached_count === 1 ? "" : "s"}`
+                    );
+                    await loadScript(true);
+                  } catch (err) {
+                    setLyriaStatus(null);
+                    setLyriaError(err instanceof Error ? err.message : "Lyria score generation failed");
+                  } finally {
+                    setComposingLyria(false);
+                  }
+                }}
+                className="w-full h-8 px-2.5 rounded-lg bg-fuchsia-500/15 hover:bg-fuchsia-500/25 border border-fuchsia-400/30 text-[10px] font-medium text-fuchsia-200 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-wait transition-colors"
+                title="Compose instrumental Google Lyria film-score loops per interior page (uses GEMINI_API_KEY)"
+              >
+                <Sparkles className="w-3 h-3" />
+                {composingLyria ? "Composing Lyria Score..." : "Compose Lyria Film Score"}
+              </button>
+              {lyriaStatus && (
+                <div data-testid="lyria-score-status" className="text-[10px] text-emerald-300 leading-tight">
+                  {lyriaStatus}
+                </div>
+              )}
+              {lyriaError && (
+                <div data-testid="lyria-score-error" className="text-[10px] text-rose-300 leading-tight">
+                  {lyriaError}
+                </div>
+              )}
+            </div>
             <label className="flex items-center justify-between gap-2 text-[11px] text-[#A6ADBC]">
               <span className="shrink-0">Theme</span>
               <select

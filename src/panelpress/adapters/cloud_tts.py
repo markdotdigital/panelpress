@@ -46,6 +46,9 @@ GEMINI_TTS_DEFAULT_MODEL = "gemini-2.5-flash-preview-tts"
 GEMINI_TTS_CATALOG_MODELS: tuple[str, ...] = (
     "gemini-2.5-flash-preview-tts",
     "gemini-2.5-pro-preview-tts",
+    "gemini-3.1-flash-tts-preview",
+    "gemini-3.8-flash-tts",
+    "gemini-3.8-flash-lite-tts",
 )
 GEMINI_TTS_DEFAULT_KEY_ENV = "GEMINI_API_KEY"
 GEMINI_TTS_SAMPLE_RATE = 24000
