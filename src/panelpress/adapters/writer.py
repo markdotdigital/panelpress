@@ -824,6 +824,8 @@ class LMStudioAdapter(WriterEngineAdapter):
             with urllib.request.urlopen(req, timeout=float(kwargs.get("timeout", 240.0))) as resp:
                 return json.loads(resp.read().decode("utf-8"))
 
+        active_payload = payload
+        effective_ctx = ctx_len
         try:
             data = _post_chat(payload)
         except urllib.error.HTTPError as http_err:
@@ -833,7 +835,6 @@ class LMStudioAdapter(WriterEngineAdapter):
                 http_err.close()
 
             retried_data: dict[str, Any] | None = None
-            active_payload = payload
             active_err_code = http_err.code
             active_err_reason = http_err.reason
             if (
@@ -870,11 +871,13 @@ class LMStudioAdapter(WriterEngineAdapter):
                     context_length=expanded_ctx,
                     force_reload=True,
                 ):
+                    effective_ctx = expanded_ctx
                     retry_payload = dict(active_payload)
                     retry_payload["max_tokens"] = min(
                         int(max_tokens),
                         max(1024, expanded_ctx - needed - 256),
                     )
+                    active_payload = retry_payload
                     try:
                         retried_data = _post_chat(retry_payload)
                     except urllib.error.HTTPError as retry_err:
@@ -891,16 +894,68 @@ class LMStudioAdapter(WriterEngineAdapter):
                 ) from http_err
             data = retried_data
 
-        choices = data.get("choices") or []
-        msg = (choices[0].get("message") if choices and isinstance(choices[0], dict) else None) or {}
-        raw_content_str = _normalize_message_content(msg.get("content"))
-        reasoning_field = str(
-            msg.get("reasoning_content") or msg.get("reasoning") or ""
-        ).strip()
-        clean_content, inline_thinking = strip_llm_thinking(raw_content_str)
-        combined_reasoning = "\n\n".join(
-            p for p in (reasoning_field, inline_thinking) if p
-        ).strip()
+        def _extract_choice_fields(
+            resp_data: dict[str, Any],
+        ) -> tuple[dict[str, Any], str, str, str]:
+            ch = resp_data.get("choices") or []
+            choice0 = ch[0] if ch and isinstance(ch[0], dict) else {}
+            m = choice0.get("message") if isinstance(choice0.get("message"), dict) else {}
+            raw_c = _normalize_message_content(m.get("content"))
+            reas_f = str(m.get("reasoning_content") or m.get("reasoning") or "").strip()
+            clean_c, inline_t = strip_llm_thinking(raw_c)
+            comb_r = "\n\n".join(p for p in (reas_f, inline_t) if p).strip()
+            return m, raw_c, clean_c, comb_r
+
+        msg, raw_content_str, clean_content, combined_reasoning = _extract_choice_fields(data)
+        has_tool_calls = isinstance(msg.get("tool_calls"), list) and bool(msg.get("tool_calls"))
+
+        # Reasoning GGUFs in LM Studio sometimes ignore `chat_template_kwargs.enable_thinking=False`
+        # and exhaust `max_tokens` inside `reasoning_content`, leaving `content` empty.
+        # Automatically retry once with `reasoning_effort="low"` and a safely boosted token cap.
+        if not clean_content and combined_reasoning and not has_tool_calls:
+            cur_max = int(active_payload.get("max_tokens") or eff_max_tokens)
+            ctx_cap = max(1024, effective_ctx - (1536 if json_mode else 2048))
+            boosted_max = min(ctx_cap, max(cur_max, min(max(cur_max * 2, 3584), 8192)))
+            if active_payload.get("reasoning_effort") != "low" or boosted_max > cur_max:
+                retry_reasoning_payload = dict(active_payload)
+                retry_reasoning_payload.pop("chat_template_kwargs", None)
+                retry_reasoning_payload["reasoning_effort"] = "low"
+                retry_reasoning_payload["max_tokens"] = boosted_max
+                retry_resp: dict[str, Any] | None = None
+                try:
+                    retry_resp = _post_chat(retry_reasoning_payload)
+                except urllib.error.HTTPError as retry_err:
+                    try:
+                        retry_err.read()
+                    finally:
+                        retry_err.close()
+                    if retry_err.code in (400, 422):
+                        no_effort_payload = dict(retry_reasoning_payload)
+                        no_effort_payload.pop("reasoning_effort", None)
+                        try:
+                            retry_resp = _post_chat(no_effort_payload)
+                        except urllib.error.HTTPError as retry_err2:
+                            try:
+                                retry_err2.read()
+                            finally:
+                                retry_err2.close()
+                        except Exception:
+                            retry_resp = None
+                except Exception:
+                    retry_resp = None
+
+                if retry_resp is not None:
+                    r_msg, r_raw, r_clean, r_reasoning = _extract_choice_fields(retry_resp)
+                    r_has_tools = isinstance(r_msg.get("tool_calls"), list) and bool(
+                        r_msg.get("tool_calls")
+                    )
+                    if r_clean or r_has_tools:
+                        data = retry_resp
+                        msg = r_msg
+                        raw_content_str = r_raw
+                        clean_content = r_clean
+                        combined_reasoning = r_reasoning
+
         if not clean_content and combined_reasoning:
             clean_content = combined_reasoning
 

@@ -1044,3 +1044,220 @@ def test_mcp_audio_export_schemas_expose_dynamic_page_scores_and_page_music_them
         assert "dynamic_page_scores" in by_name[tool_name], f"{tool_name} missing dynamic_page_scores"
 
 
+def test_lmstudio_reasoning_content_empty_content_auto_retries_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a reasoning GGUF ignores enable_thinking=False and exhausts max_tokens in
+    reasoning_content (returning empty content), LMStudioAdapter must auto-retry once
+    with reasoning_effort='low' and boosted max_tokens."""
+
+    class _FakeResp:
+        def __init__(self, body: dict[str, Any]) -> None:
+            self._raw = json.dumps(body).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_a: Any) -> bool:
+            return False
+
+    adapter = LMStudioAdapter()
+    monkeypatch.setattr(
+        adapter,
+        "_discover_for_engine",
+        lambda _eng, timeout=1.5: {
+            "up": True,
+            "url": "http://127.0.0.1:1234",
+            "models": ["qwen-reasoner"],
+            "loaded_models": ["qwen-reasoner"],
+            "vlm_models": [],
+            "loaded_instance_ids": {},
+        },
+    )
+    monkeypatch.setattr("panelpress.adapters.writer.ensure_lmstudio_model_loaded", lambda *_a, **_kw: True)
+
+    eng = EngineConfig(
+        id="test-lm-reasoner",
+        name="LM Studio Reasoner",
+        role="writer",
+        adapter="lm_studio",
+        endpoint="http://127.0.0.1:1234",
+        default_model="qwen-reasoner",
+    )
+
+    # Case 1: Initial call with enable_thinking=False, max_tokens=2048 exhausts reasoning_content ->
+    # auto-retries once with reasoning_effort="low", chat_template_kwargs removed, max_tokens=4096.
+    seen_payloads: list[dict[str, Any]] = []
+
+    def _urlopen_boost(req: Any, timeout: float = 10.0) -> Any:  # noqa: ARG001
+        parsed = json.loads(req.data.decode("utf-8"))
+        seen_payloads.append(parsed)
+        if len(seen_payloads) == 1:
+            return _FakeResp(
+                {
+                    "model": "qwen-reasoner",
+                    "choices": [
+                        {
+                            "finish_reason": "length",
+                            "message": {
+                                "content": "",
+                                "reasoning_content": "Let me analyze the story beats carefully...",
+                            },
+                        }
+                    ],
+                }
+            )
+        return _FakeResp(
+            {
+                "model": "qwen-reasoner",
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": '{"premise": "Foghorn sabotage at 3:14 AM."}',
+                            "reasoning_content": "Short low-effort plan.",
+                        },
+                    }
+                ],
+            }
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen_boost)
+    res = adapter.chat(
+        eng,
+        [{"role": "user", "content": "Write the story spine JSON."}],
+        max_tokens=2048,
+        enable_thinking=False,
+    )
+    assert len(seen_payloads) == 2
+    assert seen_payloads[0]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert seen_payloads[0]["max_tokens"] == 2048
+    assert "chat_template_kwargs" not in seen_payloads[1]
+    assert seen_payloads[1]["reasoning_effort"] == "low"
+    assert seen_payloads[1]["max_tokens"] == 4096
+    assert res["content"] == '{"premise": "Foghorn sabotage at 3:14 AM."}'
+
+    # Case 2: Smaller max_tokens=1536 boosts to floor 3584, and if server rejects reasoning_effort
+    # with HTTP 400, falls back cleanly without reasoning_effort while keeping boosted max_tokens.
+    seen_payloads.clear()
+
+    def _urlopen_400_effort(req: Any, timeout: float = 10.0) -> Any:  # noqa: ARG001
+        parsed = json.loads(req.data.decode("utf-8"))
+        seen_payloads.append(parsed)
+        if len(seen_payloads) == 1:
+            return _FakeResp(
+                {
+                    "model": "qwen-reasoner",
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "reasoning_content": "Thinking until cutoff...",
+                            }
+                        }
+                    ],
+                }
+            )
+        if len(seen_payloads) == 2:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                400,
+                "Bad Request",
+                {},
+                io.BytesIO(b'{"error":"unknown field reasoning_effort"}'),
+            )
+        return _FakeResp(
+            {
+                "model": "qwen-reasoner",
+                "choices": [{"message": {"content": '{"recovered": true}'}}],
+            }
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen_400_effort)
+    res2 = adapter.chat(
+        eng,
+        [{"role": "user", "content": "Return JSON"}],
+        max_tokens=1536,
+        enable_thinking=False,
+    )
+    assert len(seen_payloads) == 3
+    assert seen_payloads[1]["reasoning_effort"] == "low"
+    assert seen_payloads[1]["max_tokens"] == 3584
+    assert "reasoning_effort" not in seen_payloads[2]
+    assert seen_payloads[2]["max_tokens"] == 3584
+    assert res2["content"] == '{"recovered": true}'
+
+    # Case 3: Tool calls with empty content + reasoning_content MUST NOT trigger a redundant retry.
+    seen_payloads.clear()
+
+    def _urlopen_tool_call(req: Any, timeout: float = 10.0) -> Any:  # noqa: ARG001
+        parsed = json.loads(req.data.decode("utf-8"))
+        seen_payloads.append(parsed)
+        return _FakeResp(
+            {
+                "model": "qwen-reasoner",
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "reasoning_content": "Calling write_page_panels now.",
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "write_page_panels", "arguments": "{}"},
+                                }
+                            ],
+                        }
+                    }
+                ],
+            }
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen_tool_call)
+    res3 = adapter.chat(
+        eng,
+        [{"role": "user", "content": "Call tool"}],
+        max_tokens=2048,
+        enable_thinking=False,
+    )
+    assert len(seen_payloads) == 1
+    assert len(res3["tool_calls"]) == 1
+
+    # Case 4: Small context_length caps boosted max_tokens safely without exceeding ctx_cap.
+    seen_payloads.clear()
+    small_ctx_eng = eng.model_copy(update={"extra": {"context_length": 4096}})
+
+    def _urlopen_small_ctx(req: Any, timeout: float = 10.0) -> Any:  # noqa: ARG001
+        parsed = json.loads(req.data.decode("utf-8"))
+        seen_payloads.append(parsed)
+        if len(seen_payloads) == 1:
+            return _FakeResp(
+                {
+                    "model": "qwen-reasoner",
+                    "choices": [{"message": {"content": "", "reasoning_content": "cut off"}}],
+                }
+            )
+        return _FakeResp(
+            {
+                "model": "qwen-reasoner",
+                "choices": [{"message": {"content": '{"capped": true}'}}],
+            }
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen_small_ctx)
+    res4 = adapter.chat(
+        small_ctx_eng,
+        [{"role": "user", "content": "Return JSON"}],
+        max_tokens=1536,
+        enable_thinking=False,
+    )
+    assert len(seen_payloads) == 2
+    assert seen_payloads[1]["max_tokens"] == 2048  # 4096 - 2048 ctx_cap
+    assert res4["content"] == '{"capped": true}'
+
+
+
