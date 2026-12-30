@@ -2457,14 +2457,23 @@ def writers_room_story_audit_get_endpoint(request: Request, slug: str) -> dict[s
     saved_cr = latest.get("cold_reader") if isinstance(latest, dict) else None
     combined_score = int(det["coherence_score"])
     passed = bool(det["passed"])
+    clarity_score: int | None = None
+    naturalness_score: int | None = None
     if (
         isinstance(saved_cr, dict)
         and "error" not in saved_cr
         and isinstance(saved_cr.get("llm_score"), (int, float))
     ):
         llm_score = int(round(float(saved_cr["llm_score"])))
+        if isinstance(saved_cr.get("clarity_score"), (int, float)):
+            clarity_score = max(0, min(100, int(round(float(saved_cr["clarity_score"])))))
+        if isinstance(saved_cr.get("naturalness_score"), (int, float)):
+            naturalness_score = max(0, min(100, int(round(float(saved_cr["naturalness_score"])))))
         combined_score = max(0, min(100, int(round(0.45 * int(det["coherence_score"]) + 0.55 * llm_score))))
-        passed = bool(combined_score >= 78 and bool(det["passed"]) and llm_score >= 75)
+        dual_ok = (clarity_score is None or clarity_score >= 78) and (
+            naturalness_score is None or naturalness_score >= 78
+        )
+        passed = bool(combined_score >= 78 and bool(det["passed"]) and llm_score >= 75 and dual_ok)
     return {
         "ok": True,
         "slug": clean_slug,
@@ -2472,6 +2481,8 @@ def writers_room_story_audit_get_endpoint(request: Request, slug: str) -> dict[s
         "engine_id": None,
         "model": None,
         "combined_score": combined_score,
+        "clarity_score": clarity_score,
+        "naturalness_score": naturalness_score,
         "passed": passed,
         "deterministic": det,
         "cold_reader": saved_cr,
@@ -2568,6 +2579,8 @@ def writers_room_story_audit_post_endpoint(
         "engine_id": used_engine_id,
         "model": used_model,
         "combined_score": int(audit_res["combined_score"]),
+        "clarity_score": audit_res.get("clarity_score"),
+        "naturalness_score": audit_res.get("naturalness_score"),
         "passed": bool(audit_res["passed"]),
         "deterministic": audit_res["deterministic"],
         "cold_reader": audit_res.get("cold_reader"),

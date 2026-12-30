@@ -1079,6 +1079,7 @@ class PageChromeConfig(BaseModel):
 
 ChapterJobStage = Literal[
     "idle",
+    "writers_room",
     "cast_sheets",
     "location_sheets",
     "greenlight_checkpoint",
@@ -1116,6 +1117,8 @@ class ChapterProductionJob(BaseModel):
     strict_lint: bool = False
     audit_existing_cast_sheets: bool | None = None
     pipeline_mode: Literal["overlapped", "sequential"] = "overlapped"
+    run_writers_room: bool = False
+    writers_room_engine_id: str | None = None
     run_qa: bool = True
     max_autofix_per_slot: int = Field(default=1, ge=0, le=2)
     run_audio: bool = True
@@ -1458,6 +1461,23 @@ class PageCausalBeat(BaseModel):
     conflict_turn: str = ""
     exiting_to: str = ""
     slot_beats: dict[str, SlotBeatSpec] = Field(default_factory=dict)
+
+
+class ColdReaderAudit(BaseModel):
+    """Structured Cold-Reader Blind Table Read verdict scoring clarity and dialogue naturalness."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    cold_reader_summary: str = ""
+    scores: dict[str, int] = Field(default_factory=dict)
+    clarity_score: int = Field(default=0, ge=0, le=100)
+    naturalness_score: int = Field(default=0, ge=0, le=100)
+    llm_score: int = Field(default=0, ge=0, le=100)
+    confusions: list[str] = Field(default_factory=list)
+    naturalness_issues: list[str] = Field(default_factory=list)
+    panel_defects: list[dict[str, Any]] = Field(default_factory=list)
+    verdict: str = ""
+    passed: bool = False
 
 
 class ProjectState(BaseModel):

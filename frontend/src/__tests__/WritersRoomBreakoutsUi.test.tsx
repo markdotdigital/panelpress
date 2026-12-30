@@ -310,6 +310,8 @@ describe("Milestone 3: Writers' Room, Breakouts, Cross-Gutter & Gemini TTS UI", 
             engine_id: "local-brain",
             model: "qwen-small",
             combined_score: 88,
+            clarity_score: 90,
+            naturalness_score: 86,
             passed: true,
             deterministic: {
               passed: true,
@@ -417,6 +419,8 @@ describe("Milestone 3: Writers' Room, Breakouts, Cross-Gutter & Gemini TTS UI", 
 
       const storyRes = await api.runStoryCoherenceAudit("demo-issue", { use_llm: true });
       expect(storyRes.combined_score).toBe(88);
+      expect(storyRes.clarity_score).toBe(90);
+      expect(storyRes.naturalness_score).toBe(86);
       expect(storyRes.passed).toBe(true);
       expect(fetchMock).toHaveBeenCalledWith(
         "/api/projects/demo-issue/writers-room/story-audit",

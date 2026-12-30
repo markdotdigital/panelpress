@@ -1309,6 +1309,8 @@ class WritersRoomStoryAuditResponse(BaseModel):
     engine_id: str | None = None
     model: str | None = None
     combined_score: int = 0
+    clarity_score: int | None = None
+    naturalness_score: int | None = None
     passed: bool = False
     deterministic: FlexibleModel
     cold_reader: FlexibleModel | None = None

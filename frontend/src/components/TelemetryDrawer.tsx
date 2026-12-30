@@ -906,7 +906,13 @@ export function TelemetryDrawer({
                               return;
                             }
                             setStoryAudit(res);
-                            const msg = `Story Coherence: ${res.combined_score}/100 · ${res.deterministic.issue_count} coherence issue(s)`;
+                            const clarityVal = res.clarity_score ?? res.cold_reader?.clarity_score;
+                            const natVal = res.naturalness_score ?? res.cold_reader?.naturalness_score;
+                            const dualTxt =
+                              typeof clarityVal === "number" && typeof natVal === "number"
+                                ? ` (Clarity ${clarityVal} · Naturalness ${natVal})`
+                                : "";
+                            const msg = `Story Coherence: ${res.combined_score}/100${dualTxt} · ${res.deterministic.issue_count} coherence issue(s)`;
                             setIssueActionStatus(msg);
                             onToast?.(res.passed ? "success" : "info", msg);
                           } catch (err) {
@@ -984,6 +990,18 @@ export function TelemetryDrawer({
                                 crObj && typeof crObj.passed === "boolean"
                                   ? crObj.passed
                                   : res.coherence_after.passed;
+                              const clarityScore =
+                                typeof crObj?.clarity_score === "number"
+                                  ? crObj.clarity_score
+                                  : typeof crInner?.clarity_score === "number"
+                                    ? crInner.clarity_score
+                                    : null;
+                              const naturalnessScore =
+                                typeof crObj?.naturalness_score === "number"
+                                  ? crObj.naturalness_score
+                                  : typeof crInner?.naturalness_score === "number"
+                                    ? crInner.naturalness_score
+                                    : null;
                               setStoryAudit({
                                 ok: true,
                                 slug: reqSlug,
@@ -991,6 +1009,8 @@ export function TelemetryDrawer({
                                 engine_id: res.engine_id,
                                 model: res.model,
                                 combined_score: combined,
+                                clarity_score: clarityScore,
+                                naturalness_score: naturalnessScore,
                                 passed,
                                 deterministic: res.coherence_after,
                                 cold_reader: crInner,
@@ -1043,6 +1063,16 @@ export function TelemetryDrawer({
                           </span>
                         </div>
                         <div className="flex flex-wrap gap-2 font-mono text-[10px] text-[#A6ADBC]">
+                          {typeof (storyAudit.clarity_score ?? storyAudit.cold_reader?.clarity_score) === "number" && (
+                            <span data-testid="cockpit-story-clarity-score">
+                              Clarity: {storyAudit.clarity_score ?? storyAudit.cold_reader?.clarity_score}
+                            </span>
+                          )}
+                          {typeof (storyAudit.naturalness_score ?? storyAudit.cold_reader?.naturalness_score) === "number" && (
+                            <span data-testid="cockpit-story-naturalness-score">
+                              Naturalness: {storyAudit.naturalness_score ?? storyAudit.cold_reader?.naturalness_score}
+                            </span>
+                          )}
                           <span>Parrots: {storyAudit.deterministic.metrics.sample_line_parrots}</span>
                           <span>Jumps: {storyAudit.deterministic.metrics.unbridged_jumps}</span>
                           <span>Avg: {storyAudit.deterministic.metrics.avg_words_per_page}w/pg</span>

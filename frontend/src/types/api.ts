@@ -693,6 +693,7 @@ export interface CloneNextChapterRequest {
 
 export type ChapterJobStage =
   | "idle"
+  | "writers_room"
   | "cast_sheets"
   | "location_sheets"
   | "greenlight_checkpoint"
@@ -728,6 +729,8 @@ export interface ChapterProductionJob {
   strict_lint?: boolean;
   audit_existing_cast_sheets?: boolean | null;
   pipeline_mode?: "overlapped" | "sequential";
+  run_writers_room?: boolean;
+  writers_room_engine_id?: string | null;
   run_qa: boolean;
   max_autofix_per_slot: number;
   run_audio: boolean;
@@ -767,6 +770,8 @@ export interface ChapterStartRequest {
   auto_clean_script?: boolean;
   strict_lint?: boolean;
   audit_existing_cast_sheets?: boolean | null;
+  run_writers_room?: boolean;
+  writers_room_engine_id?: string | null;
   run_qa?: boolean;
   max_autofix_per_slot?: number;
   run_audio?: boolean;
@@ -1965,6 +1970,8 @@ export interface WritersRoomStoryCoherenceDeterministic {
 
 export interface WritersRoomColdReaderAudit {
   cold_reader_summary?: string;
+  clarity_score?: number;
+  naturalness_score?: number;
   scores?: {
     clarity_and_stakes: number;
     causal_continuity: number;
@@ -1974,6 +1981,7 @@ export interface WritersRoomColdReaderAudit {
   };
   llm_score?: number;
   confusions?: string[];
+  naturalness_issues?: string[];
   panel_defects?: Array<{
     page_number?: number;
     slot_id?: string;
@@ -1993,6 +2001,8 @@ export interface WritersRoomStoryAuditResponse {
   engine_id: string | null;
   model: string | null;
   combined_score: number;
+  clarity_score?: number | null;
+  naturalness_score?: number | null;
   passed: boolean;
   deterministic: WritersRoomStoryCoherenceDeterministic;
   cold_reader?: WritersRoomColdReaderAudit | null;

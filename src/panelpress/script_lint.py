@@ -35,6 +35,7 @@ __all__ = [
     "audit_story_coherence",
     "is_canonical_sfx",
     "lint_project_script",
+    "max_balloons_for_slot",
     "normalize_sfx_text",
     "suggest_canonical_sfx",
 ]
@@ -360,6 +361,8 @@ SLOP_LINT_CODES: frozenset[str] = frozenset(
         "ai_slop_cliche",
         "ellipsis_split_balloon",
         "overlong_balloon",
+        "overcrowded_panel_balloons",
+        "caption_balloon_duplication",
         "narrator_dialogue_leak",
         "redundant_narrator_caption",
         "never_says_violation",
@@ -435,7 +438,10 @@ _SLOP_STOPWORDS: frozenset[str] = frozenset(
         "the", "and", "that", "this", "with", "from", "have", "were", "been", "into",
         "your", "their", "they", "them", "then", "than", "when", "what", "where", "here",
         "there", "will", "would", "could", "should", "just", "only", "over", "under",
-        "about", "after", "before", "while", "still", "never", "always",
+        "above", "below", "about", "after", "before", "while", "still", "never", "always",
+        "its", "our", "his", "her", "she", "him", "you", "are", "was", "not", "but",
+        "for", "all", "now", "out", "off", "can", "did", "has", "had", "who", "why",
+        "how", "far",
     }
 )
 
@@ -448,6 +454,55 @@ def _content_word_set(text: str) -> set[str]:
     }
 
 
+def _stem_content_word(word: str) -> str:
+    w = word.strip("'")
+    if len(w) >= 6 and w.endswith("ing"):
+        return w[:-3]
+    if len(w) >= 5 and w.endswith("ed"):
+        return w[:-2]
+    if len(w) >= 5 and w.endswith("es"):
+        return w[:-2]
+    if len(w) >= 4 and w.endswith("s") and not w.endswith("ss"):
+        return w[:-1]
+    return w
+
+
+def _normalized_content_stems(text: str) -> set[str]:
+    return {_stem_content_word(w) for w in _content_word_set(text)}
+
+
+def max_balloons_for_slot(template_id: str, slot_id: str) -> int:
+    """Return max balloons allowed in a panel slot (2 standard, 3 on wide dialogue/splash panels)."""
+    from panelpress.templates_meta import KOMA_TEMPLATES, resolve_template_id
+
+    tpl_id = resolve_template_id(template_id)
+    tpl_meta = KOMA_TEMPLATES.get(tpl_id, {})
+    slot_count = int(tpl_meta.get("slot_count") or 0)
+    if slot_count <= 2 or "splash" in tpl_id:
+        return 3
+    slot_meta = next(
+        (s for s in (tpl_meta.get("slots") or []) if str(s.get("slot_id") or "") == slot_id),
+        None,
+    )
+    if isinstance(slot_meta, dict):
+        bbox = slot_meta.get("bbox")
+        role = str(slot_meta.get("role") or "").lower()
+        if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+            w = float(bbox[2]) - float(bbox[0])
+            h = max(1.0, float(bbox[3]) - float(bbox[1]))
+            is_wide = w >= 1000.0 or (w >= 860.0 and (w / h) >= 1.65)
+            is_dialogue_or_splash = (
+                "dialogue" in tpl_id
+                or "widescreen" in tpl_id
+                or "cinema" in tpl_id
+                or "spread" in tpl_id
+                or "splash" in role
+            )
+            if is_wide and is_dialogue_or_splash:
+                return 3
+    return 2
+
+
 def _append_dialogue_slop_issues(
     project: ProjectState,
     issues: list[ScriptLintIssue],
@@ -455,7 +510,7 @@ def _append_dialogue_slop_issues(
     strict_slop_gate: bool = False,
     include_extreme_length: bool = True,
 ) -> None:
-    """Detect AI dialogue slop, ellipsis-split balloons, narrator leaks/bloat, and voice homogeneity."""
+    """Detect AI dialogue slop, overcrowded panels, caption/balloon duplication, narrator leaks, and voice homogeneity."""
     from panelpress.templates_meta import KOMA_TEMPLATES, resolve_template_id
 
     sev: Literal["warning", "blocking"] = "blocking" if strict_slop_gate else "warning"
@@ -474,6 +529,15 @@ def _append_dialogue_slop_issues(
             sid for sid in KOMA_TEMPLATES.get(tpl_id, {}).get("slot_ids", []) if sid in page.slots
         ] or sorted(page.slots.keys())
 
+        page_balloon_stems: set[str] = set()
+        page_balloon_stem_sets: list[set[str]] = []
+        for sid in ordered_slot_ids:
+            for bal_p in page.slots[sid].balloons:
+                stems_p = _normalized_content_stems(bal_p.text)
+                if stems_p:
+                    page_balloon_stems.update(stems_p)
+                    page_balloon_stem_sets.append(stems_p)
+
         for sid in ordered_slot_ids:
             slot = page.slots[sid]
             panel_loc = slot.panel_id or f"p{page.page_number}_{sid}"
@@ -484,11 +548,31 @@ def _append_dialogue_slop_issues(
                     interior_silent += 1
                 interior_captions += len(slot.captions)
 
-            slot_balloon_words: set[str] = set()
-            for bal_w in slot.balloons:
-                slot_balloon_words.update(_content_word_set(bal_w.text))
+            # 0. Overcrowded panel balloon density check (> 2 standard, > 3 wide dialogue/splash)
+            non_empty_balloons = [b for b in slot.balloons if str(b.text or "").strip()]
+            max_b = max_balloons_for_slot(tpl_id, sid)
+            if not is_cover and len(non_empty_balloons) > max_b:
+                issues.append(
+                    ScriptLintIssue(
+                        code="overcrowded_panel_balloons",
+                        severity=sev,
+                        location=panel_loc,
+                        message=(
+                            f"Panel {panel_loc} stacks {len(non_empty_balloons)} speech balloons "
+                            f"(maximum {max_b} for this panel size); split turns across neighboring panels "
+                            "or cut redundant lines so artwork stays readable."
+                        ),
+                        auto_cleaned=False,
+                        before=f"{len(non_empty_balloons)} balloons",
+                        after=f"<={max_b} balloons",
+                    )
+                )
 
-            # 1. Narrator/caption leaking spoken dialogue ("SPEAKER: ...") or redundant commentary
+            slot_balloon_stems: set[str] = set()
+            for bal_w in slot.balloons:
+                slot_balloon_stems.update(_normalized_content_stems(bal_w.text))
+
+            # 1. Narrator/caption leaking spoken dialogue ("SPEAKER: ...") or redundant/duplicating commentary
             for c_idx, cap in enumerate(slot.captions):
                 cap_txt = str(cap.text or "").strip()
                 m_spk = _NARRATOR_SPEAKER_PREFIX_RE.match(cap_txt)
@@ -516,8 +600,23 @@ def _append_dialogue_slop_issues(
 
                 if not is_cover and cap_txt:
                     cap_words_all = [w for w in cap_txt.split() if w.strip()]
-                    cap_content = _content_word_set(cap_txt)
-                    overlap = cap_content & slot_balloon_words
+                    cap_stems = _normalized_content_stems(cap_txt)
+                    slot_overlap = cap_stems & slot_balloon_stems
+                    page_overlap = cap_stems & page_balloon_stems
+                    same_slot_dup = bool(
+                        len(cap_stems) >= 2
+                        and len(slot_overlap) >= 2
+                        and (len(slot_overlap) / float(len(cap_stems))) >= 0.50
+                    )
+                    same_page_dup = bool(
+                        len(cap_stems) >= 3
+                        and len(page_overlap) >= 3
+                        and (len(page_overlap) / float(len(cap_stems))) >= 0.50
+                    ) or any(
+                        len(cap_stems & b_stems) >= 3
+                        and (len(cap_stems & b_stems) / float(min(len(cap_stems), len(b_stems)))) >= 0.50
+                        for b_stems in page_balloon_stem_sets
+                    )
                     if len(cap_words_all) > 18:
                         issues.append(
                             ScriptLintIssue(
@@ -533,19 +632,16 @@ def _append_dialogue_slop_issues(
                                 after=None,
                             )
                         )
-                    elif (
-                        len(overlap) >= 3
-                        and cap_content
-                        and (len(overlap) / float(len(cap_content))) >= 0.60
-                    ):
+                    elif same_slot_dup or same_page_dup:
+                        scope_lbl = "same panel" if same_slot_dup else f"page {page.page_number}"
                         issues.append(
                             ScriptLintIssue(
-                                code="redundant_narrator_caption",
+                                code="caption_balloon_duplication",
                                 severity=sev,
                                 location=f"{panel_loc}.captions[{c_idx}]",
                                 message=(
-                                    f"Narrator caption at {panel_loc}.captions[{c_idx}] repeats spoken dialogue in the same panel; "
-                                    "delete redundant commentary and let the speech + art carry the beat."
+                                    f"Caption at {panel_loc}.captions[{c_idx}] repeats >=50% of content words from "
+                                    f"spoken dialogue on the {scope_lbl}; cut the duplicate caption or turn it into true counterpoint."
                                 ),
                                 auto_cleaned=False,
                                 before=cap_txt,

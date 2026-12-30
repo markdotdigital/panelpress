@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -1181,3 +1182,569 @@ def test_spine_preserves_explicit_beats_and_rewrite_async_mode_completes(tmp_pat
     get_audit = client.get("/api/projects/async-wr/writers-room/story-audit").json()
     assert get_audit["cold_reader"]["llm_score"] == 90
     assert get_audit["passed"] is True
+
+
+def test_overcrowded_panel_balloons_and_caption_balloon_duplication_gates() -> None:
+    from panelpress.models import Caption
+    from panelpress.script_lint import audit_dialogue_slop, max_balloons_for_slot
+
+    # Standard 5-panel slot cap is 2; wide splash cap is 3
+    assert max_balloons_for_slot("establishing_5panel", "s1") == 2
+    assert max_balloons_for_slot("full_bleed_splash_1panel", "s1") == 3
+
+    proj = ProjectState(
+        slug="crowded-dup",
+        title="Crowded & Duplicate Test",
+        pages=[
+            Page(
+                page_number=1,
+                template_id="establishing_5panel",
+                slots={
+                    "s1": Slot(
+                        slot_id="s1",
+                        panel_id="p1_s1",
+                        balloons=[
+                            Balloon(speaker="Lin", text="Hold the gate."),
+                            Balloon(speaker="Ren", text="Too late."),
+                            Balloon(speaker="Lin", text="Pull the chain!"),
+                        ],
+                    ),
+                    "s2": Slot(
+                        slot_id="s2",
+                        panel_id="p1_s2",
+                        captions=[Caption(text="Far above the clouds, the twin spire awakens and begins its count.")],
+                        balloons=[Balloon(speaker="Chronos", text="Secondary dial active. Twin spire mechanism now counting.")],
+                    ),
+                    "s3": Slot(
+                        slot_id="s3",
+                        panel_id="p1_s3",
+                        captions=[Caption(text="The harbor bell rings three times across the flooded pier.")],
+                    ),
+                    "s4": Slot(
+                        slot_id="s4",
+                        panel_id="p1_s4",
+                        balloons=[Balloon(speaker="Ren", text="Hear that? The harbor bell just rang three times over the flooded pier!")],
+                    ),
+                    "s5": Slot(slot_id="s5", panel_id="p1_s5"),
+                },
+            ),
+            Page(
+                page_number=2,
+                template_id="full_bleed_splash_1panel",
+                slots={
+                    "s1": Slot(
+                        slot_id="s1",
+                        panel_id="p2_s1",
+                        balloons=[
+                            Balloon(speaker="Lin", text="Drop the bolt!"),
+                            Balloon(speaker="Ren", text="Catch me!"),
+                            Balloon(speaker="Lin", text="Got your wrist!"),
+                        ],
+                    ),
+                },
+            ),
+        ],
+    )
+    aud = audit_dialogue_slop(proj)
+    assert aud["passed"] is False
+    by_code = [iss["code"] for iss in aud["issues"]]
+    assert "overcrowded_panel_balloons" in by_code
+    # Only p1_s1 should be flagged overcrowded; wide splash p2_s1 with 3 balloons is allowed
+    crowded_locs = [iss["location"] for iss in aud["issues"] if iss["code"] == "overcrowded_panel_balloons"]
+    assert crowded_locs == ["p1_s1"]
+    # Both same-slot duplication (p1_s2) and cross-slot same-page duplication (p1_s3 vs p1_s4) are caught!
+    dup_locs = {iss["location"] for iss in aud["issues"] if iss["code"] == "caption_balloon_duplication"}
+    assert "p1_s2.captions[0]" in dup_locs
+    assert "p1_s3.captions[0]" in dup_locs
+
+    # 4 balloons on a splash panel DOES flag overcrowded_panel_balloons
+    proj.pages[1].slots["s1"].balloons.append(Balloon(speaker="Ren", text="Pull up!"))
+    aud2 = audit_dialogue_slop(proj)
+    crowded_locs2 = {iss["location"] for iss in aud2["issues"] if iss["code"] == "overcrowded_panel_balloons"}
+    assert "p2_s1" in crowded_locs2
+
+
+def test_cold_reader_dual_clarity_naturalness_gate_and_pass4_global_triggers(tmp_path: Path) -> None:
+    from panelpress.writers_room import build_writers_room_prompts
+
+    proj = _make_flawed_multi_page_project()
+    proj.story_spine = StorySpine(
+        premise="A clockmaker stops a rigged eclipse.",
+        concrete_stakes="Harbor ships wreck in darkness.",
+    )
+    proj.page_beats = [
+        PageCausalBeat(page_number=1, scene_location="Observatory", entering_from="Open", page_goal="Show jam"),
+        PageCausalBeat(page_number=2, scene_location="Vault", entering_from="Shaft", page_goal="Break pin"),
+        PageCausalBeat(page_number=3, scene_location="Balcony", entering_from="Stairs", page_goal="Hook"),
+    ]
+
+    # Pass 3 & Pass 4 prompts contain concrete Bad (Spine-Dump) vs. Good (Table-Read) few-shot examples
+    prompts = build_writers_room_prompts(proj)
+    assert "BAD:" in prompts["pass3_dialogue"]
+    assert "GOOD:" in prompts["pass3_dialogue"]
+    assert "BAD:" in prompts["pass4_line_editor"]
+    assert "naturalness_score" in prompts["cold_reader_audit"]
+    assert "clarity_score" in prompts["cold_reader_audit"]
+
+    # High clarity (92) + robotic spine-dump naturalness (62) MUST FAIL Cold-Reader gate
+    def _robotic_critic(_sys: str, _usr: str) -> str:
+        return json.dumps(
+            {
+                "cold_reader_summary": "Everything is clear, but characters recite plot bullets like a textbook.",
+                "clarity_score": 92,
+                "naturalness_score": 62,
+                "scores": {
+                    "clarity_and_stakes": 19,
+                    "causal_continuity": 18,
+                    "character_motivation": 18,
+                    "dialogue_naturalness": 12,
+                    "setup_and_payoff": 18,
+                },
+                "confusions": [],
+                "naturalness_issues": ["Characters lecture about tax ledgers without contractions."],
+                "panel_defects": [],
+                "verdict": "Clear plot, robotic dialogue.",
+            }
+        )
+
+    cr_res = run_cold_reader_audit(proj, llm_call=_robotic_critic)
+    assert cr_res["clarity_score"] == 92
+    assert cr_res["naturalness_score"] == 62
+    assert cr_res["cold_reader"]["clarity_score"] == 92
+    assert cr_res["cold_reader"]["naturalness_score"] == 62
+    assert cr_res["cold_reader"]["passed"] is False
+    assert cr_res["passed"] is False
+
+    # Verify REST GET /story-audit enforces BOTH clarity_score >= 78 and naturalness_score >= 78
+    app = create_app(
+        projects_dir=tmp_path / "projects",
+        config_path=tmp_path / "studio.yaml",
+        local_config_path=tmp_path / "studio.local.yaml",
+    )
+    client = TestClient(app)
+    assert client.post("/api/projects", json={"slug": "dual-cr", "title": "Dual CR", "page_count": 1}).status_code == 201
+    saved_p = app.state.project_store.get_project("dual-cr")
+    saved_p.latest_story_audit = {
+        "cold_reader": {
+            "cold_reader_summary": "Clear plot, stiff dialogue.",
+            "clarity_score": 92,
+            "naturalness_score": 68,
+            "llm_score": 80,
+            "passed": False,
+        }
+    }
+    app.state.project_store.save_project(saved_p)
+    get_r = client.get("/api/projects/dual-cr/writers-room/story-audit").json()
+    assert get_r["clarity_score"] == 92
+    assert get_r["naturalness_score"] == 68
+    assert get_r["passed"] is False
+
+    # Verify voice_homogeneity triggers Pass 4 global edit across pages instead of skipping!
+    homog_proj = _make_flawed_multi_page_project()
+    homog_proj.story_spine = StorySpine(premise="Test", concrete_stakes="Ships wreck in darkness.")
+    homog_proj.page_beats = [
+        PageCausalBeat(page_number=1, scene_location="Observatory", entering_from="Open", page_goal="Jam"),
+        PageCausalBeat(page_number=2, scene_location="Vault", entering_from="Shaft", page_goal="Break"),
+        PageCausalBeat(page_number=3, scene_location="Balcony", entering_from="Stairs", page_goal="Hook"),
+    ]
+    p4_edited_pages: list[int] = []
+
+    def _fix_homogeneity_brain(sys_prompt: str, user_prompt: str) -> str:
+        if "PASS 4" in sys_prompt:
+            m = re.search(r"Edit ONLY Page (\d+)", user_prompt)
+            if m:
+                p4_edited_pages.append(int(m.group(1)))
+            if "Page 1" in user_prompt:
+                return json.dumps(
+                    {
+                        "page_number": 1,
+                        "slots": {
+                            "s1": {"balloons": [], "captions": [{"text": "Midnight above the stalled harbor."}]},
+                            "s2": {"balloons": [{"speaker": "Lyra Vance", "text": "Gear's jammed solid!"}], "captions": []},
+                            "s3": {"balloons": [{"speaker": "Archon Hale", "text": "Your own override pin keeps the harbor dark while my barges slip past customs."}], "captions": []},
+                            "s4": {"balloons": [], "captions": []},
+                            "s5": {"balloons": [{"speaker": "Archon Hale", "text": "Catch me in the vault before the inbound ships hit the breakwater."}], "captions": []},
+                        },
+                    }
+                )
+            if "Page 2" in user_prompt:
+                return json.dumps(
+                    {
+                        "page_number": 2,
+                        "slots": {
+                            "s1": {"balloons": [{"speaker": "Lyra Vance", "text": "Drop the key, Hale!"}], "captions": [{"text": "Below -- Pendulum Vault."}]},
+                            "s2": {"balloons": [{"speaker": "Lyra Vance", "text": "I'll shear it myself!"}], "captions": []},
+                            "s3": {"balloons": [{"speaker": "Archon Hale", "text": "Break that housing and you'll bring the entire brass spire crashing down on us!"}], "captions": []},
+                            "s4": {"balloons": [], "captions": []},
+                        },
+                    }
+                )
+            return json.dumps(
+                {
+                    "page_number": 3,
+                    "slots": {
+                        "s1": {"balloons": [], "captions": []},
+                        "s2": {"balloons": [{"speaker": "Lyra Vance", "text": "Harbor's clear -- wait, what's turning above the clouds?"}], "captions": []},
+                        "s3": {"balloons": [], "captions": []},
+                    },
+                }
+            )
+        # Pass 3 creates identical 9-word sentences across both speakers (triggers voice_homogeneity)
+        if '"page_number": 1' in user_prompt:
+            return json.dumps(
+                {
+                    "page_number": 1,
+                    "slots": {
+                        "s1": {"balloons": [], "captions": [{"text": "Midnight above the stalled harbor."}]},
+                        "s2": {"balloons": [{"speaker": "Lyra Vance", "text": "The brass main gear is jammed above the harbor."}], "captions": []},
+                        "s3": {"balloons": [{"speaker": "Archon Hale", "text": "Your override pin keeps customs blind for my barges."}], "captions": []},
+                        "s4": {"balloons": [], "captions": []},
+                        "s5": {"balloons": [{"speaker": "Archon Hale", "text": "The smugglers will clear the breakwater before your dawn."}], "captions": []},
+                    },
+                }
+            )
+        if '"page_number": 2' in user_prompt:
+            return json.dumps(
+                {
+                    "page_number": 2,
+                    "slots": {
+                        "s1": {"balloons": [{"speaker": "Lyra Vance", "text": "I dropped down the shaft right behind you today."}], "captions": [{"text": "Below -- Pendulum Vault."}]},
+                        "s2": {"balloons": [{"speaker": "Lyra Vance", "text": "I will shear my own master pin right now."}], "captions": []},
+                        "s3": {"balloons": [{"speaker": "Archon Hale", "text": "Breaking that brass housing brings the whole spire down."}], "captions": []},
+                        "s4": {"balloons": [], "captions": []},
+                    },
+                }
+            )
+        return json.dumps(
+            {
+                "page_number": 3,
+                "slots": {
+                    "s1": {"balloons": [], "captions": []},
+                    "s2": {"balloons": [{"speaker": "Lyra Vance", "text": "The harbor ships reached safety across the dawn water."}], "captions": []},
+                    "s3": {"balloons": [], "captions": []},
+                },
+            }
+        )
+
+    rw = rewrite_project_dialogue_with_llm(
+        homog_proj,
+        llm_call=_fix_homogeneity_brain,
+        max_editor_passes=1,
+        pipeline_mode="full_4pass",
+        run_cold_reader=False,
+    )
+    assert len(p4_edited_pages) >= 2
+    assert rw["after"]["passed"] is True
+    assert not any(iss["code"] == "voice_homogeneity" for iss in rw["after"]["issues"])
+
+
+def test_showrunner_director_harness_tools_chapter_runner_and_storyboard_wiring(tmp_path: Path) -> None:
+    import time
+
+    from panelpress.models import SlotBeatSpec
+    from panelpress.showrunner import SHOWRUNNER_TOOLS, _build_system_prompt, run_showrunner_turn
+    from panelpress.storyboard_service import scaffold_storyboard_for_project
+
+    # 1. Verify Showrunner registers the 3 new Director Harness tools & updated system prompt
+    tool_names = {t["function"]["name"] for t in SHOWRUNNER_TOOLS}
+    assert {"plan_story_spine", "audit_story_coherence", "run_writers_room_polish"}.issubset(tool_names)
+
+    studio_yaml = tmp_path / "studio.yaml"
+    studio_yaml.write_text(
+        "engines:\n"
+        "  - id: blueprint-local\n"
+        "    name: Blueprint\n"
+        "    role: image\n"
+        "    adapter: blueprint\n"
+        "    enabled: true\n"
+        "  - id: local-brain\n"
+        "    name: Local Brain\n"
+        "    role: writer\n"
+        "    adapter: lm_studio\n"
+        "    endpoint: http://127.0.0.1:1234\n"
+        "    default_model: qwen-small-mock\n"
+        "    enabled: true\n",
+        encoding="utf-8",
+    )
+    app = create_app(
+        projects_dir=tmp_path / "projects",
+        config_path=studio_yaml,
+        local_config_path=tmp_path / "studio.local.yaml",
+    )
+    proj = _make_flawed_multi_page_project()
+    proj.slug = "director-wired"
+    proj.autonomy_level = 4
+    proj.default_writer_engine_id = "local-brain"
+    orig_chunk = proj.pages[0].slots["s2"].chunks[0]
+    app.state.project_store.save_project(proj)
+
+    sys_prompt_text = _build_system_prompt(proj, autonomy=4, active_page=1, active_slot="s1")
+    assert "plan_story_spine" in sys_prompt_text
+    assert "audit_story_coherence" in sys_prompt_text
+    assert "run_writers_room_polish" in sys_prompt_text
+
+    turn_step = 0
+
+    class _DirectorMockBrain:
+        adapter_type = "lm_studio"
+
+        def chat(self, engine: Any, messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+            nonlocal turn_step
+            sys_m = str(messages[0].get("content") or "")
+            if "COLD-READER BLIND TABLE READ" in sys_m:
+                return {
+                    "mode": "lm_studio",
+                    "model": "qwen-small-mock",
+                    "content": json.dumps(
+                        {
+                            "cold_reader_summary": "Clear clocktower stakes and punchy dialogue.",
+                            "clarity_score": 88,
+                            "naturalness_score": 86,
+                            "scores": {
+                                "clarity_and_stakes": 18,
+                                "causal_continuity": 18,
+                                "character_motivation": 17,
+                                "dialogue_naturalness": 17,
+                                "setup_and_payoff": 18,
+                            },
+                            "confusions": [],
+                            "naturalness_issues": [],
+                            "panel_defects": [],
+                            "verdict": "Passes both clarity and table-read naturalness.",
+                        }
+                    ),
+                }
+            if "PASS 1" in sys_m:
+                return {
+                    "mode": "lm_studio",
+                    "model": "qwen-small-mock",
+                    "content": json.dumps(
+                        {
+                            "premise": "A clockmaker breaks a rigged eclipse.",
+                            "concrete_stakes": "Harbor ships wreck on the breakwater if the freeze holds.",
+                            "antagonist_plan": "Hold the harbor dark so smuggler barges slip past customs.",
+                            "climax_mechanism": "Shear the master override pin in the vault.",
+                        }
+                    ),
+                }
+            if "PASS 2" in sys_m:
+                return {
+                    "mode": "lm_studio",
+                    "model": "qwen-small-mock",
+                    "content": json.dumps(
+                        {
+                            "pages": [
+                                {"page_number": 1, "scene_location": "Observatory", "entering_from": "Open", "page_goal": "Jam"},
+                                {"page_number": 2, "scene_location": "Vault", "entering_from": "Shaft", "page_goal": "Break pin"},
+                                {"page_number": 3, "scene_location": "Balcony", "entering_from": "Stairs", "page_goal": "Dawn"},
+                            ]
+                        }
+                    ),
+                }
+            if "FOCUSED SINGLE-PAGE MODE" in sys_m or "PASS 3" in sys_m:
+                usr_m = str(messages[-1].get("content") or "")
+                if '"page_number": 1' in usr_m:
+                    return {
+                        "mode": "lm_studio",
+                        "model": "qwen-small-mock",
+                        "content": json.dumps(
+                            {
+                                "page_number": 1,
+                                "slots": {
+                                    "s1": {"balloons": [], "captions": [{"text": "Midnight over the stalled harbor."}]},
+                                    "s2": {"balloons": [{"speaker": "Lyra Vance", "text": "Gear's jammed solid -- ships are blind!"}], "captions": []},
+                                    "s3": {"balloons": [{"speaker": "Archon Hale", "text": "Your override pin keeps customs blind while my barges slip past."}], "captions": []},
+                                    "s4": {"balloons": [], "captions": []},
+                                    "s5": {"balloons": [{"speaker": "Archon Hale", "text": "Follow me down to the vault before the tide turns."}], "captions": []},
+                                },
+                            }
+                        ),
+                    }
+                if '"page_number": 2' in usr_m:
+                    return {
+                        "mode": "lm_studio",
+                        "model": "qwen-small-mock",
+                        "content": json.dumps(
+                            {
+                                "page_number": 2,
+                                "slots": {
+                                    "s1": {"balloons": [{"speaker": "Lyra Vance", "text": "Drop the key, Hale!"}], "captions": [{"text": "Below -- Pendulum Vault."}]},
+                                    "s2": {"balloons": [{"speaker": "Lyra Vance", "text": "Fine -- I'll shear my own pin."}], "captions": []},
+                                    "s3": {"balloons": [{"speaker": "Archon Hale", "text": "Break that housing and you'll bring the whole spire down on us!"}], "captions": []},
+                                    "s4": {"balloons": [], "captions": []},
+                                },
+                            }
+                        ),
+                    }
+                return {
+                    "mode": "lm_studio",
+                    "model": "qwen-small-mock",
+                    "content": json.dumps(
+                        {
+                            "page_number": 3,
+                            "slots": {
+                                "s1": {"balloons": [], "captions": []},
+                                "s2": {"balloons": [{"speaker": "Lyra Vance", "text": "Dawn's back on the harbor -- wait, look above the clouds."}], "captions": []},
+                                "s3": {"balloons": [], "captions": []},
+                            },
+                        }
+                    ),
+                }
+            # Showrunner tool loop calls: audit -> plan_story_spine -> run_writers_room_polish -> finish
+            turn_step += 1
+            if turn_step == 1:
+                return {
+                    "mode": "lm_studio",
+                    "model": "qwen-small-mock",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "audit_story_coherence", "arguments": json.dumps({"use_llm": True})},
+                        }
+                    ],
+                }
+            if turn_step == 2:
+                return {
+                    "mode": "lm_studio",
+                    "model": "qwen-small-mock",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_2",
+                            "type": "function",
+                            "function": {
+                                "name": "plan_story_spine",
+                                "arguments": json.dumps({"generate_with_llm": True}),
+                            },
+                        },
+                        {
+                            "id": "call_3",
+                            "type": "function",
+                            "function": {
+                                "name": "run_writers_room_polish",
+                                "arguments": json.dumps({"pipeline_mode": "full_4pass", "run_cold_reader": True}),
+                            },
+                        },
+                    ],
+                }
+            return {
+                "mode": "lm_studio",
+                "model": "qwen-small-mock",
+                "content": "Locked the Story Spine and polished dialogue with the 4-Pass Writers' Room.",
+                "tool_calls": [],
+            }
+
+    app.state.engine_registry.register_writer_adapter("lm_studio", _DirectorMockBrain())
+
+    # Execute Showrunner turn at L4 (auto-executes plan_story_spine + run_writers_room_polish)
+    from panelpress.models import ShowrunnerTurnRequest
+
+    turn_res = run_showrunner_turn(
+        slug="director-wired",
+        req=ShowrunnerTurnRequest(prompt="Audit and polish this issue's dialogue.", autonomy_level=4),
+        config_manager=app.state.config_manager,
+        project_store=app.state.project_store,
+        sse_bus=app.state.sse_bus,
+        engine_registry=app.state.engine_registry,
+        render_service=app.state.render_service,
+    )
+    assert turn_res["ok"] is True
+    updated_p = app.state.project_store.get_project("director-wired")
+    assert updated_p.story_spine is not None
+    assert "breakwater" in updated_p.story_spine.concrete_stakes.lower()
+    assert len(updated_p.page_beats) == 3
+    assert updated_p.pages[0].slots["s2"].chunks[0] == orig_chunk
+    assert updated_p.latest_story_audit is not None
+    assert updated_p.latest_story_audit["clarity_score"] == 88
+    assert updated_p.latest_story_audit["naturalness_score"] == 86
+
+    # 2. Test ChapterRunner opt-in run_writers_room=True stage
+    client = TestClient(app)
+    ch_proj = _make_flawed_multi_page_project()
+    ch_proj.slug = "chapter-wr"
+    ch_proj.default_writer_engine_id = "local-brain"
+    app.state.project_store.save_project(ch_proj)
+
+    st_resp = client.post(
+        "/api/projects/chapter-wr/chapter/start",
+        json={
+            "run_writers_room": True,
+            "run_qa": False,
+            "run_audio": False,
+            "export_pdf": False,
+        },
+    )
+    assert st_resp.status_code == 200
+    assert st_resp.json()["job"]["run_writers_room"] is True
+
+    deadline = time.monotonic() + 10.0
+    ch_job: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        pol = client.get("/api/projects/chapter-wr/chapter/status").json()
+        ch_job = pol["job"]
+        if ch_job["status"] in {"completed", "failed", "cancelled"}:
+            break
+        time.sleep(0.05)
+    assert ch_job["status"] == "completed", ch_job
+    after_ch = app.state.project_store.get_project("chapter-wr")
+    assert after_ch.story_spine is not None
+    assert len(after_ch.page_beats) == 3
+    assert after_ch.latest_story_audit is not None
+
+    # 3. Test storyboard_service honors story_spine, page_beats (silent beats, breakouts), and balloon caps
+    assert client.post("/api/projects", json={"slug": "sb-wired", "title": "SB Wired", "page_count": 1}).status_code == 201
+    sb_res = scaffold_storyboard_for_project(
+        project_store=app.state.project_store,
+        slug="sb-wired",
+        story_spine={"premise": "Vault heist", "concrete_stakes": "Harbor floods by dawn."},
+        page_beats=[
+            PageCausalBeat(
+                page_number=1,
+                scene_location="Grand Observatory",
+                entering_from="Opening",
+                page_goal="Establish freeze",
+                slot_beats={
+                    "s1": SlotBeatSpec(page_number=1, slot_id="s1", cross_gutter_lettering=True, breakout_edges=["top"]),
+                    "s2": SlotBeatSpec(page_number=1, slot_id="s2", silent=True, dramatic_function="silent_reaction"),
+                },
+            )
+        ],
+        scenes=[
+            {
+                "title": "Scene 1",
+                "template_id": "turning_point_4panel",
+                "beats": [
+                    {
+                        "description": "Lyra confronts Hale",
+                        "balloons": [
+                            {"speaker": "Lyra", "text": "Drop the key."},
+                            {"speaker": "Hale", "text": "Make me."},
+                            {"speaker": "Lyra", "text": "Third balloon should be capped!"},
+                        ],
+                    },
+                    {
+                        "description": "Silent close-up on shaking hands",
+                        "dialogue": "This should be stripped because s2 is marked silent in page_beats!",
+                    },
+                    {"description": "Wide dome view", "sfx": "CRACK!"},
+                    {"description": "Close-up on brass pin"},
+                ],
+            }
+        ],
+    )
+    assert sb_res["ok"] is True
+    assert sb_res["honored_story_spine"] is True
+    assert sb_res["honored_page_beats"] == 1
+    assert any("capped 3 balloons to 2" in w for w in sb_res["storyboard_warnings"])
+    sb_proj = app.state.project_store.get_project("sb-wired")
+    assert sb_proj.story_spine is not None
+    assert sb_proj.pages[0].scene_header == "Grand Observatory"
+    assert len(sb_proj.pages[0].slots["s1"].balloons) == 2
+    assert sb_proj.pages[0].slots["s1"].breakout_edges == ["top"]
+    assert sb_proj.pages[0].slots["s1"].balloons[0].cross_gutter is True
+    assert sb_proj.pages[0].dynamic_gutter_crossing is True
+    # s2 honored silent=True from page_beats!
+    assert sb_proj.pages[0].slots["s2"].balloons == []
+    assert sb_proj.pages[0].slots["s2"].captions == []

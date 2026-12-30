@@ -31,6 +31,7 @@ from panelpress.adapters.writer import extract_json_object
 from panelpress.models import (
     Balloon,
     Caption,
+    ColdReaderAudit,
     PageCausalBeat,
     ProjectState,
     SetupPayoffBeat,
@@ -60,6 +61,30 @@ STOCK_AI_BANLIST: tuple[str, ...] = (
     "narrator describing what is already drawn in the panel",
     "copy-pasting Cast Bible sample_lines verbatim",
     "cryptic 3-word telegram jargon that hides what is happening",
+    "robotic spine-dump exposition reciting plot bullets, tax ledgers, or own flaw out loud",
+    "status-log speech ('Target located. Securing for retrieval.')",
+    "stacking >2 balloons in one standard panel or echoing captions in balloons",
+)
+
+_TABLE_READ_FEW_SHOT_EXAMPLES: str = (
+    "TABLE-READ DIALOGUE EXAMPLES — BAD (SPINE-DUMP / ROBOTIC) vs. GOOD (SUBTEXT / SPOKEN VOICE):\n"
+    "1. Stakes without textbook lecturing:\n"
+    '   BAD:  "If it holds, the bridge will rot, and river trade will fail."\n'
+    '   GOOD: "Three barge crews already turned back. One more night and the piers go under."\n'
+    "2. Antagonist motive without robotic non-contraction thesis statements:\n"
+    '   BAD:  "Without control, tax ledgers fail. Authority must be upheld."\n'
+    '   GOOD: "No tolls, no garrison pay. You think the river guards itself for free?"\n'
+    "3. Protagonist flaw shown through defensiveness/subtext — NEVER recited verbatim:\n"
+    '   BAD:  "I left that override pin for Hale."\n'
+    '   GOOD: "He was the only one with clearance -- quit looking at me like that."\n'
+    "4. Action speech instead of robot status-logs:\n"
+    '   BAD:  "Escapement key located. Left coat pocket. Securing key for retrieval."\n'
+    '   GOOD: "Left coat pocket. Got it -- move!"\n'
+    "5. Zero caption/balloon duplication (never say the same fact twice on a page):\n"
+    '   BAD:  CAPTION: "Above the clouds, the twin spire awakens and begins its count." + BALLOON: "Twin spire mechanism now counting."\n'
+    '   GOOD: Cut the duplicate caption completely OR keep only a 3-word anchor ("Above the clouds.") while the balloon carries the human reaction.\n'
+    "6. Distinct speaker cadences (avoid voice_homogeneity — NEVER let every character speak in identical 9-word sentences):\n"
+    "   Give one speaker crisp 3-7 word jabs/interruptions with contractions (don't, won't, can't) and another measured 9-13 word probing questions or dry barbs.\n"
 )
 
 
@@ -322,19 +347,20 @@ def build_writers_room_prompts(
         f"{spine_block}"
         f"{beats_block}"
         f"{cast_block_no_samples}\n\n"
-        "Hard Craft Rules (Clarity + Subtext Balance — works for BOTH comic readers and Audio Drama listeners):\n"
-        "1. CLEAR, NATURAL SPOKEN ENGLISH: Target 6-12 words per balloon (hard max 14 words) and AT MOST 2 BALLOONS PER PANEL "
-        "(so B5 lettering stays clean and never crowds faces). "
-        "NEVER write cryptic 3-word telegram fragments that hide what is happening! "
-        "A cold reader who has NEVER seen the synopsis must clearly understand: what is going wrong, "
-        "what happens to real people if the hero fails, what the villain wants and why, and how the climax resolves it.\n"
-        "2. CONVERSATIONAL CAUSE-AND-EFFECT: Every line after the first must directly answer, challenge, "
-        "interrupt, or react to the previous speaker or the visual action in the panel — NO disconnected one-liners "
-        "and NO repeating the same catchphrase across multiple pages.\n"
+        f"{_TABLE_READ_FEW_SHOT_EXAMPLES}\n"
+        "Hard Craft Rules (Clarity + Read-Aloud Naturalness — works for BOTH comic readers and Audio Drama listeners):\n"
+        "1. CLEAR, NATURAL SPOKEN ENGLISH (NO SPINE-DUMPS): Write dialogue people would actually say out loud under pressure — "
+        "use contractions (don't, won't, can't, that's), interruptions, deflection, and distinct voice lengths across speakers "
+        "(target 5-12 words/balloon, hard max 14 words, AT MOST 2 BALLOONS PER STANDARD PANEL or 3 on a wide splash/dialogue panel). "
+        "NEVER recite Story Spine bullets, trade economics, or a character's own flaw verbatim like a book report! "
+        "Convey stakes, villain motive, and climax mechanics through concrete personal friction and lived details.\n"
+        "2. CONVERSATIONAL CAUSE-AND-EFFECT & VOICE CONTRAST: Every line after the first must directly answer, challenge, "
+        "interrupt, or react to the previous speaker or the visual action in the panel — NO disconnected one-liners, "
+        "NO repeating the same catchphrase across pages, and NEVER converge all speakers to the same average sentence length.\n"
         "3. VISIBLE SPEAKERS ONLY: Only assign a speech/shout balloon to a character who is actually drawn in that panel "
         "(listed in `visible_characters`).\n"
-        "4. EXPLICIT LOCATION BRIDGES: Whenever a page moves to a new location from the previous page, "
-        "include either a crisp 3-7 word place/time caption OR an orienting opening line so the reader never teleports.\n"
+        "4. EXPLICIT LOCATION BRIDGES (ZERO DUPLICATION): Whenever a page moves to a new location from the previous page, "
+        "include either a crisp 3-7 word place/time caption OR an orienting opening line — NEVER duplicate the same words in both a caption and a balloon on the same page.\n"
         "5. RESPECT SILENT PANELS & ZERO VISUAL-NARRATION CAPTIONS: Any slot marked `LOCKED_SILENT_PANEL: true` MUST "
         "return `balloons: []` and `captions: []`. NEVER write a caption that describes drawn action (e.g. 'He staggers') "
         "or duplicates an SFX (e.g. 'CRACK!'). Keep 28-38% of interior panels wordless!\n"
@@ -349,50 +375,71 @@ def build_writers_room_prompts(
     slop_issues = (slop_audit or {}).get("issues") or []
     coh_issues = (coherence_audit or {}).get("issues") or []
     cr_confusions = (cold_reader or {}).get("confusions") or []
+    cr_nat_issues = (cold_reader or {}).get("naturalness_issues") or []
     cr_defects = (cold_reader or {}).get("panel_defects") or []
     cr_summary = (cold_reader or {}).get("cold_reader_summary") or ""
+    cr_clarity = (cold_reader or {}).get("clarity_score")
+    cr_naturalness = (cold_reader or {}).get("naturalness_score")
 
     defect_bundle = {
         "slop_issues": slop_issues,
         "coherence_issues": coh_issues,
         "cold_reader_summary": cr_summary,
+        "cold_reader_clarity_score": cr_clarity,
+        "cold_reader_naturalness_score": cr_naturalness,
         "cold_reader_confusions": cr_confusions,
+        "cold_reader_naturalness_issues": cr_nat_issues,
         "cold_reader_panel_defects": cr_defects,
     }
     issues_json = json.dumps(defect_bundle, indent=2)
 
     pass4_editor = (
-        "PASS 4 — COLD-READER STORY EDITOR & RUTHLESS LINE EDITOR.\n"
+        "PASS 4 — COLD-READER STORY EDITOR & TABLE-READ DIALOGUE POLISHER.\n"
         f"{spine_block}"
         f"{cast_block_no_samples}\n\n"
+        f"{_TABLE_READ_FEW_SHOT_EXAMPLES}\n"
         f"The deterministic gates + Cold-Reader Blind Table Read flagged these EXACT defects:\n{issues_json}\n\n"
         "Fix EVERY flagged defect surgically:\n"
-        "- Eliminate every cliché, antithesis crutch, ellipsis-split double balloon, narrator dialogue leak, and never_says violation.\n"
-        "- Replace every parroted sample_line and every repeated catchphrase with fresh scene-specific dialogue.\n"
-        "- Fix every Cold-Reader confusion, ambiguous pronoun, prop-name drift, and unbridged location jump so a first-time reader immediately grasps "
-        "the stakes, villain motive, physical movement, and resolution — in natural 6-12 word spoken lines (max 14 words, max 2 balloons per panel).\n"
+        "- Eliminate every spine-dump thesis statement, robot status-log line, self-narrated protagonist flaw, cliché, antithesis crutch, ellipsis-split double balloon, narrator dialogue leak, and never_says violation.\n"
+        "- Fix `overcrowded_panel_balloons` (max 2 balloons per standard panel, max 3 on wide dialogue/splash) by cutting filler or shifting turns cleanly.\n"
+        "- Fix `caption_balloon_duplication` by deleting redundant captions that echo spoken balloons on the same slot/page.\n"
+        "- Fix `voice_homogeneity` by giving speakers sharply different sentence lengths, contractions, questions vs. clipped commands, and emotional registers.\n"
+        "- Replace every parroted sample_line and every repeated catchphrase with fresh scene-specific spoken dialogue.\n"
+        "- Fix every Cold-Reader confusion and naturalness issue so BOTH `clarity_score` AND `naturalness_score` exceed 80/100.\n"
         "- Restore 28-38% silent interior panels by emptying pure impact/reaction slots (`balloons: [], captions: []`) and deleting visual-narration captions.\n"
         "- Return ONLY valid JSON in the exact same `{pages: [...]}` structure."
     )
 
     cold_reader_prompt = (
-        "COLD-READER BLIND TABLE READ (Story & Dialogue Critic).\n"
-        "You are reading this comic script for the VERY FIRST TIME. You have NO synopsis and NO outline.\n"
+        "COLD-READER BLIND TABLE READ (Dual Clarity + Read-Aloud Naturalness Critic).\n"
+        "You are reading this comic script ALOUD for the VERY FIRST TIME. You have NO synopsis and NO outline.\n"
         "Judge ONLY what is actually written in the panels, captions, balloons, SFX, and brief visual actions.\n"
-        "Be brutally honest like a senior graphic-novel editor. If something is cryptic, vague, unearned, "
-        "or makes characters teleport without explanation, CALL IT OUT explicitly.\n\n"
-        "Score 5 axes from 0 to 20 each (total 0-100):\n"
-        "1. `clarity_and_stakes` (0-20): Can a cold reader state in plain English what is happening and what bad thing happens if the hero fails?\n"
-        "2. `causal_continuity` (0-20): Does every panel-to-panel and page-to-page move make physical and logical sense without unexplained teleports?\n"
-        "3. `character_motivation` (0-20): Do both protagonist and antagonist have clear, understandable motives and choices?\n"
-        "4. `dialogue_naturalness` (0-20): Do lines sound like real spoken dramatic dialogue where characters respond to each other (vs cryptic fragments, jargon, or clichés)?\n"
-        "5. `setup_and_payoff` (0-20): Does the climax/ending pay off elements clearly established earlier?\n\n"
+        "Be brutally honest like a senior graphic-novel editor and voice director.\n\n"
+        "Score TWO orthogonal 0-100 dimensions (BOTH must be >= 78 to pass):\n"
+        "A. `clarity_score` (0-100): Causal plot comprehension page-to-page — do stakes, physical moves, character motives, and climax payoff make clear sense without a synopsis?\n"
+        "B. `naturalness_score` (0-100, the Read-Aloud Table-Read test): Do lines sound like real, distinct human characters talking under pressure?\n"
+        "   HEAVILY PENALIZE `naturalness_score` (< 70) if you spot ANY of:\n"
+        "   - On-the-nose spine-dump exposition (characters lecturing about plot stakes, bridge rot/river trade economics, or tax ledgers like a book report)\n"
+        "   - Characters stating their own protagonist flaw or secret guilt verbatim out loud\n"
+        "   - Robotic non-contraction thesis statements or status-log speech ('Key located. Securing for retrieval.')\n"
+        "   - Stiff repeated cadence where every speaker talks in identical 8-10 word declarative sentences\n"
+        "   - Caption and balloon repeating the same information on the same panel/page\n"
+        "   REWARD `naturalness_score` (>= 82) for spoken contractions, interruptions, deflection, distinct character voice lengths/registers, and emotional subtext.\n\n"
+        "Also score the 5 sub-axes from 0 to 20 each:\n"
+        "1. `clarity_and_stakes` (0-20)\n"
+        "2. `causal_continuity` (0-20)\n"
+        "3. `character_motivation` (0-20)\n"
+        "4. `dialogue_naturalness` (0-20)\n"
+        "5. `setup_and_payoff` (0-20)\n\n"
         "Return ONLY strict JSON (keep each string concise, 1-2 sentences max, at most 5 panel_defects, no markdown preamble):\n"
         "{\n"
         '  "cold_reader_summary": "2-3 sentences of what you actually understood happened (explicitly note gaps if confused)",\n'
+        '  "clarity_score": int,\n'
+        '  "naturalness_score": int,\n'
         '  "scores": {"clarity_and_stakes": int, "causal_continuity": int, "character_motivation": int, "dialogue_naturalness": int, "setup_and_payoff": int},\n'
-        '  "confusions": ["exact thing that did not make sense or felt cryptic to a first-time reader"],\n'
-        '  "panel_defects": [{"page_number": int, "slot_id": "s1", "category": "stakes|continuity|motive|dialogue|payoff", "issue": str, "concrete_fix": str}],\n'
+        '  "confusions": ["exact plot/continuity gap that confused a first-time reader"],\n'
+        '  "naturalness_issues": ["exact robotic, spine-dump, or homogeneous line that failed the read-aloud test"],\n'
+        '  "panel_defects": [{"page_number": int, "slot_id": "s1", "category": "stakes|continuity|motive|dialogue|naturalness|payoff", "issue": str, "concrete_fix": str}],\n'
         '  "verdict": "1-sentence editorial verdict"\n'
         "}"
     )
@@ -987,14 +1034,18 @@ def run_cold_reader_audit(
         f"Read this comic script cold (you have NO synopsis) and audit story comprehension & dialogue:\n\n{blind_script}",
     )
     parsed = _safe_extract_json(raw_cr)
-    if not isinstance(parsed, dict) or not isinstance(parsed.get("scores"), dict):
+    if not isinstance(parsed, dict) or (
+        not isinstance(parsed.get("scores"), dict)
+        and not isinstance(parsed.get("clarity_score"), (int, float))
+        and not isinstance(parsed.get("naturalness_score"), (int, float))
+    ):
         result["cold_reader"] = {
-            "error": "Cold-Reader LLM did not return valid JSON with a 'scores' object.",
+            "error": "Cold-Reader LLM did not return valid JSON with a 'scores' object or dual scores.",
             "raw_excerpt": str(raw_cr or "")[:400],
         }
         return result
 
-    raw_scores = parsed["scores"]
+    raw_scores = parsed.get("scores") if isinstance(parsed.get("scores"), dict) else {}
     axis_keys = (
         "clarity_and_stakes",
         "causal_continuity",
@@ -1009,28 +1060,83 @@ def run_cold_reader_audit(
             clean_scores[k] = max(0, min(20, int(round(float(val)))))
         except (TypeError, ValueError):
             clean_scores[k] = 12
-    llm_total = sum(clean_scores.values())
+
+    has_explicit_clarity = isinstance(parsed.get("clarity_score"), (int, float)) and not isinstance(
+        parsed.get("clarity_score"), bool
+    )
+    has_explicit_nat = isinstance(parsed.get("naturalness_score"), (int, float)) and not isinstance(
+        parsed.get("naturalness_score"), bool
+    )
+    derived_clarity = int(
+        round(
+            (
+                clean_scores["clarity_and_stakes"]
+                + clean_scores["causal_continuity"]
+                + clean_scores["character_motivation"]
+                + clean_scores["setup_and_payoff"]
+            )
+            * 100.0
+            / 80.0
+        )
+    )
+    derived_naturalness = clean_scores["dialogue_naturalness"] * 5
+
+    clarity_score = (
+        max(0, min(100, int(round(float(parsed["clarity_score"])))))
+        if has_explicit_clarity
+        else max(0, min(100, derived_clarity))
+    )
+    naturalness_score = (
+        max(0, min(100, int(round(float(parsed["naturalness_score"])))))
+        if has_explicit_nat
+        else max(0, min(100, derived_naturalness))
+    )
+    if has_explicit_clarity and has_explicit_nat:
+        llm_total = max(0, min(100, int(round(0.5 * clarity_score + 0.5 * naturalness_score))))
+    elif raw_scores:
+        llm_total = sum(clean_scores.values())
+    else:
+        llm_total = max(0, min(100, int(round(0.5 * clarity_score + 0.5 * naturalness_score))))
+
     confusions = [str(c).strip() for c in (parsed.get("confusions") or []) if str(c).strip()][:12]
+    naturalness_issues = [
+        str(c).strip() for c in (parsed.get("naturalness_issues") or []) if str(c).strip()
+    ][:12]
     panel_defects = [
         d for d in (parsed.get("panel_defects") or []) if isinstance(d, dict)
     ][:20]
 
-    cr_block = {
-        "cold_reader_summary": str(parsed.get("cold_reader_summary") or "").strip(),
-        "scores": clean_scores,
-        "llm_score": llm_total,
-        "confusions": confusions,
-        "panel_defects": panel_defects,
-        "verdict": str(parsed.get("verdict") or "").strip(),
-        "passed": llm_total >= 78 and len(confusions) <= 1,
-    }
+    cr_passed = bool(
+        clarity_score >= 78
+        and naturalness_score >= 78
+        and llm_total >= 78
+        and len(confusions) <= 1
+        and len(naturalness_issues) <= 1
+    )
+    cr_model = ColdReaderAudit(
+        cold_reader_summary=str(parsed.get("cold_reader_summary") or "").strip(),
+        scores=clean_scores,
+        clarity_score=clarity_score,
+        naturalness_score=naturalness_score,
+        llm_score=llm_total,
+        confusions=confusions,
+        naturalness_issues=naturalness_issues,
+        panel_defects=panel_defects,
+        verdict=str(parsed.get("verdict") or "").strip(),
+        passed=cr_passed,
+    )
+    cr_block = cr_model.model_dump(mode="json")
     combined = int(round(0.45 * int(det["coherence_score"]) + 0.55 * llm_total))
     result["cold_reader"] = cr_block
+    result["clarity_score"] = clarity_score
+    result["naturalness_score"] = naturalness_score
     result["combined_score"] = max(0, min(100, combined))
     result["passed"] = bool(
         result["combined_score"] >= 78
         and bool(det["passed"])
         and llm_total >= 75
+        and clarity_score >= 78
+        and naturalness_score >= 78
     )
     return result
 
@@ -1338,13 +1444,30 @@ def rewrite_project_dialogue_with_llm(
                         pnum_pd = _parse_page_number(pd.get("page_number"))
                         if pnum_pd > 0:
                             flagged_pnums.add(pnum_pd)
-            need_global_silence = any(
-                iss.get("code") in {"low_silent_panel_ratio", "cryptic_telegram_dialogue", "thin_issue_narrative"}
+            need_global_edit = any(
+                iss.get("code")
+                in {
+                    "low_silent_panel_ratio",
+                    "cryptic_telegram_dialogue",
+                    "thin_issue_narrative",
+                    "voice_homogeneity",
+                    "overcrowded_panel_balloons",
+                    "caption_balloon_duplication",
+                }
                 for iss in (cur_slop.get("issues") or []) + (cur_coh.get("issues") or [])
+            ) or (
+                isinstance(cr_payload, dict)
+                and (
+                    (
+                        isinstance(cr_payload.get("naturalness_score"), (int, float))
+                        and float(cr_payload["naturalness_score"]) < 78.0
+                    )
+                    or bool(cr_payload.get("naturalness_issues"))
+                )
             )
             target_pages = (
                 interior_pages
-                if (need_global_silence or not flagged_pnums)
+                if (need_global_edit or not flagged_pnums)
                 else [p for p in interior_pages if p.page_number in flagged_pnums]
             )
             target_pnums = {p.page_number for p in target_pages}

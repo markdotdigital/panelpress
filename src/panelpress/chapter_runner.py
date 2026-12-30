@@ -13,6 +13,7 @@ from typing import Any, Literal
 from PIL import UnidentifiedImageError
 
 from panelpress.adapters.registry import EngineRegistry
+from panelpress.adapters.writer import strip_llm_thinking
 from panelpress.approval_gate import ApprovalRequiredError, HeadroomIneligibleError
 from panelpress.audio_service import (
     auto_cast_project_voices,
@@ -48,6 +49,7 @@ from panelpress.render_service import (
 from panelpress.script_lint import ScriptLintError, lint_project_script
 from panelpress.sse import SSEBus
 from panelpress.templates_meta import is_hidden_cover_inset_slot
+from panelpress.writers_room import deterministic_line_editor, rewrite_project_dialogue_with_llm
 
 
 class ChapterJobConflictError(RuntimeError):
@@ -194,6 +196,7 @@ class ChapterProductionManager:
         *,
         page_start: int | None,
         page_end: int | None,
+        run_writers_room: bool = False,
         run_qa: bool,
         run_audio: bool,
         export_pdf: bool,
@@ -222,7 +225,8 @@ class ChapterProductionManager:
                 elif not _has_valid_active_render(sl, pdir):
                     pending_renders += 1
         return (
-            cast_missing
+            (1 if run_writers_room else 0)
+            + cast_missing
             + loc_missing
             + pending_renders
             + (qa_slots if run_qa else 0)
@@ -261,6 +265,8 @@ class ChapterProductionManager:
         auto_clean_script: bool = True,
         strict_lint: bool = False,
         audit_existing_cast_sheets: bool | None = None,
+        run_writers_room: bool = False,
+        writers_room_engine_id: str | None = None,
         run_qa: bool = True,
         max_autofix_per_slot: int = 1,
         run_audio: bool = True,
@@ -320,6 +326,7 @@ class ChapterProductionManager:
                 pdir,
                 page_start=page_start,
                 page_end=page_end,
+                run_writers_room=bool(run_writers_room),
                 run_qa=run_qa,
                 run_audio=run_audio,
                 export_pdf=export_pdf,
@@ -329,7 +336,7 @@ class ChapterProductionManager:
             job = ChapterProductionJob(
                 slug=clean_slug,
                 status="running",
-                stage="cast_sheets",
+                stage="writers_room" if run_writers_room else "cast_sheets",
                 routing_mode=routing_mode,
                 engine_id=engine_id,
                 cast_sheet_model=str(cast_sheet_model).strip() if cast_sheet_model else None,
@@ -339,6 +346,8 @@ class ChapterProductionManager:
                 strict_lint=bool(strict_lint),
                 audit_existing_cast_sheets=audit_existing_cast_sheets,
                 pipeline_mode=pipeline_mode,
+                run_writers_room=bool(run_writers_room),
+                writers_room_engine_id=str(writers_room_engine_id).strip() if writers_room_engine_id else None,
                 run_qa=run_qa,
                 max_autofix_per_slot=max_autofix_per_slot,
                 run_audio=run_audio,
@@ -406,6 +415,7 @@ class ChapterProductionManager:
                 pdir,
                 page_start=job.page_start,
                 page_end=job.page_end,
+                run_writers_room=bool(job.run_writers_room and job.stage == "writers_room"),
                 run_qa=job.run_qa,
                 run_audio=job.run_audio,
                 export_pdf=job.export_pdf,
@@ -688,6 +698,34 @@ class ChapterProductionManager:
         )
         return critic_report
 
+    def _resolve_writers_room_engine(
+        self,
+        project: ProjectState,
+        requested_engine_id: str | None,
+    ) -> tuple[Any, Any]:
+        cfg = self.config_manager.load()
+        ordered_ids: list[str] = []
+        if requested_engine_id and requested_engine_id.strip():
+            ordered_ids.append(requested_engine_id.strip())
+        if project.default_writer_engine_id and project.default_writer_engine_id not in ordered_ids:
+            ordered_ids.append(project.default_writer_engine_id)
+        candidates: list[Any] = []
+        for eid in ordered_ids:
+            eng = next((e for e in cfg.engines if e.id == eid), None)
+            if eng is not None:
+                candidates.append(eng)
+        if not (requested_engine_id and requested_engine_id.strip()):
+            for e in cfg.engines:
+                if e.id not in ordered_ids:
+                    candidates.append(e)
+        for eng in candidates:
+            if not eng.enabled or eng.role not in {"writer", "both"} or eng.adapter == "blueprint":
+                continue
+            adapter = self.engine_registry.get_writer_adapter(eng.adapter)
+            if adapter is not None:
+                return eng, adapter
+        return None, None
+
     def _run_job_worker(
         self,
         clean_slug: str,
@@ -700,6 +738,88 @@ class ChapterProductionManager:
             if job is None or job.job_id != job_id:
                 return
             pdir = self.project_store.project_dir(clean_slug)
+
+            # 0. Optional 4-Pass Writers' Room Dialogue Polish (opt-in via run_writers_room=True)
+            if job.run_writers_room and job.stage == "writers_room":
+                if self._check_interrupted(job, pause_ev, cancel_ev):
+                    return
+                job.stage = "writers_room"
+                job.current_message = "Running 4-Pass Writers' Room (Spine -> Beats -> Dialogue -> Cold-Reader)..."
+                self._save_job(job)
+                self._emit_job_event(job, "chapter.progress")
+                try:
+                    working = self.project_store.get_project(clean_slug).model_copy(deep=True)
+                    writer_eng, writer_adapter = self._resolve_writers_room_engine(
+                        working, job.writers_room_engine_id
+                    )
+                    if writer_eng is not None and writer_adapter is not None:
+                        def _ch_wr_call(system_prompt: str, user_prompt: str) -> str:
+                            reply = writer_adapter.chat(
+                                writer_eng,
+                                [
+                                    {"role": "system", "content": system_prompt},
+                                    {"role": "user", "content": user_prompt},
+                                ],
+                                temperature=0.45,
+                                max_tokens=6144,
+                            )
+                            clean_txt, _ = strip_llm_thinking(str(reply.get("content") or ""))
+                            return clean_txt
+
+                        def _ch_wr_progress(_pct: float, detail: str) -> None:
+                            job.current_message = detail
+                            self._save_job(job)
+                            self._emit_job_event(job, "chapter.progress")
+
+                        rewrite_project_dialogue_with_llm(
+                            working,
+                            llm_call=_ch_wr_call,
+                            max_editor_passes=2,
+                            pipeline_mode="full_4pass",
+                            run_cold_reader=True,
+                            progress_cb=_ch_wr_progress,
+                            cancel_event=cancel_ev,
+                        )
+                    else:
+                        deterministic_line_editor(working)
+                        job.qa_warnings.append(
+                            "Writers' Room ran in deterministic-only mode (no enabled writer LLM configured)."
+                        )
+
+                    with self.project_store.get_lock(clean_slug):
+                        fresh = self.project_store.get_project(clean_slug)
+                        work_by_num = {p.page_number: p for p in working.pages}
+                        for pg in fresh.pages:
+                            wpg = work_by_num.get(pg.page_number)
+                            if wpg is None:
+                                continue
+                            pg.dynamic_gutter_crossing = bool(wpg.dynamic_gutter_crossing)
+                            for sid, sl in pg.slots.items():
+                                wsl = wpg.slots.get(sid)
+                                if wsl is None:
+                                    continue
+                                sl.balloons = wsl.balloons
+                                sl.captions = wsl.captions
+                                sl.breakout_edges = list(wsl.breakout_edges)
+                                sl.breakout_strength = float(wsl.breakout_strength)
+                        if working.story_spine is not None:
+                            fresh.story_spine = working.story_spine
+                        if working.page_beats:
+                            fresh.page_beats = list(working.page_beats)
+                        if working.latest_story_audit is not None:
+                            fresh.latest_story_audit = working.latest_story_audit
+                        self.project_store.save_project(fresh)
+                except Exception as wr_exc:
+                    if cancel_ev.is_set() or pause_ev.is_set():
+                        if self._check_interrupted(job, pause_ev, cancel_ev):
+                            return
+                    job.qa_warnings.append(
+                        f"Writers' Room stage partial/skipped: {str(wr_exc)[:160]}"
+                    )
+                job.completed_steps += 1
+                job.stage = "cast_sheets"
+                self._save_job(job)
+                self._emit_job_event(job, "chapter.progress")
 
             # 1. Cast sheets (missing generation + R1 pre-chapter QA/auto-reroll for existing sheets)
             if self._check_interrupted(job, pause_ev, cancel_ev):
