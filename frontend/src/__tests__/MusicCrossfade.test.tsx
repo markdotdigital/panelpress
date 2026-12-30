@@ -115,8 +115,10 @@ describe("ComicPlayerModal dual-deck equal-power music crossfade", () => {
         pdfUrl="/api/projects/crossfade-demo/pdf"
       />
     );
+    expect(MUSIC_SCORE_VOLUME).toBeCloseTo(0.55, 5);
     expect(html).toContain('data-testid="music-score-audio"');
     expect(html).toContain('data-testid="music-score-audio-b"');
+    expect(html).toContain('data-testid="compose-lyria-score-btn"');
   });
 
   it("crossfades equal-power (cos/sin) across two decks on page music theme changes and alternates decks", () => {
@@ -249,7 +251,7 @@ describe("ComicPlayerModal dual-deck equal-power music crossfade", () => {
     });
 
     vi.advanceTimersByTime(MUSIC_CROSSFADE_MS / 2);
-    // Speech starts mid-crossfade -> ducks both decks to 34% while crossfade continues
+    // Speech starts mid-crossfade -> ducks both decks to 52% while crossfade continues
     syncMusicAudio(deckA, {
       open: true,
       isPlaying: true,
@@ -264,14 +266,14 @@ describe("ComicPlayerModal dual-deck equal-power music crossfade", () => {
       crossfadeState: cfState,
     });
     expect(cfState.fading).toBe(true);
-    const duckedMid = 0.2 * 0.34 * Math.SQRT1_2;
+    const duckedMid = 0.2 * 0.52 * Math.SQRT1_2;
     expect(deckA.volume).toBeCloseTo(duckedMid, 3);
     expect(deckB.volume).toBeCloseTo(duckedMid, 3);
 
     // Finish crossfade -> settled at ducked target volume
     vi.advanceTimersByTime(MUSIC_CROSSFADE_MS / 2);
     expect(cfState.fading).toBe(false);
-    expect(deckB.volume).toBeCloseTo(0.2 * 0.34, 4);
+    expect(deckB.volume).toBeCloseTo(0.2 * 0.52, 4);
 
     // Mute toggles cleanly
     syncMusicAudio(deckA, {

@@ -1156,6 +1156,31 @@ class AudioCatalogResponse(BaseModel):
     sfx_categories: list[str] = Field(default_factory=list)
     ambient_beds: list[str] = Field(default_factory=list)
     music_themes: list[FlexibleModel] = Field(default_factory=list)
+    lyria_available: bool = False
+    lyria_models: list[str] = Field(default_factory=list)
+
+
+class LyriaScoreTrackResult(BaseModel):
+    ok: bool = True
+    page_number: int | None = None
+    theme: str
+    rel_path: str
+    audio_url: str
+    duration_sec: float = 0.0
+    cached: bool = False
+    model: str
+    source: str = "lyria"
+    rms_dbfs: float | None = None
+    peak_dbfs: float | None = None
+
+
+class GenerateLyriaScoreResponse(BaseModel):
+    ok: bool = True
+    slug: str
+    model: str
+    generated_count: int = 0
+    skipped_cached_count: int = 0
+    tracks: list[LyriaScoreTrackResult] = Field(default_factory=list)
 
 
 class StoryboardBuildResponse(BaseModel):

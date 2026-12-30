@@ -241,7 +241,7 @@ describe("Wave 12 Studio UI/UX upgrades", () => {
       cacheBust: 7,
       currentSrcRef: srcRef,
     });
-    expect(el.volume).toBeCloseTo(MUSIC_SCORE_VOLUME * 0.34, 4);
+    expect(el.volume).toBeCloseTo(MUSIC_SCORE_VOLUME * 0.52, 4);
 
     // Closed -> pauses and clears source ref
     syncMusicAudio(el, {

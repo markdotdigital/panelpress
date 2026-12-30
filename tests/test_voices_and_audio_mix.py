@@ -266,7 +266,7 @@ def test_export_audio_drama_mix_endpoint_creates_mastered_wav(tmp_path: Path, mo
 
 
 def test_score_synth_v3_all_themes_loop_seamless_warmth_and_peak_ceiling() -> None:
-    assert SCORE_SYNTH_VERSION == "v3"
+    assert SCORE_SYNTH_VERSION == "v4"
     assert len(SCORE_THEMES) == 10
     for theme in SCORE_THEMES:
         wav_bytes = synthesize_music_score_wav(theme, duration_sec=4.0, sample_rate=24000, stereo=True)

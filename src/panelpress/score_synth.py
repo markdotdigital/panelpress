@@ -14,7 +14,7 @@ from typing import Any
 
 import numpy as np
 
-SCORE_SYNTH_VERSION = "v3"
+SCORE_SYNTH_VERSION = "v4"
 
 SCORE_THEMES: tuple[str, ...] = (
     "noir_detective",
@@ -853,7 +853,7 @@ def synthesize_music_score_wav(
     buf_r = buf_r - float(np.mean(buf_r))
     rms = float(np.sqrt(0.5 * (np.mean(buf_l * buf_l) + np.mean(buf_r * buf_r))))
     if rms > 1e-7:
-        gain = min(6.0, 0.135 / rms)
+        gain = min(6.0, 0.165 / rms)
         buf_l *= gain
         buf_r *= gain
 

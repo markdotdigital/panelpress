@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import anyio
-from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi import APIRouter, Body, File, Form, HTTPException, Query, Request, UploadFile, status
 from pydantic import BaseModel, Field, field_validator
 
 from panelpress.api.errors import CENTRALIZED_VALUE_EXCEPTIONS
@@ -23,6 +23,7 @@ from panelpress.api.responses import (
     AutoCastVoicesResponse,
     CastVoiceRefResponse,
     ExportAudioDramaResponse,
+    GenerateLyriaScoreResponse,
     PlaybackScriptResponse,
     PlaybackSynthesizeResponse,
     VoicePreviewResponse,
@@ -39,8 +40,16 @@ from panelpress.audio_service import (
     resolve_music_score_engine,
     synthesize_text_cached,
 )
+from panelpress.music_gen import (
+    LYRIA_DEFAULT_MODEL,
+    LyriaGenerationError,
+    LyriaUnavailableError,
+    generate_project_lyria_score,
+    validate_lyria_model,
+)
 from panelpress.project_store import resolve_safe_repo_path, validate_slug
-from panelpress.score_synth import ensure_music_score_wav
+from panelpress.score_synth import ensure_music_score_wav, validate_page_music_theme
+from panelpress.templates_meta import KOMA_TEMPLATES, resolve_template_id
 
 router = APIRouter()
 
@@ -144,9 +153,138 @@ def _detect_voice_ref_audio_format(raw: bytes, filename: str | None) -> tuple[st
 
 
 @router.get("/api/audio/catalog", response_model=AudioCatalogResponse)
-def get_audio_catalog_endpoint() -> dict[str, Any]:
-    """Return all supported foley SFX categories, ambient soundbeds, and procedural musical score themes."""
-    return {"ok": True, **get_audio_catalog()}
+def get_audio_catalog_endpoint(request: Request) -> dict[str, Any]:
+    """Return all supported foley SFX categories, ambient soundbeds, and procedural/Lyria musical score themes."""
+    config_manager = getattr(request.app.state, "config_manager", None)
+    return {"ok": True, **get_audio_catalog(config_manager)}
+
+
+class GenerateLyriaScoreRequest(BaseModel):
+    model: str = LYRIA_DEFAULT_MODEL
+    page_numbers: list[int] | None = Field(default=None, max_length=64)
+    themes: dict[int, str] | None = None
+    dynamic_page_scores: bool = True
+    force: bool = False
+    custom_prompt: str | None = Field(default=None, max_length=800)
+
+    @field_validator("page_numbers")
+    @classmethod
+    def _check_score_page_numbers(cls, v: list[int] | None) -> list[int] | None:
+        if v is None:
+            return None
+        for pn in v:
+            if pn < 1:
+                raise ValueError("page_numbers entries must be >= 1")
+        return v
+
+
+@router.post(
+    "/api/projects/{slug}/audio/generate-score",
+    response_model=GenerateLyriaScoreResponse,
+    response_model_by_alias=False,
+)
+def generate_lyria_score_endpoint(
+    request: Request,
+    slug: str,
+    body: GenerateLyriaScoreRequest = Body(default_factory=GenerateLyriaScoreRequest),
+) -> dict[str, Any]:
+    """Compose strictly-instrumental Google Lyria film-score loops for interior pages."""
+    store = request.app.state.project_store
+    config_manager = getattr(request.app.state, "config_manager", None)
+    try:
+        clean_slug = validate_slug(slug)
+        project = store.get_project(clean_slug)
+        pdir = store.project_dir(clean_slug)
+        clean_model = validate_lyria_model(body.model)
+    except CENTRALIZED_VALUE_EXCEPTIONS:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+
+    # Resolve target interior pages + themes without making any external call in build_playback_script
+    script = build_playback_script(
+        project,
+        pdir,
+        readonly=True,
+        dynamic_page_scores=body.dynamic_page_scores,
+    )
+    page_themes_map: dict[str, str] = dict(script.get("page_music_themes") or {})
+
+    pages_by_num = {p.page_number: p for p in project.pages}
+    requested_pages = set(body.page_numbers) if body.page_numbers else None
+    target_pages: list[Any] = []
+    for p in sorted(project.pages, key=lambda pg: pg.page_number):
+        if requested_pages is not None:
+            if p.page_number in requested_pages:
+                target_pages.append(p)
+        else:
+            tpl_id = resolve_template_id(p.template_id)
+            if not bool(KOMA_TEMPLATES.get(tpl_id, {}).get("is_cover", False)):
+                target_pages.append(p)
+
+    if not target_pages:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="No matching pages found to score.",
+        )
+
+    # Validate explicit theme overrides up front before touching cloud API
+    explicit_themes: dict[int, str] = {}
+    if body.themes:
+        for pn, raw_th in body.themes.items():
+            if int(pn) not in pages_by_num:
+                continue
+            try:
+                norm_th = validate_page_music_theme(raw_th)
+            except ValueError as exc:
+                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+            if norm_th:
+                explicit_themes[int(pn)] = norm_th
+
+    tracks: list[dict[str, Any]] = []
+    generated_count = 0
+    skipped_cached = 0
+    try:
+        for pg in target_pages:
+            pn = pg.page_number
+            theme = (
+                explicit_themes.get(pn)
+                or page_themes_map.get(str(pn))
+                or getattr(pg, "music_theme", None)
+                or script.get("music_theme")
+                or "noir_detective"
+            )
+            res = generate_project_lyria_score(
+                clean_slug,
+                pdir,
+                str(theme),
+                page_number=pn,
+                model=clean_model,
+                title=project.title or "",
+                scene_header=pg.scene_header or "",
+                style_preset=getattr(project, "style_preset", None),
+                custom_prompt=body.custom_prompt if len(target_pages) == 1 else body.custom_prompt,
+                force=body.force,
+                config_manager=config_manager,
+            )
+            tracks.append(res)
+            if res.get("cached"):
+                skipped_cached += 1
+            else:
+                generated_count += 1
+    except LyriaUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except LyriaGenerationError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    return {
+        "ok": True,
+        "slug": clean_slug,
+        "model": clean_model,
+        "generated_count": generated_count,
+        "skipped_cached_count": skipped_cached,
+        "tracks": tracks,
+    }
 
 
 @router.get("/api/projects/{slug}/playback/script", response_model=PlaybackScriptResponse)
