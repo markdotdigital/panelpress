@@ -610,6 +610,8 @@ def scaffold_storyboard_for_project(
         reused_p1 = False
         preview_pages: list[dict[str, Any]] = []
         storyboard_warnings: list[str] = []
+        total_slots_preview = 0
+        silent_slots_preview = 0
         for item in planned:
             if not reused_p1 and can_reuse_p1:
                 reused_p1 = True
@@ -623,8 +625,9 @@ def scaffold_storyboard_for_project(
                 scene_hdr = pb.scene_location
             # Validate every beat against the exact Slot Pydantic schema in dry-run too
             for s_idx, sid in enumerate(item["slot_ids"]):
+                total_slots_preview += 1
                 if s_idx < len(item["beats"]):
-                    _build_slot_for_beat(
+                    slot_preview = _build_slot_for_beat(
                         slot_id=sid,
                         page_number=page_num,
                         beat=item["beats"][s_idx],
@@ -636,6 +639,10 @@ def scaffold_storyboard_for_project(
                         max_balloons_override=max_balloons_per_slot,
                         warnings_out=storyboard_warnings,
                     )
+                    if not slot_preview.balloons and not slot_preview.captions:
+                        silent_slots_preview += 1
+                else:
+                    silent_slots_preview += 1
             preview_pages.append(
                 {
                     "page_number": page_num,
@@ -646,6 +653,11 @@ def scaffold_storyboard_for_project(
                     "beats": item["beats"],
                 }
             )
+        if total_slots_preview >= 6 and (silent_slots_preview / float(total_slots_preview)) < 0.25:
+            storyboard_warnings.append(
+                f"Low silent-beat breathing room ({silent_slots_preview}/{total_slots_preview} silent slots); "
+                "mark pure action/reaction beats silent=true or run Writers' Room Pass 2."
+            )
         return {
             "ok": True,
             "slug": clean_slug,
@@ -655,6 +667,7 @@ def scaffold_storyboard_for_project(
             "storyboard_warnings": storyboard_warnings,
             "honored_story_spine": bool(parsed_spine or project.story_spine),
             "honored_page_beats": len(beats_by_page),
+            "silent_slot_count": silent_slots_preview,
         }
 
     with project_store.get_lock(clean_slug):

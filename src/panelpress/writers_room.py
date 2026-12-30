@@ -1110,8 +1110,6 @@ def run_cold_reader_audit(
         clarity_score >= 78
         and naturalness_score >= 78
         and llm_total >= 78
-        and len(confusions) <= 1
-        and len(naturalness_issues) <= 1
     )
     cr_model = ColdReaderAudit(
         cold_reader_summary=str(parsed.get("cold_reader_summary") or "").strip(),
@@ -1460,9 +1458,13 @@ def rewrite_project_dialogue_with_llm(
                 and (
                     (
                         isinstance(cr_payload.get("naturalness_score"), (int, float))
+                        and not isinstance(cr_payload.get("naturalness_score"), bool)
                         and float(cr_payload["naturalness_score"]) < 78.0
                     )
-                    or bool(cr_payload.get("naturalness_issues"))
+                    or (
+                        not cr_payload.get("passed", True)
+                        and bool(cr_payload.get("naturalness_issues"))
+                    )
                 )
             )
             target_pages = (

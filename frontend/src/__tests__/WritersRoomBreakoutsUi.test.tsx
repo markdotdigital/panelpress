@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import * as api from "../api/client";
 import { CastBibleModal } from "../components/CastBibleModal";
+import { ChapterStudioModal } from "../components/ChapterStudioModal";
 import { ComicPlayerModal } from "../components/ComicPlayerModal";
 import { EnginesDrawer, resolveAdapterSelectionDefaults } from "../components/EnginesDrawer";
 import { PageStrip } from "../components/PageStrip";
@@ -444,5 +445,24 @@ describe("Milestone 3: Writers' Room, Breakouts, Cross-Gutter & Gemini TTS UI", 
     } finally {
       globalThis.fetch = prevFetch;
     }
+  });
+
+  it("ChapterStudioModal exposes the opt-in 4-Pass Writers' Room Polish toggle", () => {
+    const proj = makeProject();
+    const html = renderToStaticMarkup(
+      <ChapterStudioModal
+        open={true}
+        onClose={() => {}}
+        project={proj}
+        engines={[]}
+        chapterJob={null}
+        cacheBust={1}
+        onChapterJobChange={() => {}}
+        onProjectUpdated={() => {}}
+        onToast={() => {}}
+      />
+    );
+    expect(html).toContain('data-testid="chapter-writers-room-toggle"');
+    expect(html).toContain("4-Pass Writers&#x27; Room Polish");
   });
 });

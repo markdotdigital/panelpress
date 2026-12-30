@@ -5420,6 +5420,8 @@ def _execute_single_action(
             if isinstance(args.get("spine"), dict)
             else None
         )
+        if seed_spine_rw is not None:
+            working.story_spine = seed_spine_rw
         det_only = bool(args.get("deterministic_only", False))
         mode_val = str(args.get("pipeline_mode") or "full_4pass").strip().lower()
         if mode_val not in {"auto", "standard", "full_4pass"}:
@@ -9831,7 +9833,21 @@ def _run_showrunner_turn_inner(
                     else:
                         final_content = f"⚠️ {unverified_mutation_warning}\n\n{clean_reply}"
                 else:
-                    final_content = clean_reply or "Turn completed."
+                    if clean_reply:
+                        final_content = clean_reply
+                    elif tool_trace:
+                        trace_lines = [
+                            f"{entry.name}: {entry.summary}"
+                            for entry in tool_trace[-3:]
+                            if entry.summary
+                        ]
+                        final_content = (
+                            "Completed: " + " | ".join(trace_lines)
+                            if trace_lines
+                            else "Turn completed."
+                        )
+                    else:
+                        final_content = "Turn completed."
                 sse_bus.publish(
                     clean_slug,
                     "showrunner.token",
@@ -10258,7 +10274,19 @@ def _run_showrunner_turn_inner(
             {"project_slug": clean_slug, **turn_id_extra},
         )
     elif not final_content:
-        final_content = "Turn completed."
+        if tool_trace:
+            trace_lines = [
+                f"{entry.name}: {entry.summary}"
+                for entry in tool_trace[-3:]
+                if entry.summary
+            ]
+            final_content = (
+                "Completed: " + " | ".join(trace_lines)
+                if trace_lines
+                else "Turn completed."
+            )
+        else:
+            final_content = "Turn completed."
 
     # Finalize Showrunner turn: run deterministic R4 script lint on working_project
     lint_report = _run_showrunner_finalizer_lint(working_project)

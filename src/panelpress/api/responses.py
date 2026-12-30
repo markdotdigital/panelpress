@@ -1167,6 +1167,10 @@ class StoryboardBuildResponse(BaseModel):
     applied_style_preset: str | None = None
     pages_storyboarded: int
     pages: list[FlexibleModel] = Field(default_factory=list)
+    storyboard_warnings: list[str] = Field(default_factory=list)
+    honored_story_spine: bool = False
+    honored_page_beats: int = 0
+    silent_slot_count: int = 0
     project: ProjectState | None = None
 
 

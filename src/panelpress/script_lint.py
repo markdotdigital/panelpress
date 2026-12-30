@@ -456,6 +456,9 @@ def _content_word_set(text: str) -> set[str]:
 
 def _stem_content_word(word: str) -> str:
     w = word.strip("'")
+    if len(w) >= 4 and w.endswith("'s"):
+        w = w[:-2]
+    w = w.strip("'")
     if len(w) >= 6 and w.endswith("ing"):
         return w[:-3]
     if len(w) >= 5 and w.endswith("ed"):
@@ -632,7 +635,7 @@ def _append_dialogue_slop_issues(
                                 after=None,
                             )
                         )
-                    elif same_slot_dup or same_page_dup:
+                    if same_slot_dup or same_page_dup:
                         scope_lbl = "same panel" if same_slot_dup else f"page {page.page_number}"
                         issues.append(
                             ScriptLintIssue(

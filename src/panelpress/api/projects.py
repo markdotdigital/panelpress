@@ -2352,6 +2352,9 @@ class StoryboardBuildBody(BaseModel):
     scenes: list[dict[str, Any]] | None = None
     script_text: str | None = Field(default=None, max_length=100_000)
     style_preset: str | None = None
+    story_spine: WritersRoomSpine | None = None
+    page_beats: list[PageCausalBeat] | None = None
+    max_balloons_per_slot: int | None = Field(default=None, ge=1, le=4)
     replace_existing_empty: bool = True
     dry_run: bool = False
 
@@ -2375,6 +2378,9 @@ def build_storyboard_endpoint(
             scenes=body.scenes,
             script_text=body.script_text,
             style_preset=body.style_preset,
+            story_spine=body.story_spine,
+            page_beats=body.page_beats,
+            max_balloons_per_slot=body.max_balloons_per_slot,
             replace_existing_empty=body.replace_existing_empty,
             dry_run=body.dry_run,
         )
@@ -2463,11 +2469,16 @@ def writers_room_story_audit_get_endpoint(request: Request, slug: str) -> dict[s
         isinstance(saved_cr, dict)
         and "error" not in saved_cr
         and isinstance(saved_cr.get("llm_score"), (int, float))
+        and not isinstance(saved_cr.get("llm_score"), bool)
     ):
         llm_score = int(round(float(saved_cr["llm_score"])))
-        if isinstance(saved_cr.get("clarity_score"), (int, float)):
+        if isinstance(saved_cr.get("clarity_score"), (int, float)) and not isinstance(
+            saved_cr.get("clarity_score"), bool
+        ):
             clarity_score = max(0, min(100, int(round(float(saved_cr["clarity_score"])))))
-        if isinstance(saved_cr.get("naturalness_score"), (int, float)):
+        if isinstance(saved_cr.get("naturalness_score"), (int, float)) and not isinstance(
+            saved_cr.get("naturalness_score"), bool
+        ):
             naturalness_score = max(0, min(100, int(round(float(saved_cr["naturalness_score"])))))
         combined_score = max(0, min(100, int(round(0.45 * int(det["coherence_score"]) + 0.55 * llm_score))))
         dual_ok = (clarity_score is None or clarity_score >= 78) and (

@@ -767,9 +767,15 @@ class ChapterProductionManager:
                             return clean_txt
 
                         def _ch_wr_progress(_pct: float, detail: str) -> None:
+                            if pause_ev.is_set() or cancel_ev.is_set():
+                                return
                             job.current_message = detail
                             self._save_job(job)
                             self._emit_job_event(job, "chapter.progress")
+
+                        class _WritersRoomInterruptSignal:
+                            def is_set(self) -> bool:
+                                return cancel_ev.is_set() or pause_ev.is_set()
 
                         rewrite_project_dialogue_with_llm(
                             working,
@@ -778,7 +784,7 @@ class ChapterProductionManager:
                             pipeline_mode="full_4pass",
                             run_cold_reader=True,
                             progress_cb=_ch_wr_progress,
-                            cancel_event=cancel_ev,
+                            cancel_event=_WritersRoomInterruptSignal(),
                         )
                     else:
                         deterministic_line_editor(working)
