@@ -667,8 +667,7 @@ class ProtectedNodeGate:
             self._cancel_expiry_timer_unlocked(engine_id)
             rev_ev = self._revoke_events.setdefault(engine_id, threading.Event())
             rev_ev.set()
-            for child_ev in list(self._active_cancel_events.get(engine_id) or ()):
-                child_ev.set()
+            child_events = list(self._active_cancel_events.get(engine_id) or ())
 
             st = self._states.setdefault(engine_id, self._default_state_dict())
             st["approved"] = False
@@ -678,9 +677,11 @@ class ProtectedNodeGate:
             st["expires_at"] = None
             st["revoked_at"] = round(time.time(), 3)
             st["revoked_reason"] = str(reason or "Revoked by user")[:200]
-            self._persist_unlocked()
             self._cond.notify_all()
 
+        # Abort in-flight adapter streams BEFORE setting generic child_events or flushing
+        # approvals.json to disk so adapters always observe active jobs, send remote
+        # /interrupt signals, close open sockets, and report accurate cancelled_streams.
         cancelled_streams = 0
         if registry is not None:
             list_fn = getattr(registry, "list_registered_image_adapter_types", None)
@@ -713,7 +714,11 @@ class ProtectedNodeGate:
             except Exception:
                 cancelled_streams = 0
 
+        for child_ev in child_events:
+            child_ev.set()
+
         with self._lock:
+            self._persist_unlocked()
             return self._to_approval_state_unlocked(
                 engine_id, cancelled_streams=cancelled_streams
             )

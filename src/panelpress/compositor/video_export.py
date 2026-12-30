@@ -653,8 +653,8 @@ def export_motion_comic_video(
     include_music: bool = False,
     voice_gain: float = 1.0,
     sfx_gain: float = 0.78,
-    ambient_gain: float = 0.24,
-    music_gain: float = 0.22,
+    ambient_gain: float = 0.26,
+    music_gain: float = 0.46,
     music_theme: str | None = None,
     chapter_music_themes: dict[str, str] | None = None,
     beat_gap_sec: float = 0.34,
@@ -946,6 +946,8 @@ def export_motion_comic_video(
         "21",
         "-pix_fmt",
         "yuv420p",
+        "-af",
+        "aresample=48000,alimiter=limit=0.82:attack=3:release=50:level=disabled",
         "-c:a",
         "aac",
         "-b:a",
@@ -1215,6 +1217,26 @@ def export_motion_comic_video(
     vtt_path.write_text(vtt_text, encoding="utf-8")
 
     size_bytes = out_path.stat().st_size
+    from panelpress.audio_service import measure_ffmpeg_ebur128
+
+    video_mix_analysis: dict[str, Any] | None = (
+        dict(audio_meta["mix_analysis"])
+        if isinstance(audio_meta.get("mix_analysis"), dict)
+        else None
+    )
+    mp4_ebur128 = measure_ffmpeg_ebur128(out_path, ffmpeg_bin=ffmpeg_bin)
+    if mp4_ebur128 is not None:
+        if video_mix_analysis is None:
+            video_mix_analysis = {}
+        video_mix_analysis.update(mp4_ebur128)
+        tp_dbtp = mp4_ebur128.get("ebur128_true_peak_dbtp")
+        if isinstance(tp_dbtp, (int, float)) and tp_dbtp > -0.3:
+            diags = list(video_mix_analysis.get("diagnostics") or [])
+            diags.append(f"Encoded MP4 true peak exceeded -0.3 dBTP ({tp_dbtp:.2f} dBTP)")
+            video_mix_analysis["diagnostics"] = diags
+            if video_mix_analysis.get("quality_grade") == "pass":
+                video_mix_analysis["quality_grade"] = "warn"
+
     _emit_progress(
         "completed",
         100.0,
@@ -1260,6 +1282,7 @@ def export_motion_comic_video(
         "reverb_amount": float(audio_meta.get("reverb_amount", reverb_amount)),
         "include_music": bool(audio_meta.get("include_music", False)),
         "music_gain": float(audio_meta.get("music_gain", 0.0)),
+        "mix_analysis": video_mix_analysis,
         "music_theme": audio_meta.get("music_theme"),
         "beat_timings": timings,
         "warnings": list(audio_meta.get("warnings") or []),
@@ -1437,8 +1460,8 @@ def export_episode_reel_video(
     include_music: bool = True,
     voice_gain: float = 1.0,
     sfx_gain: float = 0.78,
-    ambient_gain: float = 0.24,
-    music_gain: float = 0.22,
+    ambient_gain: float = 0.26,
+    music_gain: float = 0.46,
     music_theme: str | None = None,
     chapter_music_themes: dict[str, str] | None = None,
     beat_gap_sec: float = 0.34,
@@ -1553,6 +1576,7 @@ def export_episode_reel_video(
     stage_dir = Path(tempfile.mkdtemp(prefix=".ep_reel_stage_", dir=str(exports_dir)))
     segment_paths: list[Path] = []
     chapters_meta: list[dict[str, Any]] = []
+    chapter_mixes: list[dict[str, Any]] = []
     all_timings: list[dict[str, Any]] = []
     running_offset_sec = 0.0
     first_poster_src: Path | None = None
@@ -1655,6 +1679,8 @@ def export_episode_reel_video(
             ch_dur_est = float(ch_res.get("duration_sec") or 0.0)
             ch_dur_actual = _probe_media_duration_sec(ffmpeg_bin, ch_mp4, ch_dur_est)
             running_offset_sec += ch_dur_actual
+            if isinstance(ch_res.get("mix_analysis"), dict):
+                chapter_mixes.append(dict(ch_res["mix_analysis"]))
             chapters_meta.append(
                 {
                     "chapter_index": ch_idx + 1,
@@ -1689,7 +1715,10 @@ def export_episode_reel_video(
                 f"[{idx}:a:0]aresample=48000,aformat=channel_layouts={ch_layout}[a{idx}]"
             )
             concat_inputs.append(f"[v{idx}][a{idx}]")
-        filter_parts.append(f"{''.join(concat_inputs)}concat=n={n_seg}:v=1:a=1[vout][aout]")
+        filter_parts.append(
+            f"{''.join(concat_inputs)}concat=n={n_seg}:v=1:a=1[vout][aconcat];"
+            "[aconcat]alimiter=limit=0.82:attack=3:release=50:level=disabled[aout]"
+        )
         cmd.extend(
             [
                 "-filter_complex",
@@ -1775,6 +1804,11 @@ def export_episode_reel_video(
         size_bytes = out_path.stat().st_size
         final_dur = _probe_media_duration_sec(ffmpeg_bin, out_path, running_offset_sec)
 
+        from panelpress.audio_service import measure_ffmpeg_ebur128
+
+        reel_ebur128 = measure_ffmpeg_ebur128(out_path, ffmpeg_bin=ffmpeg_bin)
+        reel_mix_analysis = _aggregate_reel_mix_analysis(chapter_mixes, reel_ebur128)
+
         _emit("completed", 100.0, f"Stitched {total_ch}-chapter Episode Reel ({size_bytes / (1024 * 1024):.1f} MB)")
         return {
             "ok": True,
@@ -1799,6 +1833,80 @@ def export_episode_reel_video(
             "aspect_ratio": preset,
             "include_chapter_bumpers": bool(include_chapter_bumpers),
             "include_music": eff_include_music,
+            "mix_analysis": reel_mix_analysis,
         }
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def _aggregate_reel_mix_analysis(
+    chapter_mixes: list[dict[str, Any]],
+    reel_ebur128: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if not chapter_mixes and reel_ebur128 is None:
+        return None
+
+    def _mean_field(key: str) -> float | None:
+        vals = [float(m[key]) for m in chapter_mixes if isinstance(m.get(key), (int, float))]
+        return round(sum(vals) / float(len(vals)), 2) if vals else None
+
+    clipping_samples = sum(
+        int(m.get("clipping_samples") or 0) for m in chapter_mixes
+    )
+    integrated_lufs = (
+        float(reel_ebur128["ebur128_integrated_lufs"])
+        if reel_ebur128 and isinstance(reel_ebur128.get("ebur128_integrated_lufs"), (int, float))
+        else (_mean_field("integrated_lufs") or -70.0)
+    )
+    peak_vals = [
+        float(m["true_peak_dbfs"])
+        for m in chapter_mixes
+        if isinstance(m.get("true_peak_dbfs"), (int, float))
+    ]
+    true_peak_dbfs = (
+        float(reel_ebur128["ebur128_true_peak_dbtp"])
+        if reel_ebur128 and isinstance(reel_ebur128.get("ebur128_true_peak_dbtp"), (int, float))
+        else (round(max(peak_vals), 2) if peak_vals else -96.0)
+    )
+
+    diagnostics: list[str] = []
+    seen_diags: set[str] = set()
+    for m in chapter_mixes:
+        for d in m.get("diagnostics") or []:
+            ds = str(d).strip()
+            if ds and ds not in seen_diags:
+                seen_diags.add(ds)
+                diagnostics.append(ds)
+
+    grade: Literal["pass", "warn", "fail"] = "pass"
+    if clipping_samples > 0 or any(m.get("quality_grade") == "fail" for m in chapter_mixes):
+        grade = "fail"
+    elif any(m.get("quality_grade") == "warn" for m in chapter_mixes):
+        grade = "warn"
+
+    if reel_ebur128 and isinstance(reel_ebur128.get("ebur128_true_peak_dbtp"), (int, float)):
+        tp_dbtp = float(reel_ebur128["ebur128_true_peak_dbtp"])
+        if tp_dbtp > -0.3:
+            msg = f"Encoded Episode Reel true peak exceeded -0.3 dBTP ({tp_dbtp:.2f} dBTP)"
+            if msg not in seen_diags:
+                diagnostics.append(msg)
+            if grade == "pass":
+                grade = "warn"
+
+    out: dict[str, Any] = {
+        "integrated_lufs": round(integrated_lufs, 2),
+        "overall_rms_dbfs": _mean_field("overall_rms_dbfs"),
+        "true_peak_dbfs": round(true_peak_dbfs, 2),
+        "clipping_samples": clipping_samples,
+        "dialogue_rms_dbfs": _mean_field("dialogue_rms_dbfs"),
+        "music_under_speech_dbfs": _mean_field("music_under_speech_dbfs"),
+        "music_in_gaps_dbfs": _mean_field("music_in_gaps_dbfs"),
+        "music_to_dialogue_db": _mean_field("music_to_dialogue_db"),
+        "dynamic_range_db": _mean_field("dynamic_range_db"),
+        "music_auto_trim_db": _mean_field("music_auto_trim_db") or 0.0,
+        "quality_grade": grade,
+        "diagnostics": diagnostics,
+    }
+    if reel_ebur128:
+        out.update(reel_ebur128)
+    return out

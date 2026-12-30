@@ -134,9 +134,12 @@ def test_showrunner_module_has_zero_asserts_and_clean_room_tools() -> None:
     assert asserts == [], f"Found assert statements in showrunner.py under -O risk: {asserts}"
 
     names = [t["function"]["name"] for t in SHOWRUNNER_TOOLS]
-    assert len(names) == 17
+    assert len(names) == 20
     assert {
         "plan_chapter_outline",
+        "plan_story_spine",
+        "audit_story_coherence",
+        "run_writers_room_polish",
         "manage_location_bible",
         "update_continuity_ledger",
         "manage_worldbook",

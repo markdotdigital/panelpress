@@ -12,6 +12,7 @@ from fastapi import APIRouter, Body, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 
+from panelpress.adapters.tiiny import TiinyBusyError, is_tiiny_art_mode_active
 from panelpress.adapters.writer import strip_llm_thinking
 from panelpress.api.errors import (
     CENTRALIZED_ALL_SUBCLASSES,
@@ -23,6 +24,7 @@ from panelpress.api.responses import (
     ApprovalRequiredResponse,
     ApprovePlanResponse,
     AsyncJobOrApprovalResponse,
+    AsyncJobQueuedResponse,
     CancelPlanResponse,
     CastMemberUpsertResponse,
     CastSheetPreviewResponse,
@@ -55,6 +57,10 @@ from panelpress.api.responses import (
     WaiverListResponse,
     WaiverResponse,
     WorldbookPreviewResponse,
+    WritersRoomRewriteResponse,
+    WritersRoomSlopAuditResponse,
+    WritersRoomSpineResponse,
+    WritersRoomStoryAuditResponse,
 )
 from panelpress.audio_service import build_playback_script
 from panelpress.jobs import get_job_manager
@@ -95,7 +101,11 @@ from panelpress.render_service import (
     EngineUnavailableError,
     RenderService,
 )
-from panelpress.script_lint import lint_project_script
+from panelpress.script_lint import (
+    audit_dialogue_slop,
+    audit_story_coherence,
+    lint_project_script,
+)
 from panelpress.showrunner import (
     approve_plan,
     build_worldbook_scan_text,
@@ -111,6 +121,15 @@ from panelpress.storyboard_service import scaffold_storyboard_for_project
 from panelpress.style_presets import list_style_presets
 from panelpress.templates_meta import is_hidden_cover_inset_slot
 from panelpress.waivers import validate_waiver
+from panelpress.writers_room import (
+    PageCausalBeat,
+    WritersRoomSpine,
+    deterministic_line_editor,
+    plan_story_spine_and_beats_with_llm,
+    rewrite_project_dialogue_with_llm,
+    run_cold_reader_audit,
+    summarize_writers_room_pages,
+)
 
 router = APIRouter(tags=["projects"])
 
@@ -118,6 +137,7 @@ router = APIRouter(tags=["projects"])
 class ScriptLintRequest(BaseModel):
     auto_clean: bool = True
     strict: bool = False
+    strict_slop_gate: bool = False
 
 
 def _get_render_service(request: Request) -> RenderService:
@@ -2189,7 +2209,11 @@ def lint_project_script_endpoint(
     with store.get_lock(clean_slug):
         project = store.get_project(clean_slug)
 
-        report = lint_project_script(project, auto_clean=req.auto_clean)
+        report = lint_project_script(
+            project,
+            auto_clean=req.auto_clean,
+            strict_slop_gate=req.strict_slop_gate,
+        )
         if report.auto_cleaned_count > 0:
             project = store.save_project(project)
 
@@ -2328,6 +2352,9 @@ class StoryboardBuildBody(BaseModel):
     scenes: list[dict[str, Any]] | None = None
     script_text: str | None = Field(default=None, max_length=100_000)
     style_preset: str | None = None
+    story_spine: WritersRoomSpine | None = None
+    page_beats: list[PageCausalBeat] | None = None
+    max_balloons_per_slot: int | None = Field(default=None, ge=1, le=4)
     replace_existing_empty: bool = True
     dry_run: bool = False
 
@@ -2351,6 +2378,9 @@ def build_storyboard_endpoint(
             scenes=body.scenes,
             script_text=body.script_text,
             style_preset=body.style_preset,
+            story_spine=body.story_spine,
+            page_beats=body.page_beats,
+            max_balloons_per_slot=body.max_balloons_per_slot,
             replace_existing_empty=body.replace_existing_empty,
             dry_run=body.dry_run,
         )
@@ -2360,5 +2390,611 @@ def build_storyboard_endpoint(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
+        ) from exc
+
+
+class WritersRoomRewriteRequest(BaseModel):
+    engine_id: str | None = None
+    model: str | None = None
+    spine: WritersRoomSpine | None = None
+    max_editor_passes: int = Field(default=2, ge=0, le=4)
+    deterministic_only: bool = False
+    dry_run: bool = False
+    pipeline_mode: Literal["auto", "standard", "full_4pass"] = "auto"
+    run_cold_reader: bool = False
+    async_mode: bool = False
+
+
+class WritersRoomStoryAuditRequest(BaseModel):
+    use_llm: bool = True
+    engine_id: str | None = None
+    model: str | None = None
+    save: bool = True
+
+
+class WritersRoomSpineRequest(BaseModel):
+    engine_id: str | None = None
+    model: str | None = None
+    spine: WritersRoomSpine | None = None
+    page_beats: list[PageCausalBeat] | None = None
+    generate_with_llm: bool = True
+    dry_run: bool = False
+
+
+@router.get(
+    "/api/projects/{slug}/writers-room/slop-audit",
+    response_model=WritersRoomSlopAuditResponse,
+    response_model_by_alias=False,
+)
+def writers_room_slop_audit_endpoint(request: Request, slug: str) -> dict[str, Any]:
+    """Run the deterministic Anti-Slop Dialogue Gate across the issue without mutating state."""
+    store = request.app.state.project_store
+    try:
+        clean_slug = validate_slug(slug)
+        project = store.get_project(clean_slug)
+    except CENTRALIZED_ALL_SUBCLASSES:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return {
+        "ok": True,
+        "slug": clean_slug,
+        "audit": audit_dialogue_slop(project),
+    }
+
+
+@router.get(
+    "/api/projects/{slug}/writers-room/story-audit",
+    response_model=WritersRoomStoryAuditResponse,
+    response_model_by_alias=False,
+)
+def writers_room_story_audit_get_endpoint(request: Request, slug: str) -> dict[str, Any]:
+    """Run deterministic Story Coherence audit + return persisted spine, beats, and latest Cold-Reader audit."""
+    store = request.app.state.project_store
+    try:
+        clean_slug = validate_slug(slug)
+        project = store.get_project(clean_slug)
+    except CENTRALIZED_ALL_SUBCLASSES:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    det = audit_story_coherence(project)
+    latest = project.latest_story_audit if isinstance(project.latest_story_audit, dict) else None
+    saved_cr = latest.get("cold_reader") if isinstance(latest, dict) else None
+    combined_score = int(det["coherence_score"])
+    passed = bool(det["passed"])
+    clarity_score: int | None = None
+    naturalness_score: int | None = None
+    if (
+        isinstance(saved_cr, dict)
+        and "error" not in saved_cr
+        and isinstance(saved_cr.get("llm_score"), (int, float))
+        and not isinstance(saved_cr.get("llm_score"), bool)
+    ):
+        llm_score = int(round(float(saved_cr["llm_score"])))
+        if isinstance(saved_cr.get("clarity_score"), (int, float)) and not isinstance(
+            saved_cr.get("clarity_score"), bool
+        ):
+            clarity_score = max(0, min(100, int(round(float(saved_cr["clarity_score"])))))
+        if isinstance(saved_cr.get("naturalness_score"), (int, float)) and not isinstance(
+            saved_cr.get("naturalness_score"), bool
+        ):
+            naturalness_score = max(0, min(100, int(round(float(saved_cr["naturalness_score"])))))
+        combined_score = max(0, min(100, int(round(0.45 * int(det["coherence_score"]) + 0.55 * llm_score))))
+        dual_ok = (clarity_score is None or clarity_score >= 78) and (
+            naturalness_score is None or naturalness_score >= 78
+        )
+        passed = bool(combined_score >= 78 and bool(det["passed"]) and llm_score >= 75 and dual_ok)
+    return {
+        "ok": True,
+        "slug": clean_slug,
+        "used_llm": False,
+        "engine_id": None,
+        "model": None,
+        "combined_score": combined_score,
+        "clarity_score": clarity_score,
+        "naturalness_score": naturalness_score,
+        "passed": passed,
+        "deterministic": det,
+        "cold_reader": saved_cr,
+        "story_spine": project.story_spine.model_dump(mode="json") if project.story_spine else None,
+        "page_beats": [pb.model_dump(mode="json") for pb in (project.page_beats or [])],
+    }
+
+
+@router.post(
+    "/api/projects/{slug}/writers-room/story-audit",
+    response_model=WritersRoomStoryAuditResponse,
+    response_model_by_alias=False,
+)
+def writers_room_story_audit_post_endpoint(
+    request: Request,
+    slug: str,
+    body: WritersRoomStoryAuditRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    """Run deterministic Story Coherence + optional LLM Cold-Reader Blind Table Read."""
+    store = request.app.state.project_store
+    config_manager = request.app.state.config_manager
+    registry = request.app.state.engine_registry
+    req = body or WritersRoomStoryAuditRequest()
+
+    try:
+        clean_slug = validate_slug(slug)
+        project = store.get_project(clean_slug)
+    except CENTRALIZED_ALL_SUBCLASSES:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    used_llm = False
+    used_engine_id: str | None = None
+    used_model: str | None = None
+    llm_call = None
+
+    if req.use_llm:
+        selected_engine, writer_adapter = _resolve_writers_room_engine(
+            config_manager,
+            registry,
+            project,
+            req.engine_id,
+        )
+        if selected_engine is not None and writer_adapter is not None:
+            used_llm = True
+            used_engine_id = selected_engine.id
+            used_model = req.model or selected_engine.default_model
+
+            def _cr_llm_call(system_prompt: str, user_prompt: str) -> str:
+                nonlocal used_model
+                reply = writer_adapter.chat(
+                    selected_engine,
+                    [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    model=req.model,
+                    temperature=0.25,
+                    max_tokens=4096,
+                )
+                if reply.get("model"):
+                    used_model = str(reply["model"])
+                clean_txt, _ = strip_llm_thinking(str(reply.get("content") or ""))
+                return clean_txt
+
+            llm_call = _cr_llm_call
+
+    try:
+        audit_res = run_cold_reader_audit(project, llm_call=llm_call)
+    except CENTRALIZED_ALL_SUBCLASSES:
+        raise
+    except (RuntimeError, OSError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Cold-Reader story audit writer engine error: {exc}",
+        ) from exc
+
+    if req.save:
+        with store.get_lock(clean_slug):
+            fresh = store.get_project(clean_slug)
+            fresh.latest_story_audit = {
+                **audit_res,
+                "used_llm": used_llm,
+                "engine_id": used_engine_id,
+                "model": used_model,
+            }
+            store.save_project(fresh)
+
+    return {
+        "ok": True,
+        "slug": clean_slug,
+        "used_llm": used_llm,
+        "engine_id": used_engine_id,
+        "model": used_model,
+        "combined_score": int(audit_res["combined_score"]),
+        "clarity_score": audit_res.get("clarity_score"),
+        "naturalness_score": audit_res.get("naturalness_score"),
+        "passed": bool(audit_res["passed"]),
+        "deterministic": audit_res["deterministic"],
+        "cold_reader": audit_res.get("cold_reader"),
+        "story_spine": project.story_spine.model_dump(mode="json") if project.story_spine else None,
+        "page_beats": [pb.model_dump(mode="json") for pb in (project.page_beats or [])],
+    }
+
+
+@router.post(
+    "/api/projects/{slug}/writers-room/spine",
+    response_model=WritersRoomSpineResponse,
+    response_model_by_alias=False,
+)
+def writers_room_spine_endpoint(
+    request: Request,
+    slug: str,
+    body: WritersRoomSpineRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    """Lock or LLM-synthesize a project's Story Spine (Pass 1) + Causal Beat Sheet (Pass 2)."""
+    store = request.app.state.project_store
+    config_manager = request.app.state.config_manager
+    registry = request.app.state.engine_registry
+    req = body or WritersRoomSpineRequest()
+
+    try:
+        clean_slug = validate_slug(slug)
+        project = store.get_project(clean_slug)
+    except CENTRALIZED_ALL_SUBCLASSES:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    working = project.model_copy(deep=True)
+    generated_by_llm = False
+    used_engine_id: str | None = None
+    used_model: str | None = None
+
+    if req.spine is not None:
+        working.story_spine = req.spine
+    if req.page_beats is not None:
+        working.page_beats = list(req.page_beats)
+
+    needs_llm = req.generate_with_llm and (req.spine is None or req.page_beats is None)
+    if needs_llm:
+        selected_engine, writer_adapter = _resolve_writers_room_engine(
+            config_manager,
+            registry,
+            working,
+            req.engine_id,
+        )
+        if selected_engine is None or writer_adapter is None:
+            if working.story_spine is None and not working.page_beats:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=(
+                        "No enabled writer LLM engine is available to synthesize Story Spine. "
+                        "Provide explicit spine/page_beats or configure a Writer engine."
+                    ),
+                )
+        else:
+            generated_by_llm = True
+            used_engine_id = selected_engine.id
+            used_model = req.model or selected_engine.default_model
+
+            def _spine_llm_call(system_prompt: str, user_prompt: str) -> str:
+                nonlocal used_model
+                reply = writer_adapter.chat(
+                    selected_engine,
+                    [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    model=req.model,
+                    temperature=0.35,
+                    max_tokens=6144,
+                )
+                if reply.get("model"):
+                    used_model = str(reply["model"])
+                clean_txt, _ = strip_llm_thinking(str(reply.get("content") or ""))
+                return clean_txt
+
+            try:
+                plan_story_spine_and_beats_with_llm(
+                    working,
+                    llm_call=_spine_llm_call,
+                    seed_spine=req.spine,
+                    seed_page_beats=req.page_beats,
+                )
+            except CENTRALIZED_ALL_SUBCLASSES:
+                raise
+            except (RuntimeError, OSError) as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Writers' Room spine engine error: {exc}",
+                ) from exc
+
+    saved_payload: dict[str, Any] | None = None
+    if not req.dry_run:
+        with store.get_lock(clean_slug):
+            fresh = store.get_project(clean_slug)
+            if working.story_spine is not None:
+                fresh.story_spine = working.story_spine
+            if working.page_beats:
+                fresh.page_beats = list(working.page_beats)
+            saved = store.save_project(fresh)
+        saved_payload = saved.model_dump(mode="json")
+
+    return {
+        "ok": True,
+        "slug": clean_slug,
+        "generated_by_llm": generated_by_llm,
+        "dry_run": req.dry_run,
+        "engine_id": used_engine_id,
+        "model": used_model,
+        "story_spine": working.story_spine.model_dump(mode="json") if working.story_spine else None,
+        "page_beats": [pb.model_dump(mode="json") for pb in (working.page_beats or [])],
+        "project": saved_payload,
+    }
+
+
+def _resolve_writers_room_engine(
+    config_manager: Any,
+    registry: Any,
+    project: Any,
+    requested_engine_id: str | None,
+) -> tuple[Any, Any]:
+    cfg = config_manager.load()
+    art_active = is_tiiny_art_mode_active()
+
+    def _writer_pair(eng: Any) -> tuple[Any, Any] | None:
+        if not eng or not eng.enabled or eng.role not in {"writer", "both"} or eng.adapter == "blueprint":
+            return None
+        adapter = registry.get_writer_adapter(eng.adapter)
+        if adapter is None:
+            return None
+        return eng, adapter
+
+    if requested_engine_id and requested_engine_id.strip():
+        req_id = requested_engine_id.strip()
+        cand = next((e for e in cfg.engines if e.id == req_id), None)
+        pair = _writer_pair(cand)
+        if pair is None:
+            return None, None
+        eng, adapter = pair
+        if eng.adapter == "tiiny_ai" and art_active:
+            raise TiinyBusyError(
+                "Tiiny NPU is currently rendering art; wait for the art job to finish or pass deterministic_only=true."
+            )
+        return eng, adapter
+
+    tiiny_blocked = False
+    ordered_ids: list[str] = []
+    if project.default_writer_engine_id:
+        ordered_ids.append(project.default_writer_engine_id)
+    candidates: list[tuple[Any, Any]] = []
+    for eid in ordered_ids:
+        cand = next((e for e in cfg.engines if e.id == eid), None)
+        pair = _writer_pair(cand)
+        if pair is not None:
+            candidates.append(pair)
+    for e in cfg.engines:
+        if e.id in ordered_ids:
+            continue
+        pair = _writer_pair(e)
+        if pair is not None:
+            candidates.append(pair)
+
+    for eng, adapter in candidates:
+        if eng.adapter == "tiiny_ai" and art_active:
+            tiiny_blocked = True
+            continue
+        return eng, adapter
+
+    if tiiny_blocked:
+        raise TiinyBusyError(
+            "Tiiny NPU is currently rendering art; wait for the art job to finish or pass deterministic_only=true."
+        )
+    return None, None
+
+
+@router.post(
+    "/api/projects/{slug}/writers-room/rewrite",
+    response_model=WritersRoomRewriteResponse,
+    response_model_by_alias=False,
+    responses={202: {"model": AsyncJobQueuedResponse}},
+)
+def writers_room_rewrite_endpoint(
+    request: Request,
+    slug: str,
+    body: WritersRoomRewriteRequest | None = Body(default=None),
+) -> Any:
+    """Rewrite dialogue, captions, and dynamic cross-gutter/breakout cues while preserving all panel art."""
+    store = request.app.state.project_store
+    config_manager = request.app.state.config_manager
+    registry = request.app.state.engine_registry
+    req = body or WritersRoomRewriteRequest()
+
+    try:
+        clean_slug = validate_slug(slug)
+        project = store.get_project(clean_slug)
+    except CENTRALIZED_ALL_SUBCLASSES:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    selected_engine: Any = None
+    writer_adapter: Any = None
+    if not req.deterministic_only:
+        selected_engine, writer_adapter = _resolve_writers_room_engine(
+            config_manager,
+            registry,
+            project,
+            req.engine_id,
+        )
+        if selected_engine is None or writer_adapter is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    "No enabled writer LLM engine is available for Writers' Room rewrite. "
+                    "Configure a Writer engine or pass deterministic_only=true."
+                ),
+            )
+
+    def _execute_rewrite(
+        *,
+        progress_cb: Any | None = None,
+        cancel_event: Any | None = None,
+    ) -> dict[str, Any]:
+        working = store.get_project(clean_slug).model_copy(deep=True)
+        before_audit = audit_dialogue_slop(working)
+        coherence_before = audit_story_coherence(working)
+        coherence_after = coherence_before
+        cold_reader_after: dict[str, Any] | None = None
+        pipeline_mode_used = "deterministic" if req.deterministic_only else req.pipeline_mode
+        passes_executed: list[str] = []
+        used_engine_id: str | None = None
+        used_model: str | None = None
+        editor_passes_run = 0
+        updated_slots = 0
+        merged_splits = 0
+        converted_leaks = 0
+
+        if req.deterministic_only:
+            det_res = deterministic_line_editor(working)
+            after_audit = det_res["slop_audit"]
+            coherence_after = audit_story_coherence(working)
+            merged_splits = int(det_res.get("merged_ellipsis_splits") or 0)
+            converted_leaks = int(det_res.get("converted_narrator_leaks") or 0)
+            updated_slots = sum(len(p.slots) for p in working.pages)
+            used_model = "deterministic-line-editor"
+            passes_executed = ["deterministic_line_editor"]
+        else:
+            used_engine_id = selected_engine.id
+            used_model = req.model or selected_engine.default_model
+
+            def _llm_call(system_prompt: str, user_prompt: str) -> str:
+                nonlocal used_model
+                reply = writer_adapter.chat(
+                    selected_engine,
+                    [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    model=req.model,
+                    temperature=0.45,
+                    max_tokens=6144,
+                )
+                if reply.get("model"):
+                    used_model = str(reply["model"])
+                clean_txt, _ = strip_llm_thinking(str(reply.get("content") or ""))
+                return clean_txt
+
+            rw_res = rewrite_project_dialogue_with_llm(
+                working,
+                llm_call=_llm_call,
+                spine=req.spine,
+                max_editor_passes=req.max_editor_passes,
+                pipeline_mode=req.pipeline_mode,
+                run_cold_reader=req.run_cold_reader,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+            )
+            before_audit = rw_res["before"]
+            after_audit = rw_res["after"]
+            coherence_before = rw_res.get("coherence_before") or coherence_before
+            coherence_after = rw_res.get("coherence_after") or audit_story_coherence(working)
+            cold_reader_after = rw_res.get("cold_reader_after")
+            pipeline_mode_used = str(rw_res.get("pipeline_mode") or req.pipeline_mode)
+            passes_executed = list(rw_res.get("passes_executed") or [])
+            editor_passes_run = int(rw_res.get("editor_passes_run") or 0)
+            updated_slots = int(rw_res.get("updated_slots") or 0)
+            merged_splits = int(rw_res.get("merged_ellipsis_splits") or 0)
+            converted_leaks = int(rw_res.get("converted_narrator_leaks") or 0)
+
+        saved_project_payload: dict[str, Any] | None = None
+        proposed_pages: list[dict[str, Any]] | None = None
+        if req.dry_run:
+            proposed_pages = summarize_writers_room_pages(working)
+        else:
+            with store.get_lock(clean_slug):
+                fresh = store.get_project(clean_slug)
+                work_by_num = {p.page_number: p for p in working.pages}
+                for pg in fresh.pages:
+                    wpg = work_by_num.get(pg.page_number)
+                    if wpg is None:
+                        continue
+                    pg.dynamic_gutter_crossing = bool(wpg.dynamic_gutter_crossing)
+                    for sid, sl in pg.slots.items():
+                        wsl = wpg.slots.get(sid)
+                        if wsl is None:
+                            continue
+                        # Strictly preserve all existing renders, locks, and visual chunks
+                        sl.balloons = wsl.balloons
+                        sl.captions = wsl.captions
+                        sl.breakout_edges = list(wsl.breakout_edges)
+                        sl.breakout_strength = float(wsl.breakout_strength)
+                if working.story_spine is not None:
+                    fresh.story_spine = working.story_spine
+                if working.page_beats:
+                    fresh.page_beats = list(working.page_beats)
+                if working.latest_story_audit is not None:
+                    fresh.latest_story_audit = working.latest_story_audit
+                saved = store.save_project(fresh)
+            after_audit = audit_dialogue_slop(saved)
+            coherence_after = audit_story_coherence(saved)
+            saved_project_payload = saved.model_dump(mode="json")
+
+        return {
+            "ok": True,
+            "slug": clean_slug,
+            "dry_run": req.dry_run,
+            "deterministic_only": req.deterministic_only,
+            "pipeline_mode": pipeline_mode_used,
+            "passes_executed": passes_executed,
+            "engine_id": used_engine_id,
+            "model": used_model,
+            "editor_passes_run": editor_passes_run,
+            "updated_slots": updated_slots,
+            "merged_ellipsis_splits": merged_splits,
+            "converted_narrator_leaks": converted_leaks,
+            "before": before_audit,
+            "after": after_audit,
+            "coherence_before": coherence_before,
+            "coherence_after": coherence_after,
+            "cold_reader_after": cold_reader_after,
+            "story_spine": working.story_spine.model_dump(mode="json") if working.story_spine else None,
+            "page_beats": [pb.model_dump(mode="json") for pb in (working.page_beats or [])],
+            "proposed_pages": proposed_pages,
+            "project": saved_project_payload,
+        }
+
+    if req.async_mode:
+        job_id = f"wrjob_{uuid4().hex[:10]}"
+        jm = get_job_manager(request)
+        engine_label = selected_engine.id if selected_engine is not None else "deterministic"
+
+        def _rewrite_job(cancel_event: Any) -> dict[str, Any]:
+            def _progress(pct: float, detail: str) -> None:
+                jm.update_progress(
+                    job_id,
+                    progress_pct=pct,
+                    stage="writers_room",
+                    detail=detail,
+                )
+
+            return _execute_rewrite(progress_cb=_progress, cancel_event=cancel_event)
+
+        jm.submit(
+            job_id,
+            meta={
+                "kind": "writers_room_rewrite",
+                "slug": clean_slug,
+                "engine_id": engine_label,
+                "stage": "writers_room",
+                "detail": "Starting 4-Pass Writers' Room...",
+            },
+            fn=_rewrite_job,
+            thread_name=f"panelpress-writers-room-{job_id}",
+        )
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content={
+                "ok": True,
+                "status": "running",
+                "job_id": job_id,
+                "slug": clean_slug,
+                "engine_id": engine_label,
+                "poll_url": f"/api/jobs/{job_id}",
+            },
+        )
+
+    try:
+        return _execute_rewrite()
+    except CENTRALIZED_ALL_SUBCLASSES:
+        raise
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Writers' Room rewrite returned invalid payload: {exc}",
+        ) from exc
+    except (RuntimeError, OSError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Writers' Room writer engine error: {exc}",
         ) from exc
 

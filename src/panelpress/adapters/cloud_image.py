@@ -72,6 +72,7 @@ _ADAPTER_MAX_REFS_CEILING: dict[str, int] = {
 _ADAPTER_DEFAULT_SECRET_ENVS: dict[str, tuple[str, ...]] = {
     "fal_ai": ("FAL_KEY",),
     "gemini_image": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "gemini_tts": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
     "runpod_serverless": ("RUNPOD_API_KEY",),
     "openrouter": ("OPENROUTER_API_KEY",),
 }
@@ -143,8 +144,19 @@ def resolve_secret_env(
     """
     Resolve `(env_name, secret_value_or_none, secret_configured)` without logging secrets.
     Precedence: `engine.api_key_env` -> `engine.secret_env` -> `default_envs` in order.
+    If an inline raw API key was mistakenly placed in `api_key_env`/`secret_env`, treat it
+    as configured under the canonical env name and NEVER return the raw key as `env_name`.
     """
+    from panelpress.config import canonical_secret_env_name, looks_like_raw_api_key
+
     explicit = (engine.api_key_env or "").strip() or (engine.secret_env or "").strip()
+    if explicit and looks_like_raw_api_key(explicit):
+        canon = (
+            str(default_envs[0]).strip()
+            if default_envs
+            else canonical_secret_env_name(engine.adapter, engine.id)
+        )
+        return canon, explicit, True
     candidates = [explicit] if explicit else [str(c).strip() for c in default_envs if str(c or "").strip()]
     if not candidates:
         return None, None, False

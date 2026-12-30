@@ -21,6 +21,7 @@ JobKind = Literal[
     "auto_polish",
     "page_critic",
     "vlm_ask",
+    "writers_room_rewrite",
 ]
 JobStatus = Literal["running", "completed", "failed", "approval_needed", "cancelled"]
 

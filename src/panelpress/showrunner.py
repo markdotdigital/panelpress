@@ -70,6 +70,7 @@ from panelpress.models import (
     InpaintRequest,
     LocationProfile,
     Page,
+    PageCausalBeat,
     PageChromeConfig,
     PlannedAction,
     ProjectState,
@@ -80,6 +81,7 @@ from panelpress.models import (
     ShowrunnerTurnRequest,
     Slot,
     SlotQaRequest,
+    StorySpine,
     ToolTraceEntry,
     WorldbookEntry,
     WritingPacingMode,
@@ -123,6 +125,13 @@ from panelpress.templates_meta import (
     format_template_catalog_for_prompt,
     recommend_template_for_beat,
     resolve_template_id,
+)
+from panelpress.writers_room import (
+    WritersRoomSpine,
+    deterministic_line_editor,
+    plan_story_spine_and_beats_with_llm,
+    rewrite_project_dialogue_with_llm,
+    run_cold_reader_audit,
 )
 
 # ---------------------------------------------------------------------------
@@ -368,6 +377,29 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                     "speech_style": {
                         "type": "string",
                         "description": "Dialogue cadence, verbal tics, and formality used ONLY by Director Chat writing.",
+                    },
+                    "cadence": {
+                        "type": "string",
+                        "description": "Voice Fingerprint: sentence length & rhythm (e.g. 'clipped 3-6 word fragments, interrupts when nervous').",
+                    },
+                    "subtext_avoidance": {
+                        "type": "string",
+                        "description": "Voice Fingerprint: what this character talks around and never admits out loud.",
+                    },
+                    "verbal_habits": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Voice Fingerprint: specific phrasing, domain metaphors, or recurring speech habits.",
+                    },
+                    "never_says": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Voice Fingerprint: banned clichés or registers this character would never utter.",
+                    },
+                    "sample_lines": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Voice Fingerprint: 2-3 short gold-standard dialogue lines calibrating exact character voice.",
                     },
                     "relationships": {
                         "type": "string",
@@ -669,6 +701,10 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                     "template_id": {"type": "string"},
                     "scene_header": {"type": "string"},
                     "cover_meta": {"type": "object"},
+                    "dynamic_gutter_crossing": {
+                        "type": "boolean",
+                        "description": "Allow key balloons/captions/SFX on this page to step cleanly across panel frame borders and gutters.",
+                    },
                     "panels": {
                         "type": "object",
                         "description": (
@@ -725,6 +761,7 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                                                 "enum": ["speech", "thought", "shout", "whisper"],
                                             },
                                             "position": {"type": "string"},
+                                            "cross_gutter": {"type": "boolean"},
                                         },
                                         "required": ["speaker", "text"],
                                     },
@@ -736,6 +773,7 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                                         "properties": {
                                             "text": {"type": "string"},
                                             "position": {"type": "string"},
+                                            "cross_gutter": {"type": "boolean"},
                                         },
                                         "required": ["text"],
                                     },
@@ -754,9 +792,20 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                                                 "type": "string",
                                                 "description": "Palette-matched hex fill color (e.g. '#F4C542' gold, '#2EE59D' emerald, '#E84A5F' crimson, '#38BDF8' cerulean).",
                                             },
+                                            "cross_gutter": {"type": "boolean"},
                                         },
                                         "required": ["text"],
                                     },
+                                },
+                                "breakout_edges": {
+                                    "type": "array",
+                                    "items": {"type": "string", "enum": ["top", "bottom", "left", "right"]},
+                                    "description": "Optional panel edges where foreground figures/smoke break past the ink border into the gutter.",
+                                },
+                                "breakout_strength": {
+                                    "type": "number",
+                                    "minimum": 0.0,
+                                    "maximum": 1.0,
                                 },
                             },
                             "required": ["chunks"],
@@ -1046,6 +1095,95 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "plan_story_spine",
+            "description": (
+                "Pass 1 + Pass 2 Director Harness tool: lock or LLM-synthesize the issue's concrete "
+                "StorySpine (stakes, human conflict, antagonist plan, climax mechanism, setup/payoff) "
+                "and per-page Causal Beat Sheet before writing or polishing dialogue."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "spine": {
+                        "type": "object",
+                        "description": (
+                            "Optional explicit StorySpine ({premise, concrete_stakes, human_conflict, "
+                            "protagonist_goal, protagonist_flaw, antagonist_logic, antagonist_plan, "
+                            "irreversible_turn, climax_mechanism, ending_resonance, setup_payoff_chain})."
+                        ),
+                    },
+                    "page_beats": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": "Optional explicit list of PageCausalBeat objects.",
+                    },
+                    "generate_with_llm": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Synthesize missing spine/page_beats via the active writer LLM.",
+                    },
+                    "engine_id": {"type": "string"},
+                    "model": {"type": "string"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "audit_story_coherence",
+            "description": (
+                "Read-only Director Harness audit: runs deterministic Anti-Slop + Story Coherence checks "
+                "and an optional blind Cold-Reader Table Read scoring both clarity_score (0-100) and "
+                "naturalness_score (0-100) without showing the synopsis."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "use_llm": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Run the Blind Cold-Reader Table Read via the active writer LLM.",
+                    },
+                    "engine_id": {"type": "string"},
+                    "model": {"type": "string"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_writers_room_polish",
+            "description": (
+                "Run the decoupled 4-Pass Writers' Room (Spine -> Causal Beats -> Subtext Dialogue -> "
+                "Table-Read Editor + Cold-Reader Gate) to upgrade dialogue clarity, spoken naturalness, "
+                "voice contrast, and dynamic breakouts while preserving 100% of existing rendered panel artwork."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pipeline_mode": {
+                        "type": "string",
+                        "enum": ["auto", "standard", "full_4pass"],
+                        "default": "full_4pass",
+                    },
+                    "run_cold_reader": {"type": "boolean", "default": True},
+                    "max_editor_passes": {"type": "integer", "minimum": 0, "maximum": 3, "default": 2},
+                    "deterministic_only": {"type": "boolean", "default": False},
+                    "engine_id": {"type": "string"},
+                    "model": {"type": "string"},
+                    "spine": {"type": "object"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "reset_workspace",
             "description": (
                 "Reset the project workspace back to a clean slate of fresh pages "
@@ -1102,6 +1240,13 @@ TOOL_NAME_ALIASES: dict[str, str] = {
     "blank_slate": "reset_workspace",
     "start_new_comic": "reset_workspace",
     "start_fresh": "reset_workspace",
+    "story_spine": "plan_story_spine",
+    "lock_story_spine": "plan_story_spine",
+    "story_audit": "audit_story_coherence",
+    "cold_reader_audit": "audit_story_coherence",
+    "rewrite_dialogue_writers_room": "run_writers_room_polish",
+    "writers_room_polish": "run_writers_room_polish",
+    "polish_dialogue": "run_writers_room_polish",
 }
 
 ALIAS_DEFAULT_ACTIONS: dict[str, str] = {
@@ -1933,6 +2078,30 @@ def _apply_slot_patch_to_slot(
         cur["sfx"] = [s.model_dump(mode="python") for s in _coerce_sfx(patch["sfx"])]
         changed["sfx"] = len(cur["sfx"])
 
+    if "breakout_edges" in patch and patch["breakout_edges"] is not None:
+        raw_edges = patch["breakout_edges"]
+        if isinstance(raw_edges, (list, tuple)):
+            clean_edges = [
+                str(e).strip().lower()
+                for e in raw_edges
+                if str(e).strip().lower() in {"top", "bottom", "left", "right"}
+            ]
+            cur["breakout_edges"] = clean_edges
+            changed["breakout_edges"] = clean_edges
+            if clean_edges and float(cur.get("breakout_strength") or 0.0) <= 0.01 and "breakout_strength" not in patch:
+                cur["breakout_strength"] = 0.72
+                changed["breakout_strength"] = 0.72
+            elif not clean_edges and "breakout_strength" not in patch:
+                cur["breakout_strength"] = 0.0
+    if "breakout_strength" in patch and patch["breakout_strength"] is not None:
+        bs = max(0.0, min(1.0, _coerce_strict_float(patch["breakout_strength"], field_name="breakout_strength")))
+        cur["breakout_strength"] = bs
+        changed["breakout_strength"] = bs
+    if "breakout_mask_path" in patch:
+        raw_bm = patch["breakout_mask_path"]
+        cur["breakout_mask_path"] = str(raw_bm).strip() or None if raw_bm is not None else None
+        changed["breakout_mask_path"] = cur["breakout_mask_path"]
+
     patch_sets_subject_or_dialogue = any(
         k in patch and patch[k] is not None
         for k in (
@@ -2563,9 +2732,27 @@ def _apply_state_mutation_in_place(
                 data["accessories"] = str(args["chunk3_accessories"])
             if args.get("voice_description") is not None:
                 data["voice_description"] = str(args["voice_description"]).strip()
-            for persona_key in ("archetype", "personality", "speech_style", "relationships"):
+            for persona_key in (
+                "archetype",
+                "personality",
+                "speech_style",
+                "cadence",
+                "subtext_avoidance",
+                "relationships",
+            ):
                 if args.get(persona_key) is not None:
                     data[persona_key] = str(args[persona_key]).strip()
+            for list_persona_key in ("verbal_habits", "never_says", "sample_lines"):
+                if args.get(list_persona_key) is not None:
+                    raw_lst = args[list_persona_key]
+                    if isinstance(raw_lst, str):
+                        data[list_persona_key] = [
+                            s.strip() for s in raw_lst.split(",") if s.strip()
+                        ]
+                    elif isinstance(raw_lst, list):
+                        data[list_persona_key] = [
+                            str(s).strip() for s in raw_lst if str(s or "").strip()
+                        ]
             if args.get("art_style") is not None:
                 data["art_style"] = str(args["art_style"]).strip()
             if args.get("sheet_layout") is not None:
@@ -3280,6 +3467,8 @@ def _apply_state_mutation_in_place(
         page = project.pages[pnum - 1]
         if args.get("scene_header") is not None:
             page.scene_header = str(args["scene_header"])
+        if args.get("dynamic_gutter_crossing") is not None:
+            page.dynamic_gutter_crossing = bool(args["dynamic_gutter_crossing"])
         if args.get("cover_meta") is not None:
             _apply_cover_meta_patch(page, args["cover_meta"], project)
 
@@ -3915,6 +4104,67 @@ def _execute_readonly_tool(
             "ok": True,
             "summary": f"QA audit p{pnum}_{sid}: score={rep.get('score')} passed={rep.get('pass', rep.get('passed'))}",
             "qa_report": rep,
+        }
+
+    if tool_name == "audit_story_coherence":
+        use_llm = bool(args.get("use_llm", True))
+        llm_call = None
+        used_llm = False
+        used_engine_id: str | None = None
+        used_model: str | None = None
+        if use_llm:
+            writer_eng = _select_writer_engine(
+                config_manager, working_project, args.get("engine_id")
+            )
+            writer_adapter = (
+                engine_registry.get_writer_adapter(writer_eng.adapter)
+                if writer_eng is not None
+                else None
+            )
+            if writer_eng is not None and writer_adapter is not None:
+                used_llm = True
+                used_engine_id = writer_eng.id
+                used_model = args.get("model") or writer_eng.default_model
+
+                def _sr_cr_call(system_prompt: str, user_prompt: str) -> str:
+                    nonlocal used_model
+                    reply = writer_adapter.chat(
+                        writer_eng,
+                        [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        model=args.get("model"),
+                        temperature=0.25,
+                        max_tokens=4096,
+                    )
+                    if reply.get("model"):
+                        used_model = str(reply["model"])
+                    clean_txt, _ = strip_llm_thinking(str(reply.get("content") or ""))
+                    return clean_txt
+
+                llm_call = _sr_cr_call
+
+        audit_res = run_cold_reader_audit(working_project, llm_call=llm_call)
+        clarity_s = audit_res.get("clarity_score")
+        nat_s = audit_res.get("naturalness_score")
+        dual_part = (
+            f" clarity={clarity_s} naturalness={nat_s}"
+            if clarity_s is not None and nat_s is not None
+            else ""
+        )
+        return {
+            "ok": True,
+            "summary": (
+                f"Story audit: combined={audit_res['combined_score']}/100{dual_part} "
+                f"passed={audit_res['passed']} "
+                f"coherence_issues={audit_res['deterministic']['issue_count']} "
+                f"slop_issues={audit_res['deterministic']['slop_issue_count']}"
+            ),
+            "used_llm": used_llm,
+            "engine_id": used_engine_id,
+            "model": used_model,
+            **audit_res,
         }
 
     return {"ok": False, "error": f"Unknown read-only tool: {tool_name!r}"}
@@ -4606,6 +4856,86 @@ def _stage_action_from_tool(
                 "summary": summary_map[act],
             }
 
+    # 1b. Director Harness Writers' Room tools (validate/stage onto working_project)
+    if canon_name == "plan_story_spine":
+        raw_spine = args.get("spine")
+        raw_beats = args.get("page_beats")
+        if raw_spine is not None:
+            if not isinstance(raw_spine, dict):
+                raise ValueError("plan_story_spine 'spine' must be an object")
+            working_project.story_spine = StorySpine.model_validate(raw_spine)
+        if raw_beats is not None:
+            if not isinstance(raw_beats, list):
+                raise ValueError("plan_story_spine 'page_beats' must be a list")
+            working_project.page_beats = [
+                PageCausalBeat.model_validate(b) for b in raw_beats if isinstance(b, dict)
+            ]
+        gen_flag = bool(
+            args.get("generate_with_llm", raw_spine is None or raw_beats is None)
+        )
+        summary = (
+            "Lock Story Spine & Causal Page Beats"
+            + (" (with LLM synthesis)" if gen_flag and (raw_spine is None or raw_beats is None) else "")
+        )
+        pa = PlannedAction(
+            action_id=action_id,
+            kind="edit_metadata",
+            targets_locked_or_approved=False,
+            requires_protected_node=False,
+            summary=summary,
+            diff_preview={
+                "has_explicit_spine": raw_spine is not None,
+                "explicit_beats": len(raw_beats) if isinstance(raw_beats, list) else 0,
+                "generate_with_llm": gen_flag,
+            },
+            tool_name=canon_name,
+            tool_args=sanitize_for_json(args),
+        )
+        return pa, {
+            "ok": True,
+            "staged": True,
+            "action_id": action_id,
+            "kind": "edit_metadata",
+            "summary": summary,
+        }
+
+    if canon_name == "run_writers_room_polish":
+        raw_spine = args.get("spine")
+        if raw_spine is not None:
+            if not isinstance(raw_spine, dict):
+                raise ValueError("run_writers_room_polish 'spine' must be an object")
+            working_project.story_spine = StorySpine.model_validate(raw_spine)
+        mode_val = str(args.get("pipeline_mode") or "full_4pass").strip().lower()
+        if mode_val not in {"auto", "standard", "full_4pass"}:
+            mode_val = "full_4pass"
+        det_only = bool(args.get("deterministic_only", False))
+        summary = (
+            "Run deterministic Writers' Room line editor"
+            if det_only
+            else f"Run 4-Pass Writers' Room polish ({mode_val}, artwork preserved)"
+        )
+        pa = PlannedAction(
+            action_id=action_id,
+            kind="edit_text_prompt",
+            targets_locked_or_approved=False,
+            requires_protected_node=False,
+            summary=summary,
+            diff_preview={
+                "pipeline_mode": "deterministic" if det_only else mode_val,
+                "run_cold_reader": bool(args.get("run_cold_reader", True)),
+                "max_editor_passes": int(args.get("max_editor_passes", 2)),
+            },
+            tool_name=canon_name,
+            tool_args=sanitize_for_json(args),
+        )
+        return pa, {
+            "ok": True,
+            "staged": True,
+            "action_id": action_id,
+            "kind": "edit_text_prompt",
+            "summary": summary,
+        }
+
     # 2. In-memory state mutation tools (apply to `working_project` only + stage PlannedAction)
     installed_loras = _get_installed_lora_names(config_manager, engine_registry, working_project)
     res = _apply_state_mutation_in_place(
@@ -5009,6 +5339,179 @@ def _execute_single_action(
             "kind": act.kind,
             **op_res,
             "summary": act.summary,
+        }
+
+    if tool == "plan_story_spine":
+        with project_store.get_lock(slug):
+            working = project_store.get_project(slug).model_copy(deep=True)
+        seed_spine: StorySpine | None = (
+            WritersRoomSpine.model_validate(args["spine"])
+            if isinstance(args.get("spine"), dict)
+            else None
+        )
+        seed_beats: list[PageCausalBeat] | None = (
+            [PageCausalBeat.model_validate(b) for b in args["page_beats"] if isinstance(b, dict)]
+            if isinstance(args.get("page_beats"), list)
+            else None
+        )
+        if seed_spine is not None:
+            working.story_spine = seed_spine
+        if seed_beats is not None:
+            working.page_beats = list(seed_beats)
+        gen_flag = bool(
+            args.get("generate_with_llm", seed_spine is None or seed_beats is None)
+        )
+        used_llm = False
+        if gen_flag and (seed_spine is None or seed_beats is None):
+            writer_eng = _select_writer_engine(config_manager, working, args.get("engine_id"))
+            writer_adapter = (
+                engine_registry.get_writer_adapter(writer_eng.adapter)
+                if writer_eng is not None
+                else None
+            )
+            if writer_eng is not None and writer_adapter is not None:
+                used_llm = True
+
+                def _sr_spine_call(system_prompt: str, user_prompt: str) -> str:
+                    reply = writer_adapter.chat(
+                        writer_eng,
+                        [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        model=args.get("model"),
+                        temperature=0.35,
+                        max_tokens=6144,
+                    )
+                    clean_txt, _ = strip_llm_thinking(str(reply.get("content") or ""))
+                    return clean_txt
+
+                plan_story_spine_and_beats_with_llm(
+                    working,
+                    llm_call=_sr_spine_call,
+                    seed_spine=seed_spine,
+                    seed_page_beats=seed_beats,
+                )
+        with project_store.get_lock(slug):
+            fresh = project_store.get_project(slug)
+            if working.story_spine is not None:
+                fresh.story_spine = working.story_spine
+            if working.page_beats:
+                fresh.page_beats = list(working.page_beats)
+            project_store.save_project(fresh)
+        return {
+            "action_id": act.action_id,
+            "tool_name": tool,
+            "kind": act.kind,
+            "ok": True,
+            "generated_by_llm": used_llm,
+            "summary": (
+                f"Locked Story Spine & {len(working.page_beats)} causal page beat(s)"
+            ),
+            "story_spine": working.story_spine.model_dump(mode="json") if working.story_spine else None,
+            "page_beats": [pb.model_dump(mode="json") for pb in working.page_beats],
+        }
+
+    if tool == "run_writers_room_polish":
+        with project_store.get_lock(slug):
+            working = project_store.get_project(slug).model_copy(deep=True)
+        seed_spine_rw: StorySpine | None = (
+            WritersRoomSpine.model_validate(args["spine"])
+            if isinstance(args.get("spine"), dict)
+            else None
+        )
+        if seed_spine_rw is not None:
+            working.story_spine = seed_spine_rw
+        det_only = bool(args.get("deterministic_only", False))
+        mode_val = str(args.get("pipeline_mode") or "full_4pass").strip().lower()
+        if mode_val not in {"auto", "standard", "full_4pass"}:
+            mode_val = "full_4pass"
+        run_cr = bool(args.get("run_cold_reader", True))
+        max_ed = max(0, min(3, _coerce_strict_int(args.get("max_editor_passes"), field_name="max_editor_passes", default=2)))
+
+        writer_eng = (
+            None
+            if det_only
+            else _select_writer_engine(config_manager, working, args.get("engine_id"))
+        )
+        writer_adapter = (
+            engine_registry.get_writer_adapter(writer_eng.adapter)
+            if writer_eng is not None
+            else None
+        )
+        if det_only or writer_eng is None or writer_adapter is None:
+            det_res = deterministic_line_editor(working)
+            rw_summary = (
+                f"Deterministic Writers' Room polish: slop_issues={det_res['slop_audit']['slop_issue_count']}"
+            )
+            rw_meta: dict[str, Any] = {"deterministic_only": True, **det_res}
+        else:
+            def _sr_wr_call(system_prompt: str, user_prompt: str) -> str:
+                reply = writer_adapter.chat(
+                    writer_eng,
+                    [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    model=args.get("model"),
+                    temperature=0.45,
+                    max_tokens=6144,
+                )
+                clean_txt, _ = strip_llm_thinking(str(reply.get("content") or ""))
+                return clean_txt
+
+            rw_res = rewrite_project_dialogue_with_llm(
+                working,
+                llm_call=_sr_wr_call,
+                spine=seed_spine_rw,
+                max_editor_passes=max_ed,
+                pipeline_mode=mode_val,  # type: ignore[arg-type]
+                run_cold_reader=run_cr,
+                cancel_event=cancel_event,
+            )
+            rw_summary = (
+                f"4-Pass Writers' Room polish: slop {rw_res['before']['slop_issue_count']} -> "
+                f"{rw_res['after']['slop_issue_count']}, coherence={rw_res['coherence_after']['coherence_score']}/100"
+            )
+            rw_meta = {
+                "deterministic_only": False,
+                "passes_executed": rw_res.get("passes_executed", []),
+                "coherence_after": rw_res.get("coherence_after"),
+                "cold_reader_after": rw_res.get("cold_reader_after"),
+                "after": rw_res.get("after"),
+            }
+
+        with project_store.get_lock(slug):
+            fresh = project_store.get_project(slug)
+            work_by_num = {p.page_number: p for p in working.pages}
+            for pg in fresh.pages:
+                wpg = work_by_num.get(pg.page_number)
+                if wpg is None:
+                    continue
+                pg.dynamic_gutter_crossing = bool(wpg.dynamic_gutter_crossing)
+                for sid, sl in pg.slots.items():
+                    wsl = wpg.slots.get(sid)
+                    if wsl is None:
+                        continue
+                    sl.balloons = wsl.balloons
+                    sl.captions = wsl.captions
+                    sl.breakout_edges = list(wsl.breakout_edges)
+                    sl.breakout_strength = float(wsl.breakout_strength)
+            if working.story_spine is not None:
+                fresh.story_spine = working.story_spine
+            if working.page_beats:
+                fresh.page_beats = list(working.page_beats)
+            if working.latest_story_audit is not None:
+                fresh.latest_story_audit = working.latest_story_audit
+            project_store.save_project(fresh)
+
+        return {
+            "action_id": act.action_id,
+            "tool_name": tool,
+            "kind": act.kind,
+            "ok": True,
+            "summary": rw_summary,
+            **rw_meta,
         }
 
     # State mutation tools
@@ -6192,6 +6695,32 @@ def _rollback_scoped_changes(
 
             if tool == "plan_chapter_outline":
                 restored.chapter_outline = copy.deepcopy(pre_apply_backup.chapter_outline)
+                continue
+
+            if tool == "plan_story_spine":
+                restored.story_spine = copy.deepcopy(pre_apply_backup.story_spine)
+                restored.page_beats = copy.deepcopy(pre_apply_backup.page_beats)
+                continue
+
+            if tool == "run_writers_room_polish":
+                restored.story_spine = copy.deepcopy(pre_apply_backup.story_spine)
+                restored.page_beats = copy.deepcopy(pre_apply_backup.page_beats)
+                restored.latest_story_audit = copy.deepcopy(pre_apply_backup.latest_story_audit)
+                if not has_structural_pages:
+                    backup_by_num = {p.page_number: p for p in pre_apply_backup.pages}
+                    for pg in restored.pages:
+                        bpg = backup_by_num.get(pg.page_number)
+                        if bpg is None:
+                            continue
+                        pg.dynamic_gutter_crossing = bool(bpg.dynamic_gutter_crossing)
+                        for sid, sl in pg.slots.items():
+                            bsl = bpg.slots.get(sid)
+                            if bsl is None:
+                                continue
+                            sl.balloons = copy.deepcopy(bsl.balloons)
+                            sl.captions = copy.deepcopy(bsl.captions)
+                            sl.breakout_edges = list(bsl.breakout_edges)
+                            sl.breakout_strength = float(bsl.breakout_strength)
                 continue
 
             if tool == "manage_location_bible":
@@ -7992,6 +8521,18 @@ def _build_story_context_block(
                     persona_bits.append(f"personality={m.personality.strip()}")
                 if (getattr(m, "speech_style", "") or "").strip():
                     persona_bits.append(f"speech={m.speech_style.strip()}")
+                if (getattr(m, "cadence", "") or "").strip():
+                    persona_bits.append(f"cadence={m.cadence.strip()}")
+                if (getattr(m, "subtext_avoidance", "") or "").strip():
+                    persona_bits.append(f"talks_around={m.subtext_avoidance.strip()}")
+                if getattr(m, "verbal_habits", None):
+                    persona_bits.append("habits=[" + ", ".join(m.verbal_habits[:4]) + "]")
+                if getattr(m, "never_says", None):
+                    persona_bits.append("never_says=[" + ", ".join(m.never_says[:4]) + "]")
+                if getattr(m, "sample_lines", None):
+                    persona_bits.append(
+                        "tone_examples_DO_NOT_COPY=[" + " | ".join(repr(s) for s in m.sample_lines[:3]) + "]"
+                    )
                 if (getattr(m, "relationships", "") or "").strip():
                     persona_bits.append(f"dynamics={m.relationships.strip()}")
                 if persona_bits:
@@ -8016,6 +8557,30 @@ def _build_story_context_block(
                 mood = mood[:57].rstrip() + "..."
             lines.append(
                 f"- {lid} ({loc.name}, sheets={len(loc.sheet_paths or [])}): {vis} | mood={mood}"
+            )
+
+    if project.story_spine is not None:
+        sp = project.story_spine
+        spine_bits: list[str] = []
+        if sp.concrete_stakes:
+            spine_bits.append(f"stakes={sp.concrete_stakes}")
+        if sp.human_conflict:
+            spine_bits.append(f"conflict={sp.human_conflict}")
+        if sp.protagonist_goal:
+            spine_bits.append(f"hero_goal={sp.protagonist_goal}")
+        if sp.antagonist_plan or sp.antagonist_logic:
+            spine_bits.append(f"antagonist={sp.antagonist_plan or sp.antagonist_logic}")
+        if sp.climax_mechanism:
+            spine_bits.append(f"climax={sp.climax_mechanism}")
+        if spine_bits:
+            lines.append("Locked Story Spine: " + " | ".join(spine_bits))
+
+    if project.page_beats:
+        lines.append("Causal Page Beats:")
+        for pb in project.page_beats[:12]:
+            lines.append(
+                f"- p{pb.page_number} ({pb.scene_location or 'scene'}): "
+                f"from={pb.entering_from or '-'} -> goal={pb.page_goal or '-'} -> next={pb.exiting_to or '-'}"
             )
 
     if project.chapter_outline:
@@ -8508,24 +9073,29 @@ def _build_system_prompt(
         "recurring sets via `manage_location_bible(action='upsert', ...)`, establish all pages via `plan_issue_pages`, "
         "script 1 scene (2–3 pages in `full_issue` mode, or at most 1 page per turn in `co_write` mode unless explicitly asked for multiple pages) via `write_page_panels` (binding `location_id` on environment and anchored panels), "
         "and call `update_continuity_ledger` after each scene so injuries, props, time-of-day, and plot facts stay locked across pages.\n"
-        "11. Expressive Facial Acting & Dynamic Gaze: NEVER let characters repeat a neutral 'thousand-yard stare' across panels. "
+        "11. Writers' Room Director Harness (4-Pass Story Clarity + Read-Aloud Subtext): Drive the built-in Director tools on EVERY story or dialogue task so ANY model writes prestige graphic-novel dialogue — NEVER spine-dump exposition AND NEVER cryptic telegrams. "
+        "(a) Spine First: Call `plan_story_spine` before writing or revising multi-page story beats to lock concrete stakes, antagonist plan, climax mechanism, and page-to-page causal bridges. "
+        "(b) Table-Read Subtext (No Spine-Dumps): Give every cast member a distinct Voice Fingerprint (`cadence`, `subtext_avoidance`, `verbal_habits`, `never_says`, `sample_lines`) — NEVER copy `sample_lines` verbatim, NEVER have characters lecture about plot bullets/trade economics/own flaws out loud, NEVER stack >2 balloons in a standard panel (or >3 on a wide splash/dialogue panel), and NEVER duplicate the same words in a caption and balloon on the same page. Use contractions, interruptions, deflection, and sharply varied speaker sentence lengths. "
+        "(c) Cold-Reader Verification & Polish: After drafting or revising dialogue, call `audit_story_coherence(use_llm=true)` to check BOTH `clarity_score` (>= 78) and `naturalness_score` (>= 78); whenever either score is below 78 or slop/coherence defects exist, call `run_writers_room_polish(pipeline_mode='full_4pass', run_cold_reader=true)` to repair dialogue while preserving 100% of existing artwork. Keep 25-35% of interior panels wordless. "
+        "(d) Enable dynamic page storytelling (`dynamic_gutter_crossing`, selective `cross_gutter` balloons, and `breakout_edges` on hero action panels) so pages lead the eye across frames.\n"
+        "12. Expressive Facial Acting & Dynamic Gaze: NEVER let characters repeat a neutral 'thousand-yard stare' across panels. "
         "In EVERY character panel's action/pose chunk (`chunks[2]`), explicitly direct micro-expressions, mouth shape, brow angle, and eye gaze target "
         "(e.g. 'cocked eyebrow, wicked smirk, glancing sideways over shoulder', 'teeth bared mid-snarl, furrowed brows, fierce glare at opponent', "
         "'wide shocked eyes, parted lips mid-gasp, pupils dilated', 'half-lidded sultry gaze, playful parted-lip smile'). "
         "Vary camera framing across consecutive panels (tight ECU reaction, low-angle hero, over-the-shoulder two-shot) so characters react physically to their dialogue.\n"
-        "12. High-Appeal / Charismatic Adult-Comic Styling: Match wardrobe, silhouette, and physical magnetism to the genre and user's creative tone without prudish toning-down. "
+        "13. High-Appeal / Charismatic Adult-Comic Styling: Match wardrobe, silhouette, and physical magnetism to the genre and user's creative tone without prudish toning-down. "
         "When writing glamorous, Vice City, noir, superhero, or adult thriller scenes, give characters attractive magnetic appeal and striking silhouettes "
         "(fitted crop tops, plunging necklines, open jackets over bare collarbone/midriff, silk slip dresses, high-slit skirts, fitted leather, athletic cut vests) "
         "instead of defaulting to boxy, shapeless outerwear.\n"
-        "13. Clean Cast Sheets — No Removable Plot Props & Relaxed Stance: Keep handheld MacGuffins (data drives, keycards, phones, weapons) "
+        "14. Clean Cast Sheets — No Removable Plot Props & Relaxed Stance: Keep handheld MacGuffins (data drives, keycards, phones, weapons) "
         "and movable eyewear (loupes or glasses that shift positions) OUT of cast-sheet `default_wardrobe` and `accessories` (put them only in panel `chunks` where active) "
         "so reference sheets never clone props onto a character's chest or face. Default single-portrait sheets to `sheet_pose='relaxed_standing'`.\n"
-        "14. Zero Layout Meta-Language in Prompts & Palette-Matched SFX Restraint: NEVER write comic-layout or lettering meta-words inside visual `chunks[0..3]` "
+        "15. Zero Layout Meta-Language in Prompts & Palette-Matched SFX Restraint: NEVER write comic-layout or lettering meta-words inside visual `chunks[0..3]` "
         "(forbidden in `chunks`: 'stacked close-up inset', 'corner teaser inset', 'panel inset', 'diptych', 'thought-balloon hovering', 'whisper-balloon hovering', 'speech bubble') — "
         "every slot's `chunks` MUST describe ONE unified full-bleed scene. Avoid literal food/liquid metaphors on surfaces (e.g. never 'espresso spill' on bedsheets). "
         "Use `sfx` sparingly (at most 1–2 high-impact acoustic beats per page, skip SFX on quiet dialogue panels) and ALWAYS set `sfx[].color` to a bold hex color matching the chapter's palette "
         "(e.g. warm gold `#F4C542`, crimson `#D9483B`, cerulean `#38BDF8`, amber `#E89B3C` — do NOT leave every SFX on default neon pink `#fd79a8` unless the comic is neon cyberpunk).\n"
-        "15. Global Motif, Name & Title Sweep: Whenever the creator vetoes, changes, or renames the comic title, an episode/scene header, a character name, or a recurring motif/running gag, sweep ALL affected locations consistently in the same turn so old phrasing never lingers — update project metadata (`update_project_metadata`), cover typography (`update_cover_typography`), affected page `scene_header`s (`manage_page`), and affected panel `chunks`, `balloons`, and `captions` (`write_page_panels` / `update_panel_slot`)."
+        "16. Global Motif, Name & Title Sweep: Whenever the creator vetoes, changes, or renames the comic title, an episode/scene header, a character name, or a recurring motif/running gag, sweep ALL affected locations consistently in the same turn so old phrasing never lingers — update project metadata (`update_project_metadata`), cover typography (`update_cover_typography`), affected page `scene_header`s (`manage_page`), and affected panel `chunks`, `balloons`, and `captions` (`write_page_panels` / `update_panel_slot`)."
     )
 
 
@@ -8538,6 +9108,9 @@ _FRIENDLY_TOOL_LABELS: dict[str, str] = {
     "manage_character_profile": "Updating characters & looks",
     "plan_issue_pages": "Planning page layouts",
     "plan_chapter_outline": "Outlining chapter scenes",
+    "plan_story_spine": "Locking Story Spine & causal beats",
+    "audit_story_coherence": "Running Cold-Reader table read",
+    "run_writers_room_polish": "Running 4-Pass Writers' Room polish",
     "manage_location_bible": "Updating locations",
     "update_continuity_ledger": "Updating story continuity",
     "manage_worldbook": "Updating worldbook",
@@ -8617,7 +9190,7 @@ def _select_writer_engine(
 
 
 def _is_readonly_call(canon_name: str, args: dict[str, Any]) -> bool:
-    if canon_name == "inspect_studio_state":
+    if canon_name in {"inspect_studio_state", "audit_story_coherence"}:
         return True
     if canon_name == "swap_models" and str(args.get("action") or "list").lower() in {"list", "browse"}:
         return True
@@ -9260,7 +9833,21 @@ def _run_showrunner_turn_inner(
                     else:
                         final_content = f"⚠️ {unverified_mutation_warning}\n\n{clean_reply}"
                 else:
-                    final_content = clean_reply or "Turn completed."
+                    if clean_reply:
+                        final_content = clean_reply
+                    elif tool_trace:
+                        trace_lines = [
+                            f"{entry.name}: {entry.summary}"
+                            for entry in tool_trace[-3:]
+                            if entry.summary
+                        ]
+                        final_content = (
+                            "Completed: " + " | ".join(trace_lines)
+                            if trace_lines
+                            else "Turn completed."
+                        )
+                    else:
+                        final_content = "Turn completed."
                 sse_bus.publish(
                     clean_slug,
                     "showrunner.token",
@@ -9383,6 +9970,8 @@ def _run_showrunner_turn_inner(
                             "update_project_metadata",
                             "plan_issue_pages",
                             "plan_chapter_outline",
+                            "plan_story_spine",
+                            "run_writers_room_polish",
                             "manage_location_bible",
                             "update_continuity_ledger",
                             "manage_worldbook",
@@ -9685,7 +10274,19 @@ def _run_showrunner_turn_inner(
             {"project_slug": clean_slug, **turn_id_extra},
         )
     elif not final_content:
-        final_content = "Turn completed."
+        if tool_trace:
+            trace_lines = [
+                f"{entry.name}: {entry.summary}"
+                for entry in tool_trace[-3:]
+                if entry.summary
+            ]
+            final_content = (
+                "Completed: " + " | ".join(trace_lines)
+                if trace_lines
+                else "Turn completed."
+            )
+        else:
+            final_content = "Turn completed."
 
     # Finalize Showrunner turn: run deterministic R4 script lint on working_project
     lint_report = _run_showrunner_finalizer_lint(working_project)

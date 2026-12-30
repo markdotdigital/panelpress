@@ -972,6 +972,10 @@ def page_model_to_koma_spec(
         if raw_img and project_dir is not None:
             safe_path = resolve_safe_repo_path(raw_img, project_dir)
             pdata["image_path"] = str(safe_path) if (safe_path and safe_path.is_file()) else ""
+        raw_bmask = str(pdata.get("breakout_mask_path") or "")
+        if raw_bmask and project_dir is not None:
+            safe_mask = resolve_safe_repo_path(raw_bmask, project_dir)
+            pdata["breakout_mask_path"] = str(safe_mask) if (safe_mask and safe_mask.is_file()) else None
         panels.append(pdata)
 
     out: dict[str, Any] = {
@@ -980,6 +984,7 @@ def page_model_to_koma_spec(
         "template_id": tpl_id,
         "scene_header": page.scene_header,
         "cover_meta": page.cover_meta.model_dump(mode="python") if page.cover_meta else None,
+        "dynamic_gutter_crossing": bool(page.dynamic_gutter_crossing),
         "panels": panels,
     }
     if cast_names is not None:
@@ -1623,6 +1628,442 @@ def _normalize_cover_tagline(raw: str) -> str:
     return s.strip()
 
 
+def _recess_polygon_edges(
+    raw_poly: list[tuple[int, int]] | list[list[int]],
+    active_ext_by_edge: dict[str, int],
+) -> list[tuple[int, int]]:
+    """Inset active edge(s) of a polygon inward along each edge's inward unit normal.
+
+    Follows slanted/diagonal polygon edge contours cleanly while keeping inactive edges
+    fixed and preserving closed corner intersections.
+    """
+    n = len(raw_poly)
+    if n < 3 or not active_ext_by_edge:
+        return [(int(round(p[0])), int(round(p[1]))) for p in raw_poly]
+
+    pts = [(float(p[0]), float(p[1])) for p in raw_poly]
+    cx = sum(p[0] for p in pts) / float(n)
+    cy = sum(p[1] for p in pts) / float(n)
+
+    offset_lines: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for i in range(n):
+        p0 = pts[i]
+        p1 = pts[(i + 1) % n]
+        dx = p1[0] - p0[0]
+        dy = p1[1] - p0[1]
+        seg_len = math.hypot(dx, dy)
+        if seg_len < 1e-4:
+            offset_lines.append((p0, (1.0, 0.0)))
+            continue
+        ux, uy = dx / seg_len, dy / seg_len
+        nx, ny = -uy, ux
+        mx, my = (p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5
+        if nx * (cx - mx) + ny * (cy - my) < 0.0:
+            nx, ny = -nx, -ny
+        ox, oy = -nx, -ny
+        if abs(oy) >= abs(ox):
+            edge_label = "top" if oy < 0.0 else "bottom"
+        else:
+            edge_label = "left" if ox < 0.0 else "right"
+        d = float(active_ext_by_edge.get(edge_label, 0))
+        offset_lines.append(((p0[0] + d * nx, p0[1] + d * ny), (ux, uy)))
+
+    recessed: list[tuple[int, int]] = []
+    for i in range(n):
+        q_prev, u_prev = offset_lines[(i - 1) % n]
+        q_cur, u_cur = offset_lines[i]
+        det = u_prev[0] * u_cur[1] - u_prev[1] * u_cur[0]
+        if abs(det) < 1e-6:
+            recessed.append((int(round(q_cur[0])), int(round(q_cur[1]))))
+        else:
+            t = (
+                (q_cur[0] - q_prev[0]) * u_cur[1]
+                - (q_cur[1] - q_prev[1]) * u_cur[0]
+            ) / det
+            recessed.append(
+                (
+                    int(round(q_prev[0] + t * u_prev[0])),
+                    int(round(q_prev[1] + t * u_prev[1])),
+                )
+            )
+    return recessed
+
+
+def _composite_panel_breakout(
+    canvas: Image.Image,
+    slot: dict[str, Any],
+    fitted_im: Image.Image,
+    panel_data: dict[str, Any] | Slot,
+    *,
+    is_cover: bool = False,
+    chrome: dict[str, Any] | None = None,
+    other_polygons: list[list[tuple[int, int]] | list[list[int]]] | None = None,
+) -> list[dict[str, Any]]:
+    """Pass 1C: Recessed-frame genuine-artwork foreground breakouts.
+
+    Skips covers and `is_inset` floating panels. For non-inset panels with valid foreground
+    silhouettes along requested `breakout_edges`, insets the active edge(s) inward by `ext` px
+    (following slanted/diagonal polygon contours cleanly), exposes clean `gutter_color`, redraws
+    the full panel border chrome on `recessed_poly`, and composites ONLY genuine un-mirrored
+    foreground pixels from `fitted_im` at their exact native coordinates on top.
+    """
+    import cv2
+
+    if is_cover or bool(slot.get("is_inset", False)):
+        return []
+    pdata = normalize_panel_data(panel_data)
+    raw_edges = [str(e).strip().lower() for e in (pdata.get("breakout_edges") or []) if str(e).strip()]
+    valid_edges = list(dict.fromkeys(e for e in raw_edges if e in {"top", "bottom", "left", "right"}))
+    strength = float(pdata.get("breakout_strength") or 0.0)
+    mask_path = pdata.get("breakout_mask_path")
+    if not valid_edges or (strength <= 0.01 and not mask_path):
+        return []
+    eff_strength = max(0.25, min(1.0, strength if strength > 0.01 else 0.65))
+    eff_chrome = chrome if chrome is not None else _normalize_page_chrome(None)
+    eff_gutter = str(eff_chrome.get("gutter_color") or GUTTER_COLOR)
+
+    x0, y0, x1, y1 = [int(v) for v in slot["bbox"]]
+    pw = max(1, x1 - x0)
+    ph = max(1, y1 - y0)
+    cw, ch = canvas.size
+    rgb_arr = np.asarray(fitted_im.convert("RGB"), dtype=np.uint8)
+    if rgb_arr.shape[0] != ph or rgb_arr.shape[1] != pw:
+        rgb_arr = cv2.resize(rgb_arr, (pw, ph), interpolation=cv2.INTER_LANCZOS4)
+
+    # Rasterize the exact slot polygon in local (ph, pw) coordinates
+    poly_mask = np.zeros((ph, pw), dtype=np.uint8)
+    raw_poly = slot.get("polygon")
+    if raw_poly and len(raw_poly) >= 3:
+        base_poly = [(int(round(p[0])), int(round(p[1]))) for p in raw_poly]
+        pts = np.asarray([[px - x0, py - y0] for px, py in base_poly], dtype=np.int32)
+        cv2.fillPoly(poly_mask, [pts], 255)
+    else:
+        base_poly = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        poly_mask[:, :] = 255
+
+    # Build foreground alpha mask (0..255) from explicit mask or Lab + saliency component isolation
+    explicit_alpha: np.ndarray | None = None
+    if mask_path and os.path.isfile(str(mask_path)):
+        try:
+            with Image.open(str(mask_path)) as mim:
+                if mim.mode in ("RGBA", "LA", "PA"):
+                    alpha_ch = np.asarray(
+                        mim.getchannel("A").resize((pw, ph), Image.Resampling.BILINEAR),
+                        dtype=np.uint8,
+                    )
+                    if int(alpha_ch.min()) < 250 and int(alpha_ch.max()) > 32:
+                        explicit_alpha = alpha_ch
+                if explicit_alpha is None:
+                    explicit_alpha = np.asarray(
+                        mim.convert("L").resize((pw, ph), Image.Resampling.BILINEAR),
+                        dtype=np.uint8,
+                    )
+        except Exception:
+            explicit_alpha = None
+
+    bwidth = max(1, min(12, int(eff_chrome.get("border_width") or 4)))
+    border_cover = max(8, bwidth + 6)
+    max_ext = int(round(14 + 26 * eff_strength))  # 20..40px recessed gutter reveal
+
+    prepared_edges: dict[str, dict[str, Any]] = {}
+
+    for edge in valid_edges:
+        # Keep pop-outs inside page safe bounds (below header y=55, inside outer trim)
+        if edge == "top" and y0 < 60:
+            continue
+        if edge == "bottom" and y1 > ch - 14:
+            continue
+        if edge == "left" and x0 < 14:
+            continue
+        if edge == "right" and x1 > cw - 14:
+            continue
+
+        dim_limit = (ph // 3) if edge in {"top", "bottom"} else (pw // 3)
+        ext = min(max_ext, max(0, dim_limit - border_cover))
+        if ext < 8:
+            continue
+
+        band = min(max(ext + 28, 56), dim_limit)
+        if band < ext + 6:
+            continue
+
+        # Extract border-aligned strip of shape (band, span, 3) where row 0 is ALWAYS
+        # the outer polygon edge (exact native fitted_im pixel) and row band-1 is inward.
+        if edge == "top":
+            valid_span = np.any(poly_mask > 0, axis=0)
+            if not np.any(valid_span):
+                continue
+            edge_pos = np.argmax(poly_mask > 0, axis=0)
+            span_idx = np.arange(pw)[None, :]
+            rows_in = np.clip(edge_pos[None, :] + np.arange(band)[:, None], 0, ph - 1)
+            strip_rgb = rgb_arr[rows_in, span_idx, :]
+            strip_mask = explicit_alpha[rows_in, span_idx] if explicit_alpha is not None else None
+        elif edge == "bottom":
+            valid_span = np.any(poly_mask > 0, axis=0)
+            if not np.any(valid_span):
+                continue
+            edge_pos = (ph - 1) - np.argmax(poly_mask[::-1, :] > 0, axis=0)
+            span_idx = np.arange(pw)[None, :]
+            rows_in = np.clip(edge_pos[None, :] - np.arange(band)[:, None], 0, ph - 1)
+            strip_rgb = rgb_arr[rows_in, span_idx, :]
+            strip_mask = explicit_alpha[rows_in, span_idx] if explicit_alpha is not None else None
+        elif edge == "left":
+            valid_span = np.any(poly_mask > 0, axis=1)
+            if not np.any(valid_span):
+                continue
+            edge_pos = np.argmax(poly_mask > 0, axis=1)
+            span_idx = np.arange(ph)[None, :]
+            cols_in = np.clip(edge_pos[None, :] + np.arange(band)[:, None], 0, pw - 1)
+            strip_rgb = rgb_arr[span_idx, cols_in, :]
+            strip_mask = explicit_alpha[span_idx, cols_in] if explicit_alpha is not None else None
+        else:  # right
+            valid_span = np.any(poly_mask > 0, axis=1)
+            if not np.any(valid_span):
+                continue
+            edge_pos = (pw - 1) - np.argmax(poly_mask[:, ::-1] > 0, axis=1)
+            span_idx = np.arange(ph)[None, :]
+            cols_in = np.clip(edge_pos[None, :] - np.arange(band)[:, None], 0, pw - 1)
+            strip_rgb = rgb_arr[span_idx, cols_in, :]
+            strip_mask = explicit_alpha[span_idx, cols_in] if explicit_alpha is not None else None
+
+        sh, sw = strip_rgb.shape[:2]
+        if strip_mask is not None:
+            fg_alpha = strip_mask.astype(np.float32) / 255.0
+        else:
+            lab = cv2.cvtColor(strip_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+            c_h = max(4, min(14, sh // 3))
+            c_w = max(4, min(20, sw // 6))
+            # Outer corners along row 0..c_h sample backdrop around the breakout zone
+            bg_samples = np.concatenate(
+                [lab[:c_h, :c_w].reshape(-1, 3), lab[:c_h, sw - c_w :].reshape(-1, 3)],
+                axis=0,
+            )
+            bg_med = np.median(bg_samples, axis=0)
+            dist = np.linalg.norm(lab - bg_med[None, None, :], axis=2)
+            bg_spread = float(
+                np.percentile(np.linalg.norm(bg_samples - bg_med[None, :], axis=1), 85)
+            )
+            thresh = max(18.0, float(np.percentile(dist, 55)), bg_spread * 1.15)
+            binary = (dist >= thresh).astype(np.uint8)
+            binary[:, ~valid_span] = 0
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
+            binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel)
+
+            num_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+            keep = np.zeros_like(binary, dtype=np.uint8)
+            outer_reach = max(6, min(ext - 2, int(round(sh * 0.35))))
+            valid_areas: list[int] = []
+            all_frag_count = 0
+            total_bin_area = int(np.count_nonzero(binary))
+
+            for lbl in range(1, num_lbl):
+                area = int(stats[lbl, cv2.CC_STAT_AREA])
+                if area >= 35:
+                    all_frag_count += 1
+                comp_span = float(stats[lbl, cv2.CC_STAT_WIDTH])
+                if area < 90 or comp_span < float(sw) * 0.04 or comp_span > float(sw) * 0.72:
+                    continue
+                comp_mask = labels == lbl
+                touches_inner = bool(np.any(comp_mask[-3:, :])) and bool(np.any(comp_mask[ext:, :]))
+                reaches_outer = int(np.count_nonzero(comp_mask[:outer_reach, :])) >= 20
+                if touches_inner and reaches_outer:
+                    keep[comp_mask] = 255
+                    valid_areas.append(area)
+
+            # Reject noisy multi-fragment textures (scattered sparks/gears/foliage) without a dominant silhouette
+            if not valid_areas:
+                continue
+            if all_frag_count >= 10 and max(valid_areas) < 0.45 * max(1, total_bin_area):
+                continue
+            if int(np.count_nonzero(keep)) < 80:
+                continue
+            # Reject full-width scenery slabs occupying >72% of the outer breakout band
+            outer_band_cov = int(np.count_nonzero(keep[:ext, :])) / float(max(1, ext * int(np.count_nonzero(valid_span))))
+            if outer_band_cov > 0.72:
+                continue
+
+            # Crisp comic-ink cut-out silhouette: keep core opacity 1.0 with 1px edge anti-aliasing only
+            eroded = cv2.erode(keep, np.ones((3, 3), dtype=np.uint8), iterations=1)
+            blurred = cv2.GaussianBlur(keep.astype(np.float32) / 255.0, (3, 3), 0.7)
+            fg_alpha = np.where(eroded > 0, 1.0, blurred)
+
+        fg_alpha[:, ~valid_span] = 0.0
+
+        k_len = min(sh, ext + border_cover)
+        # Genuine, un-mirrored RGB and silhouette alpha from row 0 (outer edge) to k_len (past recessed ink border)
+        out_rgb = strip_rgb[:k_len, :, :]
+        out_alpha = fg_alpha[:k_len, :]
+        alpha_u8 = np.clip(np.rint(out_alpha * 255.0), 0, 255).astype(np.uint8)
+        if int(np.count_nonzero(alpha_u8[:ext, :] > 32)) < 60:
+            continue
+
+        valid_cols = np.where(valid_span)[0]
+        if valid_cols.size == 0:
+            continue
+        k_idx = np.arange(k_len)[:, None]
+
+        if edge == "top":
+            min_ep = int(np.min(edge_pos[valid_cols]))
+            max_ep = int(np.max(edge_pos[valid_cols]))
+            patch_h = (max_ep - min_ep) + k_len
+            patch_w = pw
+            paste_x, paste_y = x0, y0 + min_ep
+            patch_rgba = np.zeros((patch_h, patch_w, 4), dtype=np.uint8)
+            dst_r = (edge_pos[valid_cols][None, :] - min_ep) + k_idx
+            dst_c = np.broadcast_to(valid_cols[None, :], dst_r.shape)
+            patch_rgba[dst_r, dst_c, :3] = out_rgb[:, valid_cols, :]
+            patch_rgba[dst_r, dst_c, 3] = alpha_u8[:, valid_cols]
+            if paste_y < 60:
+                clip_rows = min(patch_h, 60 - paste_y)
+                patch_rgba[:clip_rows, :, 3] = 0
+        elif edge == "bottom":
+            min_ep = int(np.min(edge_pos[valid_cols]))
+            max_ep = int(np.max(edge_pos[valid_cols]))
+            patch_h = (max_ep - min_ep) + k_len
+            patch_w = pw
+            paste_x, paste_y = x0, y0 + min_ep - (k_len - 1)
+            patch_rgba = np.zeros((patch_h, patch_w, 4), dtype=np.uint8)
+            dst_r = (edge_pos[valid_cols][None, :] - min_ep) + (k_len - 1) - k_idx
+            dst_c = np.broadcast_to(valid_cols[None, :], dst_r.shape)
+            patch_rgba[dst_r, dst_c, :3] = out_rgb[:, valid_cols, :]
+            patch_rgba[dst_r, dst_c, 3] = alpha_u8[:, valid_cols]
+            if paste_y + patch_h > ch - 14:
+                overflow = (paste_y + patch_h) - (ch - 14)
+                patch_rgba[max(0, patch_h - overflow) :, :, 3] = 0
+        elif edge == "left":
+            min_ep = int(np.min(edge_pos[valid_cols]))
+            max_ep = int(np.max(edge_pos[valid_cols]))
+            patch_h = ph
+            patch_w = (max_ep - min_ep) + k_len
+            paste_x, paste_y = x0 + min_ep, y0
+            patch_rgba = np.zeros((patch_h, patch_w, 4), dtype=np.uint8)
+            dst_c = (edge_pos[valid_cols][None, :] - min_ep) + k_idx
+            dst_r = np.broadcast_to(valid_cols[None, :], dst_c.shape)
+            patch_rgba[dst_r, dst_c, :3] = out_rgb[:, valid_cols, :]
+            patch_rgba[dst_r, dst_c, 3] = alpha_u8[:, valid_cols]
+            if paste_x < 14:
+                clip_cols = min(patch_w, 14 - paste_x)
+                patch_rgba[:, :clip_cols, 3] = 0
+        else:  # right
+            min_ep = int(np.min(edge_pos[valid_cols]))
+            max_ep = int(np.max(edge_pos[valid_cols]))
+            patch_h = ph
+            patch_w = (max_ep - min_ep) + k_len
+            paste_x, paste_y = x0 + min_ep - (k_len - 1), y0
+            patch_rgba = np.zeros((patch_h, patch_w, 4), dtype=np.uint8)
+            dst_c = (edge_pos[valid_cols][None, :] - min_ep) + (k_len - 1) - k_idx
+            dst_r = np.broadcast_to(valid_cols[None, :], dst_c.shape)
+            patch_rgba[dst_r, dst_c, :3] = out_rgb[:, valid_cols, :]
+            patch_rgba[dst_r, dst_c, 3] = alpha_u8[:, valid_cols]
+            if paste_x + patch_w > cw - 14:
+                overflow = (paste_x + patch_w) - (cw - 14)
+                patch_rgba[:, max(0, patch_w - overflow) :, 3] = 0
+
+        final_active = int(np.count_nonzero(patch_rgba[:, :, 3] > 32))
+        if final_active < 60:
+            continue
+
+        prepared_edges[edge] = {
+            "ext": int(ext),
+            "paste_x": int(paste_x),
+            "paste_y": int(paste_y),
+            "patch_w": int(patch_w),
+            "patch_h": int(patch_h),
+            "patch_rgba": patch_rgba,
+            "active_pixels": final_active,
+        }
+
+    if not prepared_edges:
+        return []
+
+    # Step A: Construct recessed_poly and expose clean gutter_color band along recessed edges
+    active_ext_map = {e: int(info["ext"]) for e, info in prepared_edges.items()}
+    recessed_poly = _recess_polygon_edges(base_poly, active_ext_map)
+
+    canvas_orig_mask = np.zeros((ch, cw), dtype=np.uint8)
+    canvas_recess_mask = np.zeros((ch, cw), dtype=np.uint8)
+    cv2.fillPoly(canvas_orig_mask, [np.asarray(base_poly, dtype=np.int32)], 255)
+    cv2.fillPoly(canvas_recess_mask, [np.asarray(recessed_poly, dtype=np.int32)], 255)
+
+    # Include outward cleanup along recessed edge segments so Pass 1A multi-rule border strokes disappear cleanly
+    outward_pad = max(8, (bwidth // 2) + 5)
+    cx_p = sum(p[0] for p in base_poly) / float(len(base_poly))
+    cy_p = sum(p[1] for p in base_poly) / float(len(base_poly))
+    n_p = len(base_poly)
+    for i in range(n_p):
+        p0 = base_poly[i]
+        p1 = base_poly[(i + 1) % n_p]
+        dx = float(p1[0] - p0[0])
+        dy = float(p1[1] - p0[1])
+        seg_len = math.hypot(dx, dy)
+        if seg_len < 1e-4:
+            continue
+        nx, ny = -dy / seg_len, dx / seg_len
+        mx, my = (p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5
+        if nx * (cx_p - mx) + ny * (cy_p - my) < 0.0:
+            nx, ny = -nx, -ny
+        ox, oy = -nx, -ny
+        if abs(oy) >= abs(ox):
+            elabel = "top" if oy < 0.0 else "bottom"
+        else:
+            elabel = "left" if ox < 0.0 else "right"
+        if elabel in active_ext_map:
+            cv2.line(canvas_orig_mask, p0, p1, 255, thickness=outward_pad * 2 + 4)
+
+    # Protect interior header bar and any neighboring base panels
+    erase_mask = np.where((canvas_orig_mask > 0) & (canvas_recess_mask == 0), 255, 0).astype(np.uint8)
+    erase_mask[:56, :] = 0
+    if other_polygons:
+        other_mask = np.zeros((ch, cw), dtype=np.uint8)
+        for opoly in other_polygons:
+            if opoly and len(opoly) >= 3:
+                cv2.fillPoly(
+                    other_mask,
+                    [np.asarray([[int(round(p[0])), int(round(p[1]))] for p in opoly], dtype=np.int32)],
+                    255,
+                )
+        erase_mask[other_mask > 0] = 0
+
+    gutter_layer = Image.new("RGB", canvas.size, color=eff_gutter)
+    erase_mask_im = Image.fromarray(erase_mask, mode="L")
+    try:
+        canvas.paste(gutter_layer, (0, 0), erase_mask_im)
+    finally:
+        gutter_layer.close()
+        erase_mask_im.close()
+
+    # Step B: Redraw full frame chrome on recessed_poly so corners and multi-rule styles stay crisp & closed
+    draw = ImageDraw.Draw(canvas)
+    _draw_panel_border_chrome(draw, recessed_poly, eff_chrome)
+
+    # Step C: Composite ONLY genuine un-mirrored foreground silhouette pixels on top of exposed gutter & recessed frame
+    applied: list[dict[str, Any]] = []
+    for edge, info in prepared_edges.items():
+        patch_im = Image.fromarray(info["patch_rgba"], mode="RGBA")
+        try:
+            canvas.paste(patch_im, (info["paste_x"], info["paste_y"]), patch_im)
+        finally:
+            patch_im.close()
+        applied.append(
+            {
+                "slot_id": str(slot.get("slot_id") or pdata.get("slot_id") or ""),
+                "edge": edge,
+                "extension_px": info["ext"],
+                "active_pixels": info["active_pixels"],
+                "recessed": True,
+                "bbox": [
+                    info["paste_x"],
+                    info["paste_y"],
+                    info["paste_x"] + info["patch_w"],
+                    info["paste_y"] + info["patch_h"],
+                ],
+            }
+        )
+
+    return applied
+
+
 def render_koma_page(
     page_spec: dict[str, Any] | Page,
     output_path: str | Path,
@@ -1813,6 +2254,31 @@ def render_koma_page(
             if not slot.get("is_inset", False) and idx in fitted_by_idx:
                 _paste_fitted_panel_onto_canvas(canvas, slot, fitted_by_idx[idx], chrome=chrome)
 
+        # Pass 1C: Recessed-frame genuine-artwork foreground breakouts (on non-inset base panels,
+        # before Pass 1B floating insets so floating insets always sit cleanly on top)
+        breakouts_applied: list[dict[str, Any]] = []
+        for idx, (slot, p_data) in enumerate(zip(slots, panels, strict=False)):
+            if slot.get("is_inset", False):
+                continue
+            if idx not in fitted_by_idx or not has_image_by_idx.get(idx):
+                continue
+            other_base_polys = [
+                sl["polygon"]
+                for j, sl in enumerate(slots)
+                if j != idx and not sl.get("is_inset", False) and sl.get("polygon")
+            ]
+            breakouts_applied.extend(
+                _composite_panel_breakout(
+                    canvas,
+                    slot,
+                    fitted_by_idx[idx],
+                    p_data,
+                    is_cover=is_cover,
+                    chrome=chrome,
+                    other_polygons=other_base_polys,
+                )
+            )
+
         # Pass 1B: Floating inset panels
         inset_matte_boxes: list[tuple[float, float, float, float]] = []
         for idx, slot in enumerate(slots):
@@ -1841,6 +2307,44 @@ def render_koma_page(
                 ]
             )
 
+        # Pre-collect face/eye guards across all panels so cross-gutter balloons/SFX never cover a neighbor's face
+        page_dynamic_cross = bool(spec_dict.get("dynamic_gutter_crossing", False)) and not is_cover
+        eye_guards_by_idx: dict[int, list[tuple[float, float, float, float]]] = {}
+        if page_dynamic_cross or any(
+            any(
+                isinstance(b, dict) and b.get("cross_gutter")
+                for b in (normalize_panel_data(p).get("dialogue") or [])
+            )
+            or any(
+                isinstance(sx, dict) and sx.get("cross_gutter")
+                for sx in (normalize_panel_data(p).get("sfx") or [])
+            )
+            for p in panels
+        ):
+            from panelpress.compositor.lettering import detect_face_and_eye_regions
+
+            for idx_e, (sl_e, pd_e) in enumerate(zip(slots, panels, strict=False)):
+                if idx_e not in fitted_by_idx:
+                    continue
+                cw_e = crop_windows_by_idx.get(idx_e, (0.0, 0.0, 1.0, 1.0))
+                lp_e = remap_panel_faces_for_crop(pd_e, cw_e) if cw_e != (0.0, 0.0, 1.0, 1.0) else pd_e
+                fi_e = detect_face_and_eye_regions(fitted_by_idx[idx_e], normalize_panel_data(lp_e))
+                ex0, ey0, ex1, ey1 = sl_e["bbox"]
+                epw, eph = ex1 - ex0, ey1 - ey0
+                guards_e: list[tuple[float, float, float, float]] = []
+                for eb in fi_e.get("all_eye_band_bboxes") or (
+                    [fi_e["eye_band_bbox"]] if fi_e.get("eye_band_bbox") is not None else []
+                ):
+                    guards_e.append(
+                        (
+                            ex0 + eb[0] * epw - 6.0,
+                            ey0 + eb[1] * eph - 8.0,
+                            ex0 + eb[2] * epw + 6.0,
+                            ey0 + eb[3] * eph + 8.0,
+                        )
+                    )
+                eye_guards_by_idx[idx_e] = guards_e
+
         # Pass 2: Lettering
         page_placed_canvas_boxes: list[tuple[float, float, float, float]] = list(cover_occluders)
         panel_lettering_out: list[dict[str, Any]] = []
@@ -1857,6 +2361,12 @@ def render_koma_page(
                 if slot.get("is_inset", False)
                 else (inset_matte_boxes + cover_occluders)
             )
+            neighbor_eyes = [
+                g
+                for other_idx, glist in eye_guards_by_idx.items()
+                if other_idx != idx
+                for g in glist
+            ]
             cw = crop_windows_by_idx.get(idx, (0.0, 0.0, 1.0, 1.0))
             letter_pdata = (
                 remap_panel_faces_for_crop(p_data, cw)
@@ -1901,6 +2411,8 @@ def render_koma_page(
                 render_mode=render_mode,
                 accent_color=str(chrome["header_accent_color"]),
                 cast_names=eff_cast_names if isinstance(eff_cast_names, dict) else None,
+                dynamic_gutter_crossing=page_dynamic_cross,
+                neighbor_eye_guards_canvas=neighbor_eyes,
             )
             if isinstance(p_data, dict) and letter_pdata is not p_data:
                 p_data.update(letter_res)
@@ -1954,6 +2466,8 @@ def render_koma_page(
             metadata_out["page_chrome"] = chrome
             metadata_out["tone_harmonized"] = tone_harmonized
             metadata_out["print_finish"] = eff_print_finish
+            metadata_out["dynamic_gutter_crossing"] = page_dynamic_cross
+            metadata_out["breakouts_applied"] = breakouts_applied
 
         return out_str
     finally:

@@ -26,6 +26,7 @@ interface PageStripProps {
   onDeletePage: (pageNumber: number) => Promise<void>;
   onMovePage: (pageNumber: number, moveTo: number) => Promise<void>;
   onSwitchTemplate: (pageNumber: number, templateId: KomaTemplateId) => Promise<void>;
+  onToggleDynamicGutter?: (pageNumber: number, enabled: boolean) => Promise<void>;
 }
 
 export function PageStrip({
@@ -41,6 +42,7 @@ export function PageStrip({
   onDeletePage,
   onMovePage,
   onSwitchTemplate,
+  onToggleDynamicGutter,
 }: PageStripProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -233,6 +235,27 @@ export function PageStrip({
           </div>
 
           <div>
+            <label className="min-h-[38px] mb-2.5 px-2.5 py-1.5 rounded-lg bg-[#181B22] border border-white/[0.08] flex items-center justify-between gap-2 text-xs text-[#E6E8EC] cursor-pointer">
+              <div className="min-w-0">
+                <div className="font-medium">Dynamic Gutter Crossing</div>
+                <div className="text-[10px] text-[#8C93A3]">
+                  Allow balloons &amp; SFX marked Cross Gutter to bridge panel borders
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                data-testid="page-dynamic-gutter-toggle"
+                disabled={busy || !onToggleDynamicGutter}
+                checked={Boolean(activePage.dynamic_gutter_crossing)}
+                onChange={(e) => {
+                  if (!onToggleDynamicGutter) return;
+                  const nextVal = e.target.checked;
+                  void runAction(() => onToggleDynamicGutter(activePage.page_number, nextVal));
+                }}
+                className="w-4 h-4 accent-[#00CEC9] cursor-pointer shrink-0"
+              />
+            </label>
+
             <label className="block text-[11px] font-medium text-[#8C93A3] mb-1.5">
               Page Panel Layout (keeps existing art)
             </label>

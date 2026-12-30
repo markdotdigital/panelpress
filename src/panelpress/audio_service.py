@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import tempfile
 import wave
 from pathlib import Path
@@ -15,15 +16,22 @@ from typing import Any, Literal
 
 import numpy as np
 
+from panelpress.adapters.cloud_image import resolve_secret_env
 from panelpress.adapters.cloud_tts import (
     ELEVENLABS_PREMADE_VOICES,
     ELEVENLABS_TTS_DEFAULT_MODEL,
+    GEMINI_TTS_DEFAULT_MODEL,
+    GEMINI_TTS_FEMALE_VOICES,
+    GEMINI_TTS_MALE_VOICES,
+    GEMINI_TTS_VOICES,
     KOKORO_COMPAT_VOICES,
     OPENAI_TTS_DEFAULT_MODEL,
     OPENAI_VOICES,
     ElevenLabsTTSAdapter,
+    GeminiTTSAdapter,
     OpenAITTSAdapter,
     select_elevenlabs_voice,
+    select_gemini_voice,
     select_openai_compat_voice,
 )
 from panelpress.adapters.kokoro_tts import (
@@ -184,6 +192,8 @@ def _voice_pool_for_engine(
         return list(KOKORO_VOICES)
     if engine.adapter == "elevenlabs_tts":
         return list(ELEVENLABS_PREMADE_VOICES.keys())
+    if engine.adapter == "gemini_tts":
+        return list(GEMINI_TTS_VOICES)
     if engine.adapter == "openai_tts":
         from panelpress.adapters.cloud_tts import _is_native_openai_tts
 
@@ -212,14 +222,17 @@ def assign_distinct_project_voices(
             if member.voice_id and member.voice_id.strip():
                 used.add(member.voice_id.strip())
 
+    gemini_f = {v.lower() for v in GEMINI_TTS_FEMALE_VOICES}
+    gemini_m = {v.lower() for v in GEMINI_TTS_MALE_VOICES}
+
     def _matches_gender(voice_id: str, want: str | None) -> int:
         lv = voice_id.lower()
         is_f_id = lv.startswith(("af_", "bf_")) or lv in {
             "nova", "coral", "shimmer", "sage", "sarah", "matilda", "aria", "charlotte", "lily", "jessica", "laura", "alice",
-        }
+        } or lv in gemini_f
         is_m_id = lv.startswith(("am_", "bm_")) or lv in {
             "onyx", "ash", "ballad", "echo", "verse", "fable", "brian", "george", "bill", "daniel", "eric", "chris", "roger", "liam", "callum",
-        }
+        } or lv in gemini_m
         if want == "female":
             return 2 if is_f_id else (0 if is_m_id else 1)
         if want == "male":
@@ -1245,6 +1258,50 @@ def resolve_speaker_cast_member(project: ProjectState, speaker: str) -> CastMemb
     return None
 
 
+_ACTING_REALISM_DIRECTIVE = (
+    "Perform naturally like a prestige animated drama voice actor: organic breath cadence, "
+    "varied pitch contour, genuine emotional subtext, slight conversational micro-pauses — "
+    "never robotic, never monotone, never announcer-like"
+)
+
+
+def _line_acting_cues(text: str, style: str = "speech") -> str:
+    """Derive micro-acting cues from line punctuation and length so delivery feels alive."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    cues: list[str] = []
+    if "--" in raw or "\u2014" in raw:
+        cues.append("beat-pause on the dash as if thinking or interrupting mid-thought")
+    if raw.endswith("?"):
+        cues.append("genuine upward questioning inflection with subtle tension")
+    elif raw.endswith("!") and style != "shout":
+        cues.append("sharp urgent emphasis without cartoonish over-yelling")
+    elif "..." in raw or "\u2026" in raw:
+        cues.append("slight trailing hesitation before finishing the thought")
+    word_count = len(re.findall(r"[A-Za-z0-9']+", raw))
+    if 1 <= word_count <= 4 and style == "speech":
+        cues.append("understated clipped delivery with crisp emotional weight")
+    return "; ".join(cues)
+
+
+def build_expressive_tts_instructions(
+    instruct: str,
+    *,
+    text: str = "",
+    style: str = "speech",
+) -> str:
+    """Enrich an outgoing native expressive-TTS prompt (`gpt-4o-mini-tts`) with line cues & acting realism."""
+    base = str(instruct or "").strip()
+    parts = [base.rstrip(".")] if base else []
+    cue = _line_acting_cues(text, style=str(style or "speech").strip().lower())
+    if cue and cue.lower() not in " ".join(parts).lower():
+        parts.append(cue)
+    if "never robotic" not in " ".join(parts).lower():
+        parts.append(_ACTING_REALISM_DIRECTIVE)
+    return "; ".join(p for p in parts if p) + "."
+
+
 def derive_default_voice_instruct(
     speaker: str,
     cast_member: CastMember | None = None,
@@ -1252,11 +1309,14 @@ def derive_default_voice_instruct(
     style: str = "speech",
     render_mode: str = "color",
     narrator_voice_description: str = "",
+    line_text: str = "",
 ) -> str:
-    """Build a vivid VoiceDesign instruction from a cast profile (or sensible narrator fallback)."""
+    """Build a vivid, acting-directed voice prompt from cast voice fingerprints & beat context."""
     spk = str(speaker or "").strip()
     low_spk = spk.lower()
-    hint = _STYLE_DELIVERY_HINT.get(str(style or "speech").strip().lower(), "")
+    norm_style = str(style or "speech").strip().lower()
+    hint = _STYLE_DELIVERY_HINT.get(norm_style, "")
+    line_cue = _line_acting_cues(line_text, style=norm_style)
 
     if low_spk in {"narrator", "caption", "cover", "title", ""}:
         base = (narrator_voice_description or "").strip() or (
@@ -1266,9 +1326,38 @@ def derive_default_voice_instruct(
         )
         return f"{base}; {hint}." if hint else base
 
+    persona_extras: list[str] = []
+    if cast_member is not None:
+        if (cast_member.cadence or "").strip():
+            persona_extras.append(f"cadence: {cast_member.cadence.strip()}")
+        if (cast_member.speech_style or "").strip():
+            persona_extras.append(f"delivery style: {cast_member.speech_style.strip()}")
+        if (cast_member.personality or "").strip():
+            persona_extras.append(f"inner temperament: {cast_member.personality.strip()[:140]}")
+        if (cast_member.subtext_avoidance or "").strip():
+            persona_extras.append(
+                f"emotional subtext guarded beneath the words: {cast_member.subtext_avoidance.strip()[:120]}"
+            )
+
+    def _assemble(base_str: str, extras: list[str]) -> str:
+        clean_base = base_str.strip()
+        if not extras and not hint:
+            return clean_base
+        parts = [clean_base.rstrip(".")]
+        for ex in extras:
+            clean_ex = str(ex or "").strip().rstrip(".")
+            if clean_ex and clean_ex.lower() not in parts[0].lower():
+                parts.append(clean_ex)
+        if hint and hint.lower() not in " ".join(parts).lower():
+            parts.append(hint)
+        if extras and line_cue:
+            parts.append(line_cue)
+        if extras and "never robotic" not in " ".join(parts).lower():
+            parts.append(_ACTING_REALISM_DIRECTIVE)
+        return "; ".join(p for p in parts if p) + "."
+
     if cast_member is not None and (cast_member.voice_description or "").strip():
-        base = cast_member.voice_description.strip().rstrip(".")
-        return f"{base}; {hint}." if hint else base
+        return _assemble(cast_member.voice_description, persona_extras)
 
     if cast_member is not None:
         traits = " ".join(
@@ -1277,27 +1366,26 @@ def derive_default_voice_instruct(
                 cast_member.canonical_hair_lock,
                 cast_member.sheet_notes,
                 cast_member.default_wardrobe,
+                cast_member.archetype,
             )
             if part
         ).lower()
         cues: list[str] = []
         if any(w in traits for w in ("goblin", "gnome", "imp", "gremlin")):
-            cues.append("spirited, expressive, studio-clear character voice")
+            cues.append("spirited, expressive, nimble character voice")
         elif any(w in traits for w in ("robot", "android", "cyborg", "visor", "chrome")):
-            cues.append("measured, crisp, slightly metallic flat authoritative cadence")
-        elif any(w in traits for w in ("owl", "mob boss", "don ", "commander", "captain", "professor")):
-            cues.append("commanding, composed, resonant baritone voice")
+            cues.append("dry, understated, quietly intelligent synthetic voice with subtle human irony")
+        elif any(w in traits for w in ("owl", "mob boss", "don ", "commander", "captain", "professor", "archon")):
+            cues.append("commanding, velvet-edged baritone with controlled menace and natural warmth")
         elif any(w in traits for w in ("woman", "girl", "heroine", "gown", "princess", "queen", "she ")):
-            cues.append("expressive, clear young-adult female voice")
+            cues.append("expressive, grounded young-adult female voice with lived-in grit")
         elif any(w in traits for w in ("detective", "noir", "trenchcoat", "gruff", "scar")):
             cues.append("weathered, sharp noir voice with dry wit")
         else:
-            cues.append(f"distinctive, expressive character voice suited to {cast_member.name}")
-        base = ", ".join(cues)
-        return f"{base}; {hint}." if hint else base
+            cues.append(f"distinctive, emotionally alive character voice suited to {cast_member.name}")
+        return _assemble(", ".join(cues), persona_extras)
 
-    base = f"Expressive comic dialogue voice for {spk or 'Character'}"
-    return f"{base}; {hint}." if hint else base
+    return _assemble(f"Expressive dramatic dialogue voice for {spk or 'Character'}", [])
 
 
 def _ordered_template_slots(
@@ -1510,6 +1598,12 @@ def build_playback_script(
             if active_tts_eng and active_tts_eng.default_model
             else ELEVENLABS_TTS_DEFAULT_MODEL
         )
+    elif tier == "gemini_tts":
+        resolved_tts_model = (
+            active_tts_eng.default_model
+            if active_tts_eng and active_tts_eng.default_model
+            else GEMINI_TTS_DEFAULT_MODEL
+        )
     elif tier == "qwen3_tts":
         resolved_tts_model = (
             active_tts_eng.default_model
@@ -1691,6 +1785,7 @@ def build_playback_script(
                     style=norm_style,
                     render_mode=project.render_mode,
                     narrator_voice_description=narrator_base,
+                    line_text=spoken_txt,
                 )
             else:
                 member = resolve_speaker_cast_member(project, speaker)
@@ -1700,6 +1795,7 @@ def build_playback_script(
                     style=norm_style,
                     render_mode=project.render_mode,
                     narrator_voice_description=narrator_base,
+                    line_text=spoken_txt,
                 )
 
             # Allow per-character TTS engine pinning (e.g., local-chatterbox for expressive leads)
@@ -1736,6 +1832,8 @@ def build_playback_script(
                         beat_model = c_eng.default_model or OPENAI_TTS_DEFAULT_MODEL
                     elif c_tier == "elevenlabs_tts":
                         beat_model = c_eng.default_model or ELEVENLABS_TTS_DEFAULT_MODEL
+                    elif c_tier == "gemini_tts":
+                        beat_model = c_eng.default_model or GEMINI_TTS_DEFAULT_MODEL
                     elif c_tier == "qwen3_tts":
                         beat_model = c_eng.default_model or QWEN3_TTS_DEFAULT_VOICEDESIGN_MODEL
                     else:
@@ -1771,6 +1869,13 @@ def build_playback_script(
                     member.voice_id.strip()
                     if (member is not None and member.voice_id and member.voice_id.strip())
                     else select_elevenlabs_voice(instruct, speaker=speaker)
+                )
+                cache_model = f"{beat_model}:{voice_id}"
+            elif beat_tier == "gemini_tts":
+                voice_id = (
+                    member.voice_id.strip()
+                    if (member is not None and member.voice_id and member.voice_id.strip())
+                    else select_gemini_voice(instruct, speaker=speaker)
                 )
                 cache_model = f"{beat_model}:{voice_id}"
             elif beat_tier == "qwen3_tts":
@@ -2197,8 +2302,11 @@ def _resolve_tts_routing(
     """
     Resolve active TTS tier and optional fallback Kokoro engine.
 
+    Auto-priority order when no explicit engine is requested:
+    `elevenlabs_tts` -> `openai_tts` -> `gemini_tts` -> `tiiny_ai` -> `qwen3_tts` -> `kokoro_tts`.
+
     Returns `(tier, primary_engine, primary_adapter, fallback_engine, fallback_adapter)`
-    where `tier` is `"openai_tts"`, `"elevenlabs_tts"`, `"tiiny_ai"`, `"qwen3_tts"`, `"kokoro_tts"`, or `"none"`.
+    where `tier` is `"openai_tts"`, `"elevenlabs_tts"`, `"gemini_tts"`, `"tiiny_ai"`, `"qwen3_tts"`, `"kokoro_tts"`, or `"none"`.
     """
     engines: list[EngineConfig] = []
     if config_manager is not None:
@@ -2209,6 +2317,7 @@ def _resolve_tts_routing(
 
     openai_tts_engines = [e for e in engines if e.enabled and e.adapter == "openai_tts"]
     elevenlabs_engines = [e for e in engines if e.enabled and e.adapter == "elevenlabs_tts"]
+    gemini_tts_engines = [e for e in engines if e.enabled and e.adapter == "gemini_tts"]
     tiiny_engines = [e for e in engines if e.enabled and e.adapter == "tiiny_ai"]
     qwen3_engines = [e for e in engines if e.enabled and e.adapter == "qwen3_tts"]
     kokoro_engines = [e for e in engines if e.enabled and e.adapter == "kokoro_tts"]
@@ -2228,6 +2337,9 @@ def _resolve_tts_routing(
     elevenlabs_adapter = (
         engine_registry.get_tts_adapter("elevenlabs_tts") if engine_registry is not None else None
     ) or ElevenLabsTTSAdapter()
+    gemini_tts_adapter = (
+        engine_registry.get_tts_adapter("gemini_tts") if engine_registry is not None else None
+    ) or GeminiTTSAdapter()
     qwen3_adapter = _get_qwen3_tts_adapter(engine_registry)
     kokoro_adapter = _get_kokoro_adapter(engine_registry)
 
@@ -2236,6 +2348,9 @@ def _resolve_tts_routing(
         if eng_cfg.adapter == "elevenlabs_tts":
             key_env = (eng_cfg.api_key_env or "ELEVENLABS_API_KEY").strip()
             return bool((os.environ.get(key_env) or "").strip())
+        if eng_cfg.adapter == "gemini_tts":
+            _, _, configured = resolve_secret_env(eng_cfg, ("GEMINI_API_KEY", "GOOGLE_API_KEY"))
+            return configured
         if eng_cfg.adapter == "openai_tts":
             from panelpress.adapters.cloud_tts import _is_native_openai_tts
 
@@ -2253,6 +2368,8 @@ def _resolve_tts_routing(
                 return ("openai_tts", exact, openai_tts_adapter, None, None)
             if exact.adapter == "elevenlabs_tts":
                 return ("elevenlabs_tts", exact, elevenlabs_adapter, None, None)
+            if exact.adapter == "gemini_tts":
+                return ("gemini_tts", exact, gemini_tts_adapter, None, None)
             if exact.adapter == "tiiny_ai":
                 if tiiny_adapter is not None:
                     return ("tiiny_ai", exact, tiiny_adapter, None, None)
@@ -2278,9 +2395,17 @@ def _resolve_tts_routing(
         if _cloud_tts_ready(el_eng):
             return ("elevenlabs_tts", el_eng, elevenlabs_adapter, None, None)
 
-    for oa_eng in openai_tts_engines:
+    from panelpress.adapters.cloud_tts import _is_native_openai_tts
+
+    native_openai_tts = [e for e in openai_tts_engines if _is_native_openai_tts(e.endpoint or "")]
+    compat_openai_tts = [e for e in openai_tts_engines if not _is_native_openai_tts(e.endpoint or "")]
+    for oa_eng in native_openai_tts + compat_openai_tts:
         if _cloud_tts_ready(oa_eng):
             return ("openai_tts", oa_eng, openai_tts_adapter, None, None)
+
+    for gem_eng in gemini_tts_engines:
+        if _cloud_tts_ready(gem_eng):
+            return ("gemini_tts", gem_eng, gemini_tts_adapter, None, None)
 
     if tiiny_engines and tiiny_adapter is not None:
         fb_eng = qwen3_engines[0] if qwen3_engines else (kokoro_engines[0] if kokoro_engines else None)
@@ -2451,6 +2576,11 @@ def synthesize_text_cached(
         voice_id = select_elevenlabs_voice(clean_instruct, speaker=speaker, voice_override=voice)
         display_model = base_model
         cache_model_id = f"{base_model}:{voice_id}"
+    elif tier == "gemini_tts":
+        base_model = eng.default_model if eng and eng.default_model else GEMINI_TTS_DEFAULT_MODEL
+        voice_id = select_gemini_voice(clean_instruct, speaker=speaker, voice_override=voice)
+        display_model = base_model
+        cache_model_id = f"{base_model}:{voice_id}"
     elif tier == "qwen3_tts":
         voice_id = voice
         base_qwen = eng.default_model if eng and eng.default_model else QWEN3_TTS_DEFAULT_VOICEDESIGN_MODEL
@@ -2516,11 +2646,18 @@ def synthesize_text_cached(
             )
             eff_voice = str(res.get("voice") or voice_id or "") or None
         elif tier == "openai_tts":
+            from panelpress.adapters.cloud_tts import _is_native_openai_tts
+
+            oa_instruct = (
+                build_expressive_tts_instructions(clean_instruct, text=clean_text, style=norm_style)
+                if _is_native_openai_tts(eng.endpoint or "")
+                else clean_instruct
+            )
             res = adapter.synthesize_speech(
                 eng,
                 clean_text,
                 model=display_model,
-                instruct=clean_instruct,
+                instruct=oa_instruct,
                 speaker=speaker,
                 voice=voice_id,
                 speed=eff_speed,
@@ -2538,6 +2675,22 @@ def synthesize_text_cached(
                 instruct=clean_instruct,
                 voice=voice_id,
                 exaggeration=exaggeration,
+                response_format="wav",
+            )
+            eff_voice = str(res.get("voice") or voice_id or "") or None
+        elif tier == "gemini_tts":
+            gem_instruct = build_expressive_tts_instructions(
+                clean_instruct, text=clean_text, style=norm_style
+            )
+            res = adapter.synthesize_speech(
+                eng,
+                clean_text,
+                model=display_model,
+                instruct=gem_instruct,
+                speaker=speaker,
+                voice=voice_id,
+                speed=eff_speed,
+                style=norm_style,
                 response_format="wav",
             )
             eff_voice = str(res.get("voice") or voice_id or "") or None
@@ -2891,6 +3044,233 @@ def _read_wav_stereo_f64(path: Path, target_sr: int = 24000) -> tuple[np.ndarray
     return left, right
 
 
+def _rms_dbfs(arr: np.ndarray) -> float | None:
+    if arr.size == 0:
+        return None
+    rms = float(np.sqrt(np.mean(arr.astype(np.float64) ** 2)))
+    if rms <= 1e-9:
+        return -96.0
+    return round(20.0 * math.log10(rms), 2)
+
+
+def _estimate_integrated_lufs(samples: np.ndarray, sample_rate: int) -> float:
+    """Pure-NumPy ITU-R BS.1770-style K-weighted gated integrated loudness (LUFS)."""
+    if samples.size == 0 or sample_rate <= 0:
+        return -70.0
+    arr = np.asarray(samples, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr[:, None]
+    n_frames, n_ch = arr.shape
+    # Frequency-domain K-weighting approximation: 60Hz HPF + +4dB shelf above 1.6kHz
+    freqs = np.fft.rfftfreq(n_frames, d=1.0 / float(sample_rate))
+    hpf = (freqs ** 2) / (freqs ** 2 + 60.0 ** 2 + 1e-12)
+    shelf_boost = 1.0 + 0.585 * ((freqs ** 2) / (freqs ** 2 + 1680.0 ** 2 + 1e-12))
+    k_weight = hpf * shelf_boost
+    weighted = np.empty_like(arr)
+    for ch in range(n_ch):
+        spec = np.fft.rfft(arr[:, ch])
+        weighted[:, ch] = np.fft.irfft(spec * k_weight, n=n_frames)
+
+    block_len = max(1, int(round(0.4 * sample_rate)))
+    hop = max(1, int(round(0.1 * sample_rate)))
+    if n_frames < block_len:
+        power = float(np.sum(np.mean(weighted * weighted, axis=0)))
+        if power <= 1e-12:
+            return -70.0
+        return round(-0.691 + 10.0 * math.log10(power), 2)
+
+    powers: list[float] = []
+    for start in range(0, n_frames - block_len + 1, hop):
+        blk = weighted[start : start + block_len]
+        # BS.1770 sums mean-square power across L/R channels
+        p = float(np.sum(np.mean(blk * blk, axis=0)))
+        powers.append(p)
+    if not powers:
+        return -70.0
+    p_arr = np.asarray(powers, dtype=np.float64)
+    abs_thresh = 10.0 ** ((-70.0 + 0.691) / 10.0)
+    gated1 = p_arr[p_arr >= abs_thresh]
+    if gated1.size == 0:
+        return -70.0
+    mean1 = float(np.mean(gated1))
+    rel_thresh = mean1 * (10.0 ** (-10.0 / 10.0))
+    gated2 = gated1[gated1 >= rel_thresh]
+    final_p = float(np.mean(gated2)) if gated2.size > 0 else mean1
+    if final_p <= 1e-12:
+        return -70.0
+    return round(-0.691 + 10.0 * math.log10(final_p), 2)
+
+
+def analyze_audio_mix(
+    master: np.ndarray,
+    sample_rate: int,
+    *,
+    speech_mask: np.ndarray | None = None,
+    dialogue_stem: np.ndarray | None = None,
+    music_stem: np.ndarray | None = None,
+    include_music: bool = False,
+    music_auto_trim_db: float = 0.0,
+) -> dict[str, Any]:
+    """Analyze final mastered comic mix loudness, peaks, dynamic range, and score-to-voice balance."""
+    arr = np.asarray(master, dtype=np.float64)
+    if arr.size == 0:
+        return {
+            "integrated_lufs": -70.0,
+            "overall_rms_dbfs": -96.0,
+            "true_peak_dbfs": -96.0,
+            "clipping_samples": 0,
+            "dialogue_rms_dbfs": None,
+            "music_under_speech_dbfs": None,
+            "music_in_gaps_dbfs": None,
+            "music_to_dialogue_db": None,
+            "dynamic_range_db": 0.0,
+            "music_auto_trim_db": round(float(music_auto_trim_db), 2),
+            "quality_grade": "warn",
+            "diagnostics": ["Empty audio mix"],
+        }
+
+    integrated_lufs = _estimate_integrated_lufs(arr, sample_rate)
+    overall_rms_dbfs = _rms_dbfs(arr)
+    peak_lin = float(np.max(np.abs(arr)))
+    true_peak_dbfs = round(20.0 * math.log10(peak_lin), 2) if peak_lin > 1e-9 else -96.0
+    clipping_samples = int(np.sum(np.abs(arr) >= 0.995))
+
+    mono = arr.mean(axis=1) if arr.ndim > 1 else arr
+    win = max(1, int(round(0.5 * sample_rate)))
+    win_dbs: list[float] = []
+    for i in range(0, max(1, mono.size - win + 1), win):
+        seg = mono[i : i + win]
+        r = float(np.sqrt(np.mean(seg * seg)))
+        if r > 1e-5:
+            win_dbs.append(20.0 * math.log10(r))
+    dynamic_range_db = (
+        round(float(np.percentile(win_dbs, 90) - np.percentile(win_dbs, 10)), 2)
+        if len(win_dbs) >= 2
+        else 0.0
+    )
+
+    dialogue_rms_dbfs: float | None = None
+    music_under_speech_dbfs: float | None = None
+    music_in_gaps_dbfs: float | None = None
+    music_to_dialogue_db: float | None = None
+
+    if speech_mask is not None and speech_mask.size == mono.size:
+        sp = speech_mask.astype(bool)
+        if dialogue_stem is not None and dialogue_stem.shape[0] == mono.size and np.any(sp):
+            dialogue_rms_dbfs = _rms_dbfs(dialogue_stem[sp])
+        if include_music and music_stem is not None and music_stem.shape[0] == mono.size:
+            if np.any(sp):
+                music_under_speech_dbfs = _rms_dbfs(music_stem[sp])
+            if np.any(~sp):
+                music_in_gaps_dbfs = _rms_dbfs(music_stem[~sp])
+            if (
+                dialogue_rms_dbfs is not None
+                and music_under_speech_dbfs is not None
+                and dialogue_rms_dbfs > -60.0
+            ):
+                music_to_dialogue_db = round(music_under_speech_dbfs - dialogue_rms_dbfs, 2)
+
+    diagnostics: list[str] = []
+    grade: Literal["pass", "warn", "fail"] = "pass"
+    if clipping_samples > 0:
+        diagnostics.append(f"Clipping detected ({clipping_samples} samples >= -0.04 dBFS)")
+        grade = "fail"
+    if integrated_lufs < -22.0:
+        diagnostics.append(f"Master too quiet ({integrated_lufs:.1f} LUFS; target -16 to -12 LUFS)")
+        if grade == "pass":
+            grade = "warn"
+    elif integrated_lufs > -10.0:
+        diagnostics.append(f"Master overly loud/compressed ({integrated_lufs:.1f} LUFS)")
+        if grade == "pass":
+            grade = "warn"
+    if include_music and music_to_dialogue_db is not None:
+        if music_to_dialogue_db < -20.0:
+            diagnostics.append(
+                f"Musical score too quiet under dialogue ({music_to_dialogue_db:.1f} dB; target -16 to -10 dB)"
+            )
+            if grade == "pass":
+                grade = "warn"
+        elif music_to_dialogue_db > -6.5:
+            diagnostics.append(
+                f"Musical score competing with dialogue ({music_to_dialogue_db:.1f} dB; target -16 to -10 dB)"
+            )
+            if grade == "pass":
+                grade = "warn"
+
+    return {
+        "integrated_lufs": integrated_lufs,
+        "overall_rms_dbfs": overall_rms_dbfs,
+        "true_peak_dbfs": true_peak_dbfs,
+        "clipping_samples": clipping_samples,
+        "dialogue_rms_dbfs": dialogue_rms_dbfs,
+        "music_under_speech_dbfs": music_under_speech_dbfs,
+        "music_in_gaps_dbfs": music_in_gaps_dbfs,
+        "music_to_dialogue_db": music_to_dialogue_db,
+        "dynamic_range_db": dynamic_range_db,
+        "music_auto_trim_db": round(float(music_auto_trim_db), 2),
+        "quality_grade": grade,
+        "diagnostics": diagnostics,
+    }
+
+
+def measure_ffmpeg_ebur128(
+    media_path: Path,
+    ffmpeg_bin: str | None = None,
+) -> dict[str, Any] | None:
+    """Measure ITU-R BS.1770 EBU R128 loudness, LRA, and true peak (dBTP) via ffmpeg."""
+    target = Path(media_path)
+    if not target.is_file():
+        return None
+    eff_bin = ffmpeg_bin
+    if not eff_bin:
+        from panelpress.compositor.video_export import resolve_ffmpeg_binary
+
+        eff_bin = resolve_ffmpeg_binary()
+    if not eff_bin:
+        return None
+
+    try:
+        proc = subprocess.run(
+            [
+                eff_bin,
+                "-nostdin",
+                "-i",
+                str(target),
+                "-af",
+                "ebur128=peak=true",
+                "-f",
+                "null",
+                "-",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=20.0,
+            check=False,
+        )
+    except Exception:
+        return None
+
+    stderr_txt = proc.stderr.decode("utf-8", errors="replace")
+    if not stderr_txt:
+        return None
+    summary_part = stderr_txt.rsplit("Summary:", 1)[-1] if "Summary:" in stderr_txt else stderr_txt
+    i_matches = re.findall(r"\bI:\s*(-?\d+(?:\.\d+)?)\s*LUFS\b", summary_part)
+    lra_matches = re.findall(r"\bLRA:\s*(-?\d+(?:\.\d+)?)\s*LU\b", summary_part)
+    peak_matches = re.findall(
+        r"(?:True\s+peak:\s*)?Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS\b",
+        summary_part,
+        flags=re.IGNORECASE,
+    )
+    if not (i_matches or lra_matches or peak_matches):
+        return None
+
+    return {
+        "ebur128_integrated_lufs": round(float(i_matches[-1]), 2) if i_matches else None,
+        "ebur128_lra_lu": round(float(lra_matches[-1]), 2) if lra_matches else None,
+        "ebur128_true_peak_dbtp": round(float(peak_matches[-1]), 2) if peak_matches else None,
+    }
+
+
 def export_audio_drama_mix(
     *,
     slug: str,
@@ -2903,8 +3283,9 @@ def export_audio_drama_mix(
     include_music: bool = False,
     voice_gain: float = 1.0,
     sfx_gain: float = 0.78,
-    ambient_gain: float = 0.24,
-    music_gain: float = 0.22,
+    ambient_gain: float = 0.26,
+    music_gain: float = 0.46,
+    auto_balance_music: bool = True,
     music_theme: str | None = None,
     beat_gap_sec: float = 0.34,
     synthesize_missing: bool = True,
@@ -3065,15 +3446,19 @@ def export_audio_drama_mix(
 
     beat_timings: list[dict[str, Any]] = []
     nch = 2 if eff_stereo else 1
+    mix_analysis: dict[str, Any]
+    music_auto_trim_db = 0.0
     if not timeline_chunks:
         n_empty = int(sr * 0.5)
         master = np.zeros((n_empty, 2), dtype=np.float64) if eff_stereo else np.zeros(n_empty, dtype=np.float64)
         n_frames = n_empty
+        mix_analysis = analyze_audio_mix(master, sr, include_music=eff_include_music)
     else:
         tail_margin = int(round(0.18 * sr)) if eff_reverb > 0.001 else 0
         total_len = sum(c[0].size + gap_samples for c in timeline_chunks) + tail_margin
         duck_env = np.full(total_len, 1.0, dtype=np.float64)
         music_duck_env = np.full(total_len, 1.0, dtype=np.float64)
+        speech_mask = np.zeros(total_len, dtype=bool)
 
         if eff_stereo:
             fg_l = np.zeros(total_len, dtype=np.float64)
@@ -3125,8 +3510,9 @@ def export_audio_drama_mix(
                     fg_r[cursor:w_end] += wr[: w_end - cursor]
 
                 if is_speech:
-                    duck_env[cursor:end] = 0.38
-                    music_duck_env[cursor:end] = 0.28
+                    speech_mask[cursor:end] = True
+                    duck_env[cursor:end] = 0.40
+                    music_duck_env[cursor:end] = 0.46
                 span = min(total_len - cursor, clip.size + gap_samples + (tail_margin if idx == len(timeline_chunks) - 1 else 0))
                 if include_ambient and amb_url:
                     if amb_url not in amb_wave_cache:
@@ -3189,7 +3575,7 @@ def export_audio_drama_mix(
                             mus_r[cursor : cursor + span] += seg_mr
                 cursor = end + gap_samples
 
-            win = max(1, int(0.12 * sr))
+            win = max(1, int(0.14 * sr))
             mix_l = fg_l.copy()
             mix_r = fg_r.copy()
             if include_ambient:
@@ -3202,33 +3588,76 @@ def export_audio_drama_mix(
                 else:
                     mix_l += amb_l * duck_env
                     mix_r += amb_r * duck_env
+
+            ducked_mus_l = np.zeros(total_len, dtype=np.float64)
+            ducked_mus_r = np.zeros(total_len, dtype=np.float64)
             if eff_include_music:
-                mwin = max(1, int(0.16 * sr))
+                mwin = max(1, int(0.22 * sr))
                 if mwin > 1 and total_len > mwin:
                     mpad = np.pad(music_duck_env, (mwin // 2, mwin - 1 - mwin // 2), mode="edge")
                     mcsum = np.cumsum(np.insert(mpad, 0, 0.0))
                     smooth_mduck = (mcsum[mwin:] - mcsum[:-mwin]) / float(mwin)
-                    mix_l += mus_l * smooth_mduck
-                    mix_r += mus_r * smooth_mduck
+                    ducked_mus_l = mus_l * smooth_mduck
+                    ducked_mus_r = mus_r * smooth_mduck
                 else:
-                    mix_l += mus_l * music_duck_env
-                    mix_r += mus_r * music_duck_env
+                    ducked_mus_l = mus_l * music_duck_env
+                    ducked_mus_r = mus_r * music_duck_env
 
-            # Joint-channel stereo RMS mastering preserves exact L/R spatial pan balance
+                # Closed-loop score-to-dialogue balance verification & auto-trim
+                if auto_balance_music and np.any(speech_mask):
+                    dlg_rms = float(
+                        np.sqrt(0.5 * (np.mean(fg_l[speech_mask] ** 2) + np.mean(fg_r[speech_mask] ** 2)))
+                    )
+                    mus_sp_rms = float(
+                        np.sqrt(
+                            0.5
+                            * (
+                                np.mean(ducked_mus_l[speech_mask] ** 2)
+                                + np.mean(ducked_mus_r[speech_mask] ** 2)
+                            )
+                        )
+                    )
+                    if dlg_rms > 1e-5 and mus_sp_rms > 1e-6:
+                        ratio_db = 20.0 * math.log10(mus_sp_rms / dlg_rms)
+                        if ratio_db < -16.5 or ratio_db > -9.0:
+                            target_db = -13.0
+                            trim_lin = max(0.5, min(3.0, 10.0 ** ((target_db - ratio_db) / 20.0)))
+                            ducked_mus_l *= trim_lin
+                            ducked_mus_r *= trim_lin
+                            music_auto_trim_db = 20.0 * math.log10(trim_lin)
+
+                mix_l += ducked_mus_l
+                mix_r += ducked_mus_r
+
+            # Joint-channel stereo RMS mastering (~-14.5 LUFS target) preserving L/R spatial balance
+            master_gain = 1.0
             rms = float(np.sqrt(0.5 * (np.mean(mix_l * mix_l) + np.mean(mix_r * mix_r))))
             if rms > 1e-6:
-                gain = min(4.0, 0.165 / rms)
+                gain = min(4.5, 0.185 / rms)
                 mix_l = mix_l * gain
                 mix_r = mix_r * gain
+                master_gain *= gain
             peak = float(max(np.max(np.abs(mix_l)), np.max(np.abs(mix_r))))
-            if peak > 0.92:
-                scale = 0.92 / peak
+            if peak > 0.88:
+                scale = 0.88 / peak
                 mix_l = mix_l * scale
                 mix_r = mix_r * scale
+                master_gain *= scale
             mix_l = _apply_edge_fades(mix_l, sr, fade_in_sec=0.02, fade_out_sec=0.12)
             mix_r = _apply_edge_fades(mix_r, sr, fade_in_sec=0.02, fade_out_sec=0.12)
             master = np.stack([mix_l, mix_r], axis=1)
             n_frames = int(mix_l.size)
+            mix_analysis = analyze_audio_mix(
+                master,
+                sr,
+                speech_mask=speech_mask,
+                dialogue_stem=np.stack([fg_l * master_gain, fg_r * master_gain], axis=1),
+                music_stem=np.stack([ducked_mus_l * master_gain, ducked_mus_r * master_gain], axis=1)
+                if eff_include_music
+                else None,
+                include_music=eff_include_music,
+                music_auto_trim_db=music_auto_trim_db,
+            )
         else:
             fg = np.zeros(total_len, dtype=np.float64)
             amb_track = np.zeros(total_len, dtype=np.float64)
@@ -3269,8 +3698,9 @@ def export_audio_drama_mix(
                     w_end = min(total_len, cursor + wet_m.size)
                     fg[cursor:w_end] += wet_m[: w_end - cursor]
                 if is_speech:
-                    duck_env[cursor:end] = 0.38
-                    music_duck_env[cursor:end] = 0.28
+                    speech_mask[cursor:end] = True
+                    duck_env[cursor:end] = 0.40
+                    music_duck_env[cursor:end] = 0.46
                 span = min(total_len - cursor, clip.size + gap_samples + (tail_margin if idx == len(timeline_chunks) - 1 else 0))
                 if include_ambient and amb_url:
                     if amb_url not in amb_wave_cache:
@@ -3315,7 +3745,7 @@ def export_audio_drama_mix(
                             mus_track[cursor : cursor + span] += seg_m
                 cursor = end + gap_samples
 
-            win = max(1, int(0.12 * sr))
+            win = max(1, int(0.14 * sr))
             mixed = fg.copy()
             if include_ambient:
                 if win > 1 and total_len > win:
@@ -3325,19 +3755,44 @@ def export_audio_drama_mix(
                     mixed += amb_track * smooth_duck
                 else:
                     mixed += amb_track * duck_env
+
+            ducked_mus = np.zeros(total_len, dtype=np.float64)
             if eff_include_music:
-                mwin = max(1, int(0.16 * sr))
+                mwin = max(1, int(0.22 * sr))
                 if mwin > 1 and total_len > mwin:
                     mpad = np.pad(music_duck_env, (mwin // 2, mwin - 1 - mwin // 2), mode="edge")
                     mcsum = np.cumsum(np.insert(mpad, 0, 0.0))
                     smooth_mduck = (mcsum[mwin:] - mcsum[:-mwin]) / float(mwin)
-                    mixed += mus_track * smooth_mduck
+                    ducked_mus = mus_track * smooth_mduck
                 else:
-                    mixed += mus_track * music_duck_env
+                    ducked_mus = mus_track * music_duck_env
+                if auto_balance_music and np.any(speech_mask):
+                    dlg_rms = float(np.sqrt(np.mean(fg[speech_mask] ** 2)))
+                    mus_sp_rms = float(np.sqrt(np.mean(ducked_mus[speech_mask] ** 2)))
+                    if dlg_rms > 1e-5 and mus_sp_rms > 1e-6:
+                        ratio_db = 20.0 * math.log10(mus_sp_rms / dlg_rms)
+                        if ratio_db < -16.5 or ratio_db > -9.0:
+                            target_db = -13.0
+                            trim_lin = max(0.5, min(3.0, 10.0 ** ((target_db - ratio_db) / 20.0)))
+                            ducked_mus *= trim_lin
+                            music_auto_trim_db = 20.0 * math.log10(trim_lin)
+                mixed += ducked_mus
 
-            master = _rms_master(mixed, target_rms=0.165, peak_ceiling=0.92, max_gain=4.0)
+            pre_rms = float(np.sqrt(np.mean(mixed * mixed)))
+            master = _rms_master(mixed, target_rms=0.185, peak_ceiling=0.88, max_gain=4.5)
+            post_rms = float(np.sqrt(np.mean(master * master)))
+            eff_master_gain = (post_rms / pre_rms) if pre_rms > 1e-9 else 1.0
             master = _apply_edge_fades(master, sr, fade_in_sec=0.02, fade_out_sec=0.12)
             n_frames = int(master.size)
+            mix_analysis = analyze_audio_mix(
+                master,
+                sr,
+                speech_mask=speech_mask,
+                dialogue_stem=fg * eff_master_gain,
+                music_stem=(ducked_mus * eff_master_gain) if eff_include_music else None,
+                include_music=eff_include_music,
+                music_auto_trim_db=music_auto_trim_db,
+            )
 
     page_suffix = build_page_range_suffix(selected_pages)
     if output_path is not None:
@@ -3351,6 +3806,9 @@ def export_audio_drama_mix(
         out_rel = f"exports/{project.slug}_audio_drama{page_suffix}.wav"
         out_path = exports_dir / f"{project.slug}_audio_drama{page_suffix}.wav"
     _atomic_write_bytes(out_path, _encode_pcm16_wav(master, sample_rate=sr, nchannels=nch))
+    ebur128_stats = measure_ffmpeg_ebur128(out_path)
+    if ebur128_stats is not None:
+        mix_analysis.update(ebur128_stats)
     out_size = int(out_path.stat().st_size) if out_path.is_file() else 0
     dur = round(float(n_frames) / float(sr), 3)
     return {
@@ -3373,5 +3831,6 @@ def export_audio_drama_mix(
         "spatial_panned_beats": spatial_panned_beats if eff_stereo else 0,
         "page_numbers": selected_pages,
         "beat_timings": beat_timings,
+        "mix_analysis": mix_analysis,
         "warnings": warnings[:20],
     }

@@ -1,14 +1,17 @@
-"""BYO-Cloud & OpenAI-compatible TTS adapters (`openai_tts`, `elevenlabs_tts`).
+"""BYO-Cloud & OpenAI-compatible TTS adapters (`openai_tts`, `elevenlabs_tts`, `gemini_tts`).
 
 Supports:
 - OpenAI Cloud TTS (`gpt-4o-mini-tts` with acting `instructions`, `tts-1`, `tts-1-hd`)
 - Any local OpenAI-compatible TTS server (Kokoro-FastAPI, Chatterbox-TTS-Server,
   Orpheus-FastAPI, mlx-audio, etc.) without requiring an API key on non-OpenAI hosts
 - ElevenLabs Cloud TTS (`eleven_multilingual_v2`, `eleven_flash_v2_5`, etc.)
+- Google Gemini Native Audio TTS (`gemini-2.5-flash-preview-tts`, `gemini-2.5-pro-preview-tts`)
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import io
 import json
@@ -24,6 +27,7 @@ from typing import Any, ClassVar
 import numpy as np
 
 from panelpress.adapters.base import EngineProbeResult
+from panelpress.adapters.cloud_image import redact_secret, resolve_secret_env
 from panelpress.adapters.kokoro_tts import encode_pcm16_wav
 from panelpress.models import EngineConfig
 
@@ -36,6 +40,52 @@ ELEVENLABS_TTS_DEFAULT_ENDPOINT = "https://api.elevenlabs.io/v1"
 ELEVENLABS_TTS_DEFAULT_MODEL = "eleven_multilingual_v2"
 ELEVENLABS_TTS_DEFAULT_KEY_ENV = "ELEVENLABS_API_KEY"
 ELEVENLABS_TTS_SAMPLE_RATE = 24000
+
+GEMINI_TTS_DEFAULT_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta"
+GEMINI_TTS_DEFAULT_MODEL = "gemini-2.5-flash-preview-tts"
+GEMINI_TTS_CATALOG_MODELS: tuple[str, ...] = (
+    "gemini-2.5-flash-preview-tts",
+    "gemini-2.5-pro-preview-tts",
+)
+GEMINI_TTS_DEFAULT_KEY_ENV = "GEMINI_API_KEY"
+GEMINI_TTS_SAMPLE_RATE = 24000
+
+GEMINI_TTS_FEMALE_VOICES: tuple[str, ...] = (
+    "Kore",
+    "Zephyr",
+    "Aoede",
+    "Leda",
+    "Callirrhoe",
+    "Autonoe",
+    "Despina",
+    "Erinome",
+    "Laomedeia",
+    "Pulcherrima",
+    "Vindemiatrix",
+    "Sulafat",
+)
+GEMINI_TTS_MALE_VOICES: tuple[str, ...] = (
+    "Charon",
+    "Puck",
+    "Fenrir",
+    "Orus",
+    "Enceladus",
+    "Iapetus",
+    "Umbriel",
+    "Algieba",
+    "Algenib",
+    "Rasalgethi",
+    "Alnilam",
+    "Schedar",
+    "Gacrux",
+    "Achird",
+    "Zubenelgenubi",
+    "Sadachbia",
+    "Sadaltager",
+    "Achernar",
+)
+GEMINI_TTS_VOICES: tuple[str, ...] = GEMINI_TTS_FEMALE_VOICES + GEMINI_TTS_MALE_VOICES
+_GEMINI_VOICE_BY_LOWER: dict[str, str] = {v.lower(): v for v in GEMINI_TTS_VOICES}
 
 OPENAI_VOICES: tuple[str, ...] = (
     "alloy",
@@ -925,4 +975,413 @@ class ElevenLabsTTSAdapter:
             "model": chosen_model,
             "voice": voice_id,
             "mode": "elevenlabs_tts",
+        }
+
+
+def select_gemini_voice(
+    instruct: str,
+    *,
+    speaker: str = "",
+    voice_override: str | None = None,
+) -> str:
+    """Choose a Gemini prebuilt voice name using explicit override, cues, and speaker hash."""
+    if voice_override and str(voice_override).strip():
+        cand = str(voice_override).strip()
+        return _GEMINI_VOICE_BY_LOWER.get(cand.lower(), cand)
+    raw = str(instruct or "")
+    m = _EXPLICIT_VOICE_RE.search(raw)
+    if m:
+        cand = m.group(1).strip()
+        return _GEMINI_VOICE_BY_LOWER.get(cand.lower(), cand)
+
+    low = raw.lower()
+    is_male = _has_cue(low, _MALE_CUES) and not _has_cue(low, _FEMALE_CUES)
+    is_female = _has_cue(low, _FEMALE_CUES) and not _has_cue(low, _MALE_CUES)
+    is_young = _has_cue(low, _YOUNG_CUES)
+    is_deep = _has_cue(low, _DEEP_CUES)
+    is_narrator = _has_cue(low, ("narrator", "storyteller", "audiobook"))
+
+    if is_male:
+        if is_deep:
+            return _pick_by_speaker(("Charon", "Algenib", "Orus", "Gacrux"), speaker)
+        if is_young:
+            return _pick_by_speaker(("Puck", "Fenrir", "Sadachbia", "Achird"), speaker)
+        return _pick_by_speaker(
+            ("Charon", "Puck", "Fenrir", "Orus", "Algenib", "Iapetus", "Schedar"),
+            speaker,
+        )
+    if is_female:
+        if is_young:
+            return _pick_by_speaker(("Zephyr", "Leda", "Aoede", "Laomedeia"), speaker)
+        if is_deep or is_narrator:
+            return _pick_by_speaker(("Kore", "Sulafat", "Despina", "Autonoe"), speaker)
+        return _pick_by_speaker(
+            ("Kore", "Zephyr", "Aoede", "Leda", "Despina", "Sulafat"),
+            speaker,
+        )
+    if is_narrator:
+        return _pick_by_speaker(("Charon", "Kore", "Schedar", "Sulafat"), speaker)
+    return _pick_by_speaker(GEMINI_TTS_VOICES, speaker)
+
+
+def _time_scale_pcm16_wav(wav_bytes: bytes, speed: float) -> bytes:
+    """Deterministic pitch-preserving Hann-windowed WSOLA time-scaling for non-1.0 speech speed."""
+    eff = max(0.7, min(1.4, float(speed or 1.0)))
+    if abs(eff - 1.0) < 0.03 or not wav_bytes or len(wav_bytes) < 44:
+        return wav_bytes
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            nch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            sr = wf.getframerate()
+            raw = wf.readframes(wf.getnframes())
+    except Exception:
+        return wav_bytes
+    if sw != 2 or nch != 1 or sr < 8000 or not raw:
+        return wav_bytes
+
+    usable = len(raw) - (len(raw) % 2)
+    samples = np.frombuffer(raw[:usable], dtype="<i2").astype(np.float32) / 32768.0
+    win = max(256, int(round(0.040 * sr)))
+    if win % 2 != 0:
+        win += 1
+    hop_s = win // 2
+    if samples.size < win * 2:
+        return wav_bytes
+
+    # Periodic Hann window satisfies unity-gain COLA at 50% overlap.
+    hann = (0.5 * (1.0 - np.cos(2.0 * np.pi * np.arange(win, dtype=np.float32) / float(win)))).astype(
+        np.float32
+    )
+    hop_a = max(16.0, float(hop_s) * eff)
+    tol = max(16, int(round(0.006 * sr)))
+    est_frames = max(2, int((samples.size - win) / hop_a) + 2)
+    out = np.zeros(est_frames * hop_s + win, dtype=np.float32)
+    out[:win] += samples[:win] * hann
+
+    written_end = win
+    m = 1
+    while True:
+        nom = int(round(m * hop_a))
+        if nom + win > samples.size:
+            break
+        out_pos = m * hop_s
+        ref = out[out_pos : out_pos + hop_s]
+        ref_norm = float(np.linalg.norm(ref))
+        best_pos = nom
+        if ref_norm > 1e-6:
+            lo = max(0, nom - tol)
+            hi = min(samples.size - win, nom + tol)
+            best_score = -1.0
+            for cand in range(lo, hi + 1, 2):
+                seg = samples[cand : cand + hop_s]
+                denom = ref_norm * float(np.linalg.norm(seg))
+                if denom > 1e-6:
+                    score = float(np.dot(ref, seg) / denom)
+                    if score > best_score:
+                        best_score = score
+                        best_pos = cand
+        out[out_pos : out_pos + win] += samples[best_pos : best_pos + win] * hann
+        written_end = out_pos + win
+        m += 1
+
+    # Append remaining tail samples smoothly if any
+    tail_src = int(round(m * hop_a))
+    if tail_src < samples.size and written_end > hop_s:
+        tail = samples[tail_src:]
+        if tail.size > 0:
+            fade = min(hop_s, tail.size)
+            out_pos = m * hop_s
+            need_len = out_pos + tail.size
+            if need_len > out.size:
+                out = np.pad(out, (0, need_len - out.size))
+            ramp = np.linspace(0.0, 1.0, fade, endpoint=False, dtype=np.float32)
+            seg_tail = tail.copy()
+            seg_tail[:fade] *= ramp
+            out[out_pos : out_pos + tail.size] += seg_tail
+            written_end = max(written_end, need_len)
+
+    scaled = np.clip(out[:written_end], -1.0, 1.0)
+    wav_out, _ = encode_pcm16_wav(scaled, sr)
+    return wav_out
+
+
+def _gemini_pacing_cue(speed: float) -> str:
+    eff = float(speed or 1.0)
+    if eff >= 1.12:
+        return "speak noticeably brisker with urgent momentum"
+    if eff >= 1.03:
+        return "speak slightly brisker than normal"
+    if eff <= 0.88:
+        return "speak slowly, deliberately, and measured"
+    if eff <= 0.97:
+        return "speak at a slightly unhurried, deliberate pace"
+    return ""
+
+
+def _parse_sample_rate_from_mime(mime_type: str | None, default_rate: int = GEMINI_TTS_SAMPLE_RATE) -> int:
+    m = re.search(r"rate\s*=\s*(\d{4,6})", str(mime_type or ""), re.IGNORECASE)
+    if m:
+        sr = int(m.group(1))
+        if 8000 <= sr <= 96000:
+            return sr
+    return default_rate
+
+
+def _extract_gemini_audio_part(payload: dict[str, Any]) -> tuple[bytes, str]:
+    prompt_fb = payload.get("promptFeedback")
+    if isinstance(prompt_fb, dict) and prompt_fb.get("blockReason"):
+        raise RuntimeError(f"Gemini TTS blocked prompt: {prompt_fb.get('blockReason')}")
+
+    candidates = payload.get("candidates")
+    if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+        raise RuntimeError(f"Gemini TTS response missing candidates[0]: {str(payload)[:240]}")
+
+    cand0 = candidates[0]
+    content = cand0.get("content")
+    parts = content.get("parts") if isinstance(content, dict) else None
+    if isinstance(parts, list):
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            inline = part.get("inlineData") or part.get("inline_data")
+            if isinstance(inline, dict):
+                raw_b64 = str(inline.get("data") or "").strip()
+                mime = str(inline.get("mimeType") or inline.get("mime_type") or "audio/pcm").strip()
+                if raw_b64:
+                    try:
+                        decoded = base64.b64decode(raw_b64, validate=True)
+                    except (binascii.Error, ValueError) as exc:
+                        raise RuntimeError(f"Invalid base64 audio payload from Gemini TTS: {exc}") from exc
+                    if decoded:
+                        return decoded, mime
+
+    finish_reason = str(cand0.get("finishReason") or cand0.get("finish_reason") or "").strip()
+    if finish_reason and finish_reason.upper() not in {"STOP", "MAX_TOKENS"}:
+        raise RuntimeError(f"Gemini TTS stopped with finishReason={finish_reason}")
+    raise RuntimeError(f"Gemini TTS response did not include an audio part: {str(cand0)[:240]}")
+
+
+class GeminiTTSAdapter:
+    """Native Google Gemini REST TTS adapter (`gemini-2.5-flash-preview-tts`, `gemini-2.5-pro-preview-tts`)."""
+
+    adapter_type: ClassVar[str] = "gemini_tts"
+
+    def probe(self, engine: EngineConfig) -> EngineProbeResult:
+        base = (engine.endpoint or GEMINI_TTS_DEFAULT_ENDPOINT).strip().rstrip("/")
+        env_name, secret_val, configured = resolve_secret_env(
+            engine, (GEMINI_TTS_DEFAULT_KEY_ENV, "GOOGLE_API_KEY")
+        )
+        eff_env = env_name or GEMINI_TTS_DEFAULT_KEY_ENV
+        default_model = (engine.default_model or GEMINI_TTS_DEFAULT_MODEL).strip()
+        protocol = urllib.parse.urlparse(base).scheme or "https"
+
+        if not configured or not secret_val:
+            return EngineProbeResult(
+                engine_id=engine.id,
+                adapter=self.adapter_type,
+                status="offline",
+                online=False,
+                url=base,
+                protocol=protocol,
+                active_model=default_model,
+                models=list(GEMINI_TTS_CATALOG_MODELS),
+                shared_secret_missing=True,
+                secret_env=eff_env,
+                secret_configured=False,
+                error=f"Missing {eff_env} in environment for Gemini TTS.",
+                details={"mode": "gemini_tts", "voices": list(GEMINI_TTS_VOICES)},
+            )
+
+        req = urllib.request.Request(
+            f"{base}/models",
+            headers={"x-goog-api-key": secret_val, "Accept": "application/json"},
+            method="GET",
+        )
+        discovered: list[str] = []
+        try:
+            with urllib.request.urlopen(req, timeout=6.0) as resp:
+                if 200 <= resp.status < 300:
+                    data = json.loads(_read_bounded_response(resp, 4 * 1024 * 1024).decode("utf-8"))
+                    for item in data.get("models") or []:
+                        if not isinstance(item, dict):
+                            continue
+                        clean_name = str(item.get("name") or "").strip().removeprefix("models/").strip()
+                        if clean_name and "tts" in clean_name.lower() and clean_name not in discovered:
+                            discovered.append(clean_name)
+        except urllib.error.HTTPError as exc:
+            body = _redact_secret(
+                redact_secret(exc.read().decode("utf-8", errors="replace")[:400], secret_val),
+                secret_val,
+            )
+            return EngineProbeResult(
+                engine_id=engine.id,
+                adapter=self.adapter_type,
+                status="offline",
+                online=False,
+                url=base,
+                protocol=protocol,
+                active_model=default_model,
+                models=[],
+                shared_secret_missing=False,
+                secret_env=eff_env,
+                secret_configured=True,
+                error=f"Gemini TTS HTTP {exc.code}: {body}",
+                details={"mode": "gemini_tts", "voices": list(GEMINI_TTS_VOICES)},
+            )
+        except Exception as exc:
+            err = _redact_secret(redact_secret(str(exc), secret_val), secret_val)
+            return EngineProbeResult(
+                engine_id=engine.id,
+                adapter=self.adapter_type,
+                status="offline",
+                online=False,
+                url=base,
+                protocol=protocol,
+                active_model=default_model,
+                models=[],
+                shared_secret_missing=False,
+                secret_env=eff_env,
+                secret_configured=True,
+                error=f"Gemini TTS probe failed: {err}",
+                details={"mode": "gemini_tts", "voices": list(GEMINI_TTS_VOICES)},
+            )
+
+        if not discovered:
+            discovered = list(GEMINI_TTS_CATALOG_MODELS)
+        if default_model and default_model not in discovered:
+            discovered.insert(0, default_model)
+
+        return EngineProbeResult(
+            engine_id=engine.id,
+            adapter=self.adapter_type,
+            status="online",
+            online=True,
+            url=base,
+            protocol=protocol,
+            active_model=default_model or discovered[0],
+            models=discovered,
+            shared_secret_missing=False,
+            secret_env=eff_env,
+            secret_configured=True,
+            details={"mode": "gemini_tts", "voices": list(GEMINI_TTS_VOICES)},
+        )
+
+    def synthesize_speech(
+        self,
+        engine: EngineConfig,
+        text: str,
+        *,
+        model: str | None = None,
+        instruct: str = "",
+        speaker: str = "",
+        voice: str | None = None,
+        speed: float = 1.0,
+        style: str = "speech",
+        exaggeration: float | None = None,  # noqa: ARG002
+        cfg_weight: float | None = None,  # noqa: ARG002
+        ref_audio: Any = None,  # noqa: ARG002
+        ref_text: str = "",  # noqa: ARG002
+        response_format: str = "wav",  # noqa: ARG002
+        timeout: float = 90.0,
+    ) -> dict[str, Any]:
+        clean_text = str(text or "").strip()
+        if not clean_text:
+            raise ValueError("Cannot synthesize empty text.")
+        base = (engine.endpoint or GEMINI_TTS_DEFAULT_ENDPOINT).strip().rstrip("/")
+        env_name, secret_val, configured = resolve_secret_env(
+            engine, (GEMINI_TTS_DEFAULT_KEY_ENV, "GOOGLE_API_KEY")
+        )
+        eff_env = env_name or GEMINI_TTS_DEFAULT_KEY_ENV
+        if not configured or not secret_val:
+            raise RuntimeError(f"Missing {eff_env} in environment for Gemini TTS.")
+
+        chosen_model = (model or engine.default_model or GEMINI_TTS_DEFAULT_MODEL).strip()
+        if chosen_model.startswith("models/"):
+            chosen_model = chosen_model[len("models/") :].strip()
+        chosen_voice = select_gemini_voice(instruct, speaker=speaker, voice_override=voice)
+        eff_speed = max(0.7, min(1.4, float(speed or 1.0)))
+
+        from panelpress.audio_service import build_expressive_tts_instructions
+
+        acting_dir = build_expressive_tts_instructions(
+            instruct,
+            text=clean_text,
+            style=style,
+        ).strip()
+        pacing_cue = _gemini_pacing_cue(eff_speed)
+        if pacing_cue and pacing_cue.lower() not in acting_dir.lower():
+            acting_dir = f"{acting_dir.rstrip('.')}; {pacing_cue}."
+
+        directed_prompt = (
+            f"[Acting direction: {acting_dir}]\n"
+            f"Speak this line naturally in character (do NOT read the brackets aloud):\n"
+            f"{clean_text}"
+        )
+        payload: dict[str, Any] = {
+            "contents": [{"parts": [{"text": directed_prompt}]}],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {
+                        "prebuiltVoiceConfig": {"voiceName": chosen_voice}
+                    }
+                },
+            },
+        }
+
+        url = f"{base}/models/{urllib.parse.quote(chosen_model, safe='')}:generateContent"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "x-goog-api-key": secret_val,
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        max_tts_bytes = 25 * 1024 * 1024
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw_json = _read_bounded_response(resp, max_tts_bytes)
+        except urllib.error.HTTPError as exc:
+            body = _redact_secret(
+                redact_secret(exc.read().decode("utf-8", errors="replace")[:400], secret_val),
+                secret_val,
+            )
+            raise RuntimeError(f"Gemini TTS HTTP {exc.code}: {body}") from exc
+        except Exception as exc:
+            err = _redact_secret(redact_secret(str(exc), secret_val), secret_val)
+            raise RuntimeError(f"Gemini TTS request failed: {err}") from exc
+        if len(raw_json) > max_tts_bytes:
+            raise RuntimeError("Gemini TTS response exceeded 25 MiB limit.")
+
+        try:
+            parsed = json.loads(raw_json.decode("utf-8"))
+        except Exception as exc:
+            raise RuntimeError(f"Invalid JSON from Gemini TTS: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise RuntimeError("Gemini TTS returned non-object JSON payload.")
+
+        audio_raw, mime_type = _extract_gemini_audio_part(parsed)
+        if len(audio_raw) < 44:
+            raise RuntimeError("Gemini TTS returned empty or truncated audio.")
+
+        sample_rate = _parse_sample_rate_from_mime(mime_type, default_rate=GEMINI_TTS_SAMPLE_RATE)
+        if audio_raw[:4] == b"RIFF":
+            wav_bytes = _repair_streaming_wav_bytes(audio_raw)
+        else:
+            usable = audio_raw[: len(audio_raw) - (len(audio_raw) % 2)]
+            samples = np.frombuffer(usable, dtype="<i2").astype(np.float32) / 32768.0
+            wav_bytes, _ = encode_pcm16_wav(samples, sample_rate)
+
+        wav_bytes = _time_scale_pcm16_wav(wav_bytes, eff_speed)
+        dur = _wav_duration_from_bytes(wav_bytes)
+        return {
+            "audio_bytes": wav_bytes,
+            "content_type": "audio/wav",
+            "duration_sec": dur,
+            "model": chosen_model,
+            "voice": chosen_voice,
+            "mode": "gemini_tts",
         }

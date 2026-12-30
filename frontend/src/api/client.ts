@@ -72,6 +72,10 @@ import type {
   SynthesizeBeatResult,
   TelemetryRecentResponse,
   WritingPacingMode,
+  WritersRoomRewriteRequest,
+  WritersRoomRewriteResponse,
+  WritersRoomSlopAuditResponse,
+  WritersRoomStoryAuditResponse,
 } from "../types/api";
 
 export class ApiError extends Error {
@@ -419,6 +423,7 @@ export async function patchPage(
     template_id?: KomaTemplateId;
     scene_header?: string;
     cover_meta?: Partial<CoverMeta>;
+    dynamic_gutter_crossing?: boolean;
     new_order?: number[];
     move_to?: number;
     slots?: Record<string, Partial<Slot>>;
@@ -1933,4 +1938,39 @@ export async function loadSampleProject(): Promise<{ project: ProjectState; crea
     }
   );
   return { project: data.project, created: Boolean(data.created) };
+}
+
+export async function fetchSlopAudit(slug: string): Promise<WritersRoomSlopAuditResponse> {
+  const { data } = await requestJson<WritersRoomSlopAuditResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/writers-room/slop-audit`
+  );
+  return data;
+}
+
+export async function runStoryCoherenceAudit(
+  slug: string,
+  payload: { use_llm?: boolean; engine_id?: string | null; model?: string | null; save?: boolean } = {}
+): Promise<WritersRoomStoryAuditResponse> {
+  const { data } = await requestJson<WritersRoomStoryAuditResponse>(
+    `/api/projects/${encodeURIComponent(slug)}/writers-room/story-audit`,
+    {
+      method: "POST",
+      body: JSON.stringify({ use_llm: true, save: true, ...payload }),
+    }
+  );
+  return data;
+}
+
+export async function rewriteDialogueWritersRoom(
+  slug: string,
+  payload: WritersRoomRewriteRequest = {}
+): Promise<WritersRoomRewriteResponse & Partial<AsyncJobQueuedResponse>> {
+  const { data } = await requestJson<WritersRoomRewriteResponse & Partial<AsyncJobQueuedResponse>>(
+    `/api/projects/${encodeURIComponent(slug)}/writers-room/rewrite`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+  return data;
 }

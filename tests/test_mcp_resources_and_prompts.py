@@ -52,7 +52,7 @@ def test_mcp_capabilities_resources_prompts_and_security_boundary(tmp_path: Path
 
     # Zero privileged engine CRUD or approval tools exposed
     names = {t["name"] for t in MCP_TOOLS}
-    assert len(names) == 76
+    assert len(names) == 80
     forbidden = {"approve_engine", "revoke_approval", "add_engine", "delete_engine", "patch_engine"}
     assert not (names & forbidden)
 

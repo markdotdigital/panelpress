@@ -22,13 +22,18 @@ import {
   fetchJobStatus,
   fetchProjectDiagnostics,
   fetchRecentTelemetry,
+  fetchSlopAudit,
   projectFileUrl,
+  rewriteDialogueWritersRoom,
+  runStoryCoherenceAudit,
 } from "../api/client";
 import type {
   LiveStreamEvent,
   ProjectDiagnosticsResponse,
   ProjectState,
   TelemetryEvent,
+  WritersRoomSlopAudit,
+  WritersRoomStoryAuditResponse,
 } from "../types/api";
 
 export type CockpitTab = "activity" | "diagnostics" | "live";
@@ -135,6 +140,11 @@ export function TelemetryDrawer({
   const [diagError, setDiagError] = useState<string | null>(null);
   const [issuePolishBusy, setIssuePolishBusy] = useState(false);
   const [exportAllBusy, setExportAllBusy] = useState(false);
+  const [slopAuditBusy, setSlopAuditBusy] = useState(false);
+  const [storyAuditBusy, setStoryAuditBusy] = useState(false);
+  const [writersRoomBusy, setWritersRoomBusy] = useState(false);
+  const [slopAudit, setSlopAudit] = useState<WritersRoomSlopAudit | null>(null);
+  const [storyAudit, setStoryAudit] = useState<WritersRoomStoryAuditResponse | null>(null);
   const [exportIncludeMedia, setExportIncludeMedia] = useState(false);
   const [issueActionStatus, setIssueActionStatus] = useState<string | null>(null);
   const [cancellingJobId, setCancellingJobId] = useState<string | null>(null);
@@ -160,6 +170,11 @@ export function TelemetryDrawer({
     setIssueActionStatus(null);
     setIssuePolishBusy(false);
     setExportAllBusy(false);
+    setSlopAuditBusy(false);
+    setStoryAuditBusy(false);
+    setWritersRoomBusy(false);
+    setSlopAudit(null);
+    setStoryAudit(null);
   }, [activeSlug]);
 
   useEffect(() => {
@@ -835,6 +850,269 @@ export function TelemetryDrawer({
                     />
                     <span>Include Audio Drama WAV &amp; Motion Comic MP4 in export bundle</span>
                   </label>
+
+                  {/* Writers' Room Anti-Slop Audit & Dialogue Rewrite */}
+                  <div className="pt-1.5 border-t border-white/[0.06] space-y-1.5">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <button
+                        type="button"
+                        data-testid="cockpit-slop-audit-btn"
+                        disabled={slopAuditBusy || storyAuditBusy || writersRoomBusy}
+                        onClick={async () => {
+                          const reqSlug = activeSlug;
+                          const seq = ++issueActionSeqRef.current;
+                          setSlopAuditBusy(true);
+                          setDiagError(null);
+                          try {
+                            const res = await fetchSlopAudit(reqSlug);
+                            if (issueActionSeqRef.current !== seq || activeSlugRef.current !== reqSlug) {
+                              return;
+                            }
+                            setSlopAudit(res.audit);
+                            const msg = `Slop Audit: ${res.audit.slop_issue_count} issue(s) · ${res.audit.silent_panel_pct}% silent · ${res.audit.median_words_per_balloon}w median`;
+                            setIssueActionStatus(msg);
+                            onToast?.(res.audit.passed ? "success" : "info", msg);
+                          } catch (err) {
+                            if (issueActionSeqRef.current !== seq || activeSlugRef.current !== reqSlug) {
+                              return;
+                            }
+                            const msg = err instanceof Error ? err.message : "Slop audit failed";
+                            setDiagError(msg);
+                            onToast?.("error", msg);
+                          } finally {
+                            if (issueActionSeqRef.current === seq && activeSlugRef.current === reqSlug) {
+                              setSlopAuditBusy(false);
+                            }
+                          }
+                        }}
+                        className="flex-1 min-h-[36px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.12] text-xs font-medium text-[#E6E8EC] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <ClipboardCheck className="w-3.5 h-3.5 text-[#00CEC9] shrink-0" aria-hidden="true" />
+                        <span>{slopAuditBusy ? "Auditing Dialogue..." : "Slop Audit"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="cockpit-story-audit-btn"
+                        disabled={storyAuditBusy || slopAuditBusy || writersRoomBusy}
+                        onClick={async () => {
+                          const reqSlug = activeSlug;
+                          const seq = ++issueActionSeqRef.current;
+                          setStoryAuditBusy(true);
+                          setDiagError(null);
+                          setIssueActionStatus("Running Cold-Reader story coherence table read...");
+                          try {
+                            const res = await runStoryCoherenceAudit(reqSlug, { use_llm: true, save: true });
+                            if (issueActionSeqRef.current !== seq || activeSlugRef.current !== reqSlug) {
+                              return;
+                            }
+                            setStoryAudit(res);
+                            const clarityVal = res.clarity_score ?? res.cold_reader?.clarity_score;
+                            const natVal = res.naturalness_score ?? res.cold_reader?.naturalness_score;
+                            const dualTxt =
+                              typeof clarityVal === "number" && typeof natVal === "number"
+                                ? ` (Clarity ${clarityVal} · Naturalness ${natVal})`
+                                : "";
+                            const msg = `Story Coherence: ${res.combined_score}/100${dualTxt} · ${res.deterministic.issue_count} coherence issue(s)`;
+                            setIssueActionStatus(msg);
+                            onToast?.(res.passed ? "success" : "info", msg);
+                          } catch (err) {
+                            if (issueActionSeqRef.current !== seq || activeSlugRef.current !== reqSlug) {
+                              return;
+                            }
+                            const msg = err instanceof Error ? err.message : "Story coherence audit failed";
+                            setDiagError(msg);
+                            onToast?.("error", msg);
+                          } finally {
+                            if (issueActionSeqRef.current === seq && activeSlugRef.current === reqSlug) {
+                              setStoryAuditBusy(false);
+                            }
+                          }
+                        }}
+                        className="flex-1 min-h-[36px] px-2.5 rounded-lg bg-[#181B22] hover:bg-[#1F232C] border border-white/[0.12] text-xs font-medium text-[#E6E8EC] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <Info className="w-3.5 h-3.5 text-[#F4C542] shrink-0" aria-hidden="true" />
+                        <span>{storyAuditBusy ? "Reading Cold..." : "Story Audit"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="cockpit-writers-room-rewrite-btn"
+                        disabled={writersRoomBusy || slopAuditBusy || storyAuditBusy}
+                        onClick={async () => {
+                          const reqSlug = activeSlug;
+                          const seq = ++issueActionSeqRef.current;
+                          setWritersRoomBusy(true);
+                          setDiagError(null);
+                          setIssueActionStatus("Starting 4-Pass Writers' Room (Spine → Beats → Scenes → Cold-Reader)...");
+                          try {
+                            const init = await rewriteDialogueWritersRoom(reqSlug, {
+                              deterministic_only: false,
+                              max_editor_passes: 2,
+                              pipeline_mode: "full_4pass",
+                              run_cold_reader: true,
+                              async_mode: true,
+                            });
+                            if (issueActionSeqRef.current !== seq || activeSlugRef.current !== reqSlug) {
+                              return;
+                            }
+                            const res = init.job_id
+                              ? await pollIssueJob<typeof init>(
+                                  init.job_id,
+                                  reqSlug,
+                                  seq,
+                                  "4-Pass Writers' Room"
+                                )
+                              : init;
+                            if (
+                              !res ||
+                              issueActionSeqRef.current !== seq ||
+                              activeSlugRef.current !== reqSlug
+                            ) {
+                              return;
+                            }
+                            setSlopAudit(res.after);
+                            if (res.coherence_after) {
+                              const crObj =
+                                res.cold_reader_after &&
+                                typeof res.cold_reader_after === "object"
+                                  ? (res.cold_reader_after as Record<string, unknown>)
+                                  : null;
+                              const crInner =
+                                crObj &&
+                                crObj.cold_reader &&
+                                typeof crObj.cold_reader === "object"
+                                  ? (crObj.cold_reader as WritersRoomStoryAuditResponse["cold_reader"])
+                                  : null;
+                              const combined =
+                                crObj && typeof crObj.combined_score === "number"
+                                  ? crObj.combined_score
+                                  : res.coherence_after.coherence_score;
+                              const passed =
+                                crObj && typeof crObj.passed === "boolean"
+                                  ? crObj.passed
+                                  : res.coherence_after.passed;
+                              const clarityScore =
+                                typeof crObj?.clarity_score === "number"
+                                  ? crObj.clarity_score
+                                  : typeof crInner?.clarity_score === "number"
+                                    ? crInner.clarity_score
+                                    : null;
+                              const naturalnessScore =
+                                typeof crObj?.naturalness_score === "number"
+                                  ? crObj.naturalness_score
+                                  : typeof crInner?.naturalness_score === "number"
+                                    ? crInner.naturalness_score
+                                    : null;
+                              setStoryAudit({
+                                ok: true,
+                                slug: reqSlug,
+                                used_llm: Boolean(crInner),
+                                engine_id: res.engine_id,
+                                model: res.model,
+                                combined_score: combined,
+                                clarity_score: clarityScore,
+                                naturalness_score: naturalnessScore,
+                                passed,
+                                deterministic: res.coherence_after,
+                                cold_reader: crInner,
+                                story_spine: res.story_spine ?? null,
+                                page_beats: res.page_beats ?? [],
+                              });
+                            }
+                            if (res.project) onProjectUpdated?.(res.project);
+                            const msg = `Writers' Room Rewrite: ${res.before.slop_issue_count} → ${res.after.slop_issue_count} slop issues · ${res.after.silent_panel_pct}% silent · ${res.after.median_words_per_balloon}w median`;
+                            setIssueActionStatus(msg);
+                            onToast?.("success", msg);
+                            await loadDiagnostics();
+                          } catch (err) {
+                            if (issueActionSeqRef.current !== seq || activeSlugRef.current !== reqSlug) {
+                              return;
+                            }
+                            const msg = err instanceof Error ? err.message : "Writers' Room rewrite failed";
+                            setDiagError(msg);
+                            setIssueActionStatus(null);
+                            onToast?.("error", msg);
+                          } finally {
+                            if (issueActionSeqRef.current === seq && activeSlugRef.current === reqSlug) {
+                              setWritersRoomBusy(false);
+                            }
+                          }
+                        }}
+                        className="flex-1 min-h-[36px] px-2.5 rounded-lg bg-[#E5484D]/15 hover:bg-[#E5484D]/25 border border-[#E5484D]/45 text-xs font-medium text-[#E6E8EC] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <Sparkles className="w-3.5 h-3.5 text-[#E5484D] shrink-0" aria-hidden="true" />
+                        <span>{writersRoomBusy ? "Rewriting Dialogue..." : "Rewrite Dialogue"}</span>
+                      </button>
+                    </div>
+                    {storyAudit && (
+                      <div
+                        data-testid="cockpit-story-audit-summary"
+                        className="p-2 rounded-lg bg-[#181B22] border border-white/[0.08] space-y-1 text-[11px]"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-[#E6E8EC]">
+                            Cold-Reader Story Coherence
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded border font-mono text-[10px] font-bold ${
+                              storyAudit.passed
+                                ? "bg-emerald-500/15 border-emerald-400/40 text-emerald-300"
+                                : "bg-amber-500/15 border-amber-400/40 text-amber-200"
+                            }`}
+                          >
+                            {storyAudit.combined_score}/100
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-2 font-mono text-[10px] text-[#A6ADBC]">
+                          {typeof (storyAudit.clarity_score ?? storyAudit.cold_reader?.clarity_score) === "number" && (
+                            <span data-testid="cockpit-story-clarity-score">
+                              Clarity: {storyAudit.clarity_score ?? storyAudit.cold_reader?.clarity_score}
+                            </span>
+                          )}
+                          {typeof (storyAudit.naturalness_score ?? storyAudit.cold_reader?.naturalness_score) === "number" && (
+                            <span data-testid="cockpit-story-naturalness-score">
+                              Naturalness: {storyAudit.naturalness_score ?? storyAudit.cold_reader?.naturalness_score}
+                            </span>
+                          )}
+                          <span>Parrots: {storyAudit.deterministic.metrics.sample_line_parrots}</span>
+                          <span>Jumps: {storyAudit.deterministic.metrics.unbridged_jumps}</span>
+                          <span>Avg: {storyAudit.deterministic.metrics.avg_words_per_page}w/pg</span>
+                          <span>Spine: {storyAudit.deterministic.metrics.has_story_spine ? "Locked" : "Missing"}</span>
+                        </div>
+                        {storyAudit.cold_reader?.cold_reader_summary && (
+                          <p className="text-[10px] text-[#C8CDD8] leading-snug">
+                            {storyAudit.cold_reader.cold_reader_summary}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                    {slopAudit && (
+                      <div
+                        data-testid="cockpit-slop-audit-summary"
+                        className="p-2 rounded-lg bg-[#181B22] border border-white/[0.08] space-y-1 text-[11px]"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-[#E6E8EC]">
+                            Writers&apos; Room Dialogue Audit
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded border font-mono text-[10px] font-bold ${
+                              slopAudit.passed
+                                ? "bg-emerald-500/15 border-emerald-400/40 text-emerald-300"
+                                : "bg-amber-500/15 border-amber-400/40 text-amber-200"
+                            }`}
+                          >
+                            {slopAudit.slop_issue_count} issue{slopAudit.slop_issue_count === 1 ? "" : "s"}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-2 font-mono text-[10px] text-[#A6ADBC]">
+                          <span>Silent: {slopAudit.silent_panel_pct}%</span>
+                          <span>Median: {slopAudit.median_words_per_balloon}w/balloon</span>
+                          <span>Balloons: {slopAudit.balloon_count}</span>
+                          <span>Captions: {slopAudit.caption_count}</span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
 

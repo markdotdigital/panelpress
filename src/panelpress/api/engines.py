@@ -31,7 +31,7 @@ from panelpress.api.responses import (
     OnboardingProbeResponse,
 )
 from panelpress.approval_gate import AgentBoundaryError
-from panelpress.config import slugify_engine_id
+from panelpress.config import redact_raw_api_keys, slugify_engine_id
 from panelpress.json_utils import sanitize_for_json
 from panelpress.model_manager import (
     download_engine_model,
@@ -83,7 +83,15 @@ def list_engines(request: Request) -> dict[str, Any]:
             )
             max_refs = int(spec.max_refs) if (spec is not None and spec.max_refs > 0) else None
         entry = eng.model_dump(mode="json")
-        entry["last_probe"] = pr.model_dump(mode="json")
+        probe_dict = pr.model_dump(mode="json")
+        if probe_dict.get("error"):
+            probe_dict["error"] = redact_raw_api_keys(str(probe_dict["error"]))
+        if isinstance(probe_dict.get("details"), dict):
+            probe_dict["details"] = {
+                dk: (redact_raw_api_keys(dv) if isinstance(dv, str) else dv)
+                for dk, dv in probe_dict["details"].items()
+            }
+        entry["last_probe"] = probe_dict
         entry["approval"] = approval.model_dump(mode="json") if approval else None
         entry["active_render"] = registry.get_active_render(eng.id)
         entry["secret_env"] = sec_env
@@ -152,10 +160,10 @@ def create_engine(
             detail=f"Engine with id {engine_id!r} already exists",
         )
 
-    payload = body.model_dump(exclude={"source", "from_tool", "human_confirmed"})
+    payload = body.model_dump(exclude={"source", "from_tool", "human_confirmed", "api_key"})
     payload["id"] = engine_id
     engine = EngineConfig.model_validate(payload)
-    updated_cfg = config_manager.upsert_engine(engine)
+    updated_cfg = config_manager.upsert_engine(engine, raw_api_key=body.api_key)
 
     saved = next(e for e in updated_cfg.engines if e.id == engine.id)
     return {"ok": True, "engine": saved.model_dump(mode="json")}
@@ -192,6 +200,7 @@ def patch_engine(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
         ) from exc
 
+    request.app.state.engine_registry.remove_cached_probe(engine_id)
     saved = next(e for e in updated_cfg.engines if e.id == engine_id)
     return {"ok": True, "engine": saved.model_dump(mode="json")}
 

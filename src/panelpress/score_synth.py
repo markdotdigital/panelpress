@@ -1,4 +1,4 @@
-"""Pure-NumPy 10-theme adaptive procedural musical underscore synthesizer (loop-seamless stereo)."""
+"""Pure-NumPy 10-theme adaptive procedural musical underscore synthesizer (loop-seamless stereo v3)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from typing import Any
 
 import numpy as np
 
-SCORE_SYNTH_VERSION = "v1"
+SCORE_SYNTH_VERSION = "v3"
 
 SCORE_THEMES: tuple[str, ...] = (
     "noir_detective",
@@ -371,11 +371,111 @@ def _synth_soft_perc(rng: np.random.Generator, dur_s: float, sr: int, *, kind: s
         w = np.exp(-0.5 * ((freqs - 2600.0) / 700.0) ** 2)
         env = np.exp(-t * 48.0)
     else:  # brush / ride
-        w = np.where((freqs >= 2400.0) & (freqs <= 7800.0), 1.0, 0.0)
+        w = np.where((freqs >= 2400.0) & (freqs <= 7400.0), 1.0, 0.0)
         env = np.exp(-t * 14.0)
     w[0] = 0.0
     filt = np.fft.irfft(np.fft.rfft(noise) * w, n=n)
     return filt * env * amp
+
+
+def _synth_upright_bass_note(
+    freq: float,
+    dur_s: float,
+    sr: int,
+    *,
+    amp: float = 0.28,
+    punch: float = 1.0,
+) -> np.ndarray:
+    """Warm acoustic/woody upright bass with finger-pluck transient and rich low-mid body."""
+    n = max(16, int(round(dur_s * sr)))
+    t = np.arange(n, dtype=np.float64) / float(sr)
+    att = np.minimum(1.0, t / 0.015)
+    rel = np.minimum(1.0, np.maximum(0.0, (dur_s - t) / 0.04))
+    env = att * rel * np.exp(-t * (2.1 * punch))
+    finger_thump = np.sin(2.0 * np.pi * min(240.0, freq * 2.5) * t) * np.exp(-t * 36.0) * 0.22
+    sig = (
+        np.sin(2.0 * np.pi * freq * t)
+        + 0.40 * np.sin(2.0 * np.pi * (freq * 2.0) * t) * np.exp(-t * 3.8)
+        + 0.16 * np.sin(2.0 * np.pi * (freq * 3.0) * t) * np.exp(-t * 6.5)
+        + 0.06 * np.sin(2.0 * np.pi * (freq * 4.0) * t) * np.exp(-t * 10.0)
+    )
+    return np.tanh((sig * 1.18) + finger_thump) * env * amp
+
+
+def _synth_warm_strings_pad(
+    chord_midis: tuple[int, ...],
+    dur_s: float,
+    sr: int,
+    *,
+    amp: float = 0.075,
+) -> np.ndarray:
+    """Lush ensemble string pad with subtle detuned voices and gentle bowed envelope."""
+    n = max(24, int(round(dur_s * sr)))
+    t = np.arange(n, dtype=np.float64) / float(sr)
+    att = np.minimum(1.0, t / min(0.24, dur_s * 0.30))
+    rel = np.minimum(1.0, np.maximum(0.0, (dur_s - t) / min(0.28, dur_s * 0.35)))
+    env = 0.5 * (1.0 - np.cos(np.pi * np.clip(att, 0.0, 1.0))) * rel
+    sig = np.zeros(n, dtype=np.float64)
+    voice_count = max(1, len(chord_midis))
+    for idx, midi in enumerate(chord_midis):
+        f0 = _midi_to_hz(midi)
+        det = 1.0 + (0.0022 if idx % 2 == 0 else -0.0020)
+        vib = 1.0 + 0.0018 * np.sin(2.0 * np.pi * (4.6 + 0.25 * idx) * t)
+        ph1 = 2.0 * np.pi * np.cumsum(f0 * vib) / float(sr)
+        ph2 = 2.0 * np.pi * np.cumsum(f0 * det * vib) / float(sr)
+        voice = (
+            0.62 * (np.sin(ph1) + np.sin(ph2)) * 0.5
+            + 0.26 * np.sin(2.0 * ph1)
+            + 0.10 * np.sin(3.0 * ph2)
+        )
+        sig += voice
+    return (sig / float(voice_count)) * env * amp
+
+
+def _apply_stereo_chorus_warmth(
+    buf_l: np.ndarray,
+    buf_r: np.ndarray,
+    sr: int,
+    dur: float,
+    *,
+    mix: float = 0.20,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Loop-seamless circular stereo tape/room chorus widening."""
+    n = buf_l.size
+    if n < 64 or mix <= 0.001:
+        return buf_l, buf_r
+    idx_f = np.arange(n, dtype=np.float64)
+    t = idx_f / float(sr)
+    lfo_f1 = max(1.0, round(0.5 * dur)) / float(dur)
+    lfo_f2 = max(1.0, round(0.75 * dur)) / float(dur)
+    base_d1 = 0.009 * float(sr)
+    base_d2 = 0.013 * float(sr)
+    mod_amp = 0.0025 * float(sr)
+
+    d_l = base_d1 + mod_amp * np.sin(2.0 * np.pi * lfo_f1 * t)
+    d_r = base_d2 + mod_amp * np.cos(2.0 * np.pi * lfo_f2 * t)
+
+    def _frac_tap(src: np.ndarray, delay: np.ndarray) -> np.ndarray:
+        pos = (idx_f - delay) % float(n)
+        i0 = np.floor(pos).astype(np.int64) % n
+        i1 = (i0 + 1) % n
+        frac = pos - np.floor(pos)
+        return src[i0] * (1.0 - frac) + src[i1] * frac
+
+    wet_l = _frac_tap(buf_r, d_l)
+    wet_r = _frac_tap(buf_l, d_r)
+    dry = 1.0 - (0.35 * mix)
+    return buf_l * dry + wet_l * mix, buf_r * dry + wet_r * mix
+
+
+def _apply_gentle_hf_rolloff(sig: np.ndarray, sr: int, *, cutoff_hz: float = 7500.0) -> np.ndarray:
+    """Smooth periodic frequency-domain high-frequency rolloff (>7.5 kHz) for vocal warmth."""
+    n = sig.size
+    if n < 32 or sr <= cutoff_hz * 2:
+        return sig
+    freqs = np.fft.rfftfreq(n, d=1.0 / float(sr))
+    resp = 1.0 / np.sqrt(1.0 + np.power(freqs / float(cutoff_hz), 4.0))
+    return np.fft.irfft(np.fft.rfft(sig) * resp, n=n)
 
 
 def _encode_wav_pcm16(samples: np.ndarray, sample_rate: int, nchannels: int) -> bytes:
@@ -409,30 +509,41 @@ def synthesize_music_score_wav(
     buf_l = np.zeros(n, dtype=np.float64)
     buf_r = np.zeros(n, dtype=np.float64)
 
+    bar_dyn = (0.86, 0.96, 1.06, 0.94)
+
     if norm == "noir_detective":
-        # Dm9 -> Bbmaj7 -> Gm9 -> A7alt over 4 bars (8s)
+        # Dm9 -> Bbmaj7 -> Gm9 -> A7alt over 4 bars with warm string pad & A/B turnaround
         chords = [(50, 53, 57, 60, 64), (46, 50, 53, 57, 60), (43, 46, 50, 53, 57), (45, 49, 52, 55, 60)]
         walk = [38, 41, 43, 45, 46, 43, 41, 40, 43, 46, 48, 46, 45, 43, 41, 40]
         bar_len = dur / 4.0
         for b_i, chord in enumerate(chords):
+            dyn = bar_dyn[b_i]
             onset = int(round(b_i * bar_len * sr))
+            _add_cyclic(buf_l, buf_r, onset, _synth_warm_strings_pad(chord[:4], bar_len * 1.04, sr, amp=0.070 * dyn), pan=0.0)
             for k, m in enumerate(chord):
                 pan = -0.35 + 0.18 * k
-                _add_cyclic(buf_l, buf_r, onset + k * 280, _synth_rhodes_note(_midi_to_hz(m), bar_len * 0.95, sr, amp=0.14), pan=pan)
+                _add_cyclic(buf_l, buf_r, onset + k * 280, _synth_rhodes_note(_midi_to_hz(m), bar_len * 0.95, sr, amp=0.13 * dyn), pan=pan)
+            if b_i in (1, 3):  # A/B turnaround grace fill
+                fill_m = 64 if b_i == 1 else 61
+                _add_cyclic(buf_l, buf_r, onset + int(round(bar_len * 0.68 * sr)), _synth_rhodes_note(_midi_to_hz(fill_m), bar_len * 0.25, sr, amp=0.09), pan=0.22)
+                _add_cyclic(buf_l, buf_r, onset + int(round(bar_len * 0.82 * sr)), _synth_rhodes_note(_midi_to_hz(fill_m - 2), bar_len * 0.28, sr, amp=0.10), pan=-0.18)
         step = dur / len(walk)
         for i, bm in enumerate(walk):
             onset = int(round(i * step * sr))
-            _add_cyclic(buf_l, buf_r, onset, _synth_bass_note(_midi_to_hz(bm), step * 0.92, sr, amp=0.28), pan=0.0)
+            dyn = bar_dyn[(i * 4) // len(walk)]
+            _add_cyclic(buf_l, buf_r, onset, _synth_upright_bass_note(_midi_to_hz(bm), step * 0.94, sr, amp=0.26 * dyn), pan=0.0)
             if i % 2 == 1:
-                _add_cyclic(buf_l, buf_r, onset, _synth_soft_perc(rng, 0.22, sr, kind="brush", amp=0.055), pan=0.25)
+                _add_cyclic(buf_l, buf_r, onset, _synth_soft_perc(rng, 0.22, sr, kind="brush", amp=0.052), pan=0.25)
 
     elif norm == "art_deco_jazz":
-        # 1920s C Dorian gilded noir promenade: Cm9 -> F13 -> Abmaj7 -> G7
+        # 1920s C Dorian gilded noir promenade: Cm9 -> F13 -> Abmaj7 -> G7alt
         chords = [(48, 51, 55, 58, 62), (41, 45, 48, 51, 57), (44, 48, 51, 55, 58), (43, 47, 50, 53, 56)]
         bass_seq = [36, 43, 39, 43, 41, 48, 45, 43, 44, 48, 51, 48, 43, 47, 50, 43]
-        melody = [(0.5, 67), (1.25, 70), (2.5, 69), (3.5, 67), (4.5, 63), (5.5, 67), (6.5, 65), (7.25, 62)]
+        melody = [(0.5, 67), (1.25, 70), (2.5, 69), (3.5, 67), (4.5, 63), (5.5, 67), (6.5, 65), (7.15, 64), (7.55, 62)]
         bar_len = dur / 4.0
         for b_i, chord in enumerate(chords):
+            dyn = bar_dyn[b_i]
+            _add_cyclic(buf_l, buf_r, int(round(b_i * bar_len * sr)), _synth_warm_strings_pad(chord[:4], bar_len * 1.02, sr, amp=0.065 * dyn), pan=0.0)
             for hit_off in (0.0, 0.625):
                 onset = int(round((b_i + hit_off) * bar_len * sr))
                 for k, m in enumerate(chord):
@@ -440,42 +551,44 @@ def synthesize_music_score_wav(
                         buf_l,
                         buf_r,
                         onset + k * 180,
-                        _synth_rhodes_note(_midi_to_hz(m), bar_len * 0.55, sr, amp=0.12),
+                        _synth_rhodes_note(_midi_to_hz(m), bar_len * 0.55, sr, amp=0.11 * dyn),
                         pan=-0.3 + 0.16 * k,
                     )
         step = dur / len(bass_seq)
         for i, bm in enumerate(bass_seq):
             onset = int(round(i * step * sr))
-            _add_cyclic(buf_l, buf_r, onset, _synth_bass_note(_midi_to_hz(bm), step * 0.85, sr, amp=0.28), pan=0.0)
+            _add_cyclic(buf_l, buf_r, onset, _synth_upright_bass_note(_midi_to_hz(bm), step * 0.88, sr, amp=0.26), pan=0.0)
             swing_off = int(round((i + (0.66 if i % 2 == 0 else 0.0)) * step * sr))
-            _add_cyclic(buf_l, buf_r, swing_off, _synth_soft_perc(rng, 0.18, sr, kind="brush", amp=0.06), pan=0.30)
-        for beat_pos, mm in melody:
+            _add_cyclic(buf_l, buf_r, swing_off, _synth_soft_perc(rng, 0.18, sr, kind="brush", amp=0.055), pan=0.30)
+        for idx_m, (beat_pos, mm) in enumerate(melody):
             onset = int(round((beat_pos / 8.0) * dur * sr))
-            _add_cyclic(buf_l, buf_r, onset, _synth_brass_note(_midi_to_hz(mm), 0.72, sr, amp=0.13), pan=-0.22)
+            _add_cyclic(buf_l, buf_r, onset, _synth_brass_note(_midi_to_hz(mm), 0.70 if idx_m < 7 else 0.45, sr, amp=0.12), pan=-0.22 if idx_m % 2 == 0 else 0.18)
 
     elif norm == "shonen_heroic":
-        # Em -> C -> D -> Bm power-fifth pulse + heroic brass motif
+        # Em -> C -> D -> Bm power-fifth pulse + warm ensemble strings + heroic brass A/B motif
         roots = [40, 36, 38, 35]
-        motif = [(0.0, 64), (0.5, 67), (1.0, 71), (2.0, 72), (3.0, 71), (4.0, 69), (5.0, 71), (6.0, 67), (7.0, 66)]
+        chords = [(52, 55, 59, 64), (48, 52, 55, 60), (50, 54, 57, 62), (47, 50, 54, 59)]
+        motif = [(0.0, 64), (0.5, 67), (1.0, 71), (2.0, 72), (3.0, 71), (4.0, 69), (5.0, 71), (6.0, 67), (6.75, 69), (7.35, 66)]
         bar_len = dur / 4.0
-        for b_i, root in enumerate(roots):
+        for b_i, (root, chord) in enumerate(zip(roots, chords, strict=True)):
+            dyn = bar_dyn[b_i]
+            _add_cyclic(buf_l, buf_r, int(round(b_i * bar_len * sr)), _synth_warm_strings_pad(chord, bar_len * 1.04, sr, amp=0.075 * dyn), pan=0.0)
             for sub in range(4):
                 onset = int(round((b_i + sub * 0.25) * bar_len * sr))
-                _add_cyclic(buf_l, buf_r, onset, _synth_bass_note(_midi_to_hz(root), bar_len * 0.24, sr, amp=0.27, punch=1.3), pan=0.0)
+                _add_cyclic(buf_l, buf_r, onset, _synth_bass_note(_midi_to_hz(root), bar_len * 0.24, sr, amp=0.25 * dyn, punch=1.3), pan=0.0)
                 if sub in (0, 2):
-                    _add_cyclic(buf_l, buf_r, onset, _synth_soft_perc(rng, 0.16, sr, kind="kick", amp=0.22), pan=0.0)
-                _add_cyclic(buf_l, buf_r, onset, _synth_pluck_note(_midi_to_hz(root + 12), 0.35, sr, amp=0.11), pan=-0.35)
-                _add_cyclic(buf_l, buf_r, onset, _synth_pluck_note(_midi_to_hz(root + 19), 0.35, sr, amp=0.10), pan=0.35)
-        for beat_pos, mm in motif:
+                    _add_cyclic(buf_l, buf_r, onset, _synth_soft_perc(rng, 0.16, sr, kind="kick", amp=0.20 * dyn), pan=0.0)
+                _add_cyclic(buf_l, buf_r, onset, _synth_pluck_note(_midi_to_hz(root + 12), 0.35, sr, amp=0.10 * dyn), pan=-0.35)
+                _add_cyclic(buf_l, buf_r, onset, _synth_pluck_note(_midi_to_hz(root + 19), 0.35, sr, amp=0.09 * dyn), pan=0.35)
+        for idx_m, (beat_pos, mm) in enumerate(motif):
             onset = int(round((beat_pos / 8.0) * dur * sr))
-            _add_cyclic(buf_l, buf_r, onset, _synth_brass_note(_midi_to_hz(mm), 0.65, sr, amp=0.16), pan=0.15)
+            _add_cyclic(buf_l, buf_r, onset, _synth_brass_note(_midi_to_hz(mm), 0.62 if idx_m < 8 else 0.45, sr, amp=0.15), pan=0.15)
 
     elif norm == "cyber_synthwave":
-        # Am -> F -> C -> G lush analog pad + 16th pulsing arpeggio bass
+        # Am -> F -> C -> G lush analog pad + warm string chords + 16th pulsing arpeggio bass
         roots = [45, 41, 48, 43]
         chords = [(57, 60, 64), (53, 57, 60), (60, 64, 67), (55, 59, 62)]
         bar_len = dur / 4.0
-        # Seamless periodic shimmer pad (A2 + E3) with integer-cycle detune locking
         f_a = _lock_freq(110.0, dur)
         f_e = _lock_freq(164.81, dur)
         f_e_det = _lock_freq(f_e * 1.003, dur)
@@ -485,110 +598,133 @@ def synthesize_music_score_wav(
         if abs(f_a_det - f_a) < 1e-6:
             f_a_det = max(1.0 / dur, f_a - (1.0 / dur))
         lfo = 0.7 + 0.3 * np.sin(2.0 * np.pi * (1.0 / dur) * t)
-        pad_l = (0.14 * np.sin(2.0 * np.pi * f_a * t) + 0.09 * np.sin(2.0 * np.pi * f_e_det * t)) * lfo
-        pad_r = (0.14 * np.sin(2.0 * np.pi * f_a_det * t) + 0.09 * np.sin(2.0 * np.pi * f_e * t)) * lfo
+        pad_l = (0.12 * np.sin(2.0 * np.pi * f_a * t) + 0.08 * np.sin(2.0 * np.pi * f_e_det * t)) * lfo
+        pad_r = (0.12 * np.sin(2.0 * np.pi * f_a_det * t) + 0.08 * np.sin(2.0 * np.pi * f_e * t)) * lfo
         buf_l += pad_l
         buf_r += pad_r
         for b_i, (root, chord) in enumerate(zip(roots, chords, strict=True)):
+            dyn = bar_dyn[b_i]
+            _add_cyclic(buf_l, buf_r, int(round(b_i * bar_len * sr)), _synth_warm_strings_pad(chord, bar_len * 1.04, sr, amp=0.072 * dyn), pan=0.0)
             for step_i in range(8):
                 onset = int(round((b_i + step_i / 8.0) * bar_len * sr))
                 b_m = root if step_i % 2 == 0 else root + 12
-                _add_cyclic(buf_l, buf_r, onset, _synth_bass_note(_midi_to_hz(b_m), bar_len / 8.0, sr, amp=0.22, punch=1.5), pan=0.0)
+                _add_cyclic(buf_l, buf_r, onset, _synth_bass_note(_midi_to_hz(b_m), bar_len / 8.0, sr, amp=0.20 * dyn, punch=1.5), pan=0.0)
                 arp_m = chord[step_i % len(chord)] + (12 if step_i >= 4 else 0)
-                _add_cyclic(buf_l, buf_r, onset, _synth_pulse_note(_midi_to_hz(arp_m), 0.22, sr, duty=0.35, amp=0.09), pan=-0.4 + 0.8 * ((step_i % 4) / 3.0))
+                if b_i == 3 and step_i >= 6:
+                    arp_m += 2
+                _add_cyclic(buf_l, buf_r, onset, _synth_pulse_note(_midi_to_hz(arp_m), 0.22, sr, duty=0.35, amp=0.08 * dyn), pan=-0.4 + 0.8 * ((step_i % 4) / 3.0))
                 if step_i % 4 == 0:
-                    _add_cyclic(buf_l, buf_r, onset, _synth_soft_perc(rng, 0.16, sr, kind="kick", amp=0.18), pan=0.0)
+                    _add_cyclic(buf_l, buf_r, onset, _synth_soft_perc(rng, 0.16, sr, kind="kick", amp=0.17 * dyn), pan=0.0)
 
     elif norm == "edo_shamisen":
-        # D In-scale pentatonic (D, Eb, G, A, Bb, D) shamisen + shakuhachi fifth drone
+        # D In-scale pentatonic (D, Eb, G, A, Bb, D) shamisen + warm low string bed + shakuhachi drone
         f_d = _lock_freq(146.83, dur)
         f_a = _lock_freq(220.0, dur)
         breath = 0.65 + 0.35 * np.sin(2.0 * np.pi * (1.0 / dur) * t)
         w_air = np.fft.rfftfreq(n, d=1.0 / float(sr))
         air_spec = np.fft.rfft(rng.normal(0.0, 1.0, size=n)) * np.exp(-0.5 * ((w_air - 780.0) / 320.0) ** 2)
         air_spec[0] = 0.0
-        air = np.fft.irfft(air_spec, n=n) * 0.05 * breath
-        drone = (0.12 * np.sin(2.0 * np.pi * f_d * t) + 0.08 * np.sin(2.0 * np.pi * f_a * t)) * breath
+        air = np.fft.irfft(air_spec, n=n) * 0.045 * breath
+        drone = (0.11 * np.sin(2.0 * np.pi * f_d * t) + 0.07 * np.sin(2.0 * np.pi * f_a * t)) * breath
         buf_l += drone * 0.9 + air
         buf_r += drone * 0.9 - air * 0.6
-        # Plucked shamisen melodic sequence
+        bar_len = dur / 4.0
+        pad_chords = [(50, 55, 57), (50, 51, 57), (50, 55, 58), (50, 55, 57)]
+        for b_i, chord in enumerate(pad_chords):
+            onset_b = int(round(b_i * bar_len * sr))
+            _add_cyclic(buf_l, buf_r, onset_b, _synth_warm_strings_pad(chord, bar_len * 1.05, sr, amp=0.055 * bar_dyn[b_i]), pan=0.0)
+            _add_cyclic(buf_l, buf_r, onset_b, _synth_upright_bass_note(_midi_to_hz(38), bar_len * 0.85, sr, amp=0.17 * bar_dyn[b_i]), pan=0.0)
         phrase = [
-            (0.0, 50), (0.5, 57), (1.0, 62), (1.5, 63), (2.25, 62), (2.75, 57),
-            (3.5, 55), (4.0, 50), (4.5, 58), (5.0, 57), (5.75, 55), (6.5, 51), (7.25, 50),
+            (0.0, 50), (0.5, 57), (1.0, 62), (1.5, 63), (2.25, 62), (2.75, 57), (3.15, 58),
+            (3.5, 55), (4.0, 50), (4.5, 58), (5.0, 57), (5.75, 55), (6.5, 51), (7.0, 55), (7.45, 50),
         ]
         for beat_pos, mm in phrase:
             onset = int(round((beat_pos / 8.0) * dur * sr))
             pan = -0.25 if mm < 58 else 0.25
-            _add_cyclic(buf_l, buf_r, onset, _synth_pluck_note(_midi_to_hz(mm), 0.75, sr, amp=0.26, brightness=1.35), pan=pan)
+            _add_cyclic(buf_l, buf_r, onset, _synth_pluck_note(_midi_to_hz(mm), 0.75, sr, amp=0.24, brightness=1.30), pan=pan)
 
     elif norm == "whimsical_storybook":
-        # Fmaj -> Dm -> Bb -> C7 gentle storybook celesta & pizzicato waltz
+        # Fmaj -> Dm -> Bb -> C7 gentle storybook celesta, warm ensemble strings & pizzicato waltz
         chords = [(53, 57, 60), (50, 53, 57), (46, 50, 53), (48, 52, 55)]
         melody = [65, 69, 72, 69, 62, 65, 69, 65, 70, 69, 65, 62, 67, 64, 60, 64]
         bar_len = dur / 4.0
         for b_i, chord in enumerate(chords):
+            dyn = bar_dyn[b_i]
             b_on = int(round(b_i * bar_len * sr))
-            _add_cyclic(buf_l, buf_r, b_on, _synth_bass_note(_midi_to_hz(chord[0] - 12), bar_len * 0.7, sr, amp=0.22), pan=0.0)
+            _add_cyclic(buf_l, buf_r, b_on, _synth_warm_strings_pad(chord, bar_len * 1.04, sr, amp=0.068 * dyn), pan=0.0)
+            _add_cyclic(buf_l, buf_r, b_on, _synth_upright_bass_note(_midi_to_hz(chord[0] - 12), bar_len * 0.75, sr, amp=0.21 * dyn), pan=0.0)
             for k, m in enumerate(chord):
                 off = int(round((b_i + (k + 1) * 0.25) * bar_len * sr))
-                _add_cyclic(buf_l, buf_r, off, _synth_pluck_note(_midi_to_hz(m), 0.55, sr, amp=0.14, brightness=0.8), pan=-0.3 + 0.3 * k)
+                _add_cyclic(buf_l, buf_r, off, _synth_pluck_note(_midi_to_hz(m), 0.55, sr, amp=0.13 * dyn, brightness=0.8), pan=-0.3 + 0.3 * k)
         step = dur / len(melody)
         for i, mm in enumerate(melody):
             onset = int(round(i * step * sr))
-            _add_cyclic(buf_l, buf_r, onset, _synth_celesta_note(_midi_to_hz(mm), step * 1.4, sr, amp=0.19), pan=0.28 * math.sin(i * 0.7))
+            _add_cyclic(buf_l, buf_r, onset, _synth_celesta_note(_midi_to_hz(mm), step * 1.4, sr, amp=0.17), pan=0.28 * math.sin(i * 0.7))
+        # Bar-4 turnaround celesta grace sparkle
+        _add_cyclic(buf_l, buf_r, int(round(0.92 * dur * sr)), _synth_celesta_note(_midi_to_hz(72), 0.45, sr, amp=0.12), pan=-0.22)
 
     elif norm == "gothic_cathedral":
-        # Solemn pipe organ Dm -> Bb -> Gm -> A5 chorale with continuous pedal D2
+        # Solemn pipe organ Dm -> Bb -> Gm -> A5 chorale with continuous pedal D2 & warm choir pad
         f_pedal = _lock_freq(73.42, dur)
         f_oct = _lock_freq(146.83, dur)
         swell = 0.75 + 0.25 * np.sin(2.0 * np.pi * (1.0 / dur) * t)
-        pedal = (0.18 * np.sin(2.0 * np.pi * f_pedal * t) + 0.11 * np.sin(2.0 * np.pi * f_oct * t)) * swell
+        pedal = (0.16 * np.sin(2.0 * np.pi * f_pedal * t) + 0.10 * np.sin(2.0 * np.pi * f_oct * t)) * swell
         buf_l += pedal
         buf_r += pedal
         chords = [(50, 57, 62, 65), (46, 53, 58, 62), (43, 50, 55, 58), (45, 52, 57, 61)]
         bar_len = dur / 4.0
         for b_i, chord in enumerate(chords):
+            dyn = bar_dyn[b_i]
             onset = int(round(b_i * bar_len * sr))
+            _add_cyclic(buf_l, buf_r, onset, _synth_warm_strings_pad(chord[:3], bar_len * 1.08, sr, amp=0.075 * dyn), pan=0.0)
             for k, m in enumerate(chord):
-                _add_cyclic(buf_l, buf_r, onset, _synth_brass_note(_midi_to_hz(m), bar_len * 1.05, sr, amp=0.10), pan=-0.4 + 0.26 * k)
+                _add_cyclic(buf_l, buf_r, onset, _synth_brass_note(_midi_to_hz(m), bar_len * 1.05, sr, amp=0.095 * dyn), pan=-0.4 + 0.26 * k)
+            if b_i == 3:
+                _add_cyclic(buf_l, buf_r, onset + int(round(bar_len * 0.55 * sr)), _synth_felt_piano_note(_midi_to_hz(69), bar_len * 0.65, sr, amp=0.11), pan=0.18)
 
     elif norm == "chiptune_16bit":
-        # Classic 16-bit RPG C -> G -> Am -> F upbeat arpeggio adventure
+        # Classic 16-bit RPG C -> G -> Am -> F upbeat arpeggio adventure with warm pad foundation
         prog = [(60, 64, 67, 72), (55, 59, 62, 67), (57, 60, 64, 69), (53, 57, 60, 65)]
         bass_roots = [48, 43, 45, 41]
         bar_len = dur / 4.0
         for b_i, (arp, root) in enumerate(zip(prog, bass_roots, strict=True)):
+            dyn = bar_dyn[b_i]
+            _add_cyclic(buf_l, buf_r, int(round(b_i * bar_len * sr)), _synth_warm_strings_pad(arp[:3], bar_len * 1.02, sr, amp=0.055 * dyn), pan=0.0)
             for sub in range(8):
                 onset = int(round((b_i + sub / 8.0) * bar_len * sr))
-                note_m = arp[sub % len(arp)]
-                _add_cyclic(buf_l, buf_r, onset, _synth_pulse_note(_midi_to_hz(note_m), bar_len / 7.5, sr, duty=0.25, amp=0.13), pan=-0.25 if sub % 2 == 0 else 0.25)
+                note_m = arp[sub % len(arp)] + (12 if (b_i == 3 and sub >= 6) else 0)
+                _add_cyclic(buf_l, buf_r, onset, _synth_pulse_note(_midi_to_hz(note_m), bar_len / 7.5, sr, duty=0.25, amp=0.12 * dyn), pan=-0.25 if sub % 2 == 0 else 0.25)
                 if sub % 2 == 0:
                     bm = root if sub % 4 == 0 else root + 7
-                    _add_cyclic(buf_l, buf_r, onset, _synth_bass_note(_midi_to_hz(bm), bar_len / 4.2, sr, amp=0.21, punch=1.4), pan=0.0)
+                    _add_cyclic(buf_l, buf_r, onset, _synth_bass_note(_midi_to_hz(bm), bar_len / 4.2, sr, amp=0.20 * dyn, punch=1.4), pan=0.0)
 
     elif norm == "tense_thriller":
-        # F# Phrygian low ostinato + suspended minor-second tension pads + precision clock ticks
+        # F# Phrygian low ostinato + suspended minor-second tension string pads + precision clock ticks
         ostinato = [42, 42, 43, 42, 42, 45, 43, 42] * 2
         step = dur / len(ostinato)
-        f_pad1 = _lock_freq(185.0, dur)   # F#3
-        f_pad2 = _lock_freq(196.0, dur)   # G3 minor-second tension
+        f_pad1 = _lock_freq(185.0, dur)
+        f_pad2 = _lock_freq(196.0, dur)
         swell = 0.55 + 0.45 * np.sin(2.0 * np.pi * (1.0 / dur) * t)
-        buf_l += 0.08 * np.sin(2.0 * np.pi * f_pad1 * t) * swell
-        buf_r += 0.08 * np.sin(2.0 * np.pi * f_pad2 * t) * swell
+        buf_l += 0.075 * np.sin(2.0 * np.pi * f_pad1 * t) * swell
+        buf_r += 0.075 * np.sin(2.0 * np.pi * f_pad2 * t) * swell
+        bar_len = dur / 4.0
+        for b_i, chord in enumerate(((54, 61, 66), (55, 61, 67), (54, 61, 66), (54, 60, 67))):
+            _add_cyclic(buf_l, buf_r, int(round(b_i * bar_len * sr)), _synth_warm_strings_pad(chord, bar_len * 1.04, sr, amp=0.062 * bar_dyn[b_i]), pan=0.0)
         for i, bm in enumerate(ostinato):
             onset = int(round(i * step * sr))
-            _add_cyclic(buf_l, buf_r, onset, _synth_bass_note(_midi_to_hz(bm), step * 0.72, sr, amp=0.26, punch=1.5), pan=0.0)
-            _add_cyclic(buf_l, buf_r, onset, _synth_soft_perc(rng, 0.09, sr, kind="tick", amp=0.075), pan=0.35 if i % 2 == 0 else -0.35)
-            if i in (4, 12):
-                _add_cyclic(buf_l, buf_r, onset, _synth_felt_piano_note(_midi_to_hz(66 if i == 4 else 67), 1.2, sr, amp=0.15), pan=-0.2)
+            _add_cyclic(buf_l, buf_r, onset, _synth_upright_bass_note(_midi_to_hz(bm), step * 0.78, sr, amp=0.24, punch=1.5), pan=0.0)
+            _add_cyclic(buf_l, buf_r, onset, _synth_soft_perc(rng, 0.09, sr, kind="tick", amp=0.068), pan=0.35 if i % 2 == 0 else -0.35)
+            if i in (4, 12, 14):
+                note_m = 66 if i == 4 else (67 if i == 12 else 69)
+                _add_cyclic(buf_l, buf_r, onset, _synth_felt_piano_note(_midi_to_hz(note_m), 1.1, sr, amp=0.14), pan=-0.2)
 
     else:  # quiet_melancholy
-        # Em9 -> Cmaj7 -> G -> D/F# felt piano broken chords + warm string fifths
+        # Em9 -> Cmaj7 -> G -> D/F# felt piano broken chords + warm ensemble strings & woody root bass
         f_e = _lock_freq(164.81, dur)
         f_b = _lock_freq(246.94, dur)
         swell = 0.65 + 0.35 * np.sin(2.0 * np.pi * (1.0 / dur) * t)
-        str_l = 0.085 * np.sin(2.0 * np.pi * f_e * t) * swell
-        str_r = 0.085 * np.sin(2.0 * np.pi * f_b * t) * swell
+        str_l = 0.075 * np.sin(2.0 * np.pi * f_e * t) * swell
+        str_r = 0.075 * np.sin(2.0 * np.pi * f_b * t) * swell
         buf_l += str_l
         buf_r += str_r
         arps = [
@@ -597,18 +733,30 @@ def synthesize_music_score_wav(
             (55, 59, 62, 67),
             (54, 57, 62, 66),
         ]
+        bass_notes = (40, 36, 43, 42)
         bar_len = dur / 4.0
-        for b_i, arp in enumerate(arps):
+        for b_i, (arp, bm) in enumerate(zip(arps, bass_notes, strict=True)):
+            dyn = bar_dyn[b_i]
+            b_on = int(round(b_i * bar_len * sr))
+            _add_cyclic(buf_l, buf_r, b_on, _synth_warm_strings_pad(arp[:3], bar_len * 1.04, sr, amp=0.072 * dyn), pan=0.0)
+            _add_cyclic(buf_l, buf_r, b_on, _synth_upright_bass_note(_midi_to_hz(bm), bar_len * 0.85, sr, amp=0.18 * dyn), pan=0.0)
             for k, m in enumerate(arp):
                 onset = int(round((b_i + k * 0.25) * bar_len * sr))
-                _add_cyclic(buf_l, buf_r, onset, _synth_felt_piano_note(_midi_to_hz(m), bar_len * 0.85, sr, amp=0.20), pan=-0.28 + 0.18 * k)
+                _add_cyclic(buf_l, buf_r, onset, _synth_felt_piano_note(_midi_to_hz(m), bar_len * 0.85, sr, amp=0.18 * dyn), pan=-0.28 + 0.18 * k)
+            if b_i == 3:
+                _add_cyclic(buf_l, buf_r, b_on + int(round(bar_len * 0.78 * sr)), _synth_felt_piano_note(_midi_to_hz(67), bar_len * 0.35, sr, amp=0.12), pan=0.22)
 
-    # DC remove + joint stereo RMS mastering tuned for clean dialogue underscore (never muddy or hot)
+    # Analog stereo chorus warmth + gentle >7.5 kHz HF rolloff so underscore sits softly behind speech
+    buf_l, buf_r = _apply_stereo_chorus_warmth(buf_l, buf_r, sr, dur, mix=0.18)
+    buf_l = _apply_gentle_hf_rolloff(buf_l, sr, cutoff_hz=7500.0)
+    buf_r = _apply_gentle_hf_rolloff(buf_r, sr, cutoff_hz=7500.0)
+
+    # DC remove + joint stereo RMS mastering tuned for full, present cinematic underscore
     buf_l = buf_l - float(np.mean(buf_l))
     buf_r = buf_r - float(np.mean(buf_r))
     rms = float(np.sqrt(0.5 * (np.mean(buf_l * buf_l) + np.mean(buf_r * buf_r))))
     if rms > 1e-7:
-        gain = min(5.0, 0.095 / rms)
+        gain = min(6.0, 0.135 / rms)
         buf_l *= gain
         buf_r *= gain
 

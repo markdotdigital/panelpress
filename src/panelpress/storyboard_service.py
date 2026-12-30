@@ -5,8 +5,19 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from panelpress.models import Balloon, Caption, Page, ProjectState, SfxItem, Slot
+from panelpress.models import (
+    Balloon,
+    Caption,
+    Page,
+    PageCausalBeat,
+    ProjectState,
+    SfxItem,
+    Slot,
+    SlotBeatSpec,
+    StorySpine,
+)
 from panelpress.project_store import ProjectStore, validate_slug
+from panelpress.script_lint import max_balloons_for_slot
 from panelpress.style_presets import resolve_style_preset
 from panelpress.templates_meta import KOMA_TEMPLATES, resolve_template_id
 
@@ -373,6 +384,10 @@ def _build_slot_for_beat(
     scene_loc: str | None,
     cast_ids_known: set[str],
     cast_name_to_id: dict[str, str] | None = None,
+    template_id: str = "establishing_5panel",
+    slot_beat: SlotBeatSpec | None = None,
+    max_balloons_override: int | None = None,
+    warnings_out: list[str] | None = None,
 ) -> Slot:
     desc = str(beat.get("description") or beat.get("prompt") or "").strip()
     chunks = [
@@ -394,6 +409,8 @@ def _build_slot_for_beat(
             for rb in beat["balloons"]:
                 if isinstance(rb, dict) and rb.get("speaker"):
                     candidate_speakers.append(str(rb.get("speaker") or ""))
+        if slot_beat and slot_beat.visible_speakers:
+            candidate_speakers.extend(slot_beat.visible_speakers)
         for raw_spk in candidate_speakers:
             spk_low = raw_spk.strip().lower()
             if spk_low and spk_low in cast_name_to_id:
@@ -403,36 +420,70 @@ def _build_slot_for_beat(
     raw_pt = str(beat.get("panel_type") or ("character" if cast_ids else "environment")).strip().lower()
     panel_type: Any = raw_pt if raw_pt in {"character", "environment"} else ("character" if cast_ids else "environment")
 
+    is_silent_beat = bool(beat.get("silent") is True or (slot_beat is not None and slot_beat.silent))
+    cross_gutter_beat = bool(
+        beat.get("cross_gutter") is True
+        or (slot_beat is not None and slot_beat.cross_gutter_lettering)
+    )
+
     balloons: list[Balloon] = []
-    raw_balloons = beat.get("balloons")
-    if isinstance(raw_balloons, list):
-        for raw_b in raw_balloons:
-            if isinstance(raw_b, dict) and str(raw_b.get("text") or "").strip():
-                b_style_raw = str(raw_b.get("style") or raw_b.get("dialogue_style") or "speech").strip().lower()
-                balloons.append(
-                    Balloon(
-                        speaker=str(raw_b.get("speaker") or (cast_ids[0] if cast_ids else "Hero")).strip(),
-                        text=str(raw_b["text"]).strip(),
-                        style=_STYLE_SYNONYMS.get(b_style_raw, "speech"),
-                        position=str(raw_b.get("position") or "auto").strip() or "auto",
-                    )
-                )
-    dlg = str(beat.get("dialogue") or "").strip()
-    if dlg:
-        raw_dstyle = str(beat.get("dialogue_style") or beat.get("style") or "speech").strip().lower()
-        norm_dstyle: Any = _STYLE_SYNONYMS.get(raw_dstyle, "speech")
-        balloons.append(
-            Balloon(
-                speaker=str(beat.get("speaker") or (cast_ids[0] if cast_ids else "Hero")).strip(),
-                text=dlg,
-                style=norm_dstyle,
-                position="auto",
-            )
-        )
     captions: list[Caption] = []
-    cap = str(beat.get("caption") or "").strip()
-    if cap:
-        captions.append(Caption(text=cap, position="top"))
+    if not is_silent_beat:
+        raw_balloons = beat.get("balloons")
+        if isinstance(raw_balloons, list):
+            for raw_b in raw_balloons:
+                if isinstance(raw_b, dict) and str(raw_b.get("text") or "").strip():
+                    b_style_raw = str(raw_b.get("style") or raw_b.get("dialogue_style") or "speech").strip().lower()
+                    balloons.append(
+                        Balloon(
+                            speaker=str(raw_b.get("speaker") or (cast_ids[0] if cast_ids else "Hero")).strip(),
+                            text=str(raw_b["text"]).strip(),
+                            style=_STYLE_SYNONYMS.get(b_style_raw, "speech"),
+                            position=str(raw_b.get("position") or "auto").strip() or "auto",
+                            cross_gutter=bool(raw_b.get("cross_gutter", False)),
+                        )
+                    )
+        dlg = str(beat.get("dialogue") or "").strip()
+        if dlg:
+            raw_dstyle = str(beat.get("dialogue_style") or beat.get("style") or "speech").strip().lower()
+            norm_dstyle: Any = _STYLE_SYNONYMS.get(raw_dstyle, "speech")
+            balloons.append(
+                Balloon(
+                    speaker=str(beat.get("speaker") or (cast_ids[0] if cast_ids else "Hero")).strip(),
+                    text=dlg,
+                    style=norm_dstyle,
+                    position="auto",
+                    cross_gutter=cross_gutter_beat,
+                )
+            )
+
+        # Enforce per-panel balloon cap (<= 2 standard, <= 3 wide dialogue/splash) so layouts stay legible
+        balloon_cap = (
+            max(1, int(max_balloons_override))
+            if max_balloons_override is not None
+            else max_balloons_for_slot(template_id, slot_id)
+        )
+        if len(balloons) > balloon_cap:
+            orig_count = len(balloons)
+            balloons = balloons[:balloon_cap]
+            if warnings_out is not None:
+                warnings_out.append(
+                    f"p{page_number}_{slot_id}: capped {orig_count} balloons to {balloon_cap} (per-panel readability limit)."
+                )
+
+        if cross_gutter_beat and balloons and not any(b.cross_gutter for b in balloons):
+            balloons[0].cross_gutter = True
+
+        cap = str(beat.get("caption") or "").strip()
+        if cap:
+            captions.append(
+                Caption(
+                    text=cap,
+                    position="top",
+                    cross_gutter=bool(cross_gutter_beat and not balloons),
+                )
+            )
+
     sfx_items: list[SfxItem] = []
     raw_sfx_val = beat.get("sfx")
     if isinstance(raw_sfx_val, (list, tuple)):
@@ -455,6 +506,15 @@ def _build_slot_for_beat(
         if raw_sfx:
             sfx_items.append(SfxItem(text=raw_sfx, position="auto"))
 
+    raw_breakouts = beat.get("breakout_edges")
+    if raw_breakouts is None and slot_beat is not None and slot_beat.breakout_edges:
+        raw_breakouts = slot_beat.breakout_edges
+    clean_breakouts = [
+        str(e).strip().lower()
+        for e in (raw_breakouts or [])
+        if str(e).strip().lower() in {"top", "bottom", "left", "right"}
+    ]
+
     slot_kwargs: dict[str, Any] = {
         "slot_id": slot_id,
         "panel_id": f"p{page_number}_{slot_id}",
@@ -464,6 +524,8 @@ def _build_slot_for_beat(
         "balloons": balloons,
         "captions": captions,
         "sfx": sfx_items,
+        "breakout_edges": clean_breakouts,
+        "breakout_strength": 0.72 if clean_breakouts else 0.0,
     }
     if beat.get("shot_scale"):
         norm_shot = _normalize_shot_scale(beat["shot_scale"])
@@ -498,10 +560,13 @@ def scaffold_storyboard_for_project(
     scenes: list[dict[str, Any]] | None = None,
     script_text: str | None = None,
     style_preset: str | None = None,
+    story_spine: StorySpine | dict[str, Any] | None = None,
+    page_beats: list[PageCausalBeat | dict[str, Any]] | None = None,
+    max_balloons_per_slot: int | None = None,
     replace_existing_empty: bool = True,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Validate and scaffold multi-page Koma-Wari storyboards from structured scenes or raw script text."""
+    """Validate and scaffold multi-page Koma-Wari storyboards honoring StorySpine, PageCausalBeats, and per-panel balloon caps."""
     clean_slug = validate_slug(slug)
     eff_scenes = list(scenes or [])
     if not eff_scenes and script_text and script_text.strip():
@@ -511,8 +576,28 @@ def scaffold_storyboard_for_project(
         if resolve_style_preset(str(style_preset).strip()) is None:
             raise ValueError(f"Unknown style_preset {style_preset!r}")
 
+    parsed_spine: StorySpine | None = (
+        story_spine
+        if isinstance(story_spine, StorySpine)
+        else (StorySpine.model_validate(story_spine) if isinstance(story_spine, dict) else None)
+    )
+    parsed_beats: list[PageCausalBeat] | None = (
+        [
+            b if isinstance(b, PageCausalBeat) else PageCausalBeat.model_validate(b)
+            for b in page_beats
+            if isinstance(b, (PageCausalBeat, dict))
+        ]
+        if page_beats is not None
+        else None
+    )
+
+    def _resolve_page_beat_map(proj: ProjectState) -> dict[int, PageCausalBeat]:
+        active = parsed_beats if parsed_beats is not None else list(proj.page_beats or [])
+        return {pb.page_number: pb for pb in active}
+
     if dry_run:
         project = project_store.get_project(clean_slug)
+        beats_by_page = _resolve_page_beat_map(project)
         can_reuse_p1 = _page_one_is_reusable(project, replace_existing_empty)
         cast_known = set(project.cast.keys())
         cast_name_to_id: dict[str, str] = {}
@@ -524,6 +609,9 @@ def scaffold_storyboard_for_project(
         next_page_num = max([p.page_number for p in project.pages] + [0]) + 1
         reused_p1 = False
         preview_pages: list[dict[str, Any]] = []
+        storyboard_warnings: list[str] = []
+        total_slots_preview = 0
+        silent_slots_preview = 0
         for item in planned:
             if not reused_p1 and can_reuse_p1:
                 reused_p1 = True
@@ -531,26 +619,44 @@ def scaffold_storyboard_for_project(
             else:
                 page_num = next_page_num
                 next_page_num += 1
+            pb = beats_by_page.get(page_num)
+            scene_hdr = item["title"]
+            if pb and pb.scene_location and re.fullmatch(r"Scene \d+", scene_hdr):
+                scene_hdr = pb.scene_location
             # Validate every beat against the exact Slot Pydantic schema in dry-run too
             for s_idx, sid in enumerate(item["slot_ids"]):
+                total_slots_preview += 1
                 if s_idx < len(item["beats"]):
-                    _build_slot_for_beat(
+                    slot_preview = _build_slot_for_beat(
                         slot_id=sid,
                         page_number=page_num,
                         beat=item["beats"][s_idx],
                         scene_loc=item["location_id"],
                         cast_ids_known=cast_known,
                         cast_name_to_id=cast_name_to_id,
+                        template_id=item["template_id"],
+                        slot_beat=(pb.slot_beats.get(sid) if pb else None),
+                        max_balloons_override=max_balloons_per_slot,
+                        warnings_out=storyboard_warnings,
                     )
+                    if not slot_preview.balloons and not slot_preview.captions:
+                        silent_slots_preview += 1
+                else:
+                    silent_slots_preview += 1
             preview_pages.append(
                 {
                     "page_number": page_num,
                     "template_id": item["template_id"],
-                    "scene_header": item["title"],
+                    "scene_header": scene_hdr,
                     "slot_count": len(item["beats"]),
                     "template_slot_capacity": item["slot_count"],
                     "beats": item["beats"],
                 }
+            )
+        if total_slots_preview >= 6 and (silent_slots_preview / float(total_slots_preview)) < 0.25:
+            storyboard_warnings.append(
+                f"Low silent-beat breathing room ({silent_slots_preview}/{total_slots_preview} silent slots); "
+                "mark pure action/reaction beats silent=true or run Writers' Room Pass 2."
             )
         return {
             "ok": True,
@@ -558,6 +664,10 @@ def scaffold_storyboard_for_project(
             "dry_run": True,
             "pages_storyboarded": len(preview_pages),
             "pages": preview_pages,
+            "storyboard_warnings": storyboard_warnings,
+            "honored_story_spine": bool(parsed_spine or project.story_spine),
+            "honored_page_beats": len(beats_by_page),
+            "silent_slot_count": silent_slots_preview,
         }
 
     with project_store.get_lock(clean_slug):
@@ -565,7 +675,12 @@ def scaffold_storyboard_for_project(
         applied_style: str | None = None
         if style_preset and str(style_preset).strip():
             applied_style = _apply_style_preset_to_project(project, str(style_preset).strip())
+        if parsed_spine is not None:
+            project.story_spine = parsed_spine
+        if parsed_beats is not None:
+            project.page_beats = list(parsed_beats)
 
+        beats_by_page = _resolve_page_beat_map(project)
         can_reuse_p1 = _page_one_is_reusable(project, replace_existing_empty)
 
         cast_known = set(project.cast.keys())
@@ -579,6 +694,9 @@ def scaffold_storyboard_for_project(
         next_page_num = max([p.page_number for p in project.pages] + [0]) + 1
         reused_p1 = False
         created_summary: list[dict[str, Any]] = []
+        storyboard_warnings: list[str] = []
+        total_slots_created = 0
+        silent_slots_created = 0
 
         for item in planned:
             tpl_id = item["template_id"]
@@ -592,7 +710,6 @@ def scaffold_storyboard_for_project(
                 target_page = project.pages[0]
                 page_num = target_page.page_number
                 target_page.template_id = tpl_id
-                target_page.scene_header = scene_title
             else:
                 page_num = next_page_num
                 next_page_num += 1
@@ -603,20 +720,40 @@ def scaffold_storyboard_for_project(
                 )
                 project.pages.append(target_page)
 
+            pb = beats_by_page.get(page_num)
+            if pb and pb.scene_location and re.fullmatch(r"Scene \d+", scene_title):
+                scene_title = pb.scene_location
+            target_page.scene_header = scene_title
+
             new_slots: dict[str, Slot] = {}
+            any_cross_gutter = False
             for s_idx, sid in enumerate(tpl_slot_ids):
+                total_slots_created += 1
                 if s_idx < len(beats):
-                    new_slots[sid] = _build_slot_for_beat(
+                    sb = pb.slot_beats.get(sid) if pb else None
+                    slot_obj = _build_slot_for_beat(
                         slot_id=sid,
                         page_number=page_num,
                         beat=beats[s_idx],
                         scene_loc=scene_loc,
                         cast_ids_known=cast_known,
                         cast_name_to_id=cast_name_to_id,
+                        template_id=tpl_id,
+                        slot_beat=sb,
+                        max_balloons_override=max_balloons_per_slot,
+                        warnings_out=storyboard_warnings,
                     )
+                    if sb and sb.cross_gutter_lettering:
+                        any_cross_gutter = True
+                    new_slots[sid] = slot_obj
                 else:
                     new_slots[sid] = Slot(slot_id=sid, panel_id=f"p{page_num}_{sid}")
+                if not new_slots[sid].balloons and not new_slots[sid].captions:
+                    silent_slots_created += 1
+
             target_page.slots = new_slots
+            if any_cross_gutter:
+                target_page.dynamic_gutter_crossing = True
             target_page.composite_path = None
             target_page.critic_report = None
 
@@ -629,6 +766,12 @@ def scaffold_storyboard_for_project(
                 }
             )
 
+        if total_slots_created >= 6 and (silent_slots_created / float(total_slots_created)) < 0.25:
+            storyboard_warnings.append(
+                f"Low silent-beat breathing room ({silent_slots_created}/{total_slots_created} silent slots); "
+                "mark pure action/reaction beats silent=true or run Writers' Room Pass 2."
+            )
+
         saved = project_store.save_project(project)
 
     return {
@@ -638,5 +781,9 @@ def scaffold_storyboard_for_project(
         "applied_style_preset": applied_style,
         "pages_storyboarded": len(created_summary),
         "pages": created_summary,
+        "storyboard_warnings": storyboard_warnings,
+        "honored_story_spine": bool(saved.story_spine),
+        "honored_page_beats": len(beats_by_page),
+        "silent_slot_count": silent_slots_created,
         "project": saved.model_dump(mode="json"),
     }

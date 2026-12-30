@@ -72,6 +72,8 @@ class ChapterStartBody(BaseModel):
     auto_clean_script: bool = True
     strict_lint: bool = False
     audit_existing_cast_sheets: bool | None = None
+    run_writers_room: bool = False
+    writers_room_engine_id: str | None = None
     run_qa: bool = True
     max_autofix_per_slot: int = Field(default=1, ge=0, le=2)
     run_audio: bool = True
@@ -150,6 +152,8 @@ def chapter_start(
             auto_clean_script=body.auto_clean_script,
             strict_lint=body.strict_lint,
             audit_existing_cast_sheets=body.audit_existing_cast_sheets,
+            run_writers_room=body.run_writers_room,
+            writers_room_engine_id=body.writers_room_engine_id,
             run_qa=body.run_qa,
             max_autofix_per_slot=body.max_autofix_per_slot,
             run_audio=body.run_audio,

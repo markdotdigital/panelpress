@@ -33,6 +33,7 @@ import type {
   EngineEntry,
   ExportEpisodeReelResponse,
   ExportMotionComicResponse,
+  MixAnalysis,
   MotionAspectRatio,
   NormRect,
   Page,
@@ -529,6 +530,7 @@ export function ComicPlayerModal({
   const [exportingMix, setExportingMix] = useState(false);
   const [exportMixUrl, setExportMixUrl] = useState<string | null>(null);
   const [exportMixMeta, setExportMixMeta] = useState<string | null>(null);
+  const [exportMixAnalysis, setExportMixAnalysis] = useState<MixAnalysis | null>(null);
   const [exportMixError, setExportMixError] = useState<string | null>(null);
   const [videoAspect, setVideoAspect] = useState<MotionAspectRatio>("landscape");
   const [videoSubtitles, setVideoSubtitles] = useState(false);
@@ -578,6 +580,7 @@ export function ComicPlayerModal({
     setExportingReel(false);
     setExportMixUrl(null);
     setExportMixMeta(null);
+    setExportMixAnalysis(null);
     setExportMixError(null);
     setExportVideoJobId(null);
     setExportVideoProgressPct(null);
@@ -2552,6 +2555,9 @@ export function ComicPlayerModal({
                 setExportMixMeta(
                   `${chLabel} · ${res.duration_sec.toFixed(1)}s · ${res.spoken_count}v/${res.sfx_count}sfx`
                 );
+                if (res.mix_analysis) {
+                  setExportMixAnalysis(res.mix_analysis);
+                }
               } catch (err) {
                 setExportMixError(err instanceof Error ? err.message : "Audio Drama export failed");
               } finally {
@@ -2577,6 +2583,62 @@ export function ComicPlayerModal({
           {exportMixError && (
             <p className="text-[10px] text-[#E5484D]">{exportMixError}</p>
           )}
+          {exportMixAnalysis && (() => {
+            const grade = String(exportMixAnalysis.quality_grade || "pass").toUpperCase();
+            const lufs =
+              exportMixAnalysis.ebur128_integrated_lufs ?? exportMixAnalysis.integrated_lufs;
+            const dbtp =
+              exportMixAnalysis.ebur128_true_peak_dbtp ?? exportMixAnalysis.true_peak_dbfs;
+            const ratioDb = exportMixAnalysis.music_to_dialogue_db;
+            const gradeClass =
+              grade === "FAIL"
+                ? "bg-[#E5484D]/20 border-[#E5484D]/50 text-[#E5484D]"
+                : grade === "WARN"
+                ? "bg-amber-500/20 border-amber-400/50 text-amber-200"
+                : "bg-emerald-500/20 border-emerald-400/50 text-emerald-300";
+            return (
+              <div
+                data-testid="audio-mix-telemetry"
+                className="p-2 rounded-lg bg-[#12141A] border border-white/[0.08] space-y-1 text-[10px]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold uppercase tracking-wider text-[#8C93A3]">
+                    Mix Telemetry
+                  </span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded border font-mono font-bold ${gradeClass}`}
+                  >
+                    {grade}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-1 font-mono text-[10px]">
+                  <div className="px-1.5 py-1 rounded bg-[#0B0C0F] border border-white/[0.06]">
+                    <div className="text-[9px] text-[#8C93A3]">LUFS</div>
+                    <div className="text-[#E6E8EC]">
+                      {typeof lufs === "number" ? lufs.toFixed(1) : "—"}
+                    </div>
+                  </div>
+                  <div className="px-1.5 py-1 rounded bg-[#0B0C0F] border border-white/[0.06]">
+                    <div className="text-[9px] text-[#8C93A3]">dBTP</div>
+                    <div className="text-[#E6E8EC]">
+                      {typeof dbtp === "number" ? dbtp.toFixed(1) : "—"}
+                    </div>
+                  </div>
+                  <div className="px-1.5 py-1 rounded bg-[#0B0C0F] border border-white/[0.06]">
+                    <div className="text-[9px] text-[#8C93A3]">Score/Voice dB</div>
+                    <div className="text-[#E6E8EC]">
+                      {typeof ratioDb === "number" ? `${ratioDb.toFixed(1)} dB` : "—"}
+                    </div>
+                  </div>
+                </div>
+                {exportMixAnalysis.diagnostics?.length > 0 && (
+                  <div className="text-[9.5px] text-amber-200/90 leading-snug">
+                    {exportMixAnalysis.diagnostics[0]}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
           <div className="space-y-1.5 pt-2 border-t border-white/[0.06]" data-testid="motion-comic-export-section">
             <div className="flex items-center justify-between gap-2 text-[10px] text-[#A6ADBC]">
               <span className="font-semibold uppercase tracking-wider text-[#8C93A3]">
@@ -2694,6 +2756,9 @@ export function ComicPlayerModal({
                     setExportVideoMeta(
                       `${res.width}x${res.height} · ${res.duration_sec.toFixed(1)}s · ${mb}MB`
                     );
+                    if (res.mix_analysis) {
+                      setExportMixAnalysis(res.mix_analysis);
+                    }
                   };
                   const myVideoSeq = ++videoPollSeqRef.current;
                   try {
@@ -3069,6 +3134,9 @@ export function ComicPlayerModal({
                         setExportReelMeta(
                           `${finalRes.chapter_count}ch · ${finalRes.duration_sec.toFixed(1)}s · ${(finalRes.size_bytes / (1024 * 1024)).toFixed(1)}MB`
                         );
+                        if (finalRes.mix_analysis) {
+                          setExportMixAnalysis(finalRes.mix_analysis);
+                        }
                       }
                     } catch (err) {
                       if (reelPollSeqRef.current === myReelSeq) {

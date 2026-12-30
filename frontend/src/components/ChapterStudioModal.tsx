@@ -98,6 +98,7 @@ export function ChapterStudioModal({
   const [pipelineMode, setPipelineMode] = useState<"overlapped" | "sequential">("overlapped");
   const [autoCleanScript, setAutoCleanScript] = useState(true);
   const [strictLint, setStrictLint] = useState(false);
+  const [runWritersRoom, setRunWritersRoom] = useState(false);
   const [runQa, setRunQa] = useState(true);
   const [runAudio, setRunAudio] = useState(true);
   const [exportPdf, setExportPdf] = useState(true);
@@ -157,6 +158,7 @@ export function ChapterStudioModal({
         pipeline_mode: pipelineMode,
         auto_clean_script: autoCleanScript,
         strict_lint: strictLint,
+        run_writers_room: runWritersRoom,
         run_qa: runQa,
         max_autofix_per_slot: 1,
         run_audio: runAudio,
@@ -734,6 +736,16 @@ export function ChapterStudioModal({
                       onChange={(e) => setStrictLint(e.target.checked)}
                     />
                     <span>Strict Lint Gate</span>
+                  </label>
+                  <label className="flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      data-testid="chapter-writers-room-toggle"
+                      checked={runWritersRoom}
+                      disabled={isRunning}
+                      onChange={(e) => setRunWritersRoom(e.target.checked)}
+                    />
+                    <span>4-Pass Writers&apos; Room Polish (Spine + Subtext + Cold-Reader)</span>
                   </label>
                 </div>
 

@@ -62,7 +62,8 @@ export type AdapterType =
   | "kokoro_tts"
   | "qwen3_tts"
   | "openai_tts"
-  | "elevenlabs_tts";
+  | "elevenlabs_tts"
+  | "gemini_tts";
 
 export type EngineStatus =
   | "online"
@@ -93,6 +94,7 @@ export interface Balloon {
   lock_coords: boolean;
   tail_target: NormPoint | null;
   linked_to?: string | null;
+  cross_gutter?: boolean;
 }
 
 export interface Caption {
@@ -101,6 +103,7 @@ export interface Caption {
   position: string;
   coords: NormRect | null;
   lock_coords: boolean;
+  cross_gutter?: boolean;
 }
 
 export type SfxStyle =
@@ -123,6 +126,7 @@ export interface SfxItem {
   sfx_style?: SfxStyle;
   scale?: number;
   curve?: number;
+  cross_gutter?: boolean;
 }
 
 export interface VlmQaReport {
@@ -246,6 +250,9 @@ export interface Slot {
   balloons: Balloon[];
   captions: Caption[];
   sfx: SfxItem[];
+  breakout_edges?: Array<"top" | "bottom" | "left" | "right">;
+  breakout_strength?: number;
+  breakout_mask_path?: string | null;
   seed: number | null;
   engine_id: string | null;
   model: string | null;
@@ -296,6 +303,7 @@ export interface Page {
   cover_meta: CoverMeta | null;
   composite_path: string | null;
   critic_report?: PageCriticReport | null;
+  dynamic_gutter_crossing?: boolean;
   slots: Record<string, Slot>;
   snapshots: PageSnapshot[];
 }
@@ -365,6 +373,11 @@ export interface CastMember {
   archetype?: string;
   personality?: string;
   speech_style?: string;
+  cadence?: string;
+  subtext_avoidance?: string;
+  verbal_habits?: string[];
+  never_says?: string[];
+  sample_lines?: string[];
   relationships?: string;
   lora_name: string | null;
   lora_strength: number;
@@ -680,6 +693,7 @@ export interface CloneNextChapterRequest {
 
 export type ChapterJobStage =
   | "idle"
+  | "writers_room"
   | "cast_sheets"
   | "location_sheets"
   | "greenlight_checkpoint"
@@ -715,6 +729,8 @@ export interface ChapterProductionJob {
   strict_lint?: boolean;
   audit_existing_cast_sheets?: boolean | null;
   pipeline_mode?: "overlapped" | "sequential";
+  run_writers_room?: boolean;
+  writers_room_engine_id?: string | null;
   run_qa: boolean;
   max_autofix_per_slot: number;
   run_audio: boolean;
@@ -754,6 +770,8 @@ export interface ChapterStartRequest {
   auto_clean_script?: boolean;
   strict_lint?: boolean;
   audit_existing_cast_sheets?: boolean | null;
+  run_writers_room?: boolean;
+  writers_room_engine_id?: string | null;
   run_qa?: boolean;
   max_autofix_per_slot?: number;
   run_audio?: boolean;
@@ -1716,6 +1734,24 @@ export interface ExportAudioDramaRequest {
   engine_id?: string | null;
 }
 
+export interface MixAnalysis {
+  integrated_lufs: number;
+  overall_rms_dbfs: number;
+  true_peak_dbfs: number;
+  clipping_samples: number;
+  dialogue_rms_dbfs: number | null;
+  music_under_speech_dbfs: number | null;
+  music_in_gaps_dbfs: number | null;
+  music_to_dialogue_db: number | null;
+  dynamic_range_db: number;
+  music_auto_trim_db: number;
+  quality_grade: "pass" | "warn" | "fail" | string;
+  diagnostics: string[];
+  ebur128_integrated_lufs?: number | null;
+  ebur128_true_peak_dbtp?: number | null;
+  ebur128_lra_lu?: number | null;
+}
+
 export interface ExportAudioDramaResponse {
   ok: boolean;
   slug: string;
@@ -1733,6 +1769,7 @@ export interface ExportAudioDramaResponse {
   music_gain?: number;
   music_theme?: string | null;
   spatial_panned_beats?: number;
+  mix_analysis?: MixAnalysis | null;
   warnings?: string[];
 }
 
@@ -1798,6 +1835,7 @@ export interface ExportMotionComicResponse {
   include_music?: boolean;
   music_gain?: number;
   music_theme?: string | null;
+  mix_analysis?: MixAnalysis | null;
   warnings?: string[];
 }
 
@@ -1854,6 +1892,158 @@ export interface ExportEpisodeReelResponse {
   aspect_ratio: MotionAspectRatio | string;
   include_chapter_bumpers?: boolean;
   include_music?: boolean;
+  mix_analysis?: MixAnalysis | null;
+}
+
+export interface WritersRoomSlopIssue {
+  code: string;
+  severity: string;
+  location: string;
+  message: string;
+  auto_cleaned?: boolean;
+  before?: string | null;
+  after?: string | null;
+}
+
+export interface WritersRoomSlopAudit {
+  passed: boolean;
+  slop_issue_count: number;
+  balloon_count: number;
+  caption_count: number;
+  interior_slot_count: number;
+  silent_slot_count: number;
+  silent_panel_pct: number;
+  median_words_per_balloon: number;
+  mean_words_per_balloon: number;
+  issues: WritersRoomSlopIssue[];
+}
+
+export interface WritersRoomSlopAuditResponse {
+  ok: boolean;
+  slug: string;
+  audit: WritersRoomSlopAudit;
+}
+
+export interface WritersRoomSpine {
+  premise?: string;
+  concrete_stakes?: string;
+  human_conflict?: string;
+  protagonist_goal?: string;
+  protagonist_flaw?: string;
+  antagonist_logic?: string;
+  antagonist_plan?: string;
+  irreversible_turn?: string;
+  climax_mechanism?: string;
+  ending_resonance?: string;
+  setup_payoff_chain?: Array<{
+    element: string;
+    setup_page: number;
+    payoff_page: number;
+    how: string;
+  }>;
+  banned_cliches?: string[];
+}
+
+export interface WritersRoomStoryCoherenceDeterministic {
+  passed: boolean;
+  coherence_score: number;
+  issue_count: number;
+  slop_issue_count: number;
+  issues: WritersRoomSlopIssue[];
+  slop_issues?: WritersRoomSlopIssue[];
+  metrics: {
+    interior_page_count: number;
+    balloon_count: number;
+    total_spoken_words: number;
+    avg_words_per_page: number;
+    median_words_per_balloon: number;
+    mean_words_per_balloon: number;
+    short_fragment_pct: number;
+    silent_panel_pct: number;
+    has_story_spine: boolean;
+    has_page_beats: boolean;
+    sample_line_parrots: number;
+    speaker_mismatches: number;
+    unbridged_jumps: number;
+  };
+}
+
+export interface WritersRoomColdReaderAudit {
+  cold_reader_summary?: string;
+  clarity_score?: number;
+  naturalness_score?: number;
+  scores?: {
+    clarity_and_stakes: number;
+    causal_continuity: number;
+    character_motivation: number;
+    dialogue_naturalness: number;
+    setup_and_payoff: number;
+  };
+  llm_score?: number;
+  confusions?: string[];
+  naturalness_issues?: string[];
+  panel_defects?: Array<{
+    page_number?: number;
+    slot_id?: string;
+    category?: string;
+    issue?: string;
+    concrete_fix?: string;
+  }>;
+  verdict?: string;
+  passed?: boolean;
+  error?: string;
+}
+
+export interface WritersRoomStoryAuditResponse {
+  ok: boolean;
+  slug: string;
+  used_llm: boolean;
+  engine_id: string | null;
+  model: string | null;
+  combined_score: number;
+  clarity_score?: number | null;
+  naturalness_score?: number | null;
+  passed: boolean;
+  deterministic: WritersRoomStoryCoherenceDeterministic;
+  cold_reader?: WritersRoomColdReaderAudit | null;
+  story_spine?: WritersRoomSpine | null;
+  page_beats?: Array<Record<string, unknown>>;
+}
+
+export interface WritersRoomRewriteRequest {
+  engine_id?: string | null;
+  model?: string | null;
+  spine?: WritersRoomSpine | null;
+  max_editor_passes?: number;
+  deterministic_only?: boolean;
+  dry_run?: boolean;
+  pipeline_mode?: "auto" | "standard" | "full_4pass";
+  run_cold_reader?: boolean;
+  async_mode?: boolean;
+}
+
+export interface WritersRoomRewriteResponse {
+  ok: boolean;
+  slug: string;
+  dry_run: boolean;
+  deterministic_only: boolean;
+  pipeline_mode?: string;
+  passes_executed?: string[];
+  engine_id: string | null;
+  model: string | null;
+  editor_passes_run: number;
+  updated_slots: number;
+  merged_ellipsis_splits: number;
+  converted_narrator_leaks: number;
+  before: WritersRoomSlopAudit;
+  after: WritersRoomSlopAudit;
+  coherence_before?: WritersRoomStoryCoherenceDeterministic | null;
+  coherence_after?: WritersRoomStoryCoherenceDeterministic | null;
+  cold_reader_after?: Record<string, unknown> | null;
+  story_spine?: WritersRoomSpine | null;
+  page_beats?: Array<Record<string, unknown>> | null;
+  proposed_pages?: Array<Record<string, unknown>> | null;
+  project?: ProjectState | null;
 }
 
 export interface StoryboardPreviewPage {

@@ -659,6 +659,11 @@ class ProjectStore:
                 "archetype",
                 "personality",
                 "speech_style",
+                "cadence",
+                "subtext_avoidance",
+                "verbal_habits",
+                "never_says",
+                "sample_lines",
                 "relationships",
                 "lora_strength",
                 "art_style",
@@ -1360,6 +1365,9 @@ class ProjectStore:
 
             if "scene_header" in patch_data:
                 target_page.scene_header = str(patch_data["scene_header"])
+
+            if "dynamic_gutter_crossing" in patch_data:
+                target_page.dynamic_gutter_crossing = bool(patch_data["dynamic_gutter_crossing"])
 
             if "cover_meta" in patch_data:
                 raw_cm = patch_data["cover_meta"]

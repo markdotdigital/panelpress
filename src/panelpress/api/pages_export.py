@@ -115,6 +115,7 @@ class PageCompositeBody(BaseModel):
     save_snapshot: bool = False
     scene_header: str | None = None
     cover_meta: CoverMeta | dict[str, Any] | None = None
+    dynamic_gutter_crossing: bool | None = None
     slots: dict[str, dict[str, Any]] | None = None
     run_vlm_critic: bool = False
 
@@ -223,10 +224,9 @@ class ExportMotionComicBody(BaseModel):
     voice_gain: float = Field(default=1.0, ge=0.0, le=2.0)
     sfx_gain: float = Field(default=0.78, ge=0.0, le=2.0)
     ambient_gain: float = Field(default=0.24, ge=0.0, le=1.0)
-    music_gain: float = Field(default=0.22, ge=0.0, le=1.0)
+    music_gain: float = Field(default=0.46, ge=0.0, le=1.0)
     music_theme: str | None = None
     chapter_music_themes: dict[str, str] | None = None
-    music_theme: str | None = None
     beat_gap_sec: float = Field(default=0.34, ge=0.05, le=2.0)
     synthesize_missing: bool = True
     engine_id: str | None = None
@@ -253,10 +253,9 @@ class ExportEpisodeReelBody(BaseModel):
     voice_gain: float = Field(default=1.0, ge=0.0, le=2.0)
     sfx_gain: float = Field(default=0.78, ge=0.0, le=2.0)
     ambient_gain: float = Field(default=0.24, ge=0.0, le=1.0)
-    music_gain: float = Field(default=0.22, ge=0.0, le=1.0)
+    music_gain: float = Field(default=0.46, ge=0.0, le=1.0)
     music_theme: str | None = None
     chapter_music_themes: dict[str, str] | None = None
-    music_theme: str | None = None
     beat_gap_sec: float = Field(default=0.34, ge=0.05, le=2.0)
     synthesize_missing: bool = True
     engine_id: str | None = None
@@ -288,6 +287,9 @@ def _file_url(slug: str, rel_path: str, ts_ms: int) -> str:
 def _apply_page_updates(page: Page, req: PageCompositeBody) -> None:
     if req.scene_header is not None:
         page.scene_header = str(req.scene_header)
+
+    if req.dynamic_gutter_crossing is not None:
+        page.dynamic_gutter_crossing = bool(req.dynamic_gutter_crossing)
 
     if req.cover_meta is not None:
         raw_cm = (

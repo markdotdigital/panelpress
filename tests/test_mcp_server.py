@@ -95,7 +95,7 @@ def test_llms_txt_and_mcp_discovery_lifecycle(tmp_path: Path) -> None:
     djson = disc.json()
     assert djson["ok"] is True
     assert djson["transport"] == "streamable-http"
-    assert djson["tools_count"] == 76
+    assert djson["tools_count"] == 80
     assert "inspect_image" in djson["tools"]
     assert "manage_waivers" in djson["tools"]
     assert "inspect_page_panels" in djson["tools"]
@@ -715,7 +715,7 @@ def test_showrunner_turn_cancel_stops_active_turn_before_mutations(tmp_path: Pat
 def test_mcp_tool_annotations_and_protocol_version_negotiation(tmp_path: Path) -> None:
     assert PROTOCOL_VERSION == "2025-03-26"
     assert SUPPORTED_PROTOCOL_VERSIONS == ("2025-03-26", "2024-11-05")
-    assert len(MCP_TOOLS) == 76
+    assert len(MCP_TOOLS) == 80
 
     expected_annotations: dict[str, dict[str, bool]] = {
         "list_engines": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
@@ -794,12 +794,16 @@ def test_mcp_tool_annotations_and_protocol_version_negotiation(tmp_path: Path) -
         "auto_polish_issue": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "export_all_issue_formats": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "match_scene_tones": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+        "audit_dialogue_slop": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "plan_story_spine": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+        "audit_story_coherence": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+        "rewrite_dialogue_writers_room": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
     }
     assert set(expected_annotations.keys()) == {t["name"] for t in MCP_TOOLS}
 
     client = _make_studio_client(tmp_path)
     listed = _rpc(client, "tools/list", req_id=101).json()["result"]["tools"]
-    assert len(listed) == 76
+    assert len(listed) == 80
     for tool in listed:
         ann = tool.get("annotations")
         assert isinstance(ann, dict), f"Missing annotations on {tool['name']}"
@@ -1604,3 +1608,215 @@ def test_mcp_client_forwards_api_token_dynamically(monkeypatch: Any) -> None:
     assert seen_auth == [None, None, "Bearer secret-token-1", "Bearer secret-token-2", None]
     assert "Authorization" not in AGENT_HEADERS
     assert "authorization" not in {k.lower() for k in AGENT_HEADERS}
+
+
+def test_writers_room_rest_and_mcp_slop_audit_rewrite_and_fingerprints(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    writer_yaml = (
+        "  - id: fake-writer\n"
+        "    name: Fake Writer\n"
+        "    role: writer\n"
+        "    adapter: lm_studio\n"
+        "    endpoint: http://127.0.0.1:1234\n"
+        "    default_model: mock-writer\n"
+        "    enabled: true\n"
+    )
+    client = _make_studio_client(tmp_path)
+    assert (
+        client.post(
+            "/api/projects",
+            json={"slug": "wr-rest-mcp", "title": "Writers Room Test", "page_count": 1},
+        ).status_code
+        == 201
+    )
+
+    # 1. MCP upsert_cast persists Voice Fingerprints; update_page_slots persists dynamic_gutter_crossing + breakouts + cross_gutter
+    cast_res = _call_tool(
+        client,
+        "upsert_cast",
+        {
+            "slug": "wr-rest-mcp",
+            "profile_id": "nova",
+            "name": "Nova Lin",
+            "canonical_hair_lock": "black bob",
+            "cadence": "clipped 4-word fragments",
+            "subtext_avoidance": "never admits fear; pivots to gear tolerances",
+            "verbal_habits": ["Look.", "Two minutes."],
+            "never_says": ["You dare", "Too late"],
+            "sample_lines": ["Check the seal. Again."],
+        },
+    )
+    assert cast_res["isError"] is False
+    member_out = _parse_text_json(cast_res)["member"]
+    assert member_out["cadence"] == "clipped 4-word fragments"
+    assert member_out["never_says"] == ["You dare", "Too late"]
+
+    upd_res = _call_tool(
+        client,
+        "update_page_slots",
+        {
+            "slug": "wr-rest-mcp",
+            "page_number": 1,
+            "dynamic_gutter_crossing": True,
+            "slots": {
+                "s1": {
+                    "chunks": ["Nova at roof edge", "coat", "tense", "ink"],
+                    "breakout_edges": ["top"],
+                    "breakout_strength": 0.72,
+                    "balloons": [
+                        {"speaker": "Nova Lin", "text": "You dare cross me...", "cross_gutter": True},
+                        {"speaker": "Nova Lin", "text": "...on my roof!"},
+                    ],
+                    "captions": [{"text": "NOVA: Check the seal."}],
+                }
+            },
+        },
+    )
+    assert upd_res["isError"] is False
+
+    # Render s1 with blueprint-local so we can verify existing panel renders are strictly preserved
+    ren_res = _parse_text_json(
+        _call_tool(client, "render_slot", {"slug": "wr-rest-mcp", "slot_id": "s1", "page_number": 1})
+    )
+    orig_render_id = ren_res["render"]["render_id"]
+
+    # 2. lint_script strict_slop_gate flags slop as blocking when enabled
+    lint_res = _parse_text_json(
+        _call_tool(
+            client,
+            "lint_script",
+            {"slug": "wr-rest-mcp", "auto_clean": False, "strict_slop_gate": True},
+        )
+    )
+    assert lint_res["report"]["blocking_count"] >= 1
+
+    # 3. MCP audit_dialogue_slop & REST GET /writers-room/slop-audit detect slop issues
+    audit_mcp = _parse_text_json(_call_tool(client, "audit_dialogue_slop", {"slug": "wr-rest-mcp"}))
+    assert audit_mcp["ok"] is True
+    assert audit_mcp["audit"]["passed"] is False
+    assert audit_mcp["audit"]["slop_issue_count"] >= 2
+
+    # 4. deterministic_only=False with no writer LLM fails fast with HTTP 422
+    no_llm = client.post(
+        "/api/projects/wr-rest-mcp/writers-room/rewrite",
+        json={"deterministic_only": False},
+    )
+    assert no_llm.status_code == 422
+
+    # 5. deterministic_only=True + dry_run=True via MCP merges ellipsis splits & converts narrator leaks without mutating
+    dry_mcp = _parse_text_json(
+        _call_tool(
+            client,
+            "rewrite_dialogue_writers_room",
+            {"slug": "wr-rest-mcp", "deterministic_only": True, "dry_run": True},
+        )
+    )
+    assert dry_mcp["ok"] is True
+    assert dry_mcp["dry_run"] is True
+    assert dry_mcp["merged_ellipsis_splits"] == 1
+    assert dry_mcp["converted_narrator_leaks"] == 1
+    assert "project" not in dry_mcp
+
+    # 6. LLM-backed rewrite preserves existing panel renders and clears slop issues
+    llm_ws = tmp_path / "llm_ws"
+    llm_ws.mkdir(parents=True, exist_ok=True)
+    llm_client = _make_studio_client(llm_ws, extra_engines_yaml=writer_yaml)
+    assert (
+        llm_client.post(
+            "/api/projects",
+            json={"slug": "wr-llm", "title": "WR LLM", "page_count": 1, "default_writer_engine_id": "fake-writer"},
+        ).status_code
+        == 201
+    )
+    assert (
+        llm_client.patch(
+            "/api/projects/wr-llm/pages/1",
+            json={
+                "slots": {
+                    "s1": {
+                        "chunks": ["Hero", "coat", "calm", "ink"],
+                        "balloons": [{"speaker": "Hero", "text": "Not fear, Vance -- precision."}],
+                    }
+                }
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        llm_client.post(
+            "/api/projects/wr-llm/slots/s1/render",
+            json={"page_number": 1, "engine_id": "blueprint-local"},
+        ).status_code
+        == 200
+    )
+    pre_render_id = llm_client.get("/api/projects/wr-llm").json()["project"]["pages"][0]["slots"]["s1"]["active_render_id"]
+
+    class _MockWriter:
+        adapter_type = "lm_studio"
+
+        def chat(self, engine: Any, messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+            return {
+                "mode": "lm_studio",
+                "model": "mock-writer",
+                "content": json.dumps(
+                    {
+                        "pages": [
+                            {
+                                "page_number": 1,
+                                "dynamic_gutter_crossing": True,
+                                "slots": {
+                                    "s1": {
+                                        "balloons": [{"speaker": "Hero", "text": "Check the valve.", "cross_gutter": True}],
+                                        "captions": [],
+                                        "breakout_edges": ["right"],
+                                    }
+                                },
+                            }
+                        ]
+                    }
+                ),
+            }
+
+    llm_client.app.state.engine_registry.register_writer_adapter("lm_studio", _MockWriter())
+    rw_resp = llm_client.post("/api/projects/wr-llm/writers-room/rewrite", json={"deterministic_only": False})
+    assert rw_resp.status_code == 200
+    rw_data = rw_resp.json()
+    assert rw_data["after"]["passed"] is True
+    assert rw_data["after"]["slop_issue_count"] == 0
+    saved_slot = rw_data["project"]["pages"][0]["slots"]["s1"]
+    assert saved_slot["active_render_id"] == pre_render_id
+    assert saved_slot["breakout_edges"] == ["right"]
+    assert saved_slot["balloons"][0]["cross_gutter"] is True
+
+    # Confirm original render id on wr-rest-mcp is still intact after dry-run
+    post_proj = client.get("/api/projects/wr-rest-mcp").json()["project"]
+    assert post_proj["pages"][0]["slots"]["s1"]["active_render_id"] == orig_render_id
+    assert post_proj["pages"][0]["dynamic_gutter_crossing"] is True
+
+    # 7. Tiiny art mode active rejects tiiny_ai writer rewrite cleanly with HTTP 409
+    tiiny_yaml = (
+        "  - id: tiiny-both\n"
+        "    name: Tiiny Both\n"
+        "    role: both\n"
+        "    adapter: tiiny_ai\n"
+        "    endpoint: http://127.0.0.1:18899\n"
+        "    enabled: true\n"
+    )
+    tiiny_ws = tmp_path / "tiiny_ws"
+    tiiny_ws.mkdir(parents=True, exist_ok=True)
+    t_client = _make_studio_client(tiiny_ws, extra_engines_yaml=tiiny_yaml)
+    assert (
+        t_client.post(
+            "/api/projects",
+            json={"slug": "wr-tiiny", "title": "WR Tiiny", "page_count": 1, "default_writer_engine_id": "tiiny-both"},
+        ).status_code
+        == 201
+    )
+    monkeypatch.setattr("panelpress.api.projects.is_tiiny_art_mode_active", lambda: True)
+    tiiny_resp = t_client.post(
+        "/api/projects/wr-tiiny/writers-room/rewrite",
+        json={"deterministic_only": False, "engine_id": "tiiny-both"},
+    )
+    assert tiiny_resp.status_code == 409
+

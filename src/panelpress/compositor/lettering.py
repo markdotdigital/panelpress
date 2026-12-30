@@ -1112,6 +1112,7 @@ def _coerce_balloon_dict(item: Balloon | Caption | dict[str, Any] | str, default
             "position": item.position,
             "coords": list(item.coords) if item.coords is not None else None,
             "lock_coords": item.lock_coords,
+            "cross_gutter": bool(item.cross_gutter),
         }
     if isinstance(item, Balloon):
         return item.model_dump(mode="python")
@@ -1167,6 +1168,9 @@ def normalize_panel_data(panel_or_slot: Slot | dict[str, Any] | None) -> dict[st
             "chunks": list(panel_or_slot.chunks),
             "crop_center": list(panel_or_slot.crop_center),
             "dialogue": dialogue,
+            "breakout_edges": list(panel_or_slot.breakout_edges),
+            "breakout_strength": float(panel_or_slot.breakout_strength),
+            "breakout_mask_path": panel_or_slot.breakout_mask_path,
             "sfx": [s.model_dump(mode="python") for s in panel_or_slot.sfx],
         }
         active_render = None
@@ -2123,6 +2127,108 @@ def _positive_dim_or(raw_val: Any, default: int) -> int:
     return int(round(num))
 
 
+def _apply_cross_gutter_nudge(
+    canvas_box: tuple[float, float, float, float],
+    slot_bbox: tuple[float, float, float, float],
+    *,
+    canvas_size: tuple[int, int],
+    reading_direction: str = "ltr",
+    avoid_boxes: list[tuple[float, float, float, float]] | None = None,
+    bleed_px: float = 24.0,
+    is_caption: bool = False,
+) -> tuple[tuple[float, float, float, float], bool]:
+    """Allow a balloon/caption/SFX to step naturally across an interior panel border & gutter.
+
+    Real graphic novels bridge panel gutters on >50% of tiered pages to pull the reader's eye
+    from panel to panel. Shifts are strictly bounded to page safe trim and rejected if they
+    would collide with faces, eyes, covers, or already-placed balloons.
+    """
+    bx0, by0, bx1, by1 = canvas_box
+    x0, y0, x1, y1 = (float(slot_bbox[0]), float(slot_bbox[1]), float(slot_bbox[2]), float(slot_bbox[3]))
+    cw, ch = float(canvas_size[0]), float(canvas_size[1])
+    pw = max(1.0, x1 - x0)
+    ph = max(1.0, y1 - y0)
+    bw = bx1 - bx0
+    bh = by1 - by0
+
+    # Trim boundaries: stay clear of interior folio header bar (y=0..55) and outer trim border
+    safe_l, safe_t, safe_r, safe_b = 18.0, 66.0, cw - 18.0, ch - 18.0
+    # Interior gutters exist where the panel border is inset from outer page trim
+    can_top = y0 >= 84.0
+    can_bottom = y1 <= ch - 52.0
+    can_left = x0 >= 44.0
+    can_right = x1 <= cw - 44.0
+
+    # Measure proximity of each balloon edge to its panel border
+    dist_top = bx_d_t = max(0.0, by0 - y0)
+    dist_bottom = max(0.0, y1 - by1)
+    dist_left = max(0.0, bx0 - x0)
+    dist_right = max(0.0, x1 - bx1)
+
+    # Prefer bridging edges that are close to an interior gutter and reinforce reading flow
+    candidates: list[tuple[float, float, float]] = []  # (priority_dist, dx, dy)
+    step = max(16.0, min(36.0, float(bleed_px)))
+    vert_step = step * (0.85 if is_caption else 1.0)
+    horiz_step = step * (0.80 if is_caption else 1.0)
+
+    if can_top and dist_top <= ph * 0.28:
+        candidates.append((dist_top, 0.0, -(dist_top + vert_step)))
+    if can_bottom and dist_bottom <= ph * 0.28:
+        candidates.append((dist_bottom - 4.0, 0.0, dist_bottom + vert_step))
+    if can_right and dist_right <= pw * 0.28:
+        bias = -6.0 if reading_direction == "ltr" else 4.0
+        candidates.append((dist_right + bias, dist_right + horiz_step, 0.0))
+    if can_left and dist_left <= pw * 0.28:
+        bias = -6.0 if reading_direction == "rtl" else 4.0
+        candidates.append((dist_left + bias, -(dist_left + horiz_step), 0.0))
+
+    # Fallback: if explicitly requested cross_gutter but placed mid-panel, step toward nearest interior edge
+    if not candidates:
+        if can_top and dist_top <= dist_bottom:
+            candidates.append((bx_d_t, 0.0, -(dist_top + vert_step)))
+        elif can_bottom:
+            candidates.append((dist_bottom, 0.0, dist_bottom + vert_step))
+        elif can_right:
+            candidates.append((dist_right, dist_right + horiz_step, 0.0))
+        elif can_left:
+            candidates.append((dist_left, -(dist_left + horiz_step), 0.0))
+
+    candidates.sort(key=lambda item: item[0])
+    guards = list(avoid_boxes or [])
+
+    for _prio, dx, dy in candidates:
+        # Cap outward overhang so at least ~45% of the balloon stays anchored over its home panel
+        max_dx = min(bw * 0.45, 42.0)
+        max_dy = min(bh * 0.45, 40.0)
+        nx0 = bx0 + max(-max_dx, min(max_dx, dx))
+        ny0 = by0 + max(-max_dy, min(max_dy, dy))
+        nx0 = max(safe_l, min(safe_r - bw, nx0))
+        ny0 = max(safe_t, min(safe_b - bh, ny0))
+        cand = (nx0, ny0, nx0 + bw, ny0 + bh)
+
+        # Must actually cross at least one border of slot_bbox by >= 6px
+        crossed = (
+            cand[0] <= x0 - 6.0
+            or cand[1] <= y0 - 6.0
+            or cand[2] >= x1 + 6.0
+            or cand[3] >= y1 + 6.0
+        )
+        if not crossed:
+            continue
+        collides = any(
+            _rect_intersection_area(
+                cand,
+                (g[0] - 4.0, g[1] - 4.0, g[2] + 4.0, g[3] + 4.0),
+            )
+            > 0.0
+            for g in guards
+        )
+        if not collides:
+            return cand, True
+
+    return canvas_box, False
+
+
 def render_panel_lettering(
     canvas: Image.Image,
     slot: dict[str, Any],
@@ -2136,6 +2242,8 @@ def render_panel_lettering(
     render_mode: str = "color",
     accent_color: str = "#E5484D",
     cast_names: dict[str, str] | None = None,
+    dynamic_gutter_crossing: bool = False,
+    neighbor_eye_guards_canvas: list[tuple[float, float, float, float]] | None = None,
 ) -> dict[str, Any]:
     """
     Render dialogue balloons, narrative captions, and SFX for a panel after panels
@@ -2730,6 +2838,49 @@ def render_panel_lettering(
                 x0 + local_box[2],
                 y0 + local_box[3],
             )
+            is_locked_coords = bool(coords is not None and bubble.get("lock_coords", True))
+            want_cross_gutter = (not is_locked_coords) and (
+                bool(bubble.get("cross_gutter", False))
+                or (
+                    bool(dynamic_gutter_crossing)
+                    and not bool(slot.get("is_inset", False))
+                    and resolved_pos != "coords"
+                    and (is_caption or speech_idx == 0)
+                )
+            )
+            crossed_gutter = bool(bubble.get("cross_gutter", False)) and (
+                canvas_box[0] < float(x0) - 2.0
+                or canvas_box[1] < float(y0) - 2.0
+                or canvas_box[2] > float(x1) + 2.0
+                or canvas_box[3] > float(y1) + 2.0
+            )
+            if want_cross_gutter:
+                cross_guards = (
+                    list(placed_canvas_boxes)
+                    + list(page_placed_canvas_boxes or [])
+                    + list(all_eye_guards_canvas)
+                    + list(neighbor_eye_guards_canvas or [])
+                )
+                canvas_box, crossed_gutter = _apply_cross_gutter_nudge(
+                    canvas_box,
+                    (float(x0), float(y0), float(x1), float(y1)),
+                    canvas_size=canvas.size,
+                    reading_direction=reading_direction,
+                    avoid_boxes=cross_guards,
+                    bleed_px=26.0 if not is_caption else 20.0,
+                    is_caption=is_caption,
+                )
+                if crossed_gutter:
+                    local_box = (
+                        canvas_box[0] - x0,
+                        canvas_box[1] - y0,
+                        canvas_box[2] - x0,
+                        canvas_box[3] - y0,
+                    )
+                    placed_local_boxes[-1] = local_box
+                    if not is_caption and prior_speech_local_boxes:
+                        prior_speech_local_boxes[-1] = local_box
+
             placed_canvas_boxes.append(canvas_box)
             if page_placed_canvas_boxes is not None:
                 page_placed_canvas_boxes.append(canvas_box)
@@ -2761,6 +2912,7 @@ def render_panel_lettering(
                     "tail_canvas": (tx, ty),
                     "local_box": local_box,
                     "canvas_box": canvas_box,
+                    "crossed_gutter": crossed_gutter,
                 }
             )
 
@@ -2872,6 +3024,7 @@ def render_panel_lettering(
                     "tail_target_canvas": [round(pb["tail_canvas"][0], 1), round(pb["tail_canvas"][1], 1)],
                     "local_bbox": [round(v, 1) for v in pb["local_box"]],
                     "canvas_bbox": [round(v, 1) for v in pb["canvas_box"]],
+                    "crossed_gutter": bool(pb.get("crossed_gutter", False)),
                 }
             )
 
@@ -3068,6 +3221,30 @@ def render_panel_lettering(
                 ]
                 chosen_pos, chosen_box = min(cand_items, key=lambda kv: _sfx_cost(kv[0], kv[1]))
 
+            want_sfx_cross = bool(sfx_item.get("cross_gutter", False)) or (
+                bool(dynamic_gutter_crossing)
+                and not bool(slot.get("is_inset", False))
+                and chosen_pos != "coords"
+            )
+            sfx_crossed = False
+            if want_sfx_cross:
+                sfx_guards = (
+                    list(placed_canvas_boxes)
+                    + list(page_placed_canvas_boxes or [])
+                    + list(all_eye_guards_canvas)
+                    + list(sfx_face_chin_guards)
+                    + list(neighbor_eye_guards_canvas or [])
+                )
+                chosen_box, sfx_crossed = _apply_cross_gutter_nudge(
+                    chosen_box,
+                    (float(x0), float(y0), float(x1), float(y1)),
+                    canvas_size=canvas.size,
+                    reading_direction=reading_direction,
+                    avoid_boxes=sfx_guards,
+                    bleed_px=28.0,
+                    is_caption=False,
+                )
+
             sc = ((chosen_box[0] + chosen_box[2]) * 0.5, (chosen_box[1] + chosen_box[3]) * 0.5)
             placed_canvas_boxes.append(chosen_box)
             if page_placed_canvas_boxes is not None:
@@ -3106,6 +3283,7 @@ def render_panel_lettering(
                     "resolved_position": chosen_pos,
                     "curve": round(sfx_curve, 2),
                     "canvas_bbox": [round(v, 1) for v in final_sfx_box],
+                    "crossed_gutter": sfx_crossed,
                 }
             )
 

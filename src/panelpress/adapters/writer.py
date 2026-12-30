@@ -1239,8 +1239,9 @@ class OpenAICompatAdapter(WriterEngineAdapter):
             )
         url = _v1_url(endpoint, "/models")
         req = urllib.request.Request(url, headers=self._build_headers(engine), method="GET")
+        probe_timeout = 6.0 if endpoint.lower().startswith("https://") else 2.5
         try:
-            with urllib.request.urlopen(req, timeout=2.5) as resp:
+            with urllib.request.urlopen(req, timeout=probe_timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as http_err:
             try:
@@ -1292,6 +1293,11 @@ class OpenAICompatAdapter(WriterEngineAdapter):
             if (engine.default_model and (not models or engine.default_model in models))
             else (models[0] if models else engine.default_model)
         )
+        loaded_models: list[str] = []
+        if active:
+            loaded_models.append(active)
+        elif models:
+            loaded_models.append(models[0])
         return EngineProbeResult(
             engine_id=engine.id,
             adapter=engine.adapter,
@@ -1302,7 +1308,7 @@ class OpenAICompatAdapter(WriterEngineAdapter):
             active_model=active,
             models=models,
             vlm_models=vlm_models,
-            loaded_models=models[:1] if models else [],
+            loaded_models=loaded_models,
             details={
                 "supports_vision": bool(vlm_models),
                 "model_capabilities": model_capabilities,

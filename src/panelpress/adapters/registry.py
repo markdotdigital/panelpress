@@ -271,11 +271,13 @@ class EngineRegistry:
         try:
             from panelpress.adapters.cloud_tts import (  # type: ignore
                 ElevenLabsTTSAdapter,
+                GeminiTTSAdapter,
                 OpenAITTSAdapter,
             )
 
             self.register_tts_adapter("openai_tts", OpenAITTSAdapter())
             self.register_tts_adapter("elevenlabs_tts", ElevenLabsTTSAdapter())
+            self.register_tts_adapter("gemini_tts", GeminiTTSAdapter())
         except ImportError:
             pass
 
