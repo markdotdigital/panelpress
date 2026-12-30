@@ -1344,6 +1344,7 @@ class WritersRoomRewriteResponse(BaseModel):
     dry_run: bool = False
     deterministic_only: bool = False
     pipeline_mode: str = "standard"
+    fast_local: bool = False
     passes_executed: list[str] = Field(default_factory=list)
     engine_id: str | None = None
     model: str | None = None

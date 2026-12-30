@@ -21,13 +21,14 @@ emotionally compelling comics instead of cryptic fragments or AI slop:
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import re
 from typing import Any, Literal
 
 from pydantic import Field
 
-from panelpress.adapters.writer import extract_json_object
+from panelpress.adapters.writer import extract_json_object, strip_llm_thinking
 from panelpress.models import (
     Balloon,
     Caption,
@@ -44,6 +45,92 @@ from panelpress.script_lint import (
     lint_project_script,
 )
 from panelpress.templates_meta import KOMA_TEMPLATES, resolve_template_id
+
+LOCAL_WRITER_ADAPTERS: frozenset[str] = frozenset(
+    {"tiiny_ai", "lm_studio", "ollama", "mlx_local"}
+)
+
+
+def is_local_writer_engine(engine: Any) -> bool:
+    """Return True if `engine` uses a local/NPU writer adapter that benefits from thinking-token capping."""
+    adapter = str(getattr(engine, "adapter", "") or "").strip().lower()
+    return adapter in LOCAL_WRITER_ADAPTERS
+
+
+def build_writers_room_chat_kwargs(
+    engine: Any,
+    *,
+    fast_local: bool = False,
+    pass_kind: Literal["spine", "dialogue", "cold_reader"] = "dialogue",
+    max_tokens: int | None = None,
+) -> dict[str, Any]:
+    """Build adapter-aware chat kwargs for Writers' Room & Cold-Reader calls.
+
+    For local/NPU adapters (`tiiny_ai`, `lm_studio`, `ollama`, `mlx_local`), always caps
+    chain-of-thought thinking tokens (`enable_thinking=False`) and bounds `max_tokens` /
+    per-call timeouts so 4-pass runs finish predictably instead of stalling on runaway CoT.
+    """
+    is_local = is_local_writer_engine(engine)
+    default_tokens = 4096 if pass_kind == "cold_reader" else 6144
+    if not is_local:
+        return {"max_tokens": int(max_tokens) if max_tokens is not None else default_tokens}
+
+    if fast_local:
+        local_cap = 2560 if pass_kind == "spine" else 2048
+        eff_timeout = 180.0
+    else:
+        local_cap = 3584 if pass_kind == "cold_reader" else 4096
+        eff_timeout = 210.0
+
+    eff_tokens = (
+        min(int(max_tokens), local_cap) if max_tokens is not None else local_cap
+    )
+    return {
+        "max_tokens": max(512, eff_tokens),
+        "enable_thinking": False,
+        "timeout": eff_timeout,
+    }
+
+
+def call_writers_room_adapter_chat(
+    writer_adapter: Any,
+    engine: Any,
+    messages: list[dict[str, Any]],
+    *,
+    model: str | None = None,
+    temperature: float = 0.45,
+    fast_local: bool = False,
+    pass_kind: Literal["spine", "dialogue", "cold_reader"] = "dialogue",
+    max_tokens: int | None = None,
+) -> tuple[str, str | None]:
+    """Invoke `writer_adapter.chat(...)` with local/NPU thinking-cap kwargs safely."""
+    extra_kw = build_writers_room_chat_kwargs(
+        engine,
+        fast_local=fast_local,
+        pass_kind=pass_kind,
+        max_tokens=max_tokens,
+    )
+    call_kw: dict[str, Any] = {
+        "model": model,
+        "temperature": float(temperature),
+        **extra_kw,
+    }
+    try:
+        sig = inspect.signature(writer_adapter.chat)
+        accepts_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        if not accepts_var_kw:
+            allowed = set(sig.parameters.keys())
+            call_kw = {k: v for k, v in call_kw.items() if k in allowed}
+    except (TypeError, ValueError):
+        pass
+
+    reply = writer_adapter.chat(engine, messages, **call_kw)
+    used_model = str(reply["model"]) if isinstance(reply, dict) and reply.get("model") else None
+    clean_txt, _ = strip_llm_thinking(str((reply or {}).get("content") or ""))
+    return clean_txt, used_model
+
 
 STOCK_AI_BANLIST: tuple[str, ...] = (
     "Not X, [Name] -- Y",
@@ -1190,6 +1277,7 @@ def rewrite_project_dialogue_with_llm(
     max_editor_passes: int = 2,
     pipeline_mode: Literal["auto", "standard", "full_4pass"] = "auto",
     run_cold_reader: bool = False,
+    fast_local: bool = False,
     progress_cb: Any | None = None,
     cancel_event: Any | None = None,
 ) -> dict[str, Any]:
@@ -1388,8 +1476,11 @@ def rewrite_project_dialogue_with_llm(
     editor_passes_run = 0
     latest_cr: dict[str, Any] | None = None
     rolled_back_any_p4 = False
+    eff_max_editor_passes = max(0, int(max_editor_passes))
+    if fast_local:
+        eff_max_editor_passes = min(eff_max_editor_passes, 1)
 
-    for ed_idx in range(max(0, int(max_editor_passes))):
+    for ed_idx in range(eff_max_editor_passes):
         _check_cancel()
         cur_slop = audit_dialogue_slop(working)
         cur_coh = audit_story_coherence(working)
@@ -1591,6 +1682,7 @@ def rewrite_project_dialogue_with_llm(
         "story_spine": working.story_spine.model_dump(mode="json") if working.story_spine else None,
         "page_beats": [pb.model_dump(mode="json") for pb in working.page_beats],
         "pipeline_mode": "full_4pass" if use_full_4pass else "standard",
+        "fast_local": bool(fast_local),
         "passes_executed": passes_executed,
         "editor_passes_run": editor_passes_run,
         "updated_slots": updated_slots,

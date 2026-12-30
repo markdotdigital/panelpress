@@ -694,12 +694,25 @@ class Page(BaseModel):
     page_number: int = Field(ge=1)
     template_id: KomaTemplateId = "escalation_hero_insets"
     scene_header: str = ""
+    music_theme: str | None = None
     cover_meta: CoverMeta | None = None
     composite_path: str | None = None
     critic_report: PageCriticReport | None = None
     dynamic_gutter_crossing: bool = False
     slots: dict[str, Slot] = Field(default_factory=dict)
     snapshots: list[PageSnapshot] = Field(default_factory=list)
+
+    @field_validator("music_theme", mode="before")
+    @classmethod
+    def _clean_page_music_theme(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        s = str(v).strip()
+        if not s or s.lower() == "auto":
+            return None
+        from panelpress.score_synth import normalize_music_theme
+
+        return normalize_music_theme(s) or s
 
     @field_validator("snapshots")
     @classmethod
@@ -2052,6 +2065,7 @@ class CloneNextChapterRequest(BaseModel):
 class PageCreateRequest(BaseModel):
     template_id: str = "escalation_hero_insets"
     scene_header: str = ""
+    music_theme: str | None = None
     insert_at: int | None = Field(default=None, ge=1)
     clone_from_page: int | None = Field(default=None, ge=1)
     cover_meta: CoverMeta | None = None
@@ -2060,6 +2074,7 @@ class PageCreateRequest(BaseModel):
 class PagePatchRequest(BaseModel):
     template_id: str | None = None
     scene_header: str | None = None
+    music_theme: str | None = None
     cover_meta: CoverMeta | dict[str, Any] | None = None
     dynamic_gutter_crossing: bool | None = None
     new_order: list[int] | None = None

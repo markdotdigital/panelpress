@@ -803,6 +803,16 @@ class LMStudioAdapter(WriterEngineAdapter):
             payload["tools"] = tools
             payload["tool_choice"] = kwargs.get("tool_choice", "auto")
         # NOTE: NEVER send `response_format` to LM Studio (rejected with HTTP 400).
+        sent_thinking_control = False
+        raw_effort = str(kwargs.get("reasoning_effort") or "").strip().lower()
+        if raw_effort in {"low", "medium", "high", "xhigh"}:
+            payload["reasoning_effort"] = raw_effort
+            sent_thinking_control = True
+        elif "enable_thinking" in kwargs and kwargs.get("enable_thinking") is not None:
+            payload["chat_template_kwargs"] = {
+                "enable_thinking": bool(kwargs.get("enable_thinking"))
+            }
+            sent_thinking_control = True
 
         def _post_chat(req_payload: dict[str, Any]) -> dict[str, Any]:
             req = urllib.request.Request(
@@ -823,7 +833,26 @@ class LMStudioAdapter(WriterEngineAdapter):
                 http_err.close()
 
             retried_data: dict[str, Any] | None = None
-            if http_err.code == 400 and "exceed_context_size_error" in detail:
+            if (
+                http_err.code in (400, 422)
+                and sent_thinking_control
+                and "exceed_context_size_error" not in detail
+            ):
+                fallback_payload = dict(payload)
+                fallback_payload.pop("chat_template_kwargs", None)
+                fallback_payload.pop("reasoning_effort", None)
+                try:
+                    retried_data = _post_chat(fallback_payload)
+                except urllib.error.HTTPError as retry_err:
+                    try:
+                        detail = retry_err.read().decode("utf-8", errors="replace").strip()
+                    finally:
+                        retry_err.close()
+                    if retry_err.code != 400 or "exceed_context_size_error" not in detail:
+                        raise RuntimeError(
+                            f"LM Studio HTTP {retry_err.code}: {detail[:300] or retry_err.reason}"
+                        ) from retry_err
+            if retried_data is None and http_err.code == 400 and "exceed_context_size_error" in detail:
                 m_prompt = re.search(r'"n_prompt_tokens"\\?\s*:\s*(\d+)', detail)
                 m_ctx = re.search(r'"n_ctx"\\?\s*:\s*(\d+)', detail)
                 needed = int(m_prompt.group(1)) if m_prompt else (ctx_len + 2048)
@@ -1002,15 +1031,31 @@ class OllamaAdapter(WriterEngineAdapter):
             payload["format"] = "json"
         if tools:
             payload["tools"] = tools
+        sent_ollama_think = False
+        if "enable_thinking" in kwargs and kwargs.get("enable_thinking") is not None:
+            payload["think"] = bool(kwargs.get("enable_thinking"))
+            sent_ollama_think = True
 
-        req = urllib.request.Request(
-            f"{base}/api/chat",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=float(kwargs.get("timeout", 180.0))) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        def _post_ollama(req_payload: dict[str, Any]) -> dict[str, Any]:
+            req = urllib.request.Request(
+                f"{base}/api/chat",
+                data=json.dumps(req_payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=float(kwargs.get("timeout", 180.0))) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        try:
+            data = _post_ollama(payload)
+        except urllib.error.HTTPError as http_err:
+            if http_err.code in (400, 422) and sent_ollama_think:
+                http_err.close()
+                fallback_payload = dict(payload)
+                fallback_payload.pop("think", None)
+                data = _post_ollama(fallback_payload)
+            else:
+                raise
 
         msg = data.get("message") or {}
         raw_content_str = _normalize_message_content(msg.get("content"))

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -57,7 +57,10 @@ import {
   shortModelLabel,
 } from "../utils/slice3";
 import { DirectorChatPane, type DirectorChatPaneProps } from "./DirectorChatPane";
-import { StyleShootoutModal } from "./StyleShootoutModal";
+
+const StyleShootoutModal = lazy(() =>
+  import("./StyleShootoutModal").then((m) => ({ default: m.StyleShootoutModal }))
+);
 
 interface SlotSheetProps {
   slug: string;
@@ -1133,19 +1136,21 @@ export function SlotSheet({
         </button>
 
         {shootoutOpen && (
-          <StyleShootoutModal
-            open={shootoutOpen}
-            onClose={() => setShootoutOpen(false)}
-            slug={slug}
-            pageNumber={pageNumber}
-            slot={draft}
-            currentStylePreset={project?.style_preset ?? null}
-            installedModels={activeModelsForSlot}
-            defaultEngineId={draft.engine_id || defaultImageEngineId}
-            onPromoted={(updatedProj) => {
-              onProjectUpdated?.(updatedProj);
-            }}
-          />
+          <Suspense fallback={null}>
+            <StyleShootoutModal
+              open={shootoutOpen}
+              onClose={() => setShootoutOpen(false)}
+              slug={slug}
+              pageNumber={pageNumber}
+              slot={draft}
+              currentStylePreset={project?.style_preset ?? null}
+              installedModels={activeModelsForSlot}
+              defaultEngineId={draft.engine_id || defaultImageEngineId}
+              onPromoted={(updatedProj) => {
+                onProjectUpdated?.(updatedProj);
+              }}
+            />
+          </Suspense>
         )}
 
         {/* Collapsible Last Render Receipt (Wave 1) */}

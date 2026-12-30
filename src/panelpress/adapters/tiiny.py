@@ -2428,23 +2428,55 @@ class TiinyAdapter:
                             mode="character" if req.panel_type != "environment" else "environment",
                             art_style=req.art_style or "crisp full-color anime illustration",
                         )
-                    gen_res = generate_tiiny_image(
-                        base_url=base_url,
-                        prompt=z_prompt,
-                        out_path=req.out_path,
-                        model_id=chosen,
-                        width=req.width,
-                        height=req.height,
-                        priority=req.priority,
-                        npu_cap=engine.npu_cap_pct,
-                        negative_prompt=req.negative_prompt,
-                        seed=req.seed,
-                        ensure_loaded=True,
-                        api_key=api_key,
-                        caller=caller,
-                        cancel_event=cancel_ev,
-                        crop_center=req.crop_center,
+                    z_needed_npu = int((info.get("model_npu_map") or {}).get(chosen) or 23)
+                    z_running = set(info.get("running_models") or [])
+                    z_needs_art_mode = (
+                        chosen not in z_running
+                        and (int(info.get("npu_used") or 0) + z_needed_npu > int(engine.npu_cap_pct))
                     )
+                    if z_needs_art_mode:
+                        with tiiny_art_mode(
+                            base_url,
+                            chosen,
+                            npu_cap=engine.npu_cap_pct,
+                            api_key=api_key,
+                            caller=caller,
+                        ):
+                            gen_res = generate_tiiny_image(
+                                base_url=base_url,
+                                prompt=z_prompt,
+                                out_path=req.out_path,
+                                model_id=chosen,
+                                width=req.width,
+                                height=req.height,
+                                priority=req.priority,
+                                npu_cap=engine.npu_cap_pct,
+                                negative_prompt=req.negative_prompt,
+                                seed=req.seed,
+                                ensure_loaded=False,
+                                api_key=api_key,
+                                caller=caller,
+                                cancel_event=cancel_ev,
+                                crop_center=req.crop_center,
+                            )
+                    else:
+                        gen_res = generate_tiiny_image(
+                            base_url=base_url,
+                            prompt=z_prompt,
+                            out_path=req.out_path,
+                            model_id=chosen,
+                            width=req.width,
+                            height=req.height,
+                            priority=req.priority,
+                            npu_cap=engine.npu_cap_pct,
+                            negative_prompt=req.negative_prompt,
+                            seed=req.seed,
+                            ensure_loaded=True,
+                            api_key=api_key,
+                            caller=caller,
+                            cancel_event=cancel_ev,
+                            crop_center=req.crop_center,
+                        )
 
             if emit_event is not None:
                 emit_event(

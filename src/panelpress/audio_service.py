@@ -70,6 +70,7 @@ from panelpress.score_synth import (
     ensure_music_score_wav,
     infer_music_theme,
     list_music_themes,
+    resolve_page_music_theme,
 )
 from panelpress.sfx_synth import SFX_SYNTH_VERSION, categorize_sfx_detailed, list_sfx_categories
 from panelpress.sfx_synth import synthesize_sfx_stinger_wav as _synth_foley_sfx_wav
@@ -1563,6 +1564,7 @@ def build_playback_script(
     engine_registry: EngineRegistry | None = None,
     requested_engine_id: str | None = None,
     music_theme: str | None = None,
+    dynamic_page_scores: bool = True,
     readonly: bool = False,
 ) -> dict[str, Any]:
     """Compile ordered audio/camera beats across the issue (covers + panels + captions/balloons/SFX)."""
@@ -1627,7 +1629,7 @@ def build_playback_script(
         ambient_mood=getattr(getattr(project, "continuity", None), "weather", None),
         render_mode=project.render_mode,
         text_hint=f"{project.title} {project.synopsis or ''}",
-        explicit_theme=music_theme,
+        explicit_theme=music_theme or getattr(project, "default_music_theme", None),
     )
 
     def _get_ambient_meta(loc_id: str | None, raw_mood: str) -> dict[str, Any]:
@@ -1658,8 +1660,13 @@ def build_playback_script(
 
     music_score_engine = None if readonly else resolve_music_score_engine(config_manager)
 
-    def _get_music_meta(raw_mood: str, scene_hint: str = "") -> dict[str, Any]:
-        eff_theme = infer_music_theme(
+    def _get_music_meta(
+        raw_mood: str,
+        scene_hint: str = "",
+        *,
+        resolved_theme: str | None = None,
+    ) -> dict[str, Any]:
+        eff_theme = resolved_theme or infer_music_theme(
             style_preset=getattr(project, "style_preset", None),
             ambient_mood=raw_mood,
             render_mode=project.render_mode,
@@ -1692,6 +1699,19 @@ def build_playback_script(
         return music_beds[eff_theme]
 
     pages = sorted(project.pages, key=lambda p: p.page_number)
+    interior_page_nums = [
+        p.page_number
+        for p in pages
+        if not bool(KOMA_TEMPLATES.get(resolve_template_id(p.template_id), {}).get("is_cover", False))
+    ]
+    interior_pos_map = {pn: idx for idx, pn in enumerate(interior_page_nums)}
+    total_interior_pages = len(interior_page_nums)
+    page_music_themes: dict[str, str] = {}
+    _action_cue_re = re.compile(
+        r"\b(?:climax|showdown|clash|battle|fight|chase|ambush|explosion|shatter|escape|breakout|duel|attack)\b",
+        re.IGNORECASE,
+    )
+
     for page in pages:
         if page.page_number < int(start_page):
             continue
@@ -1700,6 +1720,30 @@ def build_playback_script(
         is_cover = bool(tpl_meta.get("is_cover", False))
         cover_role = tpl_meta.get("cover_role")
         page_img_url = _page_image_url(project.slug, page)
+        shout_count = sum(
+            1
+            for sl in page.slots.values()
+            for b in (sl.balloons or [])
+            if str(getattr(b, "style", "speech") or "").lower() == "shout"
+        )
+        sfx_count_pg = sum(len(sl.sfx or []) for sl in page.slots.values())
+        page_high_action = bool(
+            shout_count >= 2
+            or sfx_count_pg >= 2
+            or bool(_action_cue_re.search(str(page.scene_header or "")))
+        )
+        page_resolved_theme = resolve_page_music_theme(
+            base_theme=default_music_theme,
+            page_music_theme=getattr(page, "music_theme", None),
+            explicit_theme=music_theme,
+            dynamic_page_scores=bool(dynamic_page_scores),
+            is_cover=is_cover,
+            cover_role=str(cover_role) if cover_role else None,
+            interior_index=interior_pos_map.get(page.page_number, 0),
+            total_interior_pages=total_interior_pages,
+            high_action=page_high_action,
+        )
+        page_music_themes[str(page.page_number)] = page_resolved_theme
 
         def _append_beat(
             *,
@@ -1964,7 +2008,7 @@ def build_playback_script(
             cov_slot = page.slots.get("s1")
             cov_loc, cov_mood = _resolve_beat_location_and_mood(project, page, cov_slot)
             cov_amb = _get_ambient_meta(cov_loc, cov_mood)
-            cov_mus = _get_music_meta(cov_mood, page.scene_header or "")
+            cov_mus = _get_music_meta(cov_mood, page.scene_header or "", resolved_theme=page_resolved_theme)
             if parts:
                 _append_beat(
                     kind="cover_title",
@@ -2025,7 +2069,7 @@ def build_playback_script(
             cov_slot = page.slots.get("s1")
             cov_loc, cov_mood = _resolve_beat_location_and_mood(project, page, cov_slot)
             cov_amb = _get_ambient_meta(cov_loc, cov_mood)
-            cov_mus = _get_music_meta(cov_mood, page.scene_header or "")
+            cov_mus = _get_music_meta(cov_mood, page.scene_header or "", resolved_theme=page_resolved_theme)
             if syn_txt:
                 _append_beat(
                     kind="cover_synopsis",
@@ -2085,7 +2129,17 @@ def build_playback_script(
             p_img_url = _slot_panel_image_url(project.slug, slot)
             slot_loc, slot_mood = _resolve_beat_location_and_mood(project, page, slot)
             slot_amb = _get_ambient_meta(slot_loc, slot_mood)
-            slot_mus = _get_music_meta(slot_mood, page.scene_header or "")
+            use_loc_mood_theme = (
+                not getattr(page, "music_theme", None)
+                and not music_theme
+                and not getattr(project, "style_preset", None)
+                and bool(slot_loc and slot_loc in project.locations and project.locations[slot_loc].ambient_mood)
+            )
+            slot_mus = (
+                _get_music_meta(slot_mood, page.scene_header or "")
+                if use_loc_mood_theme
+                else _get_music_meta(slot_mood, page.scene_header or "", resolved_theme=page_resolved_theme)
+            )
             panel_beat_start = len(beats)
 
             for cap in _order_slot_items(list(slot.captions or []), rdir):
@@ -2200,6 +2254,8 @@ def build_playback_script(
         "cached_count": cached_count,
         "estimated_duration_sec": total_dur,
         "default_music_theme": default_music_theme,
+        "dynamic_page_scores": bool(dynamic_page_scores),
+        "page_music_themes": page_music_themes,
         "ambient_beds": ambient_beds,
         "music_beds": music_beds,
         "beats": beats,
@@ -3271,6 +3327,113 @@ def measure_ffmpeg_ebur128(
     }
 
 
+def _render_music_track_equal_power(
+    regions: list[tuple[int, int, str]],
+    total_len: int,
+    sr: int,
+    *,
+    music_gain: float,
+    crossfade_sec: float,
+    load_stereo: Any,
+    music_wave_cache: dict[str, tuple[np.ndarray, np.ndarray]],
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Render contiguous music score regions with smooth ~1.2s equal-power crossfades across boundaries.
+
+    Returns `(mus_l, mus_r, transition_count)`.
+    """
+    mus_l = np.zeros(total_len, dtype=np.float64)
+    mus_r = np.zeros(total_len, dtype=np.float64)
+    if not regions or total_len <= 0:
+        return mus_l, mus_r, 0
+
+    # Merge adjacent regions that share the exact same music_bed_url so within-page loops stay seamless
+    merged: list[tuple[int, int, str]] = []
+    for st, en, url in regions:
+        if not url or en <= st:
+            continue
+        if merged and merged[-1][2] == url and merged[-1][1] == st:
+            merged[-1] = (merged[-1][0], en, url)
+        else:
+            merged.append((st, en, url))
+
+    if not merged:
+        return mus_l, mus_r, 0
+
+    xf_target = max(0, int(round(max(0.0, float(crossfade_sec)) * sr)))
+    transitions = 0
+
+    def _get_wave(url: str) -> tuple[np.ndarray, np.ndarray]:
+        if url not in music_wave_cache:
+            loaded = load_stereo(url)
+            music_wave_cache[url] = (
+                loaded
+                if loaded is not None
+                else (np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64))
+            )
+        return music_wave_cache[url]
+
+    # Precompute crossfade half-windows at each boundary between region i and region i+1
+    # Centered around boundary `b = merged[i][1]`: [b - pre, b + post]
+    boundary_xf: list[tuple[int, int]] = []
+    for i in range(len(merged) - 1):
+        st_a, en_a, url_a = merged[i]
+        st_b, en_b, url_b = merged[i + 1]
+        if url_a != url_b and en_a == st_b and xf_target > 1:
+            len_a = en_a - st_a
+            len_b = en_b - st_b
+            half = xf_target // 2
+            pre = min(half, len_a // 2)
+            post = min(xf_target - pre, len_b // 2)
+            if pre + post >= 2:
+                boundary_xf.append((pre, post))
+                transitions += 1
+            else:
+                boundary_xf.append((0, 0))
+        else:
+            boundary_xf.append((0, 0))
+
+    gain_f = float(music_gain)
+    for i, (st, en, url) in enumerate(merged):
+        ms_l, ms_r = _get_wave(url)
+        if ms_l.size == 0:
+            continue
+        in_pre, in_post = boundary_xf[i - 1] if i > 0 else (0, 0)
+        out_pre, out_post = boundary_xf[i] if i < len(boundary_xf) else (0, 0)
+
+        ext_st = max(0, st - in_pre)
+        ext_en = min(total_len, en + out_post)
+        span = ext_en - ext_st
+        if span <= 0:
+            continue
+
+        pos = (np.arange(span, dtype=np.int64) + ext_st) % ms_l.size
+        seg_l = ms_l[pos] * gain_f
+        seg_r = ms_r[pos] * gain_f
+
+        # Equal-power fade-in over [st - in_pre, st + in_post]
+        xf_in_len = (st + in_post) - ext_st
+        if in_pre + in_post >= 2 and xf_in_len >= 2 and xf_in_len <= span:
+            u_in = np.linspace(0.0, 1.0, xf_in_len, dtype=np.float64)
+            env_in = np.sin(0.5 * math.pi * u_in)
+            seg_l[:xf_in_len] *= env_in
+            seg_r[:xf_in_len] *= env_in
+
+        # Equal-power fade-out over [en - out_pre, en + out_post]
+        xf_out_start = (en - out_pre) - ext_st
+        xf_out_len = ext_en - (en - out_pre)
+        if out_pre + out_post >= 2 and xf_out_len >= 2 and 0 <= xf_out_start < span:
+            actual_len = min(xf_out_len, span - xf_out_start)
+            u_out = np.linspace(0.0, 1.0, actual_len, dtype=np.float64)
+            env_out = np.cos(0.5 * math.pi * u_out)
+            seg_l[xf_out_start : xf_out_start + actual_len] *= env_out
+            seg_r[xf_out_start : xf_out_start + actual_len] *= env_out
+
+        mus_l[ext_st:ext_en] += seg_l
+        mus_r[ext_st:ext_en] += seg_r
+
+    return mus_l, mus_r, transitions
+
+
 def export_audio_drama_mix(
     *,
     slug: str,
@@ -3287,6 +3450,8 @@ def export_audio_drama_mix(
     music_gain: float = 0.46,
     auto_balance_music: bool = True,
     music_theme: str | None = None,
+    dynamic_page_scores: bool = True,
+    score_crossfade_sec: float = 1.2,
     beat_gap_sec: float = 0.34,
     synthesize_missing: bool = True,
     requested_engine_id: str | None = None,
@@ -3313,8 +3478,10 @@ def export_audio_drama_mix(
         engine_registry=engine_registry,
         requested_engine_id=eff_eng_id,
         music_theme=music_theme,
+        dynamic_page_scores=dynamic_page_scores,
     )
     eff_music_theme = str(script.get("default_music_theme") or "noir_detective")
+    page_music_themes = dict(script.get("page_music_themes") or {})
     selected_pages: list[int] | None = None
     if page_numbers is not None:
         cleaned_pages = sorted({int(p) for p in page_numbers if int(p) >= 1})
@@ -3448,6 +3615,7 @@ def export_audio_drama_mix(
     nch = 2 if eff_stereo else 1
     mix_analysis: dict[str, Any]
     music_auto_trim_db = 0.0
+    score_transitions = 0
     if not timeline_chunks:
         n_empty = int(sr * 0.5)
         master = np.zeros((n_empty, 2), dtype=np.float64) if eff_stereo else np.zeros(n_empty, dtype=np.float64)
@@ -3465,8 +3633,7 @@ def export_audio_drama_mix(
             fg_r = np.zeros(total_len, dtype=np.float64)
             amb_l = np.zeros(total_len, dtype=np.float64)
             amb_r = np.zeros(total_len, dtype=np.float64)
-            mus_l = np.zeros(total_len, dtype=np.float64)
-            mus_r = np.zeros(total_len, dtype=np.float64)
+            music_regions: list[tuple[int, int, str]] = []
             cursor = 0
             for idx, (clip, amb_url, is_speech, pan, amb_mood, b_style, b_meta) in enumerate(timeline_chunks):
                 end = cursor + clip.size
@@ -3547,33 +3714,26 @@ def export_audio_drama_mix(
                 if eff_include_music:
                     mus_url = str(b_meta.get("music_bed_url") or "")
                     if mus_url:
-                        if mus_url not in music_wave_cache:
-                            loaded_mus = _load_stereo_from_url(mus_url)
-                            music_wave_cache[mus_url] = (
-                                loaded_mus
-                                if loaded_mus is not None
-                                else (np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64))
-                            )
-                        ms_l, ms_r = music_wave_cache[mus_url]
-                        if ms_l.size > 0:
-                            m_pos = (np.arange(span) + cursor) % ms_l.size
-                            seg_ml = ms_l[m_pos] * float(music_gain)
-                            seg_mr = ms_r[m_pos] * float(music_gain)
-                            prev_mus = str(timeline_chunks[idx - 1][6].get("music_bed_url") or "") if idx > 0 else mus_url
-                            if idx > 0 and prev_mus != mus_url:
-                                xf_out = min(cursor, int(0.08 * sr))
-                                if xf_out > 1:
-                                    fade_out = np.linspace(1.0, 0.0, xf_out)
-                                    mus_l[cursor - xf_out : cursor] *= fade_out
-                                    mus_r[cursor - xf_out : cursor] *= fade_out
-                                xf = min(span // 4, int(0.08 * sr))
-                                if xf > 1:
-                                    ramp = np.linspace(0.0, 1.0, xf)
-                                    seg_ml[:xf] *= ramp
-                                    seg_mr[:xf] *= ramp
-                            mus_l[cursor : cursor + span] += seg_ml
-                            mus_r[cursor : cursor + span] += seg_mr
+                        music_regions.append((cursor, cursor + span, mus_url))
                 cursor = end + gap_samples
+
+            mus_l, mus_r, score_transitions = (
+                _render_music_track_equal_power(
+                    music_regions,
+                    total_len,
+                    sr,
+                    music_gain=float(music_gain),
+                    crossfade_sec=score_crossfade_sec,
+                    load_stereo=_load_stereo_from_url,
+                    music_wave_cache=music_wave_cache,
+                )
+                if eff_include_music
+                else (
+                    np.zeros(total_len, dtype=np.float64),
+                    np.zeros(total_len, dtype=np.float64),
+                    0,
+                )
+            )
 
             win = max(1, int(0.14 * sr))
             mix_l = fg_l.copy()
@@ -3619,9 +3779,9 @@ def export_audio_drama_mix(
                     )
                     if dlg_rms > 1e-5 and mus_sp_rms > 1e-6:
                         ratio_db = 20.0 * math.log10(mus_sp_rms / dlg_rms)
-                        if ratio_db < -16.5 or ratio_db > -9.0:
-                            target_db = -13.0
-                            trim_lin = max(0.5, min(3.0, 10.0 ** ((target_db - ratio_db) / 20.0)))
+                        if ratio_db < -13.2 or ratio_db > -9.8:
+                            target_db = -11.5
+                            trim_lin = max(0.35, min(3.5, 10.0 ** ((target_db - ratio_db) / 20.0)))
                             ducked_mus_l *= trim_lin
                             ducked_mus_r *= trim_lin
                             music_auto_trim_db = 20.0 * math.log10(trim_lin)
@@ -3629,11 +3789,11 @@ def export_audio_drama_mix(
                 mix_l += ducked_mus_l
                 mix_r += ducked_mus_r
 
-            # Joint-channel stereo RMS mastering (~-14.5 LUFS target) preserving L/R spatial balance
+            # Joint-channel stereo RMS mastering (~-15.0 LUFS ITU-R BS.1770 target) preserving L/R spatial balance
             master_gain = 1.0
             rms = float(np.sqrt(0.5 * (np.mean(mix_l * mix_l) + np.mean(mix_r * mix_r))))
             if rms > 1e-6:
-                gain = min(4.5, 0.185 / rms)
+                gain = min(4.5, 0.145 / rms)
                 mix_l = mix_l * gain
                 mix_r = mix_r * gain
                 master_gain *= gain
@@ -3661,7 +3821,7 @@ def export_audio_drama_mix(
         else:
             fg = np.zeros(total_len, dtype=np.float64)
             amb_track = np.zeros(total_len, dtype=np.float64)
-            mus_track = np.zeros(total_len, dtype=np.float64)
+            music_regions_m: list[tuple[int, int, str]] = []
             cursor = 0
             for idx, (clip, amb_url, is_speech, pan, amb_mood, b_style, b_meta) in enumerate(timeline_chunks):
                 end = cursor + clip.size
@@ -3722,28 +3882,22 @@ def export_audio_drama_mix(
                 if eff_include_music:
                     mus_url = str(b_meta.get("music_bed_url") or "")
                     if mus_url:
-                        if mus_url not in music_wave_cache:
-                            loaded_mus = _load_stereo_from_url(mus_url)
-                            music_wave_cache[mus_url] = (
-                                loaded_mus
-                                if loaded_mus is not None
-                                else (np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64))
-                            )
-                        ms_l, ms_r = music_wave_cache[mus_url]
-                        if ms_l.size > 0:
-                            m_mono = 0.5 * (ms_l + ms_r)
-                            m_pos = (np.arange(span) + cursor) % m_mono.size
-                            seg_m = m_mono[m_pos] * float(music_gain)
-                            prev_mus = str(timeline_chunks[idx - 1][6].get("music_bed_url") or "") if idx > 0 else mus_url
-                            if idx > 0 and prev_mus != mus_url:
-                                xf_out = min(cursor, int(0.08 * sr))
-                                if xf_out > 1:
-                                    mus_track[cursor - xf_out : cursor] *= np.linspace(1.0, 0.0, xf_out)
-                                xf = min(span // 4, int(0.08 * sr))
-                                if xf > 1:
-                                    seg_m[:xf] *= np.linspace(0.0, 1.0, xf)
-                            mus_track[cursor : cursor + span] += seg_m
+                        music_regions_m.append((cursor, cursor + span, mus_url))
                 cursor = end + gap_samples
+
+            if eff_include_music:
+                ml_tmp, mr_tmp, score_transitions = _render_music_track_equal_power(
+                    music_regions_m,
+                    total_len,
+                    sr,
+                    music_gain=float(music_gain),
+                    crossfade_sec=score_crossfade_sec,
+                    load_stereo=_load_stereo_from_url,
+                    music_wave_cache=music_wave_cache,
+                )
+                mus_track = 0.5 * (ml_tmp + mr_tmp)
+            else:
+                mus_track = np.zeros(total_len, dtype=np.float64)
 
             win = max(1, int(0.14 * sr))
             mixed = fg.copy()
@@ -3771,9 +3925,9 @@ def export_audio_drama_mix(
                     mus_sp_rms = float(np.sqrt(np.mean(ducked_mus[speech_mask] ** 2)))
                     if dlg_rms > 1e-5 and mus_sp_rms > 1e-6:
                         ratio_db = 20.0 * math.log10(mus_sp_rms / dlg_rms)
-                        if ratio_db < -16.5 or ratio_db > -9.0:
-                            target_db = -13.0
-                            trim_lin = max(0.5, min(3.0, 10.0 ** ((target_db - ratio_db) / 20.0)))
+                        if ratio_db < -13.2 or ratio_db > -9.8:
+                            target_db = -11.5
+                            trim_lin = max(0.35, min(3.5, 10.0 ** ((target_db - ratio_db) / 20.0)))
                             ducked_mus *= trim_lin
                             music_auto_trim_db = 20.0 * math.log10(trim_lin)
                 mixed += ducked_mus
@@ -3828,6 +3982,9 @@ def export_audio_drama_mix(
         "include_music": eff_include_music,
         "music_gain": round(float(music_gain), 3) if eff_include_music else 0.0,
         "music_theme": eff_music_theme if eff_include_music else None,
+        "dynamic_page_scores": bool(dynamic_page_scores),
+        "page_music_themes": page_music_themes if eff_include_music else {},
+        "score_transitions": score_transitions if eff_include_music else 0,
         "spatial_panned_beats": spatial_panned_beats if eff_stereo else 0,
         "page_numbers": selected_pages,
         "beat_timings": beat_timings,

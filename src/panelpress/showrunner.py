@@ -128,7 +128,9 @@ from panelpress.templates_meta import (
 )
 from panelpress.writers_room import (
     WritersRoomSpine,
+    call_writers_room_adapter_chat,
     deterministic_line_editor,
+    is_local_writer_engine,
     plan_story_spine_and_beats_with_llm,
     rewrite_project_dialogue_with_llm,
     run_cold_reader_audit,
@@ -700,6 +702,10 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                     "page_number": {"type": "integer", "minimum": 1},
                     "template_id": {"type": "string"},
                     "scene_header": {"type": "string"},
+                    "music_theme": {
+                        "type": "string",
+                        "description": "Optional per-page musical score theme override (e.g. 'noir_detective', 'tense_thriller', 'shonen_heroic', 'quiet_melancholy', or 'auto' to follow dramatic-arc progression).",
+                    },
                     "cover_meta": {"type": "object"},
                     "dynamic_gutter_crossing": {
                         "type": "boolean",
@@ -1172,6 +1178,10 @@ SHOWRUNNER_TOOLS: list[dict[str, Any]] = [
                     },
                     "run_cold_reader": {"type": "boolean", "default": True},
                     "max_editor_passes": {"type": "integer", "minimum": 0, "maximum": 3, "default": 2},
+                    "fast_local": {
+                        "type": "boolean",
+                        "description": "Fast local/NPU mode: caps thinking tokens and limits Pass 4 to 1 surgical edit pass.",
+                    },
                     "deterministic_only": {"type": "boolean", "default": False},
                     "engine_id": {"type": "string"},
                     "model": {"type": "string"},
@@ -3467,6 +3477,15 @@ def _apply_state_mutation_in_place(
         page = project.pages[pnum - 1]
         if args.get("scene_header") is not None:
             page.scene_header = str(args["scene_header"])
+        if "music_theme" in args:
+            from panelpress.score_synth import normalize_music_theme
+
+            clean_mt = str(args.get("music_theme") or "").strip()
+            page.music_theme = (
+                None
+                if (not clean_mt or clean_mt.lower() == "auto")
+                else (normalize_music_theme(clean_mt) or clean_mt)
+            )
         if args.get("dynamic_gutter_crossing") is not None:
             page.dynamic_gutter_crossing = bool(args["dynamic_gutter_crossing"])
         if args.get("cover_meta") is not None:
@@ -4126,9 +4145,16 @@ def _execute_readonly_tool(
                 used_engine_id = writer_eng.id
                 used_model = args.get("model") or writer_eng.default_model
 
+                cr_fast_local = (
+                    bool(args["fast_local"])
+                    if args.get("fast_local") is not None
+                    else is_local_writer_engine(writer_eng)
+                )
+
                 def _sr_cr_call(system_prompt: str, user_prompt: str) -> str:
                     nonlocal used_model
-                    reply = writer_adapter.chat(
+                    clean_txt, model_out = call_writers_room_adapter_chat(
+                        writer_adapter,
                         writer_eng,
                         [
                             {"role": "system", "content": system_prompt},
@@ -4136,11 +4162,11 @@ def _execute_readonly_tool(
                         ],
                         model=args.get("model"),
                         temperature=0.25,
-                        max_tokens=4096,
+                        fast_local=cr_fast_local,
+                        pass_kind="cold_reader",
                     )
-                    if reply.get("model"):
-                        used_model = str(reply["model"])
-                    clean_txt, _ = strip_llm_thinking(str(reply.get("content") or ""))
+                    if model_out:
+                        used_model = model_out
                     return clean_txt
 
                 llm_call = _sr_cr_call
@@ -5371,9 +5397,15 @@ def _execute_single_action(
             )
             if writer_eng is not None and writer_adapter is not None:
                 used_llm = True
+                sr_spine_fast = (
+                    bool(args["fast_local"])
+                    if args.get("fast_local") is not None
+                    else is_local_writer_engine(writer_eng)
+                )
 
                 def _sr_spine_call(system_prompt: str, user_prompt: str) -> str:
-                    reply = writer_adapter.chat(
+                    clean_txt, _ = call_writers_room_adapter_chat(
+                        writer_adapter,
                         writer_eng,
                         [
                             {"role": "system", "content": system_prompt},
@@ -5381,9 +5413,9 @@ def _execute_single_action(
                         ],
                         model=args.get("model"),
                         temperature=0.35,
-                        max_tokens=6144,
+                        fast_local=sr_spine_fast,
+                        pass_kind="spine",
                     )
-                    clean_txt, _ = strip_llm_thinking(str(reply.get("content") or ""))
                     return clean_txt
 
                 plan_story_spine_and_beats_with_llm(
@@ -5446,18 +5478,32 @@ def _execute_single_action(
             )
             rw_meta: dict[str, Any] = {"deterministic_only": True, **det_res}
         else:
+            sr_fast_local = (
+                bool(args["fast_local"])
+                if args.get("fast_local") is not None
+                else (writer_eng.adapter == "tiiny_ai")
+            )
+
             def _sr_wr_call(system_prompt: str, user_prompt: str) -> str:
-                reply = writer_adapter.chat(
+                sys_head = system_prompt[:120].upper()
+                if "COLD-READER" in sys_head:
+                    pkind = "cold_reader"
+                elif "PASS 1" in sys_head or "PASS 2" in sys_head:
+                    pkind = "spine"
+                else:
+                    pkind = "dialogue"
+                clean_txt, _ = call_writers_room_adapter_chat(
+                    writer_adapter,
                     writer_eng,
                     [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
                     ],
                     model=args.get("model"),
-                    temperature=0.45,
-                    max_tokens=6144,
+                    temperature=0.25 if pkind == "cold_reader" else 0.45,
+                    fast_local=sr_fast_local,
+                    pass_kind=pkind,  # type: ignore[arg-type]
                 )
-                clean_txt, _ = strip_llm_thinking(str(reply.get("content") or ""))
                 return clean_txt
 
             rw_res = rewrite_project_dialogue_with_llm(
@@ -5467,6 +5513,7 @@ def _execute_single_action(
                 max_editor_passes=max_ed,
                 pipeline_mode=mode_val,  # type: ignore[arg-type]
                 run_cold_reader=run_cr,
+                fast_local=sr_fast_local,
                 cancel_event=cancel_event,
             )
             rw_summary = (

@@ -114,6 +114,7 @@ def _composite_file_fingerprint(rel_path: str | None, path: Path | None) -> list
 class PageCompositeBody(BaseModel):
     save_snapshot: bool = False
     scene_header: str | None = None
+    music_theme: str | None = None
     cover_meta: CoverMeta | dict[str, Any] | None = None
     dynamic_gutter_crossing: bool | None = None
     slots: dict[str, dict[str, Any]] | None = None
@@ -164,6 +165,7 @@ class ExportAllIssueBody(BaseModel):
     include_title_card: bool = True
     include_music: bool = True
     music_theme: str | None = None
+    dynamic_page_scores: bool = True
     tts_engine_id: str | None = None
     stereo: bool = True
     async_mode: bool = False
@@ -226,6 +228,7 @@ class ExportMotionComicBody(BaseModel):
     ambient_gain: float = Field(default=0.24, ge=0.0, le=1.0)
     music_gain: float = Field(default=0.46, ge=0.0, le=1.0)
     music_theme: str | None = None
+    dynamic_page_scores: bool = True
     chapter_music_themes: dict[str, str] | None = None
     beat_gap_sec: float = Field(default=0.34, ge=0.05, le=2.0)
     synthesize_missing: bool = True
@@ -255,6 +258,7 @@ class ExportEpisodeReelBody(BaseModel):
     ambient_gain: float = Field(default=0.24, ge=0.0, le=1.0)
     music_gain: float = Field(default=0.46, ge=0.0, le=1.0)
     music_theme: str | None = None
+    dynamic_page_scores: bool = True
     chapter_music_themes: dict[str, str] | None = None
     beat_gap_sec: float = Field(default=0.34, ge=0.05, le=2.0)
     synthesize_missing: bool = True
@@ -287,6 +291,16 @@ def _file_url(slug: str, rel_path: str, ts_ms: int) -> str:
 def _apply_page_updates(page: Page, req: PageCompositeBody) -> None:
     if req.scene_header is not None:
         page.scene_header = str(req.scene_header)
+
+    if req.music_theme is not None:
+        from panelpress.score_synth import normalize_music_theme
+
+        clean_mt = str(req.music_theme).strip()
+        page.music_theme = (
+            None
+            if (not clean_mt or clean_mt.lower() == "auto")
+            else (normalize_music_theme(clean_mt) or clean_mt)
+        )
 
     if req.dynamic_gutter_crossing is not None:
         page.dynamic_gutter_crossing = bool(req.dynamic_gutter_crossing)
@@ -2520,6 +2534,7 @@ def _execute_export_all_formats(
             include_title_card=req.include_title_card,
             include_music=req.include_music,
             music_theme=req.music_theme,
+            dynamic_page_scores=req.dynamic_page_scores,
             requested_engine_id=req.tts_engine_id,
             stereo=req.stereo,
             page_numbers=req.page_numbers,
@@ -2588,6 +2603,7 @@ def _execute_export_all_formats(
             engine_registry=eng_reg,
             include_music=req.include_music,
             music_theme=req.music_theme,
+            dynamic_page_scores=req.dynamic_page_scores,
             requested_engine_id=req.tts_engine_id,
             stereo=req.stereo,
             page_numbers=req.page_numbers,
@@ -2825,6 +2841,7 @@ def export_motion_comic(
                 ambient_gain=req.ambient_gain,
                 music_gain=req.music_gain,
                 music_theme=req.music_theme,
+                dynamic_page_scores=req.dynamic_page_scores,
                 chapter_music_themes=req.chapter_music_themes,
                 beat_gap_sec=req.beat_gap_sec,
                 synthesize_missing=req.synthesize_missing,
@@ -2894,6 +2911,7 @@ def export_motion_comic(
             ambient_gain=req.ambient_gain,
             music_gain=req.music_gain,
             music_theme=req.music_theme,
+            dynamic_page_scores=req.dynamic_page_scores,
             chapter_music_themes=req.chapter_music_themes,
             beat_gap_sec=req.beat_gap_sec,
             synthesize_missing=req.synthesize_missing,
@@ -2993,6 +3011,7 @@ def export_episode_reel(
                 ambient_gain=req.ambient_gain,
                 music_gain=req.music_gain,
                 music_theme=req.music_theme,
+                dynamic_page_scores=req.dynamic_page_scores,
                 chapter_music_themes=req.chapter_music_themes,
                 beat_gap_sec=req.beat_gap_sec,
                 synthesize_missing=req.synthesize_missing,
@@ -3061,6 +3080,7 @@ def export_episode_reel(
             ambient_gain=req.ambient_gain,
             music_gain=req.music_gain,
             music_theme=req.music_theme,
+            dynamic_page_scores=req.dynamic_page_scores,
             chapter_music_themes=req.chapter_music_themes,
             beat_gap_sec=req.beat_gap_sec,
             synthesize_missing=req.synthesize_missing,
