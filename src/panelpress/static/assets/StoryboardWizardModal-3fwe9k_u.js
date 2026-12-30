@@ -1,4 +1,4 @@
-import{r as s,j as e}from"./react-vendor-CI6SGl1L.js";import{D as X,T as z,E as F}from"./index-Cfi1kbFm.js";import{a as U,X as G,m as Z,n as q,aw as V}from"./icons-BHiw-rrL.js";const D=`SCENE 1: Rooftop Meridian [pacing: anamorphic]
+import{r as s,j as e}from"./react-vendor-CI6SGl1L.js";import{D as X,T as z,E as F}from"./index-BDlA2nZY.js";import{a as U,X as G,m as Z,n as q,aw as V}from"./icons-BHiw-rrL.js";const D=`SCENE 1: Rooftop Meridian [pacing: anamorphic]
 - Wide twilight skyline of brass spires and glowing fog | CAPTION: Midnight over Meridian Tower. [SFX: THUNDER]
 - Detective Nora checks a luminous pocket astrolabe | NORA: "Three minutes before the eclipse."
 - Shadowy courier leaps across the wet copper roof | COURIER (shout): "You're too late, Inspector!" [SFX: WHOOSH]

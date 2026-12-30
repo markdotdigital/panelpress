@@ -290,10 +290,12 @@ export const MUSIC_CROSSFADE_STEP_MS = 40;
 export interface MusicCrossfadeState {
   activeDeck: 0 | 1;
   deckSrcs: [string, string];
+  deckEls: [AmbientAudioTarget | null, AmbientAudioTarget | null];
   timerId: ReturnType<typeof globalThis.setInterval> | null;
   fading: boolean;
   progress: number;
   outStartScale: number;
+  inStartScale: number;
   targetVol: number;
   muted: boolean;
 }
@@ -302,10 +304,12 @@ export function createMusicCrossfadeState(): MusicCrossfadeState {
   return {
     activeDeck: 0,
     deckSrcs: ["", ""],
+    deckEls: [null, null],
     timerId: null,
     fading: false,
     progress: 1,
     outStartScale: 1,
+    inStartScale: 0,
     targetVol: MUSIC_SCORE_VOLUME,
     muted: false,
   };
@@ -336,7 +340,12 @@ export function stopMusicCrossfade(
   const resetTime = Boolean(opts?.resetTime);
   const clearSrcs = Boolean(opts?.clearSrcs);
 
-  const inactiveEl = decks[inactiveIdx];
+  const resolvedDecks: [AmbientAudioTarget | null, AmbientAudioTarget | null] = [
+    decks[0] ?? state.deckEls[0],
+    decks[1] ?? state.deckEls[1],
+  ];
+
+  const inactiveEl = resolvedDecks[inactiveIdx];
   if (inactiveEl) {
     inactiveEl.pause();
     inactiveEl.currentTime = 0;
@@ -344,7 +353,7 @@ export function stopMusicCrossfade(
   }
   state.deckSrcs[inactiveIdx] = "";
 
-  const activeEl = decks[activeIdx];
+  const activeEl = resolvedDecks[activeIdx];
   if (activeEl) {
     activeEl.pause();
     if (resetTime) {
@@ -356,11 +365,13 @@ export function stopMusicCrossfade(
   }
   if (clearSrcs) {
     state.deckSrcs = ["", ""];
+    state.deckEls = [null, null];
     state.activeDeck = 0;
   }
   state.fading = false;
   state.progress = 1;
   state.outStartScale = 1;
+  state.inStartScale = 0;
 }
 
 export function syncMusicAudio(
@@ -389,9 +400,21 @@ export function syncMusicAudio(
   const state = opts.crossfadeState ?? null;
   const secondaryEl = opts.secondaryEl ?? null;
 
-  // Dual-deck equal-power crossfade path when both decks + state are supplied
-  if (state && (musicEl || secondaryEl)) {
-    const decks: [AmbientAudioTarget | null, AmbientAudioTarget | null] = [musicEl, secondaryEl];
+  // Dual-deck equal-power crossfade path when state is supplied and any deck or prior state exists
+  if (
+    state &&
+    (musicEl ||
+      secondaryEl ||
+      state.timerId !== null ||
+      state.deckEls[0] !== null ||
+      state.deckEls[1] !== null)
+  ) {
+    if (musicEl) state.deckEls[0] = musicEl;
+    if (secondaryEl) state.deckEls[1] = secondaryEl;
+    const decks: [AmbientAudioTarget | null, AmbientAudioTarget | null] = [
+      musicEl ?? state.deckEls[0],
+      secondaryEl ?? state.deckEls[1],
+    ];
     state.targetVol = targetVol;
     state.muted = opts.muted;
     if (decks[0]) decks[0].muted = opts.muted;
@@ -431,7 +454,8 @@ export function syncMusicAudio(
         const angle = p * Math.PI * 0.5;
         const v = state.muted ? 0 : state.targetVol;
         if (activeEl) {
-          activeEl.volume = Math.max(0, Math.min(1, v * Math.sin(angle)));
+          const inScale = state.inStartScale + (1 - state.inStartScale) * Math.sin(angle);
+          activeEl.volume = Math.max(0, Math.min(1, v * inScale));
           if (activeEl.paused) safePlayAudio(activeEl);
         }
         if (inactiveEl) {
@@ -478,28 +502,39 @@ export function syncMusicAudio(
     const inIdx = inactiveIdx;
     const outEl = activeEl!;
     const inEl = inactiveEl!;
+    const prevAngle = Math.max(0, Math.min(1, state.progress)) * Math.PI * 0.5;
     const outStartScale = state.fading
-      ? Math.sin(Math.max(0, Math.min(1, state.progress)) * Math.PI * 0.5)
+      ? state.inStartScale + (1 - state.inStartScale) * Math.sin(prevAngle)
       : 1;
+    const reusingLiveDeck =
+      state.fading && state.deckSrcs[inIdx] === resolvedUrl && !inEl.paused;
+    const inStartScale = reusingLiveDeck
+      ? Math.max(0, Math.min(1, Math.cos(prevAngle) * state.outStartScale))
+      : 0;
 
     if (state.timerId !== null) {
       globalThis.clearInterval(state.timerId);
       state.timerId = null;
     }
 
-    // Prepare incoming deck
-    inEl.pause();
-    inEl.src = resolvedUrl;
-    inEl.currentTime = 0;
-    inEl.muted = opts.muted;
-    inEl.volume = 0;
+    // Prepare incoming deck (preserve seamless playback if reversing back to a still-live outgoing deck)
+    if (reusingLiveDeck) {
+      inEl.muted = opts.muted;
+      inEl.volume = Math.max(0, Math.min(1, targetVol * inStartScale));
+    } else {
+      inEl.pause();
+      inEl.src = resolvedUrl;
+      inEl.currentTime = 0;
+      inEl.muted = opts.muted;
+      inEl.volume = 0;
+      safePlayAudio(inEl);
+    }
 
     state.activeDeck = inIdx;
     state.deckSrcs[inIdx] = resolvedUrl;
     state.outStartScale = outStartScale;
+    state.inStartScale = inStartScale;
     opts.currentSrcRef.current = resolvedUrl;
-
-    safePlayAudio(inEl);
 
     const fadeMs = Math.max(0, opts.crossfadeMs ?? MUSIC_CROSSFADE_MS);
     if (fadeMs === 0) {
@@ -511,6 +546,7 @@ export function syncMusicAudio(
       state.fading = false;
       state.progress = 1;
       state.outStartScale = 1;
+      state.inStartScale = 0;
       return;
     }
 
@@ -527,8 +563,9 @@ export function syncMusicAudio(
       state.progress = p;
       const angle = p * Math.PI * 0.5;
       const v = state.muted ? 0 : state.targetVol;
+      const inScale = state.inStartScale + (1 - state.inStartScale) * Math.sin(angle);
       inEl.muted = state.muted;
-      inEl.volume = Math.max(0, Math.min(1, v * Math.sin(angle)));
+      inEl.volume = Math.max(0, Math.min(1, v * inScale));
       outEl.muted = state.muted;
       outEl.volume = Math.max(0, Math.min(1, v * Math.cos(angle) * state.outStartScale));
       if (p >= 1) {
@@ -539,6 +576,7 @@ export function syncMusicAudio(
         state.fading = false;
         state.progress = 1;
         state.outStartScale = 1;
+        state.inStartScale = 0;
         outEl.pause();
         outEl.currentTime = 0;
         outEl.volume = 0;
