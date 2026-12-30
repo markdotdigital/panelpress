@@ -465,4 +465,58 @@ describe("Milestone 3: Writers' Room, Breakouts, Cross-Gutter & Gemini TTS UI", 
     expect(html).toContain('data-testid="chapter-writers-room-toggle"');
     expect(html).toContain("4-Pass Writers&#x27; Room Polish");
   });
+
+  it("getPlaybackScript forwards dynamic_page_scores and patchPage forwards music_theme", async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes("/playback/script")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            slug: "demo-issue",
+            title: "Demo",
+            voice_mode: "cast",
+            reading_direction: "ltr",
+            tts_model: "gemini-2.5-flash-preview-tts",
+            beat_count: 0,
+            spoken_count: 0,
+            cached_count: 0,
+            estimated_duration_sec: 0,
+            dynamic_page_scores: false,
+            page_music_themes: { "1": "noir_detective" },
+            beats: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({ ok: true, page: makeProject().pages[0], project: makeProject() }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    try {
+      const pb = await api.getPlaybackScript("demo-issue", {
+        dynamicPageScores: false,
+        musicTheme: "noir_detective",
+      });
+      expect(pb.dynamic_page_scores).toBe(false);
+      expect(pb.page_music_themes?.["1"]).toBe("noir_detective");
+      expect(fetchMock).toHaveBeenCalledWith(
+        expect.stringContaining("dynamic_page_scores=false"),
+        expect.anything()
+      );
+
+      await api.patchPage("demo-issue", 1, { music_theme: "tense_thriller" });
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/projects/demo-issue/pages/1",
+        expect.objectContaining({
+          method: "PATCH",
+          body: expect.stringContaining('"music_theme":"tense_thriller"'),
+        })
+      );
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
 });

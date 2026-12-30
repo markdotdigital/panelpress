@@ -712,7 +712,7 @@ class Page(BaseModel):
             return None
         from panelpress.score_synth import normalize_music_theme
 
-        return normalize_music_theme(s) or s
+        return normalize_music_theme(s)
 
     @field_validator("snapshots")
     @classmethod
@@ -2070,6 +2070,13 @@ class PageCreateRequest(BaseModel):
     clone_from_page: int | None = Field(default=None, ge=1)
     cover_meta: CoverMeta | None = None
 
+    @field_validator("music_theme", mode="before")
+    @classmethod
+    def _validate_create_music_theme(cls, v: Any) -> str | None:
+        from panelpress.score_synth import validate_page_music_theme
+
+        return validate_page_music_theme(v)
+
 
 class PagePatchRequest(BaseModel):
     template_id: str | None = None
@@ -2080,6 +2087,13 @@ class PagePatchRequest(BaseModel):
     new_order: list[int] | None = None
     move_to: int | None = Field(default=None, ge=1)
     slots: dict[str, dict[str, Any]] | None = None
+
+    @field_validator("music_theme", mode="before")
+    @classmethod
+    def _validate_patch_music_theme(cls, v: Any) -> str | None:
+        from panelpress.score_synth import validate_page_music_theme
+
+        return validate_page_music_theme(v)
 
 
 class RenderRequest(BaseModel):

@@ -1706,6 +1706,37 @@ def build_playback_script(
     ]
     interior_pos_map = {pn: idx for idx, pn in enumerate(interior_page_nums)}
     total_interior_pages = len(interior_page_nums)
+
+    # Detect whether an unstyled project uses distinct per-location ambient moods across slots
+    # (preserving Wave 12 per-location theme switching) vs. a single uniform location mood
+    # (where dynamic_page_scores should still progress along the dramatic arc).
+    distinct_loc_themes: set[str] = set()
+    if not music_theme and not getattr(project, "style_preset", None):
+        for pg_scan in pages:
+            if getattr(pg_scan, "music_theme", None):
+                continue
+            for sl_scan in pg_scan.slots.values():
+                loc_scan = getattr(sl_scan, "location_id", None)
+                if (
+                    loc_scan
+                    and loc_scan in project.locations
+                    and project.locations[loc_scan].ambient_mood
+                ):
+                    distinct_loc_themes.add(
+                        infer_music_theme(
+                            style_preset=None,
+                            ambient_mood=project.locations[loc_scan].ambient_mood,
+                            render_mode=project.render_mode,
+                            text_hint=f"{project.title} {pg_scan.scene_header or ''}",
+                        )
+                    )
+    has_multi_loc_moods = len(distinct_loc_themes) >= 2
+    effective_base_theme = (
+        next(iter(distinct_loc_themes))
+        if (len(distinct_loc_themes) == 1 and not music_theme and not getattr(project, "style_preset", None))
+        else default_music_theme
+    )
+
     page_music_themes: dict[str, str] = {}
     _action_cue_re = re.compile(
         r"\b(?:climax|showdown|clash|battle|fight|chase|ambush|explosion|shatter|escape|breakout|duel|attack)\b",
@@ -1733,7 +1764,7 @@ def build_playback_script(
             or bool(_action_cue_re.search(str(page.scene_header or "")))
         )
         page_resolved_theme = resolve_page_music_theme(
-            base_theme=default_music_theme,
+            base_theme=effective_base_theme,
             page_music_theme=getattr(page, "music_theme", None),
             explicit_theme=music_theme,
             dynamic_page_scores=bool(dynamic_page_scores),
@@ -1744,6 +1775,7 @@ def build_playback_script(
             high_action=page_high_action,
         )
         page_music_themes[str(page.page_number)] = page_resolved_theme
+        page_loc_override_recorded = False
 
         def _append_beat(
             *,
@@ -2134,12 +2166,16 @@ def build_playback_script(
                 and not music_theme
                 and not getattr(project, "style_preset", None)
                 and bool(slot_loc and slot_loc in project.locations and project.locations[slot_loc].ambient_mood)
+                and (has_multi_loc_moods or not dynamic_page_scores or total_interior_pages <= 1)
             )
             slot_mus = (
                 _get_music_meta(slot_mood, page.scene_header or "")
                 if use_loc_mood_theme
                 else _get_music_meta(slot_mood, page.scene_header or "", resolved_theme=page_resolved_theme)
             )
+            if use_loc_mood_theme and not page_loc_override_recorded:
+                page_music_themes[str(page.page_number)] = str(slot_mus["theme"])
+                page_loc_override_recorded = True
             panel_beat_start = len(beats)
 
             for cap in _order_slot_items(list(slot.captions or []), rdir):
@@ -3497,6 +3533,9 @@ def export_audio_drama_mix(
         script["beats"] = [
             b for b in list(script.get("beats") or []) if int(b.get("page_number") or 0) in allowed_set
         ]
+        page_music_themes = {
+            k: v for k, v in page_music_themes.items() if int(k) in allowed_set
+        }
     audio_dir = pdir / "audio"
     exports_dir = pdir / "exports"
     exports_dir.mkdir(parents=True, exist_ok=True)

@@ -833,6 +833,9 @@ class LMStudioAdapter(WriterEngineAdapter):
                 http_err.close()
 
             retried_data: dict[str, Any] | None = None
+            active_payload = payload
+            active_err_code = http_err.code
+            active_err_reason = http_err.reason
             if (
                 http_err.code in (400, 422)
                 and sent_thinking_control
@@ -841,6 +844,7 @@ class LMStudioAdapter(WriterEngineAdapter):
                 fallback_payload = dict(payload)
                 fallback_payload.pop("chat_template_kwargs", None)
                 fallback_payload.pop("reasoning_effort", None)
+                active_payload = fallback_payload
                 try:
                     retried_data = _post_chat(fallback_payload)
                 except urllib.error.HTTPError as retry_err:
@@ -848,11 +852,13 @@ class LMStudioAdapter(WriterEngineAdapter):
                         detail = retry_err.read().decode("utf-8", errors="replace").strip()
                     finally:
                         retry_err.close()
+                    active_err_code = retry_err.code
+                    active_err_reason = retry_err.reason
                     if retry_err.code != 400 or "exceed_context_size_error" not in detail:
                         raise RuntimeError(
                             f"LM Studio HTTP {retry_err.code}: {detail[:300] or retry_err.reason}"
                         ) from retry_err
-            if retried_data is None and http_err.code == 400 and "exceed_context_size_error" in detail:
+            if retried_data is None and active_err_code == 400 and "exceed_context_size_error" in detail:
                 m_prompt = re.search(r'"n_prompt_tokens"\\?\s*:\s*(\d+)', detail)
                 m_ctx = re.search(r'"n_ctx"\\?\s*:\s*(\d+)', detail)
                 needed = int(m_prompt.group(1)) if m_prompt else (ctx_len + 2048)
@@ -864,7 +870,7 @@ class LMStudioAdapter(WriterEngineAdapter):
                     context_length=expanded_ctx,
                     force_reload=True,
                 ):
-                    retry_payload = dict(payload)
+                    retry_payload = dict(active_payload)
                     retry_payload["max_tokens"] = min(
                         int(max_tokens),
                         max(1024, expanded_ctx - needed - 256),
@@ -881,7 +887,7 @@ class LMStudioAdapter(WriterEngineAdapter):
                         ) from retry_err
             if retried_data is None:
                 raise RuntimeError(
-                    f"LM Studio HTTP {http_err.code}: {detail[:300] or http_err.reason}"
+                    f"LM Studio HTTP {active_err_code}: {detail[:300] or active_err_reason}"
                 ) from http_err
             data = retried_data
 

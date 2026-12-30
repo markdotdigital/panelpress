@@ -1955,6 +1955,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "ambient_gain": {"type": "number", "description": "Ambient bed gain 0.0-1.0 (default 0.24)."},
             "music_gain": {"type": "number", "description": "Musical underscore gain 0.0-1.0 (default 0.22)."},
             "music_theme": {"type": "string", "description": "Optional explicit musical score theme (see list_audio_catalog; auto-inferred from style if omitted)."},
+            "dynamic_page_scores": {"type": "boolean", "description": "Automatically crossfade between dramatic-arc or per-page musical score motifs as pages turn (default true)."},
             "stereo": {"type": "boolean", "description": "Render true spatial stereo WAV panned by panel/balloon position (default true)."},
             "reverb_amount": {"type": "number", "description": "Scene-aware room acoustics early-reflection amount 0.0-0.6 (default 0.18)."},
             "page_numbers": {
@@ -2116,6 +2117,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "bumper_sec": {"type": "number", "description": "Bumper duration in seconds 0.8-5.0 (default 2.0)."},
             "include_music": {"type": "boolean", "description": "Include adaptive procedural musical score (default true)."},
             "music_theme": {"type": "string", "description": "Optional musical underscore theme override."},
+            "dynamic_page_scores": {"type": "boolean", "description": "Automatically crossfade between dramatic-arc or per-page musical score motifs as pages turn (default true)."},
             "engine_id": {"type": "string", "description": "Optional TTS engine override."},
         },
         required=["slug"],
@@ -2184,6 +2186,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "include_title_card": {"type": "boolean", "description": "Include animated title card intro on Motion Comic MP4 (default true)."},
             "include_music": {"type": "boolean", "description": "Include adaptive procedural musical score on audio/video exports (default true)."},
             "music_theme": {"type": "string", "description": "Optional musical score theme override."},
+            "dynamic_page_scores": {"type": "boolean", "description": "Automatically crossfade between dramatic-arc or per-page musical score motifs as pages turn (default true)."},
             "tts_engine_id": {"type": "string", "description": "Optional TTS engine override."},
         },
         required=["slug"],
@@ -2992,6 +2995,7 @@ class PanelPressMCPServer:
                     "page_number": pg.get("page_number"),
                     "template_id": pg.get("template_id"),
                     "scene_header": pg.get("scene_header"),
+                    "music_theme": pg.get("music_theme"),
                     "slots": {sid: _compact_slot(s) for sid, s in (pg.get("slots") or {}).items()},
                 }
             return _text_result(data, is_error=is_err)

@@ -1640,6 +1640,8 @@ export interface PlaybackScriptResponse {
   cached_count: number;
   estimated_duration_sec: number;
   default_music_theme?: string | null;
+  dynamic_page_scores?: boolean;
+  page_music_themes?: Record<string, string>;
   ambient_beds?: Record<string, string | AmbientBedEntry>;
   music_beds?: Record<string, { theme: string; audio_url: string; duration_sec: number; cached: boolean }>;
   beats: PlaybackBeat[];
@@ -1728,6 +1730,7 @@ export interface ExportAudioDramaRequest {
   ambient_gain?: number;
   music_gain?: number;
   music_theme?: string | null;
+  dynamic_page_scores?: boolean;
   beat_gap_sec?: number;
   synthesize_missing?: boolean;
   stereo?: boolean;
@@ -1769,6 +1772,9 @@ export interface ExportAudioDramaResponse {
   include_music?: boolean;
   music_gain?: number;
   music_theme?: string | null;
+  dynamic_page_scores?: boolean;
+  page_music_themes?: Record<string, string>;
+  score_transitions?: number;
   spatial_panned_beats?: number;
   mix_analysis?: MixAnalysis | null;
   warnings?: string[];
@@ -1794,6 +1800,7 @@ export interface ExportMotionComicRequest {
   ambient_gain?: number;
   music_gain?: number;
   music_theme?: string | null;
+  dynamic_page_scores?: boolean;
   beat_gap_sec?: number;
   synthesize_missing?: boolean;
   stereo?: boolean;
@@ -1836,6 +1843,9 @@ export interface ExportMotionComicResponse {
   include_music?: boolean;
   music_gain?: number;
   music_theme?: string | null;
+  dynamic_page_scores?: boolean;
+  page_music_themes?: Record<string, string>;
+  score_transitions?: number;
   mix_analysis?: MixAnalysis | null;
   warnings?: string[];
 }
@@ -1856,6 +1866,7 @@ export interface ExportEpisodeReelRequest {
   ambient_gain?: number;
   music_gain?: number;
   music_theme?: string | null;
+  dynamic_page_scores?: boolean;
   stereo?: boolean;
   reverb_amount?: number;
   engine_id?: string | null;

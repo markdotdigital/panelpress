@@ -12,7 +12,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 from PIL import UnidentifiedImageError
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from panelpress.adapters.blueprint import BlueprintAdapter, register_blueprint_adapter
 from panelpress.adapters.cloud_image import RenderCancelledError
@@ -119,6 +119,13 @@ class PageCompositeBody(BaseModel):
     dynamic_gutter_crossing: bool | None = None
     slots: dict[str, dict[str, Any]] | None = None
     run_vlm_critic: bool = False
+
+    @field_validator("music_theme", mode="before")
+    @classmethod
+    def _validate_composite_music_theme(cls, v: Any) -> str | None:
+        from panelpress.score_synth import validate_page_music_theme
+
+        return validate_page_music_theme(v)
 
 
 class PageCriticBody(BaseModel):
@@ -293,14 +300,9 @@ def _apply_page_updates(page: Page, req: PageCompositeBody) -> None:
         page.scene_header = str(req.scene_header)
 
     if req.music_theme is not None:
-        from panelpress.score_synth import normalize_music_theme
+        from panelpress.score_synth import validate_page_music_theme
 
-        clean_mt = str(req.music_theme).strip()
-        page.music_theme = (
-            None
-            if (not clean_mt or clean_mt.lower() == "auto")
-            else (normalize_music_theme(clean_mt) or clean_mt)
-        )
+        page.music_theme = validate_page_music_theme(req.music_theme)
 
     if req.dynamic_gutter_crossing is not None:
         page.dynamic_gutter_crossing = bool(req.dynamic_gutter_crossing)

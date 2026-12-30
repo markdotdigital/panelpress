@@ -183,6 +183,21 @@ def normalize_music_theme(raw: str | None) -> str | None:
     return None
 
 
+def validate_page_music_theme(raw: str | None) -> str | None:
+    """Validate and normalize a per-page `music_theme` override; raise ValueError if unrecognized."""
+    if raw is None:
+        return None
+    clean = str(raw).strip()
+    if not clean or clean.lower() == "auto":
+        return None
+    resolved = normalize_music_theme(clean)
+    if resolved is None:
+        raise ValueError(
+            f"Unknown music_theme {raw!r}; pass 'auto' to clear or one of: {', '.join(SCORE_THEMES)}"
+        )
+    return resolved
+
+
 def infer_music_theme(
     *,
     style_preset: str | None = None,

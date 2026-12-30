@@ -2810,6 +2810,24 @@ export function App() {
                     throw err;
                   }
                 }}
+                onChangeMusicTheme={async (pageNumber, musicTheme) => {
+                  if (!project) return;
+                  try {
+                    const { project: nextProj } = await api.patchPage(project.slug, pageNumber, {
+                      music_theme: musicTheme ?? "auto",
+                    });
+                    setProject(nextProj);
+                    pushToast(
+                      "success",
+                      musicTheme
+                        ? `Page ${pageNumber} score set to ${musicTheme.replace(/_/g, " ")}`
+                        : `Page ${pageNumber} score set to Auto (Dynamic Arc)`
+                    );
+                  } catch (err) {
+                    handleApiError(err, "Failed to update Page Musical Score Motif");
+                    throw err;
+                  }
+                }}
               />
 
               <CanvasToolbar
