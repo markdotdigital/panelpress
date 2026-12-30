@@ -1259,5 +1259,63 @@ def test_lmstudio_reasoning_content_empty_content_auto_retries_once(
     assert seen_payloads[1]["max_tokens"] == 2048  # 4096 - 2048 ctx_cap
     assert res4["content"] == '{"capped": true}'
 
+    # Case 5: reasoning_effort="none" and "minimal" are forwarded cleanly (LM Studio native options).
+    seen_payloads.clear()
+
+    def _urlopen_ok(req: Any, timeout: float = 10.0) -> Any:  # noqa: ARG001
+        seen_payloads.append(json.loads(req.data.decode("utf-8")))
+        return _FakeResp({"model": "qwen-reasoner", "choices": [{"message": {"content": '{"ok": 1}'}}]})
+
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen_ok)
+    adapter.chat(eng, [{"role": "user", "content": "hi"}], reasoning_effort="none")
+    adapter.chat(eng, [{"role": "user", "content": "hi"}], reasoning_effort="minimal")
+    assert seen_payloads[0]["reasoning_effort"] == "none"
+    assert seen_payloads[1]["reasoning_effort"] == "minimal"
+
+    # Case 6: Boosted retry hitting HTTP 400 exceed_context_size_error clamps max_tokens
+    # while KEEPING reasoning_effort="low" instead of resending the oversized max_tokens.
+    seen_payloads.clear()
+
+    def _urlopen_retry_ctx_exceeded(req: Any, timeout: float = 10.0) -> Any:  # noqa: ARG001
+        parsed = json.loads(req.data.decode("utf-8"))
+        seen_payloads.append(parsed)
+        if len(seen_payloads) == 1:
+            return _FakeResp(
+                {
+                    "model": "qwen-reasoner",
+                    "choices": [{"message": {"content": "", "reasoning_content": "Long thoughts..."}}],
+                }
+            )
+        if len(seen_payloads) == 2:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                400,
+                "Bad Request",
+                {},
+                io.BytesIO(
+                    b'{"error":"exceed_context_size_error","n_prompt_tokens":13500,"n_ctx":16384}'
+                ),
+            )
+        return _FakeResp(
+            {
+                "model": "qwen-reasoner",
+                "choices": [{"message": {"content": '{"clamped_recovery": true}'}}],
+            }
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen_retry_ctx_exceeded)
+    res6 = adapter.chat(
+        eng,
+        [{"role": "user", "content": "Big prompt"}],
+        max_tokens=2048,
+        enable_thinking=False,
+    )
+    assert len(seen_payloads) == 3
+    assert seen_payloads[1]["max_tokens"] == 4096
+    assert seen_payloads[1]["reasoning_effort"] == "low"
+    assert seen_payloads[2]["reasoning_effort"] == "low"
+    assert seen_payloads[2]["max_tokens"] == 16384 - 13500 - 128
+    assert res6["content"] == '{"clamped_recovery": true}'
+
 
 

@@ -456,4 +456,150 @@ describe("ComicPlayerModal dual-deck equal-power music crossfade", () => {
     expect(cfState.timerId).toBeNull();
     expect(cfState.fading).toBe(false);
   });
+
+  it("pauses and zeroes both decks on unmount or open=false even after React detaches DOM refs to null", () => {
+    vi.useFakeTimers();
+    const deckA = makeFakeDeck();
+    const deckB = makeFakeDeck();
+    const srcRef = { current: "" };
+    const cfState = createMusicCrossfadeState();
+
+    syncMusicAudio(deckA, {
+      open: true,
+      isPlaying: true,
+      musicBedUrl: "/api/projects/demo/files/audio/score_noir.wav",
+      muted: false,
+      enabled: true,
+      volume: 0.2,
+      ducking: false,
+      cacheBust: 1,
+      currentSrcRef: srcRef,
+      secondaryEl: deckB,
+      crossfadeState: cfState,
+    });
+    deckA.currentTime = 3.5;
+    syncMusicAudio(deckA, {
+      open: true,
+      isPlaying: true,
+      musicBedUrl: "/api/projects/demo/files/audio/score_thriller.wav",
+      muted: false,
+      enabled: true,
+      volume: 0.2,
+      ducking: false,
+      cacheBust: 1,
+      currentSrcRef: srcRef,
+      secondaryEl: deckB,
+      crossfadeState: cfState,
+    });
+    vi.advanceTimersByTime(360);
+    deckB.currentTime = 0.36;
+    expect(deckA.paused).toBe(false);
+    expect(deckB.paused).toBe(false);
+    expect(deckA.volume).toBeGreaterThan(0);
+    expect(deckB.volume).toBeGreaterThan(0);
+
+    // Simulate React unmount / open=false where refs are already detached to null before passive effect runs
+    syncMusicAudio(null, {
+      open: false,
+      isPlaying: true,
+      musicBedUrl: "/api/projects/demo/files/audio/score_thriller.wav",
+      muted: false,
+      enabled: true,
+      volume: 0.2,
+      ducking: false,
+      cacheBust: 1,
+      currentSrcRef: srcRef,
+      secondaryEl: null,
+      crossfadeState: cfState,
+    });
+
+    expect(deckA.paused).toBe(true);
+    expect(deckA.volume).toBe(0);
+    expect(deckA.currentTime).toBe(0);
+    expect(deckB.paused).toBe(true);
+    expect(deckB.volume).toBe(0);
+    expect(deckB.currentTime).toBe(0);
+    expect(cfState.timerId).toBeNull();
+    expect(cfState.fading).toBe(false);
+    expect(cfState.deckEls).toEqual([null, null]);
+    expect(srcRef.current).toBe("");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("seamlessly reverses A -> B -> A mid-crossfade without pausing or resetting Deck A", () => {
+    vi.useFakeTimers();
+    const deckA = makeFakeDeck();
+    const deckB = makeFakeDeck();
+    const srcRef = { current: "" };
+    const cfState = createMusicCrossfadeState();
+
+    syncMusicAudio(deckA, {
+      open: true,
+      isPlaying: true,
+      musicBedUrl: "/api/projects/demo/files/audio/score_a.wav",
+      muted: false,
+      enabled: true,
+      volume: 0.2,
+      ducking: false,
+      cacheBust: 1,
+      currentSrcRef: srcRef,
+      secondaryEl: deckB,
+      crossfadeState: cfState,
+    });
+    deckA.currentTime = 4.2;
+
+    // Start crossfade A -> B
+    syncMusicAudio(deckA, {
+      open: true,
+      isPlaying: true,
+      musicBedUrl: "/api/projects/demo/files/audio/score_b.wav",
+      muted: false,
+      enabled: true,
+      volume: 0.2,
+      ducking: false,
+      cacheBust: 1,
+      currentSrcRef: srcRef,
+      secondaryEl: deckB,
+      crossfadeState: cfState,
+    });
+    vi.advanceTimersByTime(400);
+    const deckAVolBeforeReverse = deckA.volume;
+    const deckBVolBeforeReverse = deckB.volume;
+    const deckAPauseCallsBefore = deckA.pauseMock.mock.calls.length;
+    expect(deckAVolBeforeReverse).toBeGreaterThan(0.15);
+    expect(deckBVolBeforeReverse).toBeGreaterThan(0.05);
+
+    // Flip back to Track A while Deck A is still actively playing -> seamless ramp back up, no cut/restart
+    syncMusicAudio(deckA, {
+      open: true,
+      isPlaying: true,
+      musicBedUrl: "/api/projects/demo/files/audio/score_a.wav",
+      muted: false,
+      enabled: true,
+      volume: 0.2,
+      ducking: false,
+      cacheBust: 1,
+      currentSrcRef: srcRef,
+      secondaryEl: deckB,
+      crossfadeState: cfState,
+    });
+    expect(cfState.activeDeck).toBe(0);
+    expect(deckA.pauseMock.mock.calls.length).toBe(deckAPauseCallsBefore);
+    expect(deckA.currentTime).toBe(4.2);
+    expect(deckA.volume).toBeCloseTo(deckAVolBeforeReverse, 4);
+    expect(deckB.volume).toBeCloseTo(deckBVolBeforeReverse, 4);
+
+    // Mid-reversal volume climbs smoothly from deckAVolBeforeReverse toward 0.2
+    vi.advanceTimersByTime(MUSIC_CROSSFADE_MS / 2);
+    expect(deckA.volume).toBeGreaterThan(deckAVolBeforeReverse);
+    expect(deckA.volume).toBeLessThanOrEqual(0.2);
+    expect(deckB.volume).toBeLessThan(deckBVolBeforeReverse);
+
+    vi.advanceTimersByTime(MUSIC_CROSSFADE_MS / 2);
+    expect(cfState.fading).toBe(false);
+    expect(deckA.volume).toBeCloseTo(0.2, 4);
+    expect(deckA.paused).toBe(false);
+    expect(deckB.paused).toBe(true);
+    expect(deckB.volume).toBe(0);
+  });
 });

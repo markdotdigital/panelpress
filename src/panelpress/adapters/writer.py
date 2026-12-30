@@ -805,7 +805,7 @@ class LMStudioAdapter(WriterEngineAdapter):
         # NOTE: NEVER send `response_format` to LM Studio (rejected with HTTP 400).
         sent_thinking_control = False
         raw_effort = str(kwargs.get("reasoning_effort") or "").strip().lower()
-        if raw_effort in {"low", "medium", "high", "xhigh"}:
+        if raw_effort in {"none", "minimal", "low", "medium", "high", "xhigh"}:
             payload["reasoning_effort"] = raw_effort
             sent_thinking_control = True
         elif "enable_thinking" in kwargs and kwargs.get("enable_thinking") is not None:
@@ -926,10 +926,30 @@ class LMStudioAdapter(WriterEngineAdapter):
                     retry_resp = _post_chat(retry_reasoning_payload)
                 except urllib.error.HTTPError as retry_err:
                     try:
-                        retry_err.read()
+                        retry_detail = retry_err.read().decode("utf-8", errors="replace").strip()
                     finally:
                         retry_err.close()
-                    if retry_err.code in (400, 422):
+                    if retry_err.code == 400 and "exceed_context_size_error" in retry_detail:
+                        m_p = re.search(r'"n_prompt_tokens"\\?\s*:\s*(\d+)', retry_detail)
+                        m_c = re.search(r'"n_ctx"\\?\s*:\s*(\d+)', retry_detail)
+                        p_toks = int(m_p.group(1)) if m_p else 0
+                        c_toks = int(m_c.group(1)) if m_c else effective_ctx
+                        safe_remaining = (
+                            max(512, c_toks - p_toks - 128) if p_toks > 0 else cur_max
+                        )
+                        clamped_max = min(boosted_max, safe_remaining)
+                        clamped_payload = dict(retry_reasoning_payload)
+                        clamped_payload["max_tokens"] = clamped_max
+                        try:
+                            retry_resp = _post_chat(clamped_payload)
+                        except urllib.error.HTTPError as retry_err2:
+                            try:
+                                retry_err2.read()
+                            finally:
+                                retry_err2.close()
+                        except Exception:
+                            retry_resp = None
+                    elif retry_err.code in (400, 422):
                         no_effort_payload = dict(retry_reasoning_payload)
                         no_effort_payload.pop("reasoning_effort", None)
                         try:
